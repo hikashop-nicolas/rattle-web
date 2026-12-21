@@ -1,0 +1,92 @@
+# PHP test rig: MariaDB, one PHP-FPM, WordPress and Joomla, reference nginx fronts.
+# Start it with ./rig.sh up (it writes .env first). Every front shares the docroots
+# (/srv) and the FPM socket (/run/fpm/php-fpm.sock), so they differ only as front servers.
+name: rwphp
+
+x-front: &front
+  image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+  depends_on: [fpm]
+  networks: [edge]
+  volumes:
+    - sites:/srv:ro
+    - fpmsock:/run/fpm
+    - certs:/certs:ro
+    - ./nginx/snippets:/etc/nginx/snippets:ro
+    - ./nginx/conf.d:/etc/nginx/conf.d:ro
+
+services:
+  db:
+    image: mariadb:11.8@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?run ./rig.sh up}
+      MARIADB_DATABASE: wp
+      MARIADB_USER: rig
+      MARIADB_PASSWORD: ${DB_PASSWORD:?run ./rig.sh up}
+    volumes:
+      - dbdata:/var/lib/mysql
+      - ./db/init.sh:/docker-entrypoint-initdb.d/10-joomla.sh:ro
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  fpm:
+    build: ./fpm
+    image: rwphp-fpm:rig
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD}
+      WP_ADMIN_PASSWORD: ${WP_ADMIN_PASSWORD}
+      JOOMLA_ADMIN_PASSWORD: ${JOOMLA_ADMIN_PASSWORD}
+      POST_PASSWORD: ${POST_PASSWORD}
+    volumes:
+      - sites:/srv
+      - fpmsock:/run/fpm
+      - certs:/certs
+      - snap:/snap
+      - ./seed:/seed:ro
+    # backend is internal: PHP reaches the database and nothing else.
+    networks: [backend]
+
+  nginx-a:
+    <<: *front
+    ports: ["127.0.0.1:18451:443"]
+
+  nginx-b:
+    <<: *front
+    ports: ["127.0.0.1:18452:443"]
+
+  # nginx without its try_files fallback: the self-test's deliberately broken front.
+  nginx-broken:
+    <<: *front
+    ports: ["127.0.0.1:18453:443"]
+    volumes:
+      - sites:/srv:ro
+      - fpmsock:/run/fpm
+      - certs:/certs:ro
+      - ./nginx/snippets:/etc/nginx/snippets:ro
+      - ./.state/nginx-broken:/etc/nginx/conf.d:ro
+
+  # The slot for a second front server (rattle-web later). Until then it runs the
+  # reference nginx. Set SLOT_IMAGE and SLOT_PORT (the port it listens on inside)
+  # and add its command and config in a compose.override.yaml (see README.md).
+  front:
+    <<: *front
+    profiles: [slot]
+    image: ${SLOT_IMAGE:-nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de}
+    ports: ["127.0.0.1:18454:${SLOT_PORT:-443}"]
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  dbdata: {}
+  sites: {}
+  fpmsock: {}
+  certs: {}
+  snap: {}
