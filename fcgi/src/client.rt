@@ -1,0 +1,104 @@
+// A Responder request (§6.2), one per connection (D2): the bytes to send, and a step that reads one
+// reply record and gives an event. No I/O: the caller reads, writes and keeps time (D7).
+use crate::{rec_parse, rec_render, end_status};
+
+ghost { use Rattle.fcgi.specs.Client as C };
+ghost { from Rattle.fcgi.specs use render_all };
+
+const CHUNK: usize = 65528;
+
+// Appends a stream: nonempty records of at most CHUNK bytes, then the empty record (§5.3).
+#[total]
+fn stream(out: &mut Vec<u8>, t: u8, c: &[u8])
+    ensures { out.new ≡ out.old ++ render_all (C.stream t c.now) }
+{
+    let mut rest = c;
+    while rest.len() > 0 {
+        if rest.len() <= CHUNK {
+            rec_render(out, t, 1, rest);
+            rest = rest.split_at(rest.len()).1;
+        } else {
+            let (a, b) = rest.split_at(CHUNK);
+            rec_render(out, t, 1, a);
+            rest = b;
+        }
+    }
+    rec_render(out, t, 1, &[]);
+}
+
+// The whole request: BEGIN_REQUEST, the params p (encoded pairs), the body b.
+#[total]
+pub fn request(p: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ C.request p.now b.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    rec_render(&mut out, 1, 1, &[0, 1, 0, 0, 0, 0, 0, 0]);
+    stream(&mut out, 4, p);
+    stream(&mut out, 5, b);
+    out
+}
+
+// ABORT_REQUEST (§5.4), for a caller that gives up waiting.
+#[total]
+pub fn abort() -> Vec<u8>
+    ensures { result ≡ C.abort }
+{
+    let mut out: Vec<u8> = Vec::new();
+    rec_render(&mut out, 2, 1, &[]);
+    out
+}
+
+// (phase, STDOUT total, STDERR total, STDOUT ended, STDERR ended).
+pub type St = (usize, usize, usize, usize, usize);
+// (bytes used, (kind, a, b), next state).
+pub type Step = (usize, (usize, usize, usize), St);
+
+#[total]
+pub fn start() -> St
+    ensures { result ≡ C.init }
+{
+    (0, 0, 0, 0, 0)
+}
+
+#[total]
+fn fail(s: St, r: usize) -> Step
+    ensures { result ≡ C.fail s r }
+{
+    (0, (4, r, 0), (2, s.1, s.2, s.3, s.4))
+}
+
+// The record at the start of m, read in state s (the reply's limits: D6).
+#[total]
+pub fn step(s: St, m: &[u8]) -> Step
+    requires { (s.1 ≤ C.MAX_OUT) × (s.2 ≤ C.MAX_ERR) }
+    ensures { result ≡ C.step s m.now }
+{
+    if s.0 != 0 {
+        return (0, (5, 0, 0), s);
+    }
+    let Some(v) = rec_parse(m) else { return (0, (0, 0, 0), s); };
+    if v.0 != 0 {
+        return fail(s, 1);
+    }
+    let (t, id, n) = (v.1, v.2, v.3);
+    let size = 8 + n + v.4;
+    if id != 1 {
+        return fail(s, 2);
+    }
+    if t == 6 {
+        if s.3 == 1 { return fail(s, 7); }
+        if s.1 + n > 16777216 { return fail(s, 5); }
+        return (size, (1, n, 0), (0, s.1 + n, s.2, if n == 0 { 1 } else { 0 }, s.4));
+    }
+    if t == 7 {
+        if s.4 == 1 { return fail(s, 7); }
+        if s.2 + n > 65536 { return fail(s, 6); }
+        return (size, (2, n, 0), (0, s.1, s.2 + n, s.3, if n == 0 { 1 } else { 0 }));
+    }
+    if t == 3 {
+        if n != 8 { return fail(s, 4); }
+        let e = end_status(m.split_at(8).1.split_at(8).0);
+        return (size, (3, e.0, e.1), (1, s.1, s.2, s.3, s.4));
+    }
+    fail(s, 3)
+}
