@@ -21,7 +21,7 @@ volume=rattle-web-local-3237c14
 empty_certs=" tlsweb_ticketkey "
 # Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
 # need a running server and are run by another script (not_alone).
-required="tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings"
+required="tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_hosts_sites"
 not_alone=" tlsweb_h2cases "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -144,6 +144,8 @@ fi
 [[ -f "$work/snap/tests/h2_static.py" ]] && suite h2_static tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_static.py /rel/tlsweb
 # Locations over HTTP/2 (MAPPINGS-PLAN.md), the same way.
 [[ -f "$work/snap/tests/h2_mappings.py" ]] && suite h2_mappings tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_mappings.py /rel/tlsweb
+# Sites by host name over HTTP/2 (HOSTS-PLAN.md), the same way.
+[[ -f "$work/snap/tests/h2_hosts_sites.py" ]] && suite h2_hosts_sites tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_hosts_sites.py /rel/tlsweb
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Latest negative-control run, if any: logs/controls-*/summary.txt of this checkout (./controls.sh).
