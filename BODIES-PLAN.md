@@ -164,7 +164,7 @@ is too slow is ended (B-2).
   connection error when it overruns the connection's (RFC 9113 6.9.1 allows both; refusing is what keeps
   the bound). So a streaming handler that takes nothing holds at most 65535 bytes of DATA per
   connection, whatever the number of streams.
-- **D15. Body time limits (B-2), owner.** A streamed request's content must arrive within 30 s of its
+- **D15. Body time limits (B-2), decided by the owner (2026-12-21).** A streamed request's content must arrive within 30 s of its
   head plus one second per 16 KiB already received (a floor of 16 KiB/s past the first 30 s); a 64 MiB
   upload then has up to about 68 minutes. HTTP/1.1: the slot's deadline, then close_notify as D8 (D8's
   30 s still bounds the head and buffered bodies). HTTP/2: the stream's own deadline, checked at every
@@ -173,7 +173,7 @@ is too slow is ended (B-2).
   to the connection. The idle rule (10 s without progress) and the slow-reader rules are unchanged.
   Time spent paused by our own handler is not excused: the test sink takes 1 MiB/s, far above the floor;
   a handler slower than 16 KiB/s would need the floor lowered.
-- **D16. The test sink, owner.** POST or PUT to `/.rattle/sink` on a server with no rattle.conf (the
+- **D16. The test sink, decided by the owner (2026-12-21), 204 for PUT included.** POST or PUT to `/.rattle/sink` on a server with no rattle.conf (the
   built-in page; any configured site never has it). It takes at most 1 MiB per second of the loop's
   clock per connection (`SINK_RATE`; on HTTP/2 one sink stream a second takes that share), discards it,
   and answers 204 No Content once the content ended (End); a malformed body is 400, one past the cap
@@ -182,7 +182,7 @@ is too slow is ended (B-2).
   48 KiB of opened bytes (`SINK_HELD`: the head's leftover plus one record). It exists so the socket
   tests can watch backpressure; once the URL-mapping config lands, it should move behind an explicit
   test directive.
-- **D18. After a streamed HTTP/1.1 body, close (owner).** The sink's reply closes the connection
+- **D18. After a streamed HTTP/1.1 body, close (decided by the owner, 2026-12-21).** The sink's reply closes the connection
   instead of keeping it: the trace model (`Ans`, `InOrder`) then has one streamed request per
   connection at most, at its end, so the order proofs stay those of the buffered path. Keep-alive after
   a streamed body is left for the FastCGI handler, which will need it.
@@ -249,13 +249,9 @@ is too slow is ended (B-2).
     only by a renamed proof field).
   - Merged with main (URL mappings) and checked again: the trials, the three verdicts, `./check.sh`, and
     `./release.sh` on the merge.
-- **Still open:** B-3; the owner questions below.
+- **Still open:** B-3; D19 below.
+- **Decided by the owner (2026-12-21):** D15, D16 (204 for PUT included), D18, and `stream_max` fixed at 64 MiB.
 
 ## Open questions for the owner
 
-- D15: the 16 KiB/s floor and the 30 s grace (Apache's mod_reqtimeout uses 20 s and 500 B/s).
-- D16: the sink on servers without rattle.conf; or only behind a config directive later; its rate.
-- D18: closing after a streamed HTTP/1.1 body until the FastCGI handler needs keep-alive.
 - D19: `Calm` without the no-whole-record conjunct (the price of stopping the socket).
-- D16 detail: the sink answers PUT with 204 as well, which reads as "updated" though nothing is kept.
-- `stream_max` 64 MiB, a constant until the config sets it per mapping.
