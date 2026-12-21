@@ -59,6 +59,19 @@ def lit(idx, value):
 def req(sid, authority, path):
     return frame(1, 5, sid, b"\x82\x87" + lit(4, path) + lit(1, authority))
 
+def status_lit(p):
+    n = p[1] & 0x7F
+    v = p[2:2 + n]
+    if not p[1] & 0x80: return v.decode("latin-1")
+    # RFC 7541 Appendix B: '1' 00001, '2' 00010, '4' 011000.
+    bits = "".join(format(x, "08b") for x in v)
+    codes, out = {"00001": "1", "00010": "2", "011000": "4"}, ""
+    while bits and len(out) < 3:
+        for k, c in codes.items():
+            if bits.startswith(k): out += c; bits = bits[len(k):]; break
+        else: break
+    return out
+
 def streams(pairs):
     """stream id -> (status, body) for GETs of (authority, path) on one connection."""
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
@@ -80,7 +93,8 @@ def streams(pairs):
             if typ == 4 and not flags & 1: t.sendall(frame(4, 1, 0))
             if typ == 1:
                 idx = {0x88: "200", 0x8d: "404", 0x8c: "400"}
-                st[sid] = idx.get(p[0]) or ("421" if b"421" in p[:6] else "other 0x%02x" % p[0])
+                # 421 has no static-table entry: a literal :status (name index 8), its value raw or Huffman coded.
+                st[sid] = idx.get(p[0]) or (status_lit(p) if p[0] & 0xF0 in (0x00, 0x10) and p[0] & 0x0F == 8 else "other 0x%02x" % p[0])
             if typ == 0: body[sid] = body.get(sid, b"") + p
             if typ in (0, 1) and flags & 1: ended.add(sid)
     t.close()
