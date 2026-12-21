@@ -4,6 +4,7 @@ use crate::{rec_parse, rec_render, end_status};
 
 ghost { use Rattle.fcgi.specs.Client as C };
 ghost { from Rattle.fcgi.specs use render_all };
+ghost { from RattleGenerated.Prelude use length };
 
 const CHUNK: usize = 65528;
 
@@ -26,14 +27,44 @@ fn stream(out: &mut Vec<u8>, t: u8, c: &[u8])
     rec_render(out, t, 1, &[]);
 }
 
-// The whole request: BEGIN_REQUEST, the params p (encoded pairs), the body b.
+// BEGIN_REQUEST and the PARAMS stream (p, encoded pairs): what is sent before the body (D15).
 #[total]
-pub fn request(p: &[u8], b: &[u8]) -> Vec<u8>
-    ensures { result ≡ C.request p.now b.now }
+pub fn opening(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ C.opening p.now }
 {
     let mut out: Vec<u8> = Vec::new();
     rec_render(&mut out, 1, 1, &[0, 1, 0, 0, 0, 0, 0, 0]);
     stream(&mut out, 4, p);
+    out
+}
+
+// One STDIN record holding c, a piece of the body as it comes.
+#[total]
+pub fn stdin(c: &[u8]) -> Vec<u8>
+    requires { (0 < length c.now) × (length c.now ≤ C.STDIN_MAX) }
+    ensures { result ≡ C.stdin c.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    rec_render(&mut out, 5, 1, c);
+    out
+}
+
+// The empty STDIN record: the body is whole (never sent on an abort).
+#[total]
+pub fn stdin_end() -> Vec<u8>
+    ensures { result ≡ C.stdin_end }
+{
+    let mut out: Vec<u8> = Vec::new();
+    rec_render(&mut out, 5, 1, &[]);
+    out
+}
+
+// The whole request at once: the opening, then the body b as a stream.
+#[total]
+pub fn request(p: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ C.request p.now b.now }
+{
+    let mut out = opening(p);
     stream(&mut out, 5, b);
     out
 }

@@ -419,3 +419,10 @@ None.
   reason phrase when valid (D19); STDERR dropped (D25). Still open: PHP in locations, upload folders,
   body cap, PHP's Content-Length, dot segments and directories without an index.
 - 2026-12-21: second round: all settled (D3, D5, D13 with D31, D32, both 404s); no open decision left.
+- 2026-12-21: P1 done in the fcgi crate. `opening`, `stdin` (0 < length ≤ 16384, a precondition) and
+  `stdin_end` (`request-order-streamed`, `streamed-ok`; `request` is now the opening, then the body
+  stream: `request-split`); the description has 18 values, the four new ones slots 14 to 17, always
+  sent, the caller giving `https` and `200` (`params-exact` restated, `metas-18`); `pass_field` and
+  `passed` (`pass-fields`), `status_of` (`status-range`), `reason_of` (PHP's phrase only when Status
+  has a nonempty valid one, D19), `clen_of` (D32, `clen-one`). `./fcgiverdict.sh` passes, 72 of 72
+  PHP-FPM checks with the streamed request, 21 new `fcgi*` controls refused.

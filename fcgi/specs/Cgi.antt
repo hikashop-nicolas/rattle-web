@@ -23,10 +23,11 @@ enc (p ∷ ps) = nv_bytes p.0 p.1 ++ enc ps
 
 -- ---- Meta-variables (§4.1) ----
 
--- A request description is a list of 14 values, in this order (D1 of the integration fills it):
--- 0 REQUEST_METHOD, 1 SCRIPT_FILENAME, 2 SCRIPT_NAME, 3 PATH_INFO, 4 QUERY_STRING, 5 REQUEST_URI,
--- 6 DOCUMENT_ROOT, 7 SERVER_NAME, 8 SERVER_PORT, 9 SERVER_PROTOCOL, 10 REMOTE_ADDR, 11 REMOTE_PORT,
--- 12 CONTENT_TYPE, 13 CONTENT_LENGTH. A missing value is empty.
+-- A request description is a list of 18 values, in this order (the integration fills it, PHP-PLAN.md
+-- D11): 0 REQUEST_METHOD, 1 SCRIPT_FILENAME, 2 SCRIPT_NAME, 3 PATH_INFO, 4 QUERY_STRING,
+-- 5 REQUEST_URI, 6 DOCUMENT_ROOT, 7 SERVER_NAME, 8 SERVER_PORT, 9 SERVER_PROTOCOL, 10 REMOTE_ADDR,
+-- 11 REMOTE_PORT, 12 CONTENT_TYPE, 13 CONTENT_LENGTH, 14 REQUEST_SCHEME, 15 SERVER_ADDR,
+-- 16 DOCUMENT_URI, 17 REDIRECT_STATUS (the last four as nginx's fastcgi_params). A missing value is empty.
 abbrev pub val : List (List ℕ) → ℕ → List ℕ
 val d i = get_or d i []
 
@@ -42,8 +43,8 @@ abbrev pub unless_empty : List ℕ → List ℕ → List Pair
 unless_empty n v = cond (eqb (length v) 0) [] ((n, v) ∷ [])
 
 -- §4.1.4 GATEWAY_INTERFACE "CGI/1.1"; §4.1.17 SERVER_SOFTWARE "MUST be set".
-abbrev pub metas : List (List ℕ) → Bool → List Pair
-metas d https =
+abbrev pub script_metas : List (List ℕ) → List Pair
+script_metas d =
     always (bytes "GATEWAY_INTERFACE") (bytes "CGI/1.1")
     ++ always (bytes "SERVER_SOFTWARE") (bytes "rattle-web")
     ++ always (bytes "REQUEST_METHOD") (val d 0)
@@ -52,7 +53,10 @@ metas d https =
     ++ unless_empty (bytes "PATH_INFO") (val d 3)
     ++ always (bytes "QUERY_STRING") (val d 4)
     ++ always (bytes "REQUEST_URI") (val d 5)
-    ++ always (bytes "DOCUMENT_ROOT") (val d 6)
+
+abbrev pub server_metas : List (List ℕ) → List Pair
+server_metas d =
+    always (bytes "DOCUMENT_ROOT") (val d 6)
     ++ always (bytes "SERVER_NAME") (val d 7)
     ++ always (bytes "SERVER_PORT") (val d 8)
     ++ always (bytes "SERVER_PROTOCOL") (val d 9)
@@ -60,7 +64,21 @@ metas d https =
     ++ always (bytes "REMOTE_PORT") (val d 11)
     ++ unless_empty (bytes "CONTENT_TYPE") (val d 12)
     ++ unless_empty (bytes "CONTENT_LENGTH") (val d 13)
-    ++ cond https (always (bytes "HTTPS") (bytes "on")) []
+
+abbrev pub cgi_metas : List (List ℕ) → List Pair
+cgi_metas d = script_metas d ++ server_metas d
+
+-- PHP-PLAN.md D11: four more that nginx's fastcgi_params sends and PHP applications read
+-- (REDIRECT_STATUS for cgi.force_redirect).
+abbrev pub more_metas : List (List ℕ) → List Pair
+more_metas d =
+    always (bytes "REQUEST_SCHEME") (val d 14)
+    ++ always (bytes "SERVER_ADDR") (val d 15)
+    ++ always (bytes "DOCUMENT_URI") (val d 16)
+    ++ always (bytes "REDIRECT_STATUS") (val d 17)
+
+abbrev pub metas : List (List ℕ) → Bool → List Pair
+metas d https = cgi_metas d ++ more_metas d ++ cond https (always (bytes "HTTPS") (bytes "on")) []
 
 -- ---- Header fields (§4.1.18) ----
 
@@ -108,6 +126,11 @@ put_field (q ∷ qs) p = cond (eq_bytes q.0 p.0) ((q.0, q.1 ++ sep q.0 ++ p.1) �
 abbrev pub merge : List Pair → List Pair → List Pair
 merge acc [] = acc
 merge acc (p ∷ ps) = merge (put_field acc p) ps
+
+-- Whether some field of fs is kept and converts to the name x.
+abbrev pub kept_name : List ℕ → List Pair → Bool
+kept_name x [] = false
+kept_name x (f ∷ fs) = (keep f.0 && eq_bytes (cgi_name f.0) x) || kept_name x fs
 
 -- All the params of a request: the description d, whether it came over TLS, its fields fs.
 abbrev pub pairs : List (List ℕ) → Bool → List Pair → List Pair
@@ -281,3 +304,69 @@ kind_of fs = cond (ltb 1 (count (bytes "status") fs) || ltb 1 (count (bytes "loc
     (cond (eqb (count (bytes "location") fs) 1)
         (cond (local (first (bytes "location") fs)) (2, 0) (3, 302))
     (1, 200)))
+
+-- ---- What the server passes on (PHP-PLAN.md D19, D20, D32) ----
+
+-- D20: fields the server never passes from PHP: Status (consumed), the hop-by-hop ones (RFC 9110
+-- §7.6.1, RFC 9112 §9.6), Date and Server and Strict-Transport-Security (the server's own), and
+-- nginx's internal X-Accel-* fields. Content-Length is kept (D32).
+abbrev pub PREFIX_ACCEL : List ℕ
+PREFIX_ACCEL = bytes "x-accel-"
+
+abbrev pub accel : List ℕ → Bool
+accel x = leb 8 (length x) && eq_bytes (take 8 x) PREFIX_ACCEL
+
+-- x is a lower-cased name.
+abbrev pub not_passed : List ℕ → Bool
+not_passed x = eq_bytes x (bytes "status") || eq_bytes x (bytes "connection") || eq_bytes x (bytes "keep-alive")
+    || eq_bytes x (bytes "proxy-connection") || eq_bytes x (bytes "transfer-encoding") || eq_bytes x (bytes "te")
+    || eq_bytes x (bytes "trailer") || eq_bytes x (bytes "upgrade") || eq_bytes x (bytes "date")
+    || eq_bytes x (bytes "server") || eq_bytes x (bytes "strict-transport-security") || accel x
+
+abbrev pub pass_field : List ℕ → Bool
+pass_field n = not (not_passed (lowers n))
+
+-- PHP's fields in order, those of D20 left out; each Set-Cookie stays its own field.
+abbrev pub passed : List Pair → List Pair
+passed [] = []
+passed (f ∷ fs) = cond (pass_field f.0) (f ∷ passed fs) (passed fs)
+
+-- D19: the status sent. A document gives its code (status_ok keeps it within 200 to 599, so no 1xx
+-- and no 101), a local or a client redirect 302, a malformed reply 502.
+abbrev pub status_of : List Pair → ℕ
+status_of fs = cond (eqb (kind_of fs).0 1) (kind_of fs).1 (cond (eqb (kind_of fs).0 0) 502 302)
+
+-- D19: RFC 9112 §4 reason-phrase = 1*( HTAB / SP / VCHAR / obs-text ).
+abbrev pub rchar : ℕ → Bool
+rchar c = eqb c 9 || (leb 32 c && leb c 126) || (leb 128 c && leb c 255)
+
+abbrev pub rchars : List ℕ → Bool
+rchars [] = true
+rchars (c ∷ cs) = rchar c && rchars cs
+
+-- PHP's reason phrase, from a valid "Status: NNN reason" with a reason; None: the server's table.
+abbrev pub reason : List ℕ → Option (List ℕ)
+reason v = cond (status_ok v && ltb 4 (length v) && rchars (drop 4 v)) (Some (drop 4 v)) None
+
+abbrev pub reason_of : List Pair → Option (List ℕ)
+reason_of fs = cond (eqb (kind_of fs).0 1 && eqb (count (bytes "status") fs) 1) (reason (first (bytes "status") fs)) None
+
+-- D32: PHP's Content-Length, one field with one value of 1*DIGIT (RFC 9110 §8.6). Read a digit at
+-- a time as (ok, value); a value past CL_CAP * 10 + 9 is refused, so it fits in 63 bits.
+abbrev pub CL_CAP : ℕ
+CL_CAP = 922337203685477579
+
+abbrev pub dstep : Bool × ℕ → ℕ → Bool × ℕ
+dstep s c = cond (s.0 && digit c && leb s.1 CL_CAP) (true, s.1 * 10 + (c - 48)) (false, 0)
+
+abbrev pub drun : Bool × ℕ → List ℕ → Bool × ℕ
+drun s [] = s
+drun s (c ∷ cs) = drun (dstep s c) cs
+
+-- (0, 0) no Content-Length; (1, n) its value n; (2, 0) malformed or more than one (502).
+abbrev pub clen_val : List ℕ → ℕ × ℕ
+clen_val v = cond ((drun (true, 0) v).0 && ltb 0 (length v)) (1, (drun (true, 0) v).1) (2, 0)
+
+abbrev pub clen_of : List Pair → ℕ × ℕ
+clen_of fs = cond (eqb (count (bytes "content-length") fs) 0) (0, 0)
+    (cond (eqb (count (bytes "content-length") fs) 1) (clen_val (first (bytes "content-length") fs)) (2, 0))
