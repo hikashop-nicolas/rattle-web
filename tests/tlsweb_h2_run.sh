@@ -15,6 +15,12 @@ check "206 on a range" "$(c -H 'Range: bytes=0-4' $url)" "2 206"
 check "416 past the end" "$(c -H 'Range: bytes=15-' $url)" "2 416"
 check "421 for another host" "$(c --resolve example.org:8443:127.0.0.1 https://example.org:8443/)" "2 421"
 check "body" "$(curl -sk --http2 $url | head -c 4)" "<h1>"
+sts() { curl -sk --http2 -o /dev/null -D - "$@" | tr -d '\r' | grep -ci '^strict-transport-security: max-age=86400$'; }
+check "HSTS once on 200 over h2" "$(sts $url)" "1"
+check "HSTS once on 404 over h2" "$(sts ${url}x)" "1"
+check "HSTS once on 304 over h2" "$(sts -H 'If-None-Match: "rattle-1"' $url)" "1"
+check "HSTS once on HEAD over h2" "$(sts -I $url)" "1"
+check "HSTS once on 421 over h2" "$(sts --resolve example.org:8443:127.0.0.1 https://example.org:8443/)" "1"
 check "http/1.1 still chosen when h2 is not offered" "$(curl -sk --http1.1 -o /dev/null -w '%{http_version} %{http_code}' $url)" "1.1 200"
 
 echo "== idle deadline: GOAWAY NO_ERROR, then close_notify"

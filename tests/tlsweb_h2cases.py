@@ -267,4 +267,16 @@ check("client GOAWAY: stream 1 answered, then our GOAWAY NO_ERROR naming stream 
       "%.1f s, frames %s, end %s" % (time.time() - start, [f[:2] for f in fs], end))
 t.close()
 
+# 9. HSTS (RFC 6797, plan O-2): every reply's block holds strict-transport-security once, encoded as D4 says:
+# static name index 56 as a literal without indexing (0x0f 0x29), then max-age=86400 Huffman-coded (10 octets).
+STS = bytes.fromhex("0f298aa47e561cc581e71a003f")
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + get(1) + get(3, b"/nothere") + get(5, extra=lit(50, b"bytes=0-4")) + get(7, extra=lit(41, b'"rattle-1"')))
+fs = read_until(t, want([1, 3, 5, 7]))
+hs = {f[2]: f[3] for f in fs if f[0] == 1}
+check("HSTS: 200, 404, 206 and 304 each carry it once, static name 56, never indexed",
+      sorted(hs) == [1, 3, 5, 7] and all(b.count(STS) == 1 and b.count(b"\x0f\x29") == 1 for b in hs.values()),
+      {s: b.hex() for s, b in hs.items()})
+t.close()
+
 raise SystemExit(fails)

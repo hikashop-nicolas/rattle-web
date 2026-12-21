@@ -1450,16 +1450,47 @@ fn put_cc(out: &mut Vec<u8>, k: u8)
     else { put_field(out, b"Cache-Control", b"no-store"); }
 }
 
-/// Reply k with the Date d and its Cache-Control, closing or not, with its content or (HEAD) without.
+/// Strict-Transport-Security on TLS (RFC 6797 6.1): one day, max-age only.
+const HSTS: &[u8] = b"max-age=86400";
+
+/// The Strict-Transport-Security value, for HTTP/2.
 #[total]
-fn render_dated(d: &[u8], k: u8, close: bool, hd: bool) -> Vec<u8>
-    ensures { result ≡ specs.render (specs.dated d.now (specs.cached k (specs.sent k close hd))) }
+pub fn hsts() -> &'static [u8]
+    ensures { result.now ≡ specs.w_hsts }
+{
+    HSTS
+}
+
+/// Strict-Transport-Security on TLS, nothing otherwise (RFC 6797 7.2).
+#[total]
+fn put_sts(out: &mut Vec<u8>, tls: bool)
+    ensures { out.new ≡ out.old ++ specs.sts_bytes tls }
+{
+    if tls { put_field(out, b"Strict-Transport-Security", hsts()); }
+}
+
+/// Status line, Date d, Cache-Control, on TLS Strict-Transport-Security, then reply k's own fields.
+#[total]
+fn put_front(out: &mut Vec<u8>, tls: bool, d: &[u8], k: u8)
+    ensures {
+        out.new ≡ out.old ++ specs.status_bytes (specs.base_resp k).0 (specs.base_resp k).1
+          ++ specs.field_lines (specs.f_date d.now ∷ specs.f_cc k ∷ specs.sts_fields tls (specs.base_resp k).2)
+    }
+{
+    put_status_of(out, k);
+    put_field(out, b"Date", d);
+    put_cc(out, k);
+    put_sts(out, tls);
+    put_fields_of(out, k);
+}
+
+/// Reply k with the Date d, its Cache-Control and on TLS its HSTS, closing or not, with its content or (HEAD) without.
+#[total]
+fn render_dated(tls: bool, d: &[u8], k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.render (specs.dated d.now (specs.cached k (specs.secured tls (specs.sent k close hd)))) }
 {
     let mut out = Vec::new();
-    put_status_of(&mut out, k);
-    put_field(&mut out, b"Date", d);
-    put_cc(&mut out, k);
-    put_fields_of(&mut out, k);
+    put_front(&mut out, tls, d, k);
     if close { put_field(&mut out, b"Connection", b"close"); }
     out.push(13);
     out.push(10);
@@ -1467,12 +1498,12 @@ fn render_dated(d: &[u8], k: u8, close: bool, hd: bool) -> Vec<u8>
     out
 }
 
-/// Reply k at time now.
+/// Reply k at time now, on TLS or not.
 #[total]
-fn out(now: u64, k: u8, close: bool, hd: bool) -> Vec<u8>
-    ensures { result ≡ specs.out now k close hd }
+fn out(tls: bool, now: u64, k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.out tls now k close hd }
 {
-    render_dated(imf(stamp(now)).as_slice(), k, close, hd)
+    render_dated(tls, imf(stamp(now)).as_slice(), k, close, hd)
 }
 
 /// The current year.
@@ -1490,10 +1521,10 @@ fn answer_on(tls: bool, now: u64, xs: &[u8]) -> Vec<u8>
     ensures { result ≡ specs.answer_on tls now xs.now }
 {
     match split_head(xs) {
-        None => out(now, if xs.len() >= 8192 { limit_code(xs) } else { 3 }, true, head_like(xs)),
+        None => out(tls, now, if xs.len() >= 8192 { limit_code(xs) } else { 3 }, true, head_like(xs)),
         Some((h, b)) => match parse_head(h.as_slice()) {
-            None => out(now, 3, true, head_like(xs)),
-            Some(p) => out(now, reply_on(tls, year_now(now), p.0.as_slice(), p.1.as_slice(), b), true, head_m(p.0.as_slice())),
+            None => out(tls, now, 3, true, head_like(xs)),
+            Some(p) => out(tls, now, reply_on(tls, year_now(now), p.0.as_slice(), p.1.as_slice(), b), true, head_m(p.0.as_slice())),
         },
     }
 }
@@ -1548,7 +1579,7 @@ pub fn reply(now: u64, xs: &[u8]) -> (Vec<u8>, bool)
                 let k = after_on(true, p.0.as_slice(), p.1.as_slice(), b);
                 if keeps_code(k) && byte_at(parts(p.0.as_slice()).2, 7) == b'1' && conn_ok(p.1.as_slice()) {
                     let f = reply_on(true, year_now(now), p.0.as_slice(), p.1.as_slice(), b);
-                    (out(now, f, false, head_m(p.0.as_slice())), true)
+                    (out(true, now, f, false, head_m(p.0.as_slice())), true)
                 } else {
                     (answer_on(true, now, xs), false)
                 }

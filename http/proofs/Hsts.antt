@@ -1,0 +1,100 @@
+-- RFC 6797, RFC 9325 3.2 (T-214): every reply tlsweb sends carries one Strict-Transport-Security
+-- field (max-age=86400); the plain web server never sends it (RFC 6797 7.2).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, refl, ⊤
+from std.Path use ap, ◌∙◌
+from Rattle.http.specs use
+    f_sts, w_sts, w_hsts, secured, out_resp, answer_resp, served_resp, answer, served, render, count_named, ieq,
+    resp_for, part_resp, f_close, sent, range_first, range_last, split_head, parse_head, keep_with, reply_on,
+    year_now, head_like, head_m, limit_code, head_max
+from Rattle.http.crate.proofs.Ranges use upto, upto-at
+from Rattle.http.crate.proofs.Caching use sent-fields
+
+-- The field name as count_named matches it: lower case (ieq lowers its first argument only).
+abbrev pub w_sts_l : List ℕ
+w_sts_l = [ 115, 116, 114, 105, 99, 116, 45, 116, 114, 97, 110, 115, 112, 111, 114, 116, 45, 115, 101, 99, 117, 114, 105, 116, 121 ]
+
+-- The name matches itself: a count with w_sts_l sees the field.
+pub sts-name : ieq f_sts.0 w_sts_l ≡ true
+sts-name = refl
+
+-- No reply's own fields hold it: replies 0 to 15 by computation, the 206s by their field names.
+pub low-sts : upto (λ k. eqb (count_named (resp_for k true).2 w_sts_l) 0
+    && eqb (count_named (resp_for k false).2 w_sts_l) 0) 15 ≡ true
+low-sts = refl
+
+pub part-sts : (f l : ℕ) (c : Bool) → count_named ((part_resp f l).2 ++ cond c [ f_close ] []) w_sts_l ≡ 0
+part-sts f l true = refl
+part-sts f l false = refl
+
+pub resp-sts : (k : ℕ) (c : Bool) → count_named (resp_for k c).2 w_sts_l ≡ 0
+resp-sts k c = go (leb 16 k) c refl
+  where
+    lo : leb 16 k ≡ false → (eqb (count_named (resp_for k true).2 w_sts_l) 0
+        && eqb (count_named (resp_for k false).2 w_sts_l) 0) ≡ true
+    lo e = upto-at (λ j. eqb (count_named (resp_for j true).2 w_sts_l) 0
+        && eqb (count_named (resp_for j false).2 w_sts_l) 0) 15 k low-sts (grind (e))
+    go : (b c2 : Bool) → leb 16 k ≡ b → count_named (resp_for k c2).2 w_sts_l ≡ 0
+    go true true e = grind (e, part-sts (range_first k) (range_last k) true)
+    go true false e = grind (e, part-sts (range_first k) (range_last k) false)
+    go false true e = grind (lo e)
+    go false false e = grind (lo e)
+
+-- A reply built by out: one Strict-Transport-Security on TLS, none otherwise.
+pub sts-count : (tls : Bool) (now k : ℕ) (c hd : Bool) → count_named (out_resp tls now k c hd).2 w_sts_l ≡ cond tls 1 0
+sts-count tls now k c hd = go tls
+  where
+    z : count_named (sent k c hd).2 w_sts_l ≡ 0
+    z = ap (λ x. count_named x w_sts_l) (sent-fields k c hd) ∙ resp-sts k c
+    go : (t : Bool) → count_named (out_resp t now k c hd).2 w_sts_l ≡ cond t 1 0
+    go true = grind (z)
+    go false = grind (z)
+
+pub answer-sts-o : (tls : Bool) (now : ℕ) (xs : List ℕ) (o : Option (List ℕ × List ℕ)) (o2 : Option (List ℕ × List (List ℕ × List ℕ)))
+    → split_head xs ≡ o → elim o [ None ↦ ⊤ | Some hb ↦ parse_head hb.0 ≡ o2 ]
+    → count_named (answer_resp tls now xs).2 w_sts_l ≡ cond tls 1 0
+answer-sts-o tls now xs None _ e _ =
+    let k = cond (leb head_max (length xs)) (limit_code xs) 3 in
+    let r : answer_resp tls now xs ≡ out_resp tls now k true (head_like xs) = grind (e) in
+    rw (r) (sts-count tls now k true (head_like xs))
+answer-sts-o tls now xs (Some hb) None e e2 =
+    let r : answer_resp tls now xs ≡ out_resp tls now 3 true (head_like xs) = grind (e, e2) in
+    rw (r) (sts-count tls now 3 true (head_like xs))
+answer-sts-o tls now xs (Some hb) (Some p) e e2 =
+    let r : answer_resp tls now xs ≡ out_resp tls now (reply_on tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) = grind (e, e2) in
+    rw (r) (sts-count tls now (reply_on tls (year_now now) p.0 p.1 hb.1) true (head_m p.0))
+
+pub answer-sts : (tls : Bool) (now : ℕ) (xs : List ℕ) → count_named (answer_resp tls now xs).2 w_sts_l ≡ cond tls 1 0
+answer-sts tls now xs = answer-sts-o tls now xs (split_head xs) (elim (split_head xs) [ None ↦ None | Some hb ↦ parse_head hb.0 ]) refl
+    (grind)
+
+pub keep-sts : (now k : ℕ) (hd : Bool) (xs : List ℕ) (kb : Bool)
+    → count_named (cond kb (out_resp true now k false hd) (answer_resp true now xs)).2 w_sts_l ≡ 1
+keep-sts now k hd xs true = sts-count true now k false hd
+keep-sts now k hd xs false = answer-sts true now xs
+
+pub served-sts-o : (now : ℕ) (xs : List ℕ) (o : Option (List ℕ × List ℕ)) (o2 : Option (List ℕ × List (List ℕ × List ℕ)))
+    → split_head xs ≡ o → elim o [ None ↦ ⊤ | Some hb ↦ parse_head hb.0 ≡ o2 ]
+    → count_named (served_resp now xs).2 w_sts_l ≡ 1
+served-sts-o now xs None _ e _ =
+    let r : served_resp now xs ≡ answer_resp true now xs = grind (e) in rw (r) (answer-sts true now xs)
+served-sts-o now xs (Some hb) None e e2 =
+    let r : served_resp now xs ≡ answer_resp true now xs = grind (e, e2) in rw (r) (answer-sts true now xs)
+served-sts-o now xs (Some hb) (Some p) e e2 =
+    let r : served_resp now xs ≡ cond (keep_with p.0 p.1 hb.1) (out_resp true now (reply_on true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
+      (answer_resp true now xs) = grind (e, e2) in
+    rw (r) (keep-sts now (reply_on true (year_now now) p.0 p.1 hb.1) (head_m p.0) xs (keep_with p.0 p.1 hb.1))
+
+-- Theorem (T-214): what tlsweb sends for a request, open or closing, is a response with exactly
+-- one Strict-Transport-Security field, max-age=86400 (f_sts).
+pub tlsweb-sts-once : (now : ℕ) (xs : List ℕ)
+    → (served now xs ≡ render (served_resp now xs)) × (count_named (served_resp now xs).2 w_sts_l ≡ 1)
+tlsweb-sts-once now xs = (refl, served-sts-o now xs (split_head xs) (elim (split_head xs) [ None ↦ None | Some hb ↦ parse_head hb.0 ]) refl (grind))
+
+-- Theorem (RFC 6797 7.2): what the plain web server sends never carries it.
+pub web-no-sts : (now : ℕ) (xs : List ℕ)
+    → (answer now xs ≡ render (answer_resp false now xs)) × (count_named (answer_resp false now xs).2 w_sts_l ≡ 0)
+web-no-sts now xs = (refl, answer-sts false now xs)
+

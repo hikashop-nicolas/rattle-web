@@ -1766,9 +1766,35 @@ f_cc k = (w_cache_control, cond (page_reply k) w_no_cache w_no_store)
 abbrev pub cached : ℕ → Resp → Resp
 cached k r = (r.0, r.1, f_cc k ∷ r.2, r.3)
 
--- Reply k at time now (the clock's seconds), closing or not, for HEAD or not.
-abbrev pub out : ℕ → ℕ → Bool → Bool → List ℕ
-out now k close hd = render (dated (imf (stamp now)) (cached k (sent k close hd)))
+-- RFC 6797 6.1, RFC 9325 3.2: over TLS every reply carries Strict-Transport-Security, max-age
+-- only (one day: no includeSubDomains, no preload). Never over plain HTTP (RFC 6797 7.2).
+abbrev pub w_sts : List ℕ
+w_sts = [ 83, 116, 114, 105, 99, 116, 45, 84, 114, 97, 110, 115, 112, 111, 114, 116, 45, 83, 101, 99, 117, 114, 105, 116, 121 ]
+-- b'max-age=86400': raising the age changes this word and http::HSTS.
+abbrev pub w_hsts : List ℕ
+w_hsts = [ 109, 97, 120, 45, 97, 103, 101, 61, 56, 54, 52, 48, 48 ]
+abbrev pub f_sts : List ℕ × List ℕ
+f_sts = (w_sts, w_hsts)
+
+abbrev pub sts_fields : Bool → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+sts_fields true fs = f_sts ∷ fs
+sts_fields false fs = fs
+
+-- Its field line, on TLS only.
+abbrev pub sts_bytes : Bool → List ℕ
+sts_bytes true = field_bytes w_sts w_hsts
+sts_bytes false = []
+
+abbrev pub secured : Bool → Resp → Resp
+secured tls r = (r.0, r.1, sts_fields tls r.2, r.3)
+
+-- Reply k at time now (the clock's seconds), on TLS or not, closing or not, for HEAD or not:
+-- Date, Cache-Control, Strict-Transport-Security (TLS), then the reply's own fields.
+abbrev pub out_resp : Bool → ℕ → ℕ → Bool → Bool → Resp
+out_resp tls now k close hd = dated (imf (stamp now)) (cached k (secured tls (sent k close hd)))
+
+abbrev pub out : Bool → ℕ → ℕ → Bool → Bool → List ℕ
+out tls now k close hd = render (out_resp tls now k close hd)
 
 -- The current year, for two-digit years (5.6.7).
 abbrev pub year_now : ℕ → ℕ
@@ -1776,22 +1802,28 @@ year_now now = (civil (stamp now)).0
 
 -- The reply to everything the reader read at time now, on a TLS connection or not. A request
 -- that did not parse is taken as HEAD when its bytes begin with "HEAD ".
-abbrev pub answer_on : Bool → ℕ → List ℕ → List ℕ
-answer_on tls now xs = elim (split_head xs) [
-    None ↦ out now (cond (leb head_max (length xs)) (limit_code xs) 3) true (head_like xs)
+abbrev pub answer_resp : Bool → ℕ → List ℕ → Resp
+answer_resp tls now xs = elim (split_head xs) [
+    None ↦ out_resp tls now (cond (leb head_max (length xs)) (limit_code xs) 3) true (head_like xs)
   | Some hb ↦ elim (parse_head hb.0) [
-        None ↦ out now 3 true (head_like xs)
-      | Some p ↦ out now (reply_on tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) ] ]
+        None ↦ out_resp tls now 3 true (head_like xs)
+      | Some p ↦ out_resp tls now (reply_on tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) ] ]
+
+abbrev pub answer_on : Bool → ℕ → List ℕ → List ℕ
+answer_on tls now xs = render (answer_resp tls now xs)
 
 -- What the plain web server sends.
 abbrev pub answer : ℕ → List ℕ → List ℕ
 answer now xs = answer_on false now xs
 
 -- What tlsweb sends: open when the connection stays open, else the closing answer.
-abbrev pub served : ℕ → List ℕ → List ℕ
-served now xs = elim (split_head xs) [
-    None ↦ answer_on true now xs
+abbrev pub served_resp : ℕ → List ℕ → Resp
+served_resp now xs = elim (split_head xs) [
+    None ↦ answer_resp true now xs
   | Some hb ↦ elim (parse_head hb.0) [
-        None ↦ answer_on true now xs
-      | Some p ↦ cond (keep_with p.0 p.1 hb.1) (out now (reply_on true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
-          (answer_on true now xs) ] ]
+        None ↦ answer_resp true now xs
+      | Some p ↦ cond (keep_with p.0 p.1 hb.1) (out_resp true now (reply_on true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
+          (answer_resp true now xs) ] ]
+
+abbrev pub served : ℕ → List ℕ → List ℕ
+served now xs = render (served_resp now xs)
