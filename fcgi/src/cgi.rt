@@ -3,6 +3,8 @@ use crate::nv_render;
 
 ghost { use Rattle.fcgi.specs.Cgi as G };
 ghost { from text.TextBytes use bytes };
+ghost { from native.List use get_or };
+ghost { from Rattle.fcgi.specs.Cgi use digit };
 
 // One pair, always sent.
 #[total]
@@ -119,4 +121,215 @@ pub fn params(d: &[Vec<u8>], https: bool, fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
     tls(&mut out, https);
     fields(&mut out, fs);
     out
+}
+
+// ---- The CGI reply (§6) ----
+
+#[total]
+fn starts(m: &[u8], j: usize) -> bool
+    ensures { result ≡ G.starts m.now j }
+{
+    j == 0 || crate::at(m, j - 1) == 10
+}
+
+// An empty line (LF, or CR LF, alone on its line) ends at byte i.
+#[total]
+fn blank_at(m: &[u8], i: usize) -> bool
+    ensures { result ≡ G.blank_at m.now i }
+{
+    crate::at(m, i) == 10 && (starts(m, i) || (i > 0 && crate::at(m, i - 1) == 13 && starts(m, i - 1)))
+}
+
+// Where the header block ends in the STDOUT received so far: (0, 0) not yet, (1, e) at e,
+// (2, 0) none in the first MAX_HEAD bytes (D6).
+#[total]
+pub fn split(m: &[u8]) -> (usize, usize)
+    ensures { result ≡ G.split m.now }
+{
+    let lim = if m.len() < 16384 { m.len() } else { 16384 };
+    let mut i: usize = 0;
+    while i < lim {
+        if blank_at(m, i) {
+            return (1, i + 1);
+        }
+        i += 1;
+    }
+    if m.len() < 16384 { (0, 0) } else { (2, 0) }
+}
+
+#[total]
+fn tchar(c: u8) -> bool
+    ensures { result ≡ G.tchar c }
+{
+    c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46
+        || c == 94 || c == 95 || c == 96 || c == 124 || c == 126 || (c >= 48 && c <= 57)
+        || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// (mode, name, value, pending whitespace, fields): see G.hstep.
+pub type HSt = (usize, Vec<u8>, Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+#[total]
+fn emit(s: &mut HSt)
+    ensures { s.new ≡ G.emit s.old }
+{
+    let n = crate::copy(s.1.as_slice(), 0, s.1.len());
+    let v = crate::copy(s.2.as_slice(), 0, s.2.len());
+    s.4.push((n, v));
+    s.0 = 0;
+    s.1 = Vec::new();
+    s.2 = Vec::new();
+    s.3 = Vec::new();
+}
+
+#[total]
+fn hstep(s: &mut HSt, c: u8)
+    ensures { s.new ≡ G.hstep s.old c }
+{
+    if s.0 == 0 {
+        if s.1.len() == 0 && c == 10 { s.0 = 4; return; }
+        if s.1.len() == 0 && c == 13 { s.0 = 5; return; }
+        if c == 58 && s.1.len() > 0 { s.0 = 1; return; }
+        if tchar(c) { s.1.push(c); return; }
+        s.0 = 3;
+        return;
+    }
+    if s.0 == 1 {
+        if c == 10 { emit(s); return; }
+        if c == 13 { s.0 = 2; return; }
+        if c == 32 || c == 9 {
+            if s.2.len() > 0 { s.3.push(c); }
+            return;
+        }
+        if c >= 32 && c != 127 {
+            let p = crate::copy(s.3.as_slice(), 0, s.3.len());
+            s.2.extend_from_copies(p.as_slice());
+            s.2.push(c);
+            s.3 = Vec::new();
+            return;
+        }
+        s.0 = 3;
+        return;
+    }
+    if s.0 == 2 {
+        if c == 10 { emit(s); } else { s.0 = 3; }
+        return;
+    }
+    if s.0 == 5 {
+        if c == 10 { s.0 = 4; } else { s.0 = 3; }
+        return;
+    }
+    if s.0 == 4 {
+        s.0 = 3;
+    }
+}
+
+// The fields of a header block (blank line included), None if a line is malformed (D10).
+#[total]
+pub fn fields_of(h: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>>
+    ensures { result ≡ G.fields_of h.now }
+{
+    let mut s: HSt = (0, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &c in h {
+        hstep(&mut s, c);
+    }
+    let (k, _n, _v, _p, fs) = s;
+    if k == 4 { Some(fs) } else { None }
+}
+
+#[total]
+fn lowers(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ G.lowers n.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    for &c in n {
+        v.push(if c >= 65 && c <= 90 { c + 32 } else { c });
+    }
+    v
+}
+
+#[total]
+fn is_named(f: &(Vec<u8>, Vec<u8>), x: &[u8]) -> bool
+    ensures { result ≡ G.eq_bytes (G.lowers f.now.0) x.now }
+{
+    let l = lowers(f.0.as_slice());
+    l.as_slice() == x
+}
+
+#[total]
+fn count(x: &[u8], fs: &[(Vec<u8>, Vec<u8>)]) -> usize
+    ensures { result ≡ G.count x.now fs.now }
+{
+    let mut k: usize = 0;
+    for f in fs {
+        if is_named(f, x) {
+            k += 1;
+        }
+    }
+    k
+}
+
+#[total]
+fn first(x: &[u8], fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ G.first x.now fs.now }
+{
+    for f in fs {
+        if is_named(f, x) {
+            return crate::copy(f.1.as_slice(), 0, f.1.len());
+        }
+    }
+    Vec::new()
+}
+
+#[total]
+fn digit(c: usize) -> bool
+    ensures { result ≡ G.digit c }
+{
+    c >= 48 && c <= 57
+}
+
+#[total]
+fn code_of(v: &[u8]) -> usize
+    requires { (digit (get_or v.now 0 0) ≡ true) × (digit (get_or v.now 1 0) ≡ true) × (digit (get_or v.now 2 0) ≡ true) }
+    ensures { result ≡ G.code_of v.now }
+{
+    (crate::at(v, 0) - 48) * 100 + (crate::at(v, 1) - 48) * 10 + (crate::at(v, 2) - 48)
+}
+
+#[total]
+fn status_ok(v: &[u8]) -> bool
+    ensures { result ≡ G.status_ok v.now }
+{
+    if !(v.len() >= 3 && digit(crate::at(v, 0)) && digit(crate::at(v, 1)) && digit(crate::at(v, 2))) {
+        return false;
+    }
+    if !(v.len() == 3 || crate::at(v, 3) == 32) {
+        return false;
+    }
+    let c = code_of(v);
+    c >= 200 && c <= 599
+}
+
+// What the reply is: (0, 0) malformed; (1, code) a document; (2, 0) a local redirect;
+// (3, 302) a client redirect (§6.2).
+#[total]
+pub fn kind_of(fs: &[(Vec<u8>, Vec<u8>)]) -> (usize, usize)
+    ensures { result ≡ G.kind_of fs.now }
+{
+    let ns = count(b"status", fs);
+    let nl = count(b"location", fs);
+    if ns > 1 || nl > 1 {
+        return (0, 0);
+    }
+    if ns == 1 {
+        let v = first(b"status", fs);
+        if status_ok(v.as_slice()) { return (1, code_of(v.as_slice())); }
+        return (0, 0);
+    }
+    if nl == 1 {
+        let v = first(b"location", fs);
+        if crate::at(v.as_slice(), 0) == 47 && crate::at(v.as_slice(), 1) != 47 { return (2, 0); }
+        return (3, 302);
+    }
+    (1, 200)
 }
