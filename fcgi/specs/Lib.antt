@@ -1,0 +1,176 @@
+pub mod Allows
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+-- FastCGI 1.0 records (FastCGI Specification, Open Market, 1996, §3), as a Responder client sends
+-- and receives them. Section numbers below are the specification's.
+
+-- §8: FCGI_VERSION_1 and the record types.
+abbrev pub VERSION : ℕ
+VERSION = 1
+
+abbrev pub BEGIN_REQUEST : ℕ
+BEGIN_REQUEST = 1
+
+abbrev pub ABORT_REQUEST : ℕ
+ABORT_REQUEST = 2
+
+abbrev pub END_REQUEST : ℕ
+END_REQUEST = 3
+
+abbrev pub PARAMS : ℕ
+PARAMS = 4
+
+abbrev pub STDIN : ℕ
+STDIN = 5
+
+abbrev pub STDOUT : ℕ
+STDOUT = 6
+
+abbrev pub STDERR : ℕ
+STDERR = 7
+
+abbrev pub GET_VALUES : ℕ
+GET_VALUES = 9
+
+abbrev pub GET_VALUES_RESULT : ℕ
+GET_VALUES_RESULT = 10
+
+abbrev pub UNKNOWN_TYPE : ℕ
+UNKNOWN_TYPE = 11
+
+-- §8: FCGI_RESPONDER; FCGI_KEEP_CONN is the only flag, and we never set it (D2).
+abbrev pub RESPONDER : ℕ
+RESPONDER = 1
+
+-- D2: one request per connection, always request id 1. §3.3: id 0 is for management records.
+abbrev pub RID : ℕ
+RID = 1
+
+-- §3.3: contentLength is two bytes, so a record holds at most 65535 bytes of content.
+abbrev pub MAX_CONTENT : ℕ
+MAX_CONTENT = 65535
+
+-- Big-endian numbers at byte i, zeros past the end.
+abbrev pub b2 : List ℕ → ℕ → ℕ
+b2 m i = get_or m i 0 * 256 + get_or m (i + 1) 0
+
+abbrev pub b3 : List ℕ → ℕ → ℕ
+b3 m i = get_or m i 0 * 65536 + b2 m (i + 1)
+
+abbrev pub b4 : List ℕ → ℕ → ℕ
+b4 m i = get_or m i 0 * 16777216 + b3 m (i + 1)
+
+-- ---- §3.3: the record ----
+
+-- "We recommend that records be placed on boundaries that are multiples of eight bytes": the
+-- padding brings the content to the next multiple of 8, with at most 7 zero bytes.
+abbrev pub pad_of : ℕ → ℕ
+pad_of n = (8 - n % 8) % 8
+
+abbrev pub ZEROS : List ℕ
+ZEROS = 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+-- version, type, requestIdB1, requestIdB0, contentLengthB1, contentLengthB0, paddingLength, reserved.
+abbrev pub head8 : ℕ → ℕ → ℕ → ℕ → List ℕ
+head8 t id n p = VERSION ∷ t ∷ (id / 256 % 256) ∷ (id % 256) ∷ (n / 256 % 256) ∷ (n % 256) ∷ p ∷ 0 ∷ []
+
+-- A record of type t for request id, with content c: header, content, padding.
+abbrev pub rec_bytes : ℕ → ℕ → List ℕ → List ℕ
+rec_bytes t id c = head8 t id (length c) (pad_of (length c)) ++ c ++ take (pad_of (length c)) ZEROS
+
+-- Reading a header at the start of m.
+abbrev pub r_version : List ℕ → ℕ
+r_version m = get_or m 0 0
+
+abbrev pub r_type : List ℕ → ℕ
+r_type m = get_or m 1 0
+
+abbrev pub r_id : List ℕ → ℕ
+r_id m = b2 m 2
+
+abbrev pub r_len : List ℕ → ℕ
+r_len m = b2 m 4
+
+abbrev pub r_pad : List ℕ → ℕ
+r_pad m = get_or m 6 0
+
+-- The whole record takes the header, the content and the padding.
+abbrev pub r_size : List ℕ → ℕ
+r_size m = 8 + r_len m + r_pad m
+
+abbrev pub content : List ℕ → List ℕ
+content m = take (r_len m) (drop 8 m)
+
+abbrev pub after : List ℕ → List ℕ
+after m = drop (r_size m) m
+
+-- The record at the start of m: None while it is incomplete, else (ok, type, id, contentLength,
+-- paddingLength). ok is 0, or 1 for a version other than FCGI_VERSION_1, decided from the header
+-- alone. Padding is skipped whatever its bytes are (§3.3: "the receiver ignores the padding").
+abbrev pub rec_parse : List ℕ → Option (ℕ × ℕ × ℕ × ℕ × ℕ)
+rec_parse m = cond (ltb (length m) 8) None
+    (cond (not (eqb (r_version m) VERSION)) (Some (1, r_type m, r_id m, r_len m, r_pad m))
+    (cond (ltb (length m) (r_size m)) None
+    (Some (0, r_type m, r_id m, r_len m, r_pad m))))
+
+-- A record as (type, request id, content); one we send has fields in range and at most 65535 bytes.
+abbrev pub Rec : Type 0
+Rec = ℕ × ℕ × List ℕ
+
+abbrev pub render : Rec → List ℕ
+render r = rec_bytes r.0 r.1 r.2
+
+abbrev pub render_all : List Rec → List ℕ
+render_all [] = []
+render_all (r ∷ rs) = render r ++ render_all rs
+
+abbrev pub rec_ok : Rec → Bool
+rec_ok r = ltb r.0 256 && ltb r.1 65536 && leb (length r.2) MAX_CONTENT
+
+abbrev pub all_ok : List Rec → Bool
+all_ok [] = true
+all_ok (r ∷ rs) = rec_ok r && all_ok rs
+
+abbrev pub rec_of : List ℕ → Rec
+rec_of m = (r_type m, r_id m, content m)
+
+-- ---- §3.4: name-value pairs ----
+
+-- "Lengths of 127 bytes and less can be encoded in one byte, while longer lengths are always encoded
+-- in four bytes": the high bit of the first byte says which; four bytes hold 31 bits.
+abbrev pub nv_len : ℕ → List ℕ
+nv_len n = cond (ltb n 128) (n ∷ [])
+    ((n / 16777216 % 128 + 128) ∷ (n / 65536 % 256) ∷ (n / 256 % 256) ∷ (n % 256) ∷ [])
+
+-- nameLength, valueLength, nameData, valueData.
+abbrev pub nv_bytes : List ℕ → List ℕ → List ℕ
+nv_bytes k v = nv_len (length k) ++ nv_len (length v) ++ k ++ v
+
+-- The length at the start of m and the bytes it takes.
+abbrev pub len_of : List ℕ → ℕ × ℕ
+len_of m = cond (ltb (get_or m 0 0) 128) (get_or m 0 0, 1) ((get_or m 0 0 - 128) * 16777216 + b3 m 1, 4)
+
+abbrev pub nv_with : ℕ × ℕ → ℕ × ℕ → ℕ → Option (ℕ × ℕ × ℕ)
+nv_with a b n = cond (ltb n (a.1 + b.1 + a.0 + b.0)) None (Some (a.0, b.0, a.1 + b.1))
+
+-- The pair at the start of m: (name length, value length, where the name starts), or None if m is
+-- too short for it. The name is then take k (drop s m), the value the next v bytes.
+abbrev pub nv_parse : List ℕ → Option (ℕ × ℕ × ℕ)
+nv_parse m = nv_with (len_of m) (len_of (drop (len_of m).1 m)) (length m)
+
+-- ---- §5.1, §5.5, §4.2: record bodies ----
+
+-- FCGI_BeginRequestBody: roleB1, roleB0, flags, five reserved bytes. Role Responder, flags 0 (D2).
+abbrev pub begin_body : List ℕ
+begin_body = 0 ∷ RESPONDER ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+-- FCGI_EndRequestBody: appStatus (4 bytes), protocolStatus, three reserved bytes.
+abbrev pub app_status : List ℕ → ℕ
+app_status c = b4 c 0
+
+abbrev pub protocol_status : List ℕ → ℕ
+protocol_status c = get_or c 4 0
