@@ -1,59 +1,102 @@
-# Rattle Web
+# ![Rattle Web · HTTP/1.1, HTTP/2 and TLS 1.3](docs/assets/rattle-web.svg)
 
-An experimental HTTP/1.1 and HTTP/2 server written in [Rattle](https://github.com/anthropics/rattle). The repository includes the server, its specifications and machine-checked proofs in AnTT. The demo serves one fixed page.
+[![Source and runner checks](https://github.com/hikashop-nicolas/rattle-web/actions/workflows/checks.yml/badge.svg)](https://github.com/hikashop-nicolas/rattle-web/actions/workflows/checks.yml)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-126653)](LICENSE)
 
-> **Research preview.** Run it locally with disposable data. The [Rattle authors](https://github.com/anthropics/rattle#readme) warn against production use. Neither the toolchain nor this server comes with a guarantee of complete security.
+**A web server with machine-checked proofs, from Linux socket calls to HTTP replies.** Rattle Web implements TLS 1.3, HTTP/1.1 and HTTP/2 in [Rattle](https://github.com/anthropics/rattle). The specifications and proofs live alongside the code, written in AnTT.
 
-## Follow a request
+[Try the demo](#try-the-demo) · [Read a proof](#read-a-proof) · [Explore the code](#follow-a-request) · [Contribute](CONTRIBUTING.md)
 
-```mermaid
-flowchart LR
-    A["Linux sockets and epoll"] --> B["TLS 1.3 and ALPN"]
-    B --> C["HTTP/1.1 parser"]
-    B --> D["HTTP/2 frames and HPACK"]
-    C --> E["Shared HTTP handler"]
-    D --> E
-    E --> F["Protocol-specific reply"]
-    F --> G["TLS records and socket writes"]
-```
+> [!WARNING]
+> **Research preview.** Run locally with disposable data. The [Rattle authors](https://github.com/anthropics/rattle#readme) advise against production use.
 
-The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process. [TLS](tls/) negotiates the protocol. [HTTP/2](h2/) manages streams and header compression. The [HTTP library](http/) handles request semantics, conditional requests and ranges. A separate [plain HTTP demo](src/main.rt) makes it easy to try the parser locally.
+## Try the demo
 
-## Try it locally
+The entire page is 15 bytes long. Ask the server for bytes 4 through 9 and you get just the word `Rattle`. That tiny page lets you see exactly what HTTP range handling does.
 
-Use a fresh Git clone, Bash, Perl, Python 3, Git, tar with `--no-xattrs` support and Docker with Linux amd64 support. On Apple Silicon enable amd64 emulation. Run these commands from the repository root on an isolated Docker host. The scripts use fixed container and volume names. The first run downloads build tools and dependencies.
+<details>
+<summary><strong>Prerequisites and first build</strong></summary>
+
+Use Git, Bash, Perl, Python 3, tar with `--no-xattrs` support and Docker with Linux amd64 support. Enable amd64 emulation on Apple Silicon. Use an isolated Docker host because the scripts share fixed container and volume names.
+
+The first run downloads dependencies and checks the proofs, which can take a while. The [build image](Dockerfile.prebuilt) uses a checksum-pinned community build of the Rattle compiler and trusts its embedded checker.
+
+</details>
 
 ```sh
+git clone https://github.com/hikashop-nicolas/rattle-web.git
+cd rattle-web
 export DOCKER_DEFAULT_PLATFORM=linux/amd64
 ./bootstrap.sh
 ./check.sh
 ./serve.sh
-curl -i http://127.0.0.1:18080/
-docker stop rattle-web-demo
-docker rm rattle-web-demo
 ```
 
-Expect HTTP 200 and `<h1>Rattle</h1>`. Only the plain demo binds a host port in this example. The [prebuilt toolchain](Dockerfile.prebuilt) uses a checksum-pinned community compiler and trusts its embedded checker. This workflow skips rebuilding the compiler from source.
+The [plain HTTP demo](src/main.rt) listens on the host's loopback interface. Compare the full page with a slice of it.
 
-The HTTPS server accepts `localhost` and the illustrative host `rattle-web.example.com`. This example name is for local tests. No public demo is required.
+```console
+$ curl -sS http://127.0.0.1:18080/
+<h1>Rattle</h1>
+$ curl -sS --range 4-9 http://127.0.0.1:18080/
+Rattle
+```
 
-For the HTTPS build and socket suites, run `./release.sh` from a clean Git checkout after bootstrap. Read the resulting `out/release/<commit>/evidence.txt` and [release procedure](WORKING.md#releasing-tlsweb). Tests use temporary certificates. Keep deployment keys out of this project.
+Add `-i` to the second command to see `206 Partial Content` and `Content-Range: bytes 4-9/15`. When you're done, run `docker stop rattle-web-demo && docker rm rattle-web-demo`.
 
-## What the proofs say
+<details>
+<summary><strong>Build and test the HTTPS server</strong></summary>
 
-| Question | Where to start |
+After bootstrap, run `./release.sh` from a clean Git checkout. It builds both servers, compares their bytes with the verified outputs and runs the socket suites. Inspect `out/release/<commit>/evidence.txt` for the results.
+
+The HTTPS tests use temporary certificates. Use `localhost` or the example hostname `rattle-web.example.com` for local tests. Keep deployment keys out of the checkout. See the [release procedure](WORKING.md#releasing-tlsweb).
+
+</details>
+
+## Read a proof
+
+**What if the socket accepts only half a reply?** On an HTTP/1.1 connection, another request may already be waiting. The server must keep the replies in order across partial writes.
+
+The [order proof](tlsweb/proofs/Order.antt) tracks the bytes already sent, `said`, and the bytes still pending, `owed`. Its key expression joins the two.
+
+```text
+InOrder (heard S) (ticks S) (said S ++ owed p)
+```
+
+Together those bytes must match the replies to a prefix of the requests received, in order, using the clock readings recorded along the way. This property still holds midway through a write. It leaves open whether the peer will eventually receive every byte.
+
+| What else can you check? | Evidence |
 | --- | --- |
-| Which system calls can the HTTPS server make? | [Legal trace predicate](tlsweb/specs/Lib.antt) and [executable guarantee](tlsweb/proofs/Guarantee.antt) |
-| What does response order mean if a write is unfinished? | [HTTP/1.1 order proof](tlsweb/proofs/Order.antt) includes pending bytes |
-| How does the server expire idle connections? | [Deadline proof](tlsweb/proofs/Deadline.antt) |
-| Which HTTP requirements have evidence? | [Requirements matrix](conformance/requirements.md) and [HTTP/2 plan](HTTP2-PLAN.md) |
+| Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Lib.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
+| Where does one request body end and the next request begin? | [Framing rules and proofs](BODIES-PLAN.md#status) |
+| When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
-The matrix classifies 769 requirements across six RFCs. It records 400 as proved, 8 as tested, 310 as inapplicable and 51 as deliberately excluded. These classifications describe this server's scope. They do not establish full RFC compliance.
+### Protocol coverage
 
-Proofs relate implementation behavior to explicit models. They depend on those models, the toolchain, hardware and operating system. A modeled write does not establish eventual delivery to a peer. Correctness against a TLS specification alone cannot establish the security of an entire deployment.
+The [requirements matrix](conformance/requirements.md) tracks **769 requirements across six RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
 
-## Development
+| Proved | Tested | Not applicable | Excluded |
+| ---: | ---: | ---: | ---: |
+| 418 | 3 | 310 | 38 |
 
-Start with [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md). The [HTTP development log](HTTP-PLAN.md) records earlier milestones. The [original proposal](docs/proposal.md) describes future work on content management, database adapters and server-rendered administration. Those features are still proposals.
+The [recorded h2spec run](conformance/h2spec.md) passed **146 of 146** HTTP/2 tests. That run exercises a particular build. The proofs establish properties under explicit models and assumptions about the toolchain, Linux and hardware. Neither establishes complete RFC compliance or deployment security.
 
-Rattle Web is an independent project. Original project code and proofs are available under the [MIT licence](LICENSE). See [third-party notices](THIRD_PARTY.md) for external materials.
+## Follow a request
+
+```mermaid
+flowchart TD
+    A["Linux sockets · epoll"] <--> B["TLS 1.3 · ALPN"]
+    B <--> C["HTTP/1.1 · parser and framing"]
+    B <--> D["HTTP/2 · streams and HPACK"]
+    C <--> E["Shared HTTP handler"]
+    D <--> E
+```
+
+The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies.
+
+**Next up** · The [FastCGI client library](fcgi/) is in the repository. [Connecting it to PHP-FPM](FCGI-PLAN.md) is a step toward serving existing CMS applications. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+
+---
+
+[Contributing](CONTRIBUTING.md) · [Security reports](SECURITY.md) · [Development log](HTTP-PLAN.md) · [MIT licence](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+
+Rattle Web is an independent project.
