@@ -434,7 +434,7 @@ fn fin_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u6
     k.pend = Vec::new();
     // ALPN chose h2 (RFC 9113 3.2): the connection speaks HTTP/2.
     if tls::alpn_rec(k.rec.as_slice()) == 4 {
-        k.h2 = h2::serve::start();
+        k.h2 = if site.0 != 0 { h2::serve::start_site() } else { h2::serve::start() };
         k.tag = 4;
     } else {
         k.tag = 3;
@@ -598,6 +598,70 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     1
 }
 
+// D7: the first request of a site waiting on HTTP/2, after the lookup beneath the root.
+#[never_panics]
+fn h2_file(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
+    requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × (k.old.h2.0.0 ≢ 3) × (site.now.0 ≢ 0) × (specs.wants k.old.h2 ≡ true) }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src) k.new.wb k.new.inbox }
+    ensures {
+        (k.new.fd ≡ k.old.fd)
+        × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
+        × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.h2.0.0 ≢ 3)
+    }
+{
+    let g = core::mem::replace(&mut k.h2, h2::serve::start());
+    let (w, g1) = h2::serve::next_want(g);
+    let w = match w {
+        None => {
+            k.h2 = g1;
+            return 1;
+        }
+        Some(w) => w,
+    };
+    let now = tick();
+    let tg = http::site::target(w.1.as_slice(), site.1.as_slice());
+    let inf = probe(site.0, &tg);
+    let (sl, name) = match &tg {
+        None => (false, Vec::new()),
+        Some(x) => (x.2, copy(x.1.as_slice())),
+    };
+    let r = http::site::site_resp(now, w.2, w.3.as_slice(), w.1.as_slice(), sl, name.as_slice(), inf.0, inf.1, inf.2, inf.3);
+    let (o, g2) = h2::serve::fanswer(g1, w.0, r.0, (w.1, r.1, r.2, inf.1, inf.2, inf.3));
+    k.h2 = g2;
+    k.head.extend_from_copies(o.as_slice());
+    1
+}
+
+// D5, D7: the next piece of a file reply the windows allow, or RST_STREAM when it cannot be read.
+#[never_panics]
+fn h2_piece(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
+    requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × (k.old.h2.0.0 ≢ 3) }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src) k.new.wb k.new.inbox }
+    ensures {
+        (k.new.fd ≡ k.old.fd)
+        × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
+        × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.h2.0.0 ≢ 3)
+    }
+{
+    let p = match h2::serve::want(&k.h2) {
+        None => return 1,
+        Some(p) => p,
+    };
+    let got = piece(site, &p.1);
+    let g = core::mem::replace(&mut k.h2, h2::serve::start());
+    let (o, g2) = match got {
+        None => h2::serve::freset(g, p.0),
+        Some(b) => h2::serve::give(g, p.0, b.as_slice()),
+    };
+    k.h2 = g2;
+    k.head.extend_from_copies(o.as_slice());
+    1
+}
+
 // The next record, opened into the bytes not used yet.
 #[never_panics]
 fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
@@ -668,11 +732,18 @@ fn h2_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     if k.head.len() >= 16384 {
         return h2_flush(k, chain, d, site);
     }
+    if site.0 != 0 && h2::serve::wants(&k.h2) {
+        return h2_file(k, chain, d, site);
+    }
     if whole(k.h2.0.0, k.pend.as_slice()) {
         return h2_feed(k, chain, d, site);
     }
     if has_record(k.inbox.as_slice()) {
         return h2_open(k, chain, d, site);
+    }
+    match h2::serve::want(&k.h2) {
+        None => {}
+        Some(_) => return h2_piece(k, chain, d, site),
     }
     if k.head.len() > 0 {
         return h2_flush(k, chain, d, site);

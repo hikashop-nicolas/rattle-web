@@ -1,9 +1,11 @@
 pub from Rattle.http.specs use rstate, answer, stop, served, keep, cont, r100, secs_of
-pub from Rattle.http.specs.Site use conf, conf_msg, site_req, target, tpath, site_head, stat_info, Info
+pub from Rattle.http.specs.Site use conf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info
+from Rattle.http.specs use Resp
 from Rattle.tls.specs use hello_of, keys_of, ap_in_t as ap_in, pem_der, p256_key, tk_out_t as tk_out
 pub from Rattle.tls.specs use ap_out_t as ap_out, ap_alert_t as ap_alert, alpn_alert, alpn_rec, alpn_refused
 pub from Rattle.tls.specs use vals
-from Rattle.h2.specs.Serve use C, cstart, sb, rb, step as sstep, expire as sexpire, idle as sidle
+from Rattle.h2.specs.Serve use C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset
+pub from Rattle.h2.specs.Serve use Wq, next_want, want, wants
 from Rattle.std.specs.System.Linux use Appends, request as syscall
 pub from Rattle.std.specs.System.Linux use is_string
 pub from Rattle.std.specs.System.Io use Own, all_calls, Exchange, Reads, Writes, WritesOn, GivesUp, StartsWith, bytes_read, decode, count_of, joined as cat
@@ -214,6 +216,14 @@ fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1,
 abbrev pub fnext : Src → ℕ → Src
 fnext src n = (src.0, src.1 + n, src.2 - n, src.3, src.4, src.5)
 
+-- HTTP/2 (D7): the reply to the waiting request w (stream, path, HEAD, fields) at clock reading t, as a
+-- Resp with the first position and count of the file to send, and the source of its pieces.
+abbrev pub hresp : Site → ℕ → Wq → Info → Resp × ℕ × ℕ
+hresp site t w inf = site_resp t w.2 w.3 w.1 (tsl (target w.1 site.1)) (tname (target w.1 site.1)) inf
+
+abbrev pub hsrc : Site → ℕ → Wq → Info → Src
+hsrc site t w inf = (w.1, (hresp site t w inf).1, (hresp site t w inf).2, inf.1, inf.2, inf.3)
+
 -- What the server holds between steps. rr: its 64 random bytes; rec: the ClientHello record;
 -- t4: the transcript; c, s: the client's and server's application traffic secrets.
 -- From the ServerHello on, rr also holds what the tls crate keeps for the client Finished.
@@ -251,6 +261,19 @@ fed2 g t buf = ((sb (sstep g t buf)).0, (sb (sstep g t buf)).1 ++ (rb (sexpire (
 -- The idle deadline: GOAWAY NO_ERROR past the preface (6.8), then the connection is closed.
 abbrev pub idle2 : C → List ℕ × C
 idle2 g = rb (sidle g)
+
+-- The serve layer's first state: with a site, its requests wait for our lookups (STATIC-PLAN.md D7).
+abbrev pub h2first : Site → C
+h2first site = cond (eqb site.0 0) cstart cstart_site
+
+-- D7: the reply on stream s that the serve layer sends for a site, r with src.2 bytes of the file to follow.
+abbrev pub filed2 : C → ℕ → Resp → Src → List ℕ × C
+filed2 g s r src = rb (fanswer (next_want g).1 s r src)
+
+-- A piece read for stream s (D5): its DATA, or RST_STREAM when it could not be read.
+abbrev pub piece2 : C → ℕ → Option (List ℕ) → List ℕ × C
+piece2 g s None = rb (freset g s)
+piece2 g s (Some b) = rb (give g s b)
 
 -- Why an HTTP/2 connection may end with close_notify (RFC 9113 5.4.1, 6.8): while the serve layer
 -- is open, at any time (the client gone or broken, the deadline before the preface); once it has
@@ -308,7 +331,7 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) 
     → ready ib ≡ true → (x ≡ true) ⊎ (eqb (get_or (rec_of ib) 0 0) 20 ≡ false)
     → eqb (alpn_rec rec) 4 ≡ true
     → keys_of rr t4 (rec_of ib) d t ≡ Some (c, s, nst)
-    → Move chain d site fd now (reading (fin rr rec t4 x)) ib now (writing (h2s c s 0 1 cstart [] []) (tk_out s nst)) (rest_of ib)
+    → Move chain d site fd now (reading (fin rr rec t4 x)) ib now (writing (h2s c s 0 1 (h2first site) [] []) (tk_out s nst)) (rest_of ib)
   -- An application data record, opened once the bytes before it are used.
   opened : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head ib m : List ℕ)
     → ready ib ≡ true → full head ≡ false → cs < seq_cap
@@ -380,6 +403,19 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) 
   -- The idle deadline: GOAWAY NO_ERROR waits to go out.
   h2idle : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ)
     → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s cs ss (idle2 g).1 buf (out ++ (idle2 g).0))) ib
+  -- A site's request over HTTP/2 (D7): the lookup beneath the root after the clock reading, then the
+  -- reply as the serve layer gives it.
+  h2filed : (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t : ℕ) (w : Wq) (inf : Info)
+    → g.0.0 ≢ 3 → site.0 ≢ 0 → (next_want g).0 ≡ Some w → Ticked prev mid t
+    → Probe site.0 (target w.1 site.1) mid now inf
+    → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
+        now (reading (h2s c s cs ss (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).1 buf
+          (out ++ (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).0))) ib
+  -- The next piece the windows allow (D5, D7), or RST_STREAM when it cannot be read.
+  h2piece : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (p : ℕ × Src) (got : Option (List ℕ))
+    → g.0.0 ≢ 3 → want g ≡ Some p → Piece site p.1 prev now got
+    → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
+        now (reading (h2s c s cs ss (piece2 g p.0 got).1 buf (out ++ (piece2 g p.0 got).0))) ib
   -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1), for a reason above.
   h2notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib ib2 : List ℕ)
     → Quit2 g ss out
@@ -458,7 +494,10 @@ RMid site (req c s cs ss head pend) prev now = (r : Req) × (t : ℕ) × (full h
     × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart site.0 (target r.0 site.1) mid now))
 RMid site (rep c s cs ss rest k pend src) prev now = (true ≡ false)
 RMid site bye prev now = (true ≡ false)
-RMid site (h2s c s cs ss g buf out) prev now = (true ≡ false)
+RMid site (h2s c s cs ss g buf out) prev now = (g.0.0 ≢ 3)
+    × (((w : Wq) × (t : ℕ) × (site.0 ≢ 0) × ((next_want g).0 ≡ Some w)
+        × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart site.0 (target w.1 site.1) mid now)))
+      ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × PiecePart site p.1 prev now))
 RMid site h2bye prev now = (true ≡ false)
 
 unfoldable pub Midway : Site → Phase → List Exchange → List Exchange → Type 0
@@ -856,6 +895,8 @@ took (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2back _ _ _ _ _ _ _ _ _) = []
 took (h2idle _ _ _ _ _ _ _ _ _) = []
+took (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- What a step put in the server's records as a response (not the 100, not close_notify).
@@ -889,6 +930,8 @@ gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2sent _ _ _ _ _ _ _ out _ _ _) = take 16384 out
 gave (h2back _ _ _ _ _ _ _ _ _) = []
 gave (h2idle _ _ _ _ _ _ _ _ _) = []
+gave (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- The clock reading a step took, if any.
@@ -922,6 +965,8 @@ tick (h2fed _ _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
 tick (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2back _ _ _ _ _ _ _ _ _) = []
 tick (h2idle _ _ _ _ _ _ _ _ _) = []
+tick (h2filed _ _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _) = [ t ]
+tick (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- All the client's request bytes a run of steps opened, and all the response bytes it sent.
@@ -985,12 +1030,17 @@ pub data Act : Type 0 where
   rcvd : List ℕ → Act
   stepped : ℕ → Act
   idled : Act
+  -- D7: a site's reply on stream s after the lookup at clock reading t; a piece of a file (None: unreadable).
+  filed : ℕ → ℕ → Resp → Src → Act
+  pieced : ℕ → Option (List ℕ) → Act
 
 -- One act on (state, unused bytes): the bytes it gives, the next state and unused bytes.
 abbrev pub act : C → List ℕ → Act → List ℕ × C × List ℕ
 act g buf (rcvd m) = ([], g, buf ++ m)
 act g buf (stepped t) = ((fed2 g t buf).1, (fed2 g t buf).2, drop (fed2 g t buf).0 buf)
 act g buf idled = ((idle2 g).0, (idle2 g).1, buf)
+act g buf (filed t s r src) = cond (eqb g.0.0 3) ([], g, buf) ((filed2 g s r src).0, (filed2 g s r src).1, buf)
+act g buf (pieced s gt) = cond (eqb g.0.0 3) ([], g, buf) ((piece2 g s gt).0, (piece2 g s gt).1, buf)
 
 -- Acts in order, from a state and unused bytes: all the bytes given, the last state and unused bytes.
 unfoldable pub h2run : C → List ℕ → List Act → List ℕ × C × List ℕ
@@ -1004,18 +1054,22 @@ gots [] = []
 gots (rcvd m ∷ xs) = m ++ gots xs
 gots (stepped t ∷ xs) = gots xs
 gots (idled ∷ xs) = gots xs
+gots (filed t s r src ∷ xs) = gots xs
+gots (pieced s gt ∷ xs) = gots xs
 
 unfoldable pub clocks : List Act → List ℕ
 clocks [] = []
 clocks (rcvd m ∷ xs) = clocks xs
 clocks (stepped t ∷ xs) = t ∷ clocks xs
 clocks (idled ∷ xs) = clocks xs
+clocks (filed t s r src ∷ xs) = t ∷ clocks xs
+clocks (pieced s gt ∷ xs) = clocks xs
 
 -- What the server sent on an HTTP/2 connection, with what still waits, is the start of what the
--- serve layer gave, from its first state, for the bytes the client sent (i) in order, its steps at
--- the clock readings the connection took (ts) in order.
-abbrev pub H2Order : List ℕ → List ℕ → List ℕ → Type 0
-H2Order i ts o = (xs : List Act) × (gots xs ≡ i) × (clocks xs ≡ ts) × ((rest : List ℕ) × (o ++ rest ≡ (h2run cstart [] xs).0))
+-- serve layer gave, from its first state, for the bytes the client sent (i) in order, its steps and a
+-- site's replies at the clock readings the connection took (ts) in order, and the pieces of files read.
+abbrev pub H2Order : Site → List ℕ → List ℕ → List ℕ → Type 0
+H2Order site i ts o = (xs : List Act) × (gots xs ≡ i) × (clocks xs ≡ ts) × ((rest : List ℕ) × (o ++ rest ≡ (h2run (h2first site) [] xs).0))
 
 -- Phases of an HTTP/2 connection.
 unfoldable pub h2_stage : Stage → Bool

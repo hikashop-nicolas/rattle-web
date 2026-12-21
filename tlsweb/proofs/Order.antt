@@ -1,7 +1,7 @@
 -- RFC 9112 9.3.2 (M-087): on one connection, the server sends one response per request it read,
 -- in the order of the requests.
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use Bool, List, [], cond, true, false, length, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, refl, inl, inr, Some, None
+from RattleGenerated.Prelude use Option, ◌≢◌, Bool, List, [], cond, true, false, length, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, refl, inl, inr, Some, None
 from native.List use get_or
 from native.List use take, drop, take-append-drop
 from std.Path use ap, subst, sym, ◌∙◌
@@ -11,7 +11,9 @@ from Rattle.tlsweb.specs use hello, flight, fin, req, rep, bye, cut, took, gave,
 from Rattle.tlsweb.specs use random, more, again, hangup, sent, replied, refused, flown, skipped, keyed, opened, fed, continued, resumed
 from Rattle.tlsweb.specs use answered, fanswered, chunk, fpiece, fbroke, closing, kept, notify, fhead, fsrc, fnext, site_req
 from Rattle.tlsweb.specs use h2s, h2bye, keyed2, h2open, h2fed, h2sent, h2back, h2idle, h2notify, fed2, idle2
-from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, act, h2run, gots, clocks, H2Order, h2_stage, h2_phase
+from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, filed, pieced, act, h2run, gots, clocks, H2Order, h2_stage, h2_phase,
+    h2first, filed2, piece2, hresp, hsrc, h2filed, h2piece, Src
+from Rattle.http.specs use Resp
 from Rattle.h2.specs.Serve use C, cstart
 
 -- ---- Lists ----
@@ -143,6 +145,8 @@ gots-app [] ys = refl
 gots-app (rcvd m ∷ xs) ys = rw (gots-app xs ys) (sym (app-assoc m (gots xs) (gots ys)))
 gots-app (stepped t ∷ xs) ys = gots-app xs ys
 gots-app (idled ∷ xs) ys = gots-app xs ys
+gots-app (filed t s r src ∷ xs) ys = gots-app xs ys
+gots-app (pieced s gt ∷ xs) ys = gots-app xs ys
 
 pub clocks-app : (xs ys : List Act) → clocks (xs ++ ys) ≡ clocks xs ++ clocks ys
 unfolding clocks
@@ -150,6 +154,8 @@ clocks-app [] ys = refl
 clocks-app (rcvd m ∷ xs) ys = clocks-app xs ys
 clocks-app (stepped t ∷ xs) ys = ap (λ z. t ∷ z) (clocks-app xs ys)
 clocks-app (idled ∷ xs) ys = clocks-app xs ys
+clocks-app (filed t s r src ∷ xs) ys = ap (λ z. t ∷ z) (clocks-app xs ys)
+clocks-app (pieced s gt ∷ xs) ys = clocks-app xs ys
 
 pub gots-rcvd : (m : List ℕ) → gots (rcvd m ∷ []) ≡ m
 unfolding gots
@@ -174,6 +180,31 @@ clocks-stepped t = refl
 pub clocks-idled : clocks (idled ∷ []) ≡ []
 unfolding clocks
 clocks-idled = refl
+
+pub gots-filed : (t s : ℕ) (r : Resp) (src : Src) → gots (filed t s r src ∷ []) ≡ []
+unfolding gots
+gots-filed t s r src = refl
+
+pub clocks-filed : (t s : ℕ) (r : Resp) (src : Src) → clocks (filed t s r src ∷ []) ≡ t ∷ []
+unfolding clocks
+clocks-filed t s r src = refl
+
+pub gots-pieced : (s : ℕ) (got : Option (List ℕ)) → gots (pieced s got ∷ []) ≡ []
+unfolding gots
+gots-pieced s gt = refl
+
+pub clocks-pieced : (s : ℕ) (got : Option (List ℕ)) → clocks (pieced s got ∷ []) ≡ []
+unfolding clocks
+clocks-pieced s gt = refl
+
+-- While the serve layer is open, a reply or a piece gives what the move gives.
+pub act-filed : (g : C) (buf : List ℕ) (t s : ℕ) (r : Resp) (src : Src) → g.0.0 ≢ 3
+    → act g buf (filed t s r src) ≡ ((filed2 g s r src).0, (filed2 g s r src).1, buf)
+act-filed g buf t s r src h = grind (h)
+
+pub act-pieced : (g : C) (buf : List ℕ) (s : ℕ) (got : Option (List ℕ)) → g.0.0 ≢ 3
+    → act g buf (pieced s got) ≡ ((piece2 g s got).0, (piece2 g s got).1, buf)
+act-pieced g buf s gt h = grind (h)
 
 -- One more act at the end of a run.
 pub h2run-snoc : (g : C) (buf : List ℕ) (xs : List Act) (a : Act) → h2run g buf (xs ++ (a ∷ []))
@@ -207,8 +238,8 @@ Inv site i ts o (rep c s cs ss rest k pend src) = (done : List (List ℕ)) × (h
 Inv site i ts o bye = InOrder site i ts o
 -- HTTP/2: the acts so far gave exactly what was sent and what waits (out), and leave g and buf.
 Inv site i ts o (h2s c s cs ss g buf out) = (xs : List Act) × (gots xs ≡ i) × (clocks xs ≡ ts)
-    × (h2run cstart [] xs ≡ (o ++ out, g, buf))
-Inv site i ts o h2bye = H2Order i ts o
+    × (h2run (h2first site) [] xs ≡ (o ++ out, g, buf))
+Inv site i ts o h2bye = H2Order site i ts o
 
 abbrev pub PInv : Site → List ℕ → List ℕ → List ℕ → Phase → Type 0
 PInv site i ts o fresh = (i ≡ []) × (o ≡ []) × (ts ≡ [])
@@ -290,27 +321,40 @@ move-inv {site = site} (kept _ c s cs ss pend ib src _) h ts o v =
      rw (app-nil h, cuts-nf {p = pend} full-nil, v.8, app-assoc v.0 (v.1 ∷ []) (cut [] pend).0) refl)
 move-inv {site = site} (notify _ c s cs ss head pend ib ib2) h ts o v =
     (length v.0, v.1, rw (app-nil h, app-nil ts, v.5, take-len-app v.0 (cuts head pend).0) v.3, rw (app-nil o) v.4)
-move-inv (keyed2 _ _ _ _ _ _ _ _ _ _ _ _ _ _) h ts o v =
-    ([], rw (app-nil h, v.0) refl, rw (app-nil ts, v.2) refl, rw (v.1) (h2run-nil cstart []))
-move-inv (h2open _ c s cs ss g buf out ib m _ _ _ _) h ts o v =
+move-inv {site = site} (keyed2 _ _ _ _ _ _ _ _ _ _ _ _ _ _) h ts o v =
+    ([], rw (app-nil h, v.0) refl, rw (app-nil ts, v.2) refl, rw (v.1) (h2run-nil (h2first site) []))
+move-inv {site = site} (h2open _ c s cs ss g buf out ib m _ _ _ _) h ts o v =
     (v.0 ++ (rcvd m ∷ []),
      rw (gots-app v.0 (rcvd m ∷ []), gots-rcvd m, v.1) refl,
      rw (clocks-app v.0 (rcvd m ∷ []), clocks-rcvd m, v.2) refl,
-     rw (h2run-snoc cstart [] v.0 (rcvd m), v.3, app-nil (o ++ out), app-nil o) refl)
-move-inv (h2fed _ _ c s cs ss g buf out ib t _ _) h ts o v =
+     rw (h2run-snoc (h2first site) [] v.0 (rcvd m), v.3, app-nil (o ++ out), app-nil o) refl)
+move-inv {site = site} (h2fed _ _ c s cs ss g buf out ib t _ _) h ts o v =
     (v.0 ++ (stepped t ∷ []),
      rw (gots-app v.0 (stepped t ∷ []), gots-stepped t, v.1) refl,
      rw (clocks-app v.0 (stepped t ∷ []), clocks-stepped t, v.2) refl,
-     rw (h2run-snoc cstart [] v.0 (stepped t), v.3, app-nil o, app-assoc o out (fed2 g t buf).1) refl)
+     rw (h2run-snoc (h2first site) [] v.0 (stepped t), v.3, app-nil o, app-assoc o out (fed2 g t buf).1) refl)
 move-inv (h2sent _ c s cs ss g buf out ib _ _) h ts o v =
     (v.0, rw (app-nil h) v.1, rw (app-nil ts) v.2,
      rw (app-assoc o (take 16384 out) (drop 16384 out), take-append-drop 16384 out) v.3)
 move-inv {site = site} (h2back _ c s cs ss g buf out ib) h ts o v = keep-inv site h ts o (reading (h2s c s cs ss g buf out)) v
-move-inv (h2idle _ c s cs ss g buf out ib) h ts o v =
+move-inv {site = site} (h2idle _ c s cs ss g buf out ib) h ts o v =
     (v.0 ++ (idled ∷ []),
      rw (gots-app v.0 (idled ∷ []), gots-idled, v.1) refl,
      rw (clocks-app v.0 (idled ∷ []), clocks-idled, v.2) refl,
-     rw (h2run-snoc cstart [] v.0 idled, v.3, app-nil o, app-assoc o out (idle2 g).0) refl)
+     rw (h2run-snoc (h2first site) [] v.0 idled, v.3, app-nil o, app-assoc o out (idle2 g).0) refl)
+move-inv {site = site} (h2filed _ _ _ c s cs ss g buf out ib t w inf N _ _ _ _) h ts o v =
+    (v.0 ++ (filed t w.0 (hresp site t w inf).0 (hsrc site t w inf) ∷ []),
+     rw (gots-app v.0 (filed t w.0 (hresp site t w inf).0 (hsrc site t w inf) ∷ []), gots-filed t w.0 (hresp site t w inf).0 (hsrc site t w inf), v.1) refl,
+     rw (clocks-app v.0 (filed t w.0 (hresp site t w inf).0 (hsrc site t w inf) ∷ []), clocks-filed t w.0 (hresp site t w inf).0 (hsrc site t w inf), v.2) refl,
+     rw (h2run-snoc (h2first site) [] v.0 (filed t w.0 (hresp site t w inf).0 (hsrc site t w inf)), v.3,
+         act-filed g buf t w.0 (hresp site t w inf).0 (hsrc site t w inf) N, app-nil o,
+         app-assoc o out (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).0) refl)
+move-inv {site = site} (h2piece _ _ c s cs ss g buf out ib p gt N _ _) h ts o v =
+    (v.0 ++ (pieced p.0 gt ∷ []),
+     rw (gots-app v.0 (pieced p.0 gt ∷ []), gots-pieced p.0 gt, v.1) refl,
+     rw (clocks-app v.0 (pieced p.0 gt ∷ []), clocks-pieced p.0 gt, v.2) refl,
+     rw (h2run-snoc (h2first site) [] v.0 (pieced p.0 gt), v.3, act-pieced g buf p.0 gt N, app-nil o,
+         app-assoc o out (piece2 g p.0 gt).0) refl)
 move-inv (h2notify _ c s cs ss g buf out ib ib2 _) h ts o v =
     (v.0, rw (app-nil h) v.1, rw (app-nil ts) v.2, (out, rw (app-nil o) (sym (ap (λ z. z.0) v.3))))
 
@@ -333,7 +377,7 @@ stage-order site h ts o (h2s c s cs ss g buf out) v e = absurd (grind (e))
 stage-order site h ts o h2bye v e = absurd (grind (e))
 
 -- HTTP/2 stages: what was sent, with what waits, is the start of what the serve layer gave.
-pub h2-stage-order : (site : Site) (h ts o : List ℕ) (st : Stage) → Inv site h ts o st → h2_stage st ≡ true → H2Order h ts (o ++ owed_s st)
+pub h2-stage-order : (site : Site) (h ts o : List ℕ) (st : Stage) → Inv site h ts o st → h2_stage st ≡ true → H2Order site h ts (o ++ owed_s st)
 unfolding owed_s h2_stage
 h2-stage-order site h ts o (hello rr) v e = absurd (grind (e))
 h2-stage-order site h ts o (flight rr rec t4) v e = absurd (grind (e))
@@ -359,9 +403,10 @@ in-order {site = site} {p = writing st left} S e = stage-order site _ _ _ st (se
 -- RFC 9113 over the records (H6): on a connection where ALPN chose h2, what the server sent, with
 -- what still waits, is the start of what the serve layer (the h2 crate, whose theorems say what
 -- that is: one-reply, reply-is-http, window-respected...) gave from its first state, for the bytes
--- the client sent on the connection in order, its steps at the clock readings the connection took.
+-- the client sent on the connection in order, its steps and a site's replies at the clock readings the
+-- connection took, and the pieces of files read for it (STATIC-PLAN.md D7).
 pub h2-in-order : {ch : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a b : List Exchange} {p : Phase} {i : List ℕ}
-    → (S : Seg ch d site fd a fresh [] b p i) → h2_phase p ≡ true → H2Order (heard S) (ticks S) (said S ++ owed p)
+    → (S : Seg ch d site fd a fresh [] b p i) → h2_phase p ≡ true → H2Order site (heard S) (ticks S) (said S ++ owed p)
 unfolding owed h2_phase
 h2-in-order {p = fresh} S e = absurd (grind (e))
 h2-in-order {site = site} {p = reading st} S e = h2-stage-order site _ _ _ st (seg-inv S) e

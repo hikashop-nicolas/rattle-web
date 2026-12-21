@@ -904,6 +904,59 @@ pub fn site_head(now: u64, keep: bool, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], 
     (site_reply(true, now, close, hd, sh_k(kind), b""), 0, 0, !close)
 }
 
+// ---- HTTP/2 (D7): the same replies as (status, reason, fields, content), the connection kept ----
+
+#[total]
+fn fh_rout(st: u64, hd: bool, name: &[u8], n: u64, k: u8, a: u64, c: u64, qt: &[u8], lm: u64)
+    -> ((Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), u64, u64)
+    requires { (k ≡ 16) → (0 < c) × (a + c ≤ n) }
+    ensures { result ≡ S.fh_resp st hd name.now n (k, a, c) qt.now lm }
+{
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    front(&mut fs, true, imf(st).as_slice(), fh_store(k));
+    fh_mid(&mut fs, name, n, k, a, c, qt, lm);
+    close_field(&mut fs, false);
+    let sl = fh_status(k);
+    ((bytes(sl.0), bytes(sl.1), fs, bytes(content(hd, fh_body(k)))), a, fh_send(hd, k, c))
+}
+
+#[total]
+fn sr_rout(now: u64, hd: bool, k: u8, loc: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
+    ensures { result ≡ S.sr_resp now hd k loc.now }
+{
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    front(&mut fs, true, imf(stamp(now)).as_slice(), false);
+    loc_field(&mut fs, k, loc);
+    field(&mut fs, b"Content-Type", b"text/plain");
+    field(&mut fs, b"Content-Length", decs(sr_body(k).len() as u64).as_slice());
+    close_field(&mut fs, false);
+    let sl = sr_status(k);
+    (bytes(sl.0), bytes(sl.1), fs, bytes(content(hd, sr_body(k))))
+}
+
+// site_head's reply as a Resp, then (first, count) of the file to send.
+#[total]
+pub fn site_resp(now: u64, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl: bool, name: &[u8],
+    kind: u8, n: u64, sec: u64, nsec: u64) -> ((Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), u64, u64)
+    ensures { result ≡ S.site_resp now hd fields.now q.now sl name.now (kind, n, sec, nsec) }
+{
+    if kind == 0 {
+        let t = etag(n, sec, nsec);
+        let qt = qtag(t.as_slice());
+        let st = stamp(now);
+        let lm = fh_lm(st, sec);
+        let r = fdecide(crate::year_now(now), fields, n, t.as_slice(), qt.as_slice(), lm);
+        return fh_rout(st, hd, name, n, r.0, r.1, r.2, qt.as_slice(), lm);
+    }
+    if sh_dir(kind, sl) {
+        let mut loc: Vec<u8> = Vec::new();
+        put(&mut loc, q);
+        loc.push(b'/');
+        return (sr_rout(now, hd, 1, loc.as_slice()), 0, 0);
+    }
+    (sr_rout(now, hd, sh_k(kind), b""), 0, 0)
+}
+
 // What a site opens for a path: the relative path (NUL-ended, at most 4096 bytes), the name the type
 // comes from, and whether the path ended with '/'. None: refused (404), or an unsafe index.
 #[total]
