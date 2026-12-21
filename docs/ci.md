@@ -1,0 +1,111 @@
+# Checks on GitHub Actions
+
+GitHub runs the same checks as the Mac's single Docker container, on its own runners and in
+parallel. A session can push a branch, let GitHub do the long work, and keep the Mac's build
+queue for fast trials. Pushing a rattle-web branch to `origin` is allowed. Never push `deploy` or
+`local-history`.
+
+## What runs
+
+| Workflow | When | What |
+|---|---|---|
+| `checks.yml` (Source and runner checks) | every push and pull request | shell and Python syntax, `tests/controls_runner_test.sh` (about 1 min) |
+| `release.yml` (Release check) | every push; pull requests from forks | three parallel jobs on the pinned toolchain: the trials (`dev.sh`, `webdev.sh`, `tlsdev.sh`, `h2dev.sh`, `fcgidev.sh`, `tlswebdev.sh`), `./check.sh`, and `./release.sh --controls none` (verified builds, verdicts, byte-identical binaries, every suite, h2spec, `evidence.txt`) |
+| `controls.yml` (Negative controls) | push to `main`: all of `controls.txt`; push to another branch: only the `controls.txt` lines that branch adds or changes against `main`; on demand: any ref and any lines | `controls.sh --slice K/N` on up to 20 shards, then a `merge` job that fails if a control survived, hit a harness error, or a shard is missing |
+
+All three run on the commit that was pushed. Branch pushes cancel the older runs of the same
+branch. Runs on `main` are never cancelled.
+
+### Toolchain and cache
+
+`toolchain/pin.env` is the only pin: the Rattle revision, the community compiler build (archive
+and binary sha256), and Bazel 9.3.1 (sha256). It is the same pin as rattle-tls. Docker builds
+`Dockerfile.prebuilt` with these values as build arguments, and every download is checked against
+them. `tools/toolchain.sh` is the shared entry point for the Mac and the runners. It fetches the
+Rattle tree, builds the images, fills the build volume and starts `rw-dev`.
+
+On a runner, `tools/ci-setup.sh` moves Docker to the large disk. It also archives the warmed build
+volume, which holds the Rattle tree, the compiler, Bazel's install base and repository cache, and
+the checked standard library. The archive is cached under a key made from the hash of `pin.env` and
+`Dockerfile.prebuilt`. Changing either file starts a fresh warm-up, which the first `toolchain`
+job saves.
+
+### Evidence
+
+The `release` job writes the evidence into the run's summary page. It also uploads the artifact
+`release-<sha>`, which holds `out/release/<sha>/` with `evidence.txt` (or `evidence.failed.txt`),
+`logs/` and the two binaries. The `trials` and `check` jobs upload their logs as `trials-<sha>` and
+`check-<sha>`. Each controls shard uploads `controls-shard-K`, which holds the per-control logs,
+`results.tsv` and `summary.txt`. The merge job uploads `controls-summary`, which holds the merged
+`results.tsv` and `summary.txt`.
+
+`release.sh` now names its controls summary explicitly with `--controls FILE` or `--controls none`.
+CI passes `none`, because the controls workflow does its own gating. To cite a CI controls run in a
+release on the Mac, download its summary and pass it in:
+
+```sh
+gh run download RUN_ID -n controls-summary -D logs/controls-ci-RUN_ID
+./release.sh --controls logs/controls-ci-RUN_ID/summary.txt
+```
+
+Without `--controls`, `release.sh` keeps its old behaviour and takes the newest
+`logs/controls-*/summary.txt` by mtime.
+
+## How a session uses it
+
+1. Commit on your branch, then run the leak check. It must print nothing:
+
+   ```sh
+   git diff origin/main..HEAD | grep -nE '^\+' | grep -iE '/Users/|@[a-z0-9-]+\.(com|net|org|fr)' 
+   ```
+
+   The repository uses only `rattle-web.example.com`. Never commit the live host name, the
+   benchmark box or a private path.
+
+2. Push: `git push -u origin BRANCH`.
+
+3. Wait and read the results:
+
+   ```sh
+   tools/ci-wait.sh BRANCH            # waits (up to 6 h), then reports
+   tools/ci-wait.sh --no-wait BRANCH  # report now
+   ```
+
+   The script prints each run and job with its result and duration. For each failed job it also
+   prints the end of the job's log. For the controls workflow it prints the merged summary, which
+   names any survivor or harness error by id (`L<line>-<hash>`). It exits 0 only if every run
+   passed. For a single shard's full logs, run `gh run download RUN_ID -n controls-shard-K`.
+
+4. Run controls other than the changed ones on demand. This works on any ref that contains this CI:
+
+   ```sh
+   gh workflow run controls.yml --ref BRANCH -f lines=120-180     # some lines
+   gh workflow run controls.yml --ref BRANCH                      # all 828, about 20 shards
+   gh workflow run controls.yml --ref main -f ref=SHA -f shards=10
+   ```
+
+   Then `tools/ci-wait.sh BRANCH` (or the SHA) reports the run.
+
+5. After the branch is merged into `main`, delete the remote branch:
+   `git push origin --delete BRANCH`. The push of `main` runs the full controls.
+
+## What stays on the Mac
+
+The fast proof loop stays on the Mac: `dev.sh`, `tlsdev.sh` and the other trial scripts in `rw-dev`
+behind `lock.sh`. A run of `./release.sh` before a deploy also stays there, because deploys use the
+Mac's binaries. Use CI for the long checks. A branch push gives you the full release check. Use
+`controls.yml` for many controls. Neither needs the Mac's queue.
+
+Benchmarks never run in CI or on the Mac. They run on the demos box. CI times are not benchmarks:
+the runners are shared 4-core machines.
+
+## Locally
+
+The same scripts work without GitHub:
+
+```sh
+./controls.sh --slice 3/20                  # one shard's share of controls.txt
+./controls.sh --lines 12,40-55              # some lines
+tools/controls-merge.sh --expect 2 --out logs/controls-merged logs/controls-a logs/controls-b
+tools/controls-changed.sh origin/main       # the lines CI would run for this branch
+```
