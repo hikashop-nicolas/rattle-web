@@ -92,7 +92,7 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 | F-010 | §3.5 | Without FCGI_KEEP_CONN the application closes the connection after END_REQUEST | Tested |
 | F-011 | §4.1 | FCGI_GET_VALUES with empty values, on request id 0 | Proved |
 | F-012 | §4.1 | FCGI_GET_VALUES_RESULT read as name-value pairs | Proved |
-| F-013 | §4.1 | FCGI_MAX_CONNS, FCGI_MAX_REQS, FCGI_MPXS_CONNS asked for | Tested |
+| F-013 | §4.1 | FCGI_MAX_CONNS, FCGI_MAX_REQS, FCGI_MPXS_CONNS asked for | Proved (query), Tested (PHP-FPM 8.3 answers only FCGI_MPXS_CONNS=0, as §4.1 allows) |
 | F-014 | §4.2 | FCGI_UNKNOWN_TYPE recognized (we send no unknown management type) | Proved |
 | F-015 | §5.1 | BEGIN_REQUEST: role (2 bytes), flags, 5 reserved bytes | Proved |
 | F-016 | §5.1 | Role FCGI_RESPONDER; flags 0 (no FCGI_KEEP_CONN) | Proved |
@@ -138,10 +138,21 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 
 ## Open items
 
-- O-1: the test harness choice (see "Test harness" below when F5 is done).
+- O-1: closed; see "Test harness".
+- O-4: a FastCGI step in `release.sh`. Only the verdict build of `//fcgi:fcgi` is there now; the PHP-FPM run joins the release when tlsweb serves PHP (F7), since a release proves the server, not a test tool.
 - O-2: GET_VALUES at start-up, to size the pool from FCGI_MAX_CONNS, belongs to the integration.
 - O-3: the reply's `Content-Length` from PHP and hop-by-hop fields: filtered by the integration, which owns framing.
+
+## Test harness
+
+`tests/fcgi_fpm.py` (host, Python 3 and Docker) starts a throwaway `php:8.3-fpm` container with `--network none`, test scripts mounted read-only and a pool override (`listen` on a Unix socket in a tmpfs, `pm = static`, `request_terminate_timeout = 3s`, `post_max_size = 1M`, `fastcgi.logging = 1` so PHP's log lines reach FCGI_STDERR). Each case runs `fcgiprobe` (built by `./fcgiprobe.sh`) inside the container with `docker exec`: the probe reads its case as name-value pairs on stdin, makes one request through the proved library on the socket, and prints what the reply engine and the CGI split saw. The probe is the only unproved code (`#[unconfined]` I/O); the record bytes, the order, the limits and the parsing are the library's.
+
+Why this shape: no TCP port on the host, no network, nothing left behind (`--rm`), and the probe uses the same build queue and container as the trials. FPM's documented behaviours seen there: a logged warning or fatal error arrives on STDERR with `fastcgi.logging`, a missing script is `Status: 404` with "Primary script unknown" on STDERR, `request_terminate_timeout` closes the connection without END_REQUEST (the probe sees EOF or a reset).
+
+Run: `./fcgiprobe.sh && python3 tests/fcgi_fpm.py out/fcgiprobe` (52 checks).
 
 ## Progress
 
 - 2026-12-21: plan drafted; F1 records proved (round trip, inside, extends, unique).
+- 2026-12-21: F2 to F4 proved (request order, reply engine and its limits, CGI params with httpoxy, reply split, header fields, status and redirects); `./fcgiverdict.sh` passes.
+- 2026-12-21: F5 harness: 52 of 52 PHP-FPM checks pass. F6: 36 `fcgi*` controls in `controls.txt`, `release.sh` builds `//fcgi:fcgi`.
