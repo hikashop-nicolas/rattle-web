@@ -172,3 +172,9 @@ Phase 2 adds:
   passed but h2_hosts_sites, whose one failure was the test reading a Huffman-coded `:status` (its
   digit table fixed after 62b3e15); tlsweb_hosts_sites 87/87, h2spec 146/146. Controls: logs/controls-hosts, 26 of 26 refused by
   proof, 0 survived. Old controls whose code moved re-aimed in controls.txt.
+- 2026-12-21: C1 to C3 done (05bcde4 and the commit after it). Trials pass (tlsdev, dev, h2dev, tlswebdev),
+  with `boot-cix` (the running server's handshake takes the server_name's site entry, never a fallback).
+  `release.sh` on 05bcde4: every suite passed, tests/tlsweb_sni_certs.py 63/63, h2_hosts_sites 20/20,
+  h2spec 146/146. Controls: logs/controls-hosts-sni, 20 of 20 refused (2 only by compile errors, re-aimed);
+  logs/controls-hosts-sni-reaim, 9 of 9 refused by proof (the 2 re-aimed and 7 phase 1 controls whose code
+  moved). The handshake is a hot path: one benchmark round per build is due on the benchmark box.
