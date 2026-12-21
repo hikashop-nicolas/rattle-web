@@ -11,8 +11,9 @@ pub type Strm = (usize, usize, usize);
 // (kind, stream, END_STREAM, start, length): see E.Ev.
 pub type Ev = (usize, usize, usize, usize, usize);
 // (phase, block stream, block END_STREAM, block kind, last stream, connection send window + 2^31,
-// client initial window, acked, (resets, pings, settings, empty frames), streams, block): see E.St.
-pub type Eng = (usize, usize, usize, usize, usize, usize, usize, usize, (usize, usize, usize, usize), Vec<Strm>, Vec<u8>);
+// client initial window, acked, (resets, pings, settings, empty frames), streams, block, streams we reset
+// lately): see E.St.
+pub type Eng = (usize, usize, usize, usize, usize, usize, usize, usize, (usize, usize, usize, usize), Vec<Strm>, Vec<u8>, Vec<usize>);
 // (error kind, error code, bytes to send, event, state).
 pub type Hr = (usize, usize, Vec<u8>, Ev, Eng);
 // (bytes used, bytes to send, event, state).
@@ -28,6 +29,7 @@ const MAX_RESETS: usize = 1000;
 const MAX_PINGS: usize = 1000;
 const MAX_SETTINGS: usize = 1000;
 const MAX_EMPTY: usize = 1000;
+const MAX_RECENT: usize = 128;
 
 const P_PREFACE: usize = 1;
 const P_FIRST: usize = 2;
@@ -119,6 +121,28 @@ fn shift(t: &[Strm], nw: usize, ow: usize) -> Option<Vec<Strm>>
     Some(out)
 }
 
+// ---- Streams we reset lately (§5.4.2, §6.4) ----
+
+#[total]
+pub fn recent(s: usize, r: &[usize]) -> bool
+    ensures { result ≡ E.recent s r.now }
+{
+    for &x in r {
+        if x == s { return true; }
+    }
+    false
+}
+
+#[total]
+fn note_reset(s: usize, r: Vec<usize>) -> Vec<usize>
+    ensures { result ≡ E.note_reset s r }
+{
+    let mut v: Vec<usize> = Vec::new();
+    if r.len() >= MAX_RECENT { v.extend_from_copies(r.split_at(1).1); } else { v.extend_from_copies(r.as_slice()); }
+    v.push(s);
+    v
+}
+
 // ---- Small pieces ----
 
 // take n (drop a p), as a new vector.
@@ -151,16 +175,16 @@ fn bad(e: Eng, p: usize) -> Hr
 pub fn with_ph(e: Eng, v: usize) -> Eng
     ensures { result ≡ E.with_ph v e }
 {
-    let (_ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-    (v, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk)
+    let (_ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+    (v, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr)
 }
 
 #[total]
 pub fn drop_strm(s: usize, e: Eng) -> Eng
     ensures { result ≡ E.drop_strm s e }
 {
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-    (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, 0, 0), blk)
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+    (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, 0, 0), blk, note_reset(s, rr))
 }
 
 #[total]
@@ -207,15 +231,21 @@ fn on_data(e: Eng, fl: usize, s: usize, p: &[u8]) -> Hr
 {
     if e.4 < s { return bad(e, P_IDLE); }
     let (a, w) = look(e.9.as_slice(), s);
+    let end = flag(fl, 1);
+    let (bs, bl) = body_span(0, fl, p);
+    let empty = bl == 0 && !end;
+    if a == 0 && recent(s, e.11.as_slice()) {
+        if empty && e.8.3 >= MAX_EMPTY { return bad(e, P_EMPTY); }
+        let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+        let n2 = if empty { nempty + 1 } else { nempty };
+        return (0, 0, cwu(p), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, n2), t, blk, rr));
+    }
     if a == 0 || a == 2 {
         let v = err_of(P_DCLOSED);
         return (v.0, v.1, cwu(p), NONE, e);
     }
-    let end = flag(fl, 1);
-    let (bs, bl) = body_span(0, fl, p);
-    let empty = bl == 0 && !end;
     if empty && e.8.3 >= MAX_EMPTY { return bad(e, P_EMPTY); }
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
     let mut out = cwu(p);
     if p.len() > 0 && !end {
         out.extend_from_copies(window_frame(s, p.len()).as_slice());
@@ -223,7 +253,7 @@ fn on_data(e: Eng, fl: usize, s: usize, p: &[u8]) -> Hr
     let a2 = if end { if a == 1 { 2 } else { 0 } } else { a };
     let n2 = if empty { nempty + 1 } else { nempty };
     (0, 0, out, (4, s, if end { 1 } else { 0 }, bs, bl),
-        (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, n2), put(t.as_slice(), s, a2, w), blk))
+        (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, n2), put(t.as_slice(), s, a2, w), blk, rr))
 }
 
 // ---- Field blocks (§4.3, §6.2, §6.10) ----
@@ -241,13 +271,13 @@ fn block(e: Eng, fl: usize, s: usize, end: usize, k: usize, frag: Vec<u8>, emp: 
     requires { emp ≡ true → e.8.3 < 1000 }
     ensures { result ≡ E.hbytes (E.block e fl s end k frag emp) }
 {
-    let (ph, _hs, _he, _ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, _blk) = e;
+    let (ph, _hs, _he, _ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, _blk, rr) = e;
     let n2 = if emp { nempty + 1 } else { nempty };
     if flag(fl, 4) {
         let v = if k == 3 { err_of(P_REFUSED) } else { (0, 0) };
-        return (v.0, v.1, Vec::new(), (k, s, end, 0, 0), (ph, 0, 0, 0, last, csw, init, acked, (nrst, nping, nset, n2), t, frag));
+        return (v.0, v.1, Vec::new(), (if k == 7 { 3 } else { k }, s, end, 0, 0), (ph, 0, 0, 0, last, csw, init, acked, (nrst, nping, nset, n2), t, frag, rr));
     }
-    (0, 0, Vec::new(), NONE, (ph, s, end, k, last, csw, init, acked, (nrst, nping, nset, n2), t, frag))
+    (0, 0, Vec::new(), NONE, (ph, s, end, k, last, csw, init, acked, (nrst, nping, nset, n2), t, frag, rr))
 }
 
 #[total]
@@ -266,12 +296,12 @@ fn hdr_new(e: Eng, fl: usize, s: usize, frag: Vec<u8>) -> Hr
     let emp = empty_block(fl, frag.as_slice());
     let full = e.9.len() >= MAX_STREAMS;
     let w = new_window(e.6);
-    let (ph, hs, he, ht, _last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let (ph, hs, he, ht, _last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
     let mut t2 = t;
     if !full {
         t2.push((s, if end == 1 { 2 } else { 1 }, w));
     }
-    block((ph, hs, he, ht, s, csw, init, acked, (nrst, nping, nset, nempty), t2, blk), fl, s, end, if full { 3 } else { 1 }, frag, emp)
+    block((ph, hs, he, ht, s, csw, init, acked, (nrst, nping, nset, nempty), t2, blk, rr), fl, s, end, if full { 3 } else { 1 }, frag, emp)
 }
 
 #[total]
@@ -283,9 +313,9 @@ fn hdr_trail(e: Eng, fl: usize, s: usize, frag: Vec<u8>) -> Hr
     let emp = empty_block(fl, frag.as_slice());
     let (a, w) = look(e.9.as_slice(), s);
     let a2 = if end { if a == 1 { 2 } else { 0 } } else { a };
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
     let t2 = put(t.as_slice(), s, a2, w);
-    block((ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t2, blk), fl, s, if end { 1 } else { 0 }, 2, frag, emp)
+    block((ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t2, blk, rr), fl, s, if end { 1 } else { 0 }, 2, frag, emp)
 }
 
 #[total]
@@ -300,6 +330,11 @@ fn on_headers(e: Eng, fl: usize, s: usize, p: &[u8]) -> Hr
     if e.4 < s { return hdr_new(e, fl, s, frag); }
     let a = look(e.9.as_slice(), s).0;
     if a == 1 || a == 3 { return hdr_trail(e, fl, s, frag); }
+    if a == 0 && recent(s, e.11.as_slice()) {
+        let emp = empty_block(fl, frag.as_slice());
+        let end = if flag(fl, 1) { 1 } else { 0 };
+        return block(e, fl, s, end, 7, frag, emp);
+    }
     bad(e, P_HCLOSED)
 }
 
@@ -311,10 +346,10 @@ fn on_cont(e: Eng, fl: usize, p: &[u8]) -> Hr
     if e.10.len() > MAX_BLOCK || p.len() > MAX_BLOCK - e.10.len() { return bad(e, P_BIGBLOCK); }
     let emp = empty_block(fl, p);
     if emp && e.8.3 >= MAX_EMPTY { return bad(e, P_EMPTY); }
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
     let mut b = blk;
     b.extend_from_copies(p);
-    block((ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, Vec::new()), fl, hs, he, ht, b, emp)
+    block((ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, Vec::new(), rr), fl, hs, he, ht, b, emp)
 }
 
 // ---- RST_STREAM, SETTINGS, PING, WINDOW_UPDATE ----
@@ -326,11 +361,11 @@ fn on_rst(e: Eng, s: usize) -> Hr
     if e.4 < s { return bad(e, P_IDLE); }
     if e.8.0 >= MAX_RESETS { return bad(e, P_RESETS); }
     let a = look(e.9.as_slice(), s).0;
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
     if a == 0 {
-        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst + 1, nping, nset, nempty), t, blk));
+        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst + 1, nping, nset, nempty), t, blk, rr));
     }
-    (0, 0, Vec::new(), (5, s, 0, 0, 0), (ph, hs, he, ht, last, csw, init, acked, (nrst + 1, nping, nset, nempty), put(t.as_slice(), s, 0, 0), blk))
+    (0, 0, Vec::new(), (5, s, 0, 0, 0), (ph, hs, he, ht, last, csw, init, acked, (nrst + 1, nping, nset, nempty), put(t.as_slice(), s, 0, 0), blk, rr))
 }
 
 // The last INITIAL_WINDOW_SIZE among k0 entries from byte i0, else cur0.
@@ -358,16 +393,16 @@ fn on_settings(e: Eng, fl: usize, p: &[u8]) -> Hr
     ensures { result ≡ E.hbytes (E.on_settings e fl p.now) }
 {
     if flag(fl, 1) {
-        let (ph, hs, he, ht, last, csw, init, _acked, (nrst, nping, nset, nempty), t, blk) = e;
-        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, 1, (nrst, nping, nset, nempty), t, blk));
+        let (ph, hs, he, ht, last, csw, init, _acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, 1, (nrst, nping, nset, nempty), t, blk, rr));
     }
     if e.8.2 >= MAX_SETTINGS { return bad(e, P_SETTINGS); }
     let nw = clamp(init_of(p, p.len() / 6, 0, e.6));
     match shift(e.9.as_slice(), nw, e.6) {
         None => bad(e, P_INITIAL),
         Some(t2) => {
-            let (ph, hs, he, ht, last, csw, _init, acked, (nrst, nping, nset, nempty), _t, blk) = e;
-            (0, 0, settings_ack(), NONE, (ph, hs, he, ht, last, csw, nw, acked, (nrst, nping, nset + 1, nempty), t2, blk))
+            let (ph, hs, he, ht, last, csw, _init, acked, (nrst, nping, nset, nempty), _t, blk, rr) = e;
+            (0, 0, settings_ack(), NONE, (ph, hs, he, ht, last, csw, nw, acked, (nrst, nping, nset + 1, nempty), t2, blk, rr))
         }
     }
 }
@@ -378,8 +413,8 @@ fn on_ping(e: Eng, fl: usize, p: &[u8]) -> Hr
 {
     if flag(fl, 1) { return (0, 0, Vec::new(), NONE, e); }
     if e.8.1 >= MAX_PINGS { return bad(e, P_PINGS); }
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-    (0, 0, ping_ack(p), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping + 1, nset, nempty), t, blk))
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+    (0, 0, ping_ack(p), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping + 1, nset, nempty), t, blk, rr))
 }
 
 #[total]
@@ -389,15 +424,15 @@ fn on_window(e: Eng, s: usize, p: &[u8]) -> Hr
     let inc = u31(p, 0);
     if s == 0 {
         if over(e.5, inc) { return bad(e, P_CWINDOW); }
-        let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw + inc, init, acked, (nrst, nping, nset, nempty), t, blk));
+        let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw + inc, init, acked, (nrst, nping, nset, nempty), t, blk, rr));
     }
     if e.4 < s { return bad(e, P_IDLE); }
     let (a, w) = look(e.9.as_slice(), s);
     if a == 0 { return (0, 0, Vec::new(), NONE, e); }
     if over(w, inc) { return bad(e, P_SWINDOW); }
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-    (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a, w + inc), blk))
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+    (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a, w + inc), blk, rr))
 }
 
 // ---- One frame ----
@@ -456,7 +491,7 @@ fn preface_ok(m: &[u8]) -> bool
 pub fn start() -> Eng
     ensures { result ≡ E.start }
 {
-    (0, 0, 0, 0, 0, BIAS + 65535, 65535, 0, (0, 0, 0, 0), Vec::new(), Vec::new())
+    (0, 0, 0, 0, 0, BIAS + 65535, 65535, 0, (0, 0, 0, 0), Vec::new(), Vec::new(), Vec::new())
 }
 
 // What the bytes m received lead to: (bytes used, bytes to send, event, next state). 0 bytes used:
@@ -492,8 +527,8 @@ pub fn grant(e: Eng, s: usize, want: usize) -> (usize, Eng)
 {
     let (a, w) = look(e.9.as_slice(), s);
     let n = if a == 1 || a == 2 { smaller(smaller(want, 16384), smaller(avail(e.5), avail(w))) } else { 0 };
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-    (n, (ph, hs, he, ht, last, csw - n, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a, w - n), blk))
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+    (n, (ph, hs, he, ht, last, csw - n, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a, w - n), blk, rr))
 }
 
 // We sent END_STREAM on s.
@@ -503,8 +538,8 @@ pub fn finish(e: Eng, s: usize) -> Eng
 {
     let (a, w) = look(e.9.as_slice(), s);
     let a2 = if a == 1 { 3 } else { if a == 2 { 0 } else { a } };
-    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
-    (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a2, w), blk)
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk, rr) = e;
+    (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a2, w), blk, rr)
 }
 
 // GOAWAY NO_ERROR (the idle deadline), then the connection is over.
