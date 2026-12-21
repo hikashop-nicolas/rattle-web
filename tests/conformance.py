@@ -363,3 +363,43 @@ case("no HSTS on 206", ranged(b"bytes=0-4"), 206, no_sts)
 case("no HSTS on 400", b"GET / HTTP/1.1\r\n\r\n", 400, no_sts)
 case("no HSTS on 404", request.replace(b"/ ", b"/x ", 1), 404, no_sts)
 held("no HSTS on an unparsed head", b"GET / HTTP/1.1\r\nHost whatever\r\n", 400, no_sts)
+
+
+# ---- Request bodies (BODIES-PLAN.md): every method framed the same, RFC 9110 8.6 and 10.1.1 ----
+def text(t):
+    return lambda r: head_of(r)[1] == t
+
+
+t405 = b"Method not allowed: this resource takes GET, HEAD and OPTIONS.\n"
+t417 = b"Expectation failed: this server takes only Expect: 100-continue.\n"
+for m in (b"POST", b"PUT", b"PATCH", b"DELETE", b"TRACE"):
+    case(m.decode() + " with a Content-Length body is 405", request.replace(b"GET", m)[:-2] + b"Content-Length: 5\r\n\r\nhello",
+         405, lambda r: text(t405)(r) and has(r, b"Allow", b"GET, HEAD, OPTIONS"))
+    case(m.decode() + " with a chunked body is 405", request.replace(b"GET", m)[:-2]
+         + b"Transfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n0\r\nX-T: 1\r\n\r\n", 405, text(t405))
+case("OPTIONS with a body is 204", request.replace(b"GET", b"OPTIONS")[:-2] + b"Content-Length: 2\r\n\r\nhi", 204)
+case("extension method with a body is 501", request.replace(b"GET", b"BREW")[:-2] + b"Content-Length: 2\r\n\r\nhi", 501)
+case("CONNECT authority-form is 405", b"CONNECT localhost:443 HTTP/1.1\r\n" + host + b"\r\n", 405)
+case("CONNECT origin-form is 400", b"CONNECT / HTTP/1.1\r\n" + host + b"\r\n", 400)
+case("POST body cut short is 400", request.replace(b"GET", b"POST")[:-2] + b"Content-Length: 9\r\n\r\nabc", 400)
+case("Content-Length list of equal values frames the body", request[:-2] + b"Content-Length: 3 , 3,3\r\n\r\nabc", 200, whole)
+case("Content-Length lines of equal values frame the body", request[:-2] + b"Content-Length: 2\r\nContent-Length: 2, 2\r\n\r\nab", 200, whole)
+case("Content-Length values written differently are 400", request[:-2] + b"Content-Length: 3, 03\r\n\r\nabc", 400)
+case("Content-Length empty element is 400", request[:-2] + b"Content-Length: 3,,3\r\n\r\nabc", 400)
+case("Content-Length trailing comma is 400", request[:-2] + b"Content-Length: 3,\r\n\r\nabc", 400)
+case("Content-Length space inside a value is 400", request[:-2] + b"Content-Length: 1 2\r\n\r\n" + b"x" * 12, 400)
+case("Content-Length and chunked is 400", request[:-2] + b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400)
+case("Transfer-Encoding twice is 400", request[:-2] + b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400)
+case("obfuscated chunked is 400", request[:-2] + b"Transfer-Encoding: xchunked\r\n\r\n0\r\n\r\n", 400)
+case("chunked with space before the colon is 400", request[:-2] + b"Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n", 400)
+case("chunked with a tab before the value is read", request[:-2] + b"Transfer-Encoding:\tchunked\r\n\r\n0\r\n\r\n", 200, whole)
+case("chunk size with a sign is 400", request[:-2] + b"Transfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n", 400)
+case("chunk size with 0x is 400", request[:-2] + b"Transfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n", 400)
+case("chunk size past 64 bits is 413", request[:-2] + b"Transfer-Encoding: chunked\r\n\r\n1" + b"0" * 20 + b"\r\n" + b"a" * 16384, 413)
+case("Expect other than 100-continue is 417", request[:-2] + b"Expect: something\r\n\r\n", 417, text(t417))
+case("Expect 100-continue twice is 417", request[:-2] + b"Expect: 100-continue\r\nExpect: 100-continue\r\n\r\n", 417)
+case("Expect list with 100-continue and more is 417", request[:-2] + b"Expect: 100-continue, x\r\n\r\n", 417)
+case("Expect on HEAD gets 417 without content", request.replace(b"GET", b"HEAD")[:-2] + b"Expect: x\r\n\r\n", 417, text(b""))
+case("Expect in HTTP/1.0 is ignored", b"GET / HTTP/1.0\r\nExpect: something\r\n\r\n", 200, whole)
+case("Expect 100-continue without content is answered at once", request[:-2] + b"Expect: 100-continue\r\n\r\n", 200, whole)
+case("Expect 100-continue on a bad framing is 400, not 417", request[:-2] + b"Content-Length: x\r\nExpect: y\r\n\r\n", 400)

@@ -303,4 +303,55 @@ check("HSTS: 200, 404, 206 and 304 each carry it once, static name 56, never ind
       {s: b.hex() for s, b in hs.items()})
 t.close()
 
+# 11. Request bodies (BODIES-PLAN.md D10): DATA is the content, counted and dropped; content-length must
+# equal the DATA total (RFC 9113 8.1.1); the content's flow-control credit comes back on arrival.
+T405 = b"Method not allowed: this resource takes GET, HEAD and OPTIONS.\n"
+T413 = b"Content too large: a request body may take 16384 bytes.\n"
+
+
+def post(sid, extra=b""):  # :method POST, END_HEADERS only: the content follows
+    return frame(1, 4, sid, b"\x83\x87\x84" + lit(1, b"localhost") + extra)
+
+
+def credit(fs, sid):
+    return sum(int.from_bytes(f[3], "big") for f in fs if f[0] == 8 and f[2] == sid)
+
+
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + post(1) + frame(0, 0, 1, b"hel") + frame(0, 1, 1, b"lo")
+          + post(3, lit(28, b"5")) + frame(0, 0, 3, b"abc") + frame(0, 1, 3, b"de")
+          + post(5, lit(35, b"100-continue")) + frame(0, 1, 5, b"x"))
+fs = read_until(t, want([1, 3, 5]))
+r = replies(fs)
+check("POST with DATA: 405 after END_STREAM", r.get(1, (0, b""))[1] == T405, r.get(1))
+check("POST with matching content-length over two DATA frames: 405", r.get(3, (0, b""))[1] == T405, r.get(3))
+check("POST with Expect: no 1xx over h2, 405", r.get(5, (0, b""))[1] == T405
+      and sum(1 for f in fs if f[0] == 1 and f[2] == 5) == 1, [f[:3] for f in fs if f[2] == 5])
+check("DATA credit given back on the connection (WINDOW_UPDATE 0 totals 11)", credit(fs, 0) == 11, credit(fs, 0))
+t.close()
+
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + post(1, lit(28, b"3")) + frame(0, 1, 1, b"hello") + get(3))
+fs = read_until(t, want([3]), limit=5)
+rst = [f for f in fs if f[0] == 3 and f[2] == 1]
+check("content-length smaller than DATA: stream reset PROTOCOL_ERROR, stream 3 answered",
+      len(rst) == 1 and rst[0][3] == (1).to_bytes(4, "big") and replies(fs).get(3, (0,))[0] == 200, [f[:3] for f in fs])
+t.close()
+
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + post(1, lit(28, b"9")) + frame(0, 1, 1, b"hello") + get(3))
+fs = read_until(t, want([3]), limit=5)
+rst = [f for f in fs if f[0] == 3 and f[2] == 1]
+check("content-length larger than DATA: stream reset PROTOCOL_ERROR, stream 3 answered",
+      len(rst) == 1 and rst[0][3] == (1).to_bytes(4, "big") and replies(fs).get(3, (0,))[0] == 200, [f[:3] for f in fs])
+t.close()
+
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + post(1) + frame(0, 0, 1, b"a" * 10000) + frame(0, 1, 1, b"b" * 10000) + get(3))
+fs = read_until(t, want([1, 3]))
+r = replies(fs)
+check("POST with 20000 bytes of DATA: 413, the connection goes on", r.get(1, (0, b""))[1] == T413 and r.get(3, (0,))[0] == 200,
+      (r.get(1), r.get(3, (0,))[0]))
+t.close()
+
 raise SystemExit(fails)

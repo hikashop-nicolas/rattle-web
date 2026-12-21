@@ -197,6 +197,9 @@ struct Conn {
     pend: Vec<u8>,
     inbox: Vec<u8>,
     until: u64,
+    // The last move with no HTTP/1.1 request in progress, and whether one was answered since (D8).
+    born: u64,
+    done: bool,
     // The protocol ALPN chose (RFC 7301): 0 none sent, 1 http/1.1, 4 h2.
     alpn: u8,
     // HTTP/2 (tag 4): the serve layer's state; pend holds the bytes it has not used, head what waits to go out.
@@ -211,7 +214,7 @@ fn vacant() -> Conn
 {
     Conn {
         fd: 0, tag: 0, x: false, rr: Vec::new(), rec: Vec::new(), t4: Vec::new(), c: Vec::new(), s: Vec::new(), kc: tls::no_keys(), ks: tls::no_keys(),
-        cs: 0, ss: 0, head: Vec::new(), state: http::reader(), pend: Vec::new(), inbox: Vec::new(), until: 0, alpn: 0,
+        cs: 0, ss: 0, head: Vec::new(), state: http::reader(), pend: Vec::new(), inbox: Vec::new(), until: 0, born: 0, done: false, alpn: 0,
         h2: h2::serve::start(), wb: Vec::new(),
     }
 }
@@ -718,6 +721,7 @@ fn answer(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
     let (out, keep) = http::reply(now, k.head.as_slice());
     k.head = out;
     k.x = keep;
+    k.done = true;
     k.wb = Vec::new();
     k.tag = 5;
     respond(k, chain, d)
@@ -872,8 +876,17 @@ fn later(now: u64) -> u64
     if now < 0xffff_ffff_0000_0000 { now + 10 } else { now }
 }
 
+// BODIES-PLAN.md D8: a request being read must arrive whole within 30 s of born.
+#[total]
+fn cap(until: u64, born: u64) -> u64
+    ensures { (result ≤ until) × ((born < 2 ^ 63) → result ≤ born + 30) }
+{
+    if born < 0x8000_0000_0000_0000 && born + 30 < until { born + 30 } else { until }
+}
+
 // An event on a slot: serve it (or send what waits), then keep it or end it. Bytes read or written
 // push its deadline back. 1: epoll should now watch it for writing; 2: for reading again; 0: no change.
+// While an HTTP/1.1 request is read, the deadline is also at most 30 s after born (slow bodies).
 #[never_panics]
 fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
     requires { specs.Calm k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head k.old.inbox k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
@@ -890,6 +903,12 @@ fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
         finish(k);
     } else if r != 2 {
         k.until = later(now);
+    }
+    if k.tag != 3 || k.done || k.head.len() == 0 {
+        k.born = now;
+        k.done = false;
+    } else {
+        k.until = cap(k.until, k.born);
     }
     if k.tag == 0 || (k.tag >= 5) == was { 0 } else if k.tag >= 5 { 1 } else { 2 }
 }

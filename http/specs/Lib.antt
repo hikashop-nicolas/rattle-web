@@ -377,6 +377,12 @@ r304 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 51, 48, 52, 32, 78, 111, 116, 32, 7
 -- b'HTTP/1.1 412 Precondition Failed\r\nContent-Type: text/plain\r\nContent-Length: 71\r\nConnection: close\r\n\r\n'
 abbrev pub r412 : List ℕ
 r412 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 50, 32, 80, 114, 101, 99, 111, 110, 100, 105, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 55, 49, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 417 Expectation Failed\r\nContent-Type: text/plain\r\nContent-Length: 65\r\nConnection: close\r\n\r\n'
+abbrev pub r417 : List ℕ
+r417 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 55, 32, 69, 120, 112, 101, 99, 116, 97, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 53, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'Expectation failed: this server takes only Expect: 100-continue.\n'
+abbrev pub t417 : List ℕ
+t417 = [ 69, 120, 112, 101, 99, 116, 97, 116, 105, 111, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32, 116, 104, 105, 115, 32, 115, 101, 114, 118, 101, 114, 32, 116, 97, 107, 101, 115, 32, 111, 110, 108, 121, 32, 69, 120, 112, 101, 99, 116, 58, 32, 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101, 46, 10 ]
 -- b'Malformed request: it breaks HTTP/1.1 syntax or framing. Do not repeat it unchanged.\n'
 abbrev pub t400 : List ℕ
 t400 = [ 77, 97, 108, 102, 111, 114, 109, 101, 100, 32, 114, 101, 113, 117, 101, 115, 116, 58, 32, 105, 116, 32, 98, 114, 101, 97, 107, 115, 32, 72, 84, 84, 80, 47, 49, 46, 49, 32, 115, 121, 110, 116, 97, 120, 32, 111, 114, 32, 102, 114, 97, 109, 105, 110, 103, 46, 32, 68, 111, 32, 110, 111, 116, 32, 114, 101, 112, 101, 97, 116, 32, 105, 116, 32, 117, 110, 99, 104, 97, 110, 103, 101, 100, 46, 10 ]
@@ -624,6 +630,40 @@ more_elems v = elim (rfind 44 (ctrim v)) [ None ↦ false | Some i ↦ not (seps
 abbrev pub ends_chunked : List ℕ → Bool
 ends_chunked v = ieq (last_elem v) w_chunked
 
+-- RFC 9110 8.6 (BODIES-PLAN.md D2): every Content-Length field value, each followed by ",",
+-- as if the field lines were combined (9110 5.3).
+abbrev pub cl_join : List (List ℕ × List ℕ) → List ℕ
+cl_join [] = []
+cl_join (f ∷ rest) = cond (ieq f.0 w_content_length) (f.1 ++ [ 44 ]) [] ++ cl_join rest
+
+-- Scanning that list: (where, first element, current element, fine so far). where: 0 before an
+-- element's digits, 1 in them, 2 after them. An element is OWS 1*DIGIT OWS; every element must be
+-- byte-for-byte the first one (equal values written differently are refused: strict side).
+abbrev pub ClS : Type 0
+ClS = ℕ × List ℕ × List ℕ × Bool
+
+abbrev pub cl_bad : ClS
+cl_bad = (0, [], [], false)
+
+abbrev pub cl_step : ClS → ℕ → ClS
+cl_step s c = cond (not s.3) s
+    (cond (eqb c 44)
+      (cond (eqb s.0 0) cl_bad
+        (cond (eqb (length s.1) 0) (0, s.2, [], true) (cond (eq_bytes s.2 s.1) (0, s.1, [], true) cl_bad)))
+      (cond (ows_char c) (cond (eqb s.0 0) s (2, s.1, s.2, s.3))
+        (cond (DIGIT c && not (eqb s.0 2)) (1, s.1, s.2 ++ [ c ], s.3) cl_bad)))
+
+abbrev pub cl_scan : ClS → List ℕ → ClS
+cl_scan s [] = s
+cl_scan s (c ∷ rest) = cl_scan (cl_step s c) rest
+
+abbrev pub cl_end : ClS → Option (List ℕ)
+cl_end s = cond (s.3 && leb 1 (length s.1)) (Some s.1) None
+
+-- The one length all Content-Length elements agree on, or None.
+abbrev pub cl_value : List (List ℕ × List ℕ) → Option (List ℕ)
+cl_value fs = cl_end (cl_scan (0, [], [], true) (cl_join fs))
+
 -- RFC 9112 6.3, for a request, with the strict choices of HTTP-PLAN.md.
 -- (0, _) no content; (1, n) n bytes; (2, _) chunked; (3, k) reply k at once.
 abbrev pub framing : List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ
@@ -635,27 +675,36 @@ framing rl fs =
             None ↦ (3, 3)
           | Some v ↦ cond (ends_chunked v) (cond (more_elems v) (3, 6) (2, 0)) (3, 3) ]))
       (cond (eqb (count_named fs w_content_length) 0) (0, 0)
-        (cond (not (eqb (count_named fs w_content_length) 1)) (3, 3)
-          (elim (first_named fs w_content_length) [
-              None ↦ (3, 3)
-            | Some v ↦ cond (digits v && leb 1 (length v))
-                (cond (leb (dec_from 0 v) body_max) (1, dec_from 0 v) (3, 10)) (3, 3) ])))
+        (elim (cl_value fs) [
+            None ↦ (3, 3)
+          | Some v ↦ cond (leb (dec_from 0 v) body_max) (1, dec_from 0 v) (3, 10) ]))
+
+abbrev pub w_expect : List ℕ
+w_expect = [ 101, 120, 112, 101, 99, 116 ]
+abbrev pub w_100_continue : List ℕ
+w_100_continue = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
+
+-- RFC 9110 10.1.1 (BODIES-PLAN.md D3): an HTTP/1.1 request with an Expect field that is not
+-- exactly one 100-continue gets 417. HTTP/1.0 requests ignore Expect.
+abbrev pub expect_bad : List ℕ → List (List ℕ × List ℕ) → Bool
+expect_bad rl fs = not (eqb (get_or (version_of rl) 7 0) 48) && not (eqb (count_named fs w_expect) 0)
+    && not (eqb (count_named fs w_expect) 1 && elim (first_named fs w_expect) [ None ↦ false | Some v ↦ ieq v w_100_continue ])
 
 -- RFC 9112 3.2: an HTTP/1.1 request needs exactly one valid Host. The framing
--- comes next; an accepted framing leaves the reply to the method and target.
+-- comes next, then Expect; what passes leaves the reply to the method and target.
 abbrev pub decide : List ℕ → List (List ℕ × List ℕ) → ℕ
 decide rl fs =
     cond (not (eqb (get_or (version_of rl) 5 0) 49)) 7
       (cond (not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))) 3
         (cond (eqb (framing rl fs).0 3) (framing rl fs).1
-          (by_method (method_of rl) (target_of rl))))
+          (cond (expect_bad rl fs) 15 (by_method (method_of rl) (target_of rl)))))
 
 -- Whether decide answers before any content is read.
 abbrev pub early : List ℕ → List (List ℕ × List ℕ) → Bool
 early rl fs =
     not (eqb (get_or (version_of rl) 5 0) 49)
     || not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))
-    || eqb (framing rl fs).0 3
+    || eqb (framing rl fs).0 3 || expect_bad rl fs
 
 abbrev pub reply_of : Option (List ℕ × List (List ℕ × List ℕ)) → ℕ
 reply_of h = elim h [ None ↦ 3 | Some p ↦ decide p.0 p.1 ]
@@ -666,7 +715,7 @@ reply_bytes k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) true 
       (cond (eqb k 4) (r404 ++ t404) (cond (eqb k 5) (r405 ++ t405) (cond (eqb k 6) (r501 ++ t501)
         (cond (eqb k 7) (r505 ++ t505) (cond (eqb k 8) (r414 ++ t414) (cond (eqb k 9) (r431 ++ t431)
           (cond (eqb k 10) (r413 ++ t413) (cond (eqb k 11) (r421 ++ t421) (cond (eqb k 12) r304
-            (cond (eqb k 13) (r412 ++ t412) (r400 ++ t400)))))))))))))))
+            (cond (eqb k 13) (r412 ++ t412) (cond (eqb k 15) (r417 ++ t417) (r400 ++ t400))))))))))))))))
 
 -- The same heads without their content: the answer to HEAD (9110 9.3.2).
 abbrev pub reply_head : ℕ → List ℕ
@@ -674,7 +723,7 @@ reply_head k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) true t
     (cond (eqb k 0 || eqb k 1) r200 (cond (eqb k 2) r204
       (cond (eqb k 4) r404 (cond (eqb k 5) r405 (cond (eqb k 6) r501
         (cond (eqb k 7) r505 (cond (eqb k 8) r414 (cond (eqb k 9) r431
-          (cond (eqb k 10) r413 (cond (eqb k 11) r421 (cond (eqb k 12) r304 (cond (eqb k 13) r412 r400)))))))))))))
+          (cond (eqb k 10) r413 (cond (eqb k 11) r421 (cond (eqb k 12) r304 (cond (eqb k 13) r412 (cond (eqb k 15) r417 r400))))))))))))))
 
 abbrev pub reply_for : Bool → ℕ → List ℕ
 reply_for hd k = cond hd (reply_head k) (reply_bytes k)
@@ -1449,6 +1498,30 @@ h1_gate rl fs b =
             (cond (eqb (cscan (0, [], 0) b).0 6) (Some 3) (Some (cond (leb body_max (length b)) 10 3))))
           None))
 
+-- ---- What a handler gets (BODIES-PLAN.md D6) ----
+
+-- A byte of a chunked body is content exactly when the scanner is in a chunk's data before it.
+abbrev pub ddata : CState → ℕ → List ℕ
+ddata s b = cond (eqb s.0 1) [ b ] []
+
+-- The content of chunked bytes read from state s: chunk data only, no sizes, extensions or trailers.
+abbrev pub dscan : CState → List ℕ → List ℕ
+dscan s [] = []
+dscan s (b ∷ rest) = ddata s b ++ dscan (cstep s b) rest
+
+-- The content of a request whose content bytes (after the head) are b: the first n bytes, the
+-- chunk data, or nothing.
+abbrev pub content_of : List ℕ → List (List ℕ × List ℕ) → List ℕ → List ℕ
+content_of rl fs b = cond (eqb (framing rl fs).0 1) (take (framing rl fs).1 b)
+    (cond (eqb (framing rl fs).0 2) (dscan cinit b) [])
+
+-- Events for a handler: (0, bytes) Data, (1, []) End, (2, []) Abort. A request whose content was
+-- read whole as its framing says gets its content (if any) then End; any other gets Abort.
+abbrev pub body_events : List ℕ → List (List ℕ × List ℕ) → List ℕ → List (ℕ × List ℕ)
+body_events rl fs b = elim (h1_gate rl fs b) [
+    None ↦ cond (eqb (length (content_of rl fs b)) 0) [ (1, []) ] ((0, content_of rl fs b) ∷ ((1, []) ∷ []))
+  | Some _ ↦ [ (2, []) ] ]
+
 -- misdirected on Req: TLS, a host the certificate does not name; plain, an "https" target.
 abbrev pub misdirected_req : Bool → Req → Bool
 misdirected_req tls r = cond tls
@@ -1683,7 +1756,8 @@ base_resp k = cond (leb 16 k) (part_resp (range_first k) (range_last k)) (cond (
                         (cond (eqb k 11) (err_resp [ 52, 50, 49 ] [ 77, 105, 115, 100, 105, 114, 101, 99, 116, 101, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 57, 51 ] t421)
                           (cond (eqb k 12) ([ 51, 48, 52 ], [ 78, 111, 116, 32, 77, 111, 100, 105, 102, 105, 101, 100 ], [ f_etag ], [])
                             (cond (eqb k 13) (err_resp [ 52, 49, 50 ] [ 80, 114, 101, 99, 111, 110, 100, 105, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100 ] t412_len t412)
-                              (err_resp [ 52, 48, 48 ] [ 66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 56, 53 ] t400)))))))))))))))
+                              (cond (eqb k 15) (err_resp [ 52, 49, 55 ] [ 69, 120, 112, 101, 99, 116, 97, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100 ] [ 54, 53 ] t417)
+                                (err_resp [ 52, 48, 48 ] [ 66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 56, 53 ] t400))))))))))))))))
 
 -- The same, closing the connection: Connection: close last.
 abbrev pub resp_for : ℕ → Bool → Resp
@@ -1716,10 +1790,6 @@ fields_clean (f ∷ fs) = no_ctl f.0 && no_ctl f.1 && fields_clean fs
 
 -- ---- Expect: 100-continue (RFC 9110 10.1.1, Phase 4) ----
 
-abbrev pub w_expect : List ℕ
-w_expect = [ 101, 120, 112, 101, 99, 116 ]
-abbrev pub w_100_continue : List ℕ
-w_100_continue = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
 
 -- An HTTP/1.1 request with one Expect field equal to 100-continue, in any case. An HTTP/1.0
 -- request's expectation is ignored (10.1.1); other values get no 100 (the strict side).
@@ -1727,11 +1797,17 @@ abbrev pub expects : List ℕ → List (List ℕ × List ℕ) → Bool
 expects rl fs = eqb (get_or (version_of rl) 7 0) 49 && eqb (count_named fs w_expect) 1
   && elim (first_named fs w_expect) [ None ↦ false | Some v ↦ ieq v w_100_continue ]
 
--- The head has just ended, no content is read yet, and the client waits for 100 (Continue).
+-- Whether the content will be read (BODIES-PLAN.md D3): no early reply, and the framing announces
+-- content (a Content-Length above 0, or chunked). Only then is 100 (Continue) worth sending.
+abbrev pub reads : List ℕ → List (List ℕ × List ℕ) → Bool
+reads rl fs = not (early rl fs) && ((eqb (framing rl fs).0 1 && leb 1 (framing rl fs).1) || eqb (framing rl fs).0 2)
+
+-- The head has just ended, no content is read yet, and the client waits for 100 (Continue)
+-- before sending content that will be read.
 abbrev pub cont : List ℕ → Bool
 cont xs = elim (split_head xs) [
     None ↦ false
-  | Some hb ↦ eqb (length hb.1) 0 && elim (parse_head hb.0) [ None ↦ false | Some p ↦ expects p.0 p.1 ] ]
+  | Some hb ↦ eqb (length hb.1) 0 && elim (parse_head hb.0) [ None ↦ false | Some p ↦ expects p.0 p.1 && reads p.0 p.1 ] ]
 
 -- b'HTTP/1.1 100 Continue\r\n\r\n'
 abbrev pub r100 : List ℕ
