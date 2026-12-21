@@ -63,9 +63,11 @@ def status_lit(p):
     n = p[1] & 0x7F
     v = p[2:2 + n]
     if not p[1] & 0x80: return v.decode("latin-1")
-    # RFC 7541 Appendix B: '1' 00001, '2' 00010, '4' 011000.
+    # RFC 7541 Appendix B, the digits: '0' to '2' have 5 bits, '3' to '9' 6 bits.
     bits = "".join(format(x, "08b") for x in v)
-    codes, out = {"00001": "1", "00010": "2", "011000": "4"}, ""
+    codes = {"00000": "0", "00001": "1", "00010": "2", "011001": "3", "011010": "4", "011011": "5", "011100": "6",
+             "011101": "7", "011110": "8", "011111": "9"}
+    out = ""
     while bits and len(out) < 3:
         for k, c in codes.items():
             if bits.startswith(k): out += c; bits = bits[len(k):]; break

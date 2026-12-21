@@ -101,6 +101,6 @@ per-site options will be more fields of a site block.
 
 - 2026-12-21: plan drafted (branch site/hosts).
 - 2026-12-21: S1 to S4 done. Trials pass (dev, h2dev, tlswebdev). `release.sh` on 04eaaa3: every suite
-  passed but h2_hosts_sites, whose one failure was the test reading a Huffman-coded `:status` (fixed in
-  62b3e15); tlsweb_hosts_sites 87/87, h2spec 146/146. Controls: logs/controls-hosts, 26 of 26 refused by
+  passed but h2_hosts_sites, whose one failure was the test reading a Huffman-coded `:status` (its
+  digit table fixed after 62b3e15); tlsweb_hosts_sites 87/87, h2spec 146/146. Controls: logs/controls-hosts, 26 of 26 refused by
   proof, 0 survived. Old controls whose code moved re-aimed in controls.txt.
