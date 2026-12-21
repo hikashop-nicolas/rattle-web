@@ -3,7 +3,7 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
     ◌%◌, max, min, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_or
-from Rattle.http.specs use eq_bytes, ieq, rfind, find, Resp, render, field_lines, TState, tbad, ows_char, etagc, has, date_field,
+from Rattle.http.specs use year_now, split_head, parse_head, after_on, route_path, target_of, head_m, keep_with, eq_bytes, ieq, rfind, find, Resp, render, field_lines, TState, tbad, ows_char, etagc, has, date_field,
     count_named, first_named, range_set, int_range, suffix_range, token, imf, stamp, w_hsts, w_sts
 
 -- A site of static files (STATIC-PLAN.md): the config file (D2) and the request path filter (D3).
@@ -492,3 +492,47 @@ conf_reason e = cond (eqb e 1) [ 117, 110, 107, 110, 111, 119, 110, 32, 100, 105
 
 abbrev pub conf_msg : ℕ → ℕ → List ℕ
 conf_msg e line = [ 114, 97, 116, 116, 108, 101, 46, 99, 111, 110, 102, 58 ] ++ (decs line ++ ([ 58, 32 ] ++ (conf_reason e ++ [ 10 ])))
+
+-- ---- The requests a site answers ----
+
+-- GET or HEAD, routed as the built-in page would be (200 or 404 there): (path, HEAD, keep, fields).
+abbrev pub site_k : ℕ → Bool
+site_k k = eqb k 0 || eqb k 1 || eqb k 4
+
+abbrev pub site_req : List ℕ → Option (List ℕ × Bool × Bool × List (List ℕ × List ℕ))
+site_req xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ None
+      | Some p ↦ cond (site_k (after_on true p.0 p.1 hb.1))
+          (elim (route_path (target_of p.0)) [ None ↦ None | Some q ↦ Some (q, head_m p.0, keep_with p.0 p.1 hb.1, p.1) ])
+          None ] ]
+
+-- ---- A site's reply (D4, D6) ----
+
+abbrev pub site_segs : List (List ℕ) → Bool → List ℕ → List (List ℕ)
+site_segs segs sl index = segs ++ cond sl [ index ] []
+
+abbrev pub last_seg : List (List ℕ) → List ℕ
+last_seg segs = get_or segs (length segs - 1) []
+
+-- What the probe found: kind (0 file, 1 folder, 3 forbidden, 4 not found, 5 error), size, seconds, nanoseconds.
+abbrev pub Info : Type 0
+Info = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub sh_close : Bool → ℕ → Bool
+sh_close keep kind = not keep || eqb kind 5
+
+abbrev pub sh_k : ℕ → ℕ
+sh_k kind = cond (eqb kind 3) 3 (cond (eqb kind 5) 5 4)
+
+abbrev pub sh_file : List ℕ × ℕ × ℕ → Bool → List ℕ × ℕ × ℕ × Bool
+sh_file r k = (r.0, r.1, r.2, k)
+
+abbrev pub site_head : ℕ → Bool → Bool → List (List ℕ × List ℕ) → List ℕ → Bool → List ℕ → Info → List ℕ × ℕ × ℕ × Bool
+site_head now keep hd fs q sl name inf =
+    cond (eqb inf.0 0)
+      (sh_file (file_head true now (year_now now) (sh_close keep inf.0) hd fs name inf.1 inf.2 inf.3) (not (sh_close keep inf.0)))
+      (cond (eqb inf.0 1 && not sl)
+        (site_reply true now (sh_close keep inf.0) hd 1 (q ++ [ 47 ]), 0, 0, not (sh_close keep inf.0))
+        (site_reply true now (sh_close keep inf.0) hd (sh_k inf.0) [], 0, 0, not (sh_close keep inf.0)))
