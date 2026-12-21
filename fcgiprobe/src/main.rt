@@ -1,0 +1,231 @@
+// Test tool: one FastCGI request to PHP-FPM through the fcgi crate, for tests/fcgi_fpm.py.
+// Reads a job from stdin and writes the result to stdout, both as FastCGI name-value pairs:
+//   in:  socket, mode (request | values), d (14 times, the description), https, H:<name> (fields), body
+//   out: result (end | fail | eof | io | input), reason, app, proto, stdout_len, trailing, split,
+//        kind, status, F:<name> (reply fields), body, stderr; for values: vkind, V:<name>
+// The library calls are proved; this I/O shell has no proof.
+#![targets("x86_64-linux")]
+
+use std::io;
+use std::os::linux;
+
+#[unconfined]
+fn read_all(fd: u32, cap: usize) -> Option<Vec<u8>> {
+    let mut all: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 65536];
+    while all.len() < cap {
+        match io::read(fd, &mut buf) {
+            Err(_) => return None,
+            Ok(n) => {
+                if n == 0 { return Some(all); }
+                all.extend_from_copies(buf.split_at(n).0);
+            }
+        }
+    }
+    Some(all)
+}
+
+#[unconfined]
+fn dec(out: &mut Vec<u8>, n: usize) {
+    let mut d: Vec<u8> = Vec::new();
+    let mut x = n;
+    loop {
+        d.push((x % 10) as u8 + 48);
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    let mut i = d.len();
+    while i > 0 {
+        i -= 1;
+        if i < d.len() { out.push(d[i]); }
+    }
+}
+
+#[unconfined]
+fn put(out: &mut Vec<u8>, k: &[u8], v: &[u8]) {
+    fcgi::nv_render(out, k, v);
+}
+
+#[unconfined]
+fn put_n(out: &mut Vec<u8>, k: &[u8], n: usize) {
+    let mut v: Vec<u8> = Vec::new();
+    dec(&mut v, n);
+    fcgi::nv_render(out, k, v.as_slice());
+}
+
+#[unconfined]
+fn prefixed(out: &mut Vec<u8>, p: &[u8], k: &[u8], v: &[u8]) {
+    let mut n: Vec<u8> = Vec::new();
+    n.extend_from_copies(p);
+    n.extend_from_copies(k);
+    fcgi::nv_render(out, n.as_slice(), v);
+}
+
+#[unconfined]
+fn finish(out: &Vec<u8>) -> u8 {
+    match io::write_all(1, out.as_slice()) {
+        Ok(()) => 0,
+        Err(_) => 3,
+    }
+}
+
+// Connects to a Unix socket at path p.
+#[unconfined]
+fn connect(p: &[u8]) -> Option<u32> {
+    if p.len() == 0 || p.len() > 100 { return None; }
+    let raw = linux::socket(1, 1, 0);
+    if raw < 3 || raw > 0x7fff_ffff { return None; }
+    let fd = raw as u32;
+    let mut a: Vec<u8> = Vec::new();
+    a.push(1);
+    a.push(0);
+    a.extend_from_copies(p);
+    a.push(0);
+    let n = a.len() as u32;
+    if linux::connect(fd, Some(a.as_slice()), n) != 0 { return None; }
+    let t = [30u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if linux::setsockopt_rcvtimeo(fd, 1, 20, Some(&t), 16) != 0 { return None; }
+    if linux::setsockopt_sndtimeo(fd, 1, 21, Some(&t), 16) != 0 { return None; }
+    Some(fd)
+}
+
+// The reply: records through the proved step, then the CGI split and fields.
+#[unconfined]
+fn reply(fd: u32, out: &mut Vec<u8>) {
+    let mut st = fcgi::client::start();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut so: Vec<u8> = Vec::new();
+    let mut se: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        if !(st.1 <= 16777216 && st.2 <= 65536) { put(out, b"result", b"input"); return; }
+        let r = fcgi::client::step(st, pending.as_slice());
+        let (used, ev, next) = r;
+        st = next;
+        let k = ev.0;
+        if k == 0 {
+            match io::read(fd, &mut buf) {
+                Err(_) => { put(out, b"result", b"io"); return; }
+                Ok(n) => {
+                    if n == 0 {
+                        put(out, b"result", b"eof");
+                        put_n(out, b"stdout_len", so.len());
+                        put(out, b"stderr", se.as_slice());
+                        return;
+                    }
+                    pending.extend_from_copies(buf.split_at(n).0);
+                }
+            }
+        } else if k == 1 || k == 2 {
+            let n = ev.1;
+            if 8 + n > pending.len() || used > pending.len() { put(out, b"result", b"input"); return; }
+            let d = fcgi::copy(pending.as_slice(), 8, n);
+            if k == 1 { so.extend_from_copies(d.as_slice()); } else { se.extend_from_copies(d.as_slice()); }
+            pending = fcgi::copy(pending.as_slice(), used, pending.len() - used);
+        } else if k == 3 {
+            put(out, b"result", b"end");
+            put_n(out, b"app", ev.1);
+            put_n(out, b"proto", ev.2);
+            if used > pending.len() { return; }
+            let mut trailing = pending.len() - used;
+            loop {
+                match io::read(fd, &mut buf) {
+                    Err(_) => break,
+                    Ok(n) => { if n == 0 { break; } if n <= 65536 && trailing < 1000000000 { trailing += n; } }
+                }
+            }
+            put_n(out, b"trailing", trailing);
+            break;
+        } else {
+            put(out, b"result", b"fail");
+            put_n(out, b"reason", ev.1);
+            put_n(out, b"stdout_len", so.len());
+            put(out, b"stderr", se.as_slice());
+            return;
+        }
+    }
+    put_n(out, b"stdout_len", so.len());
+    put(out, b"stderr", se.as_slice());
+    let sp = fcgi::cgi::split(so.as_slice());
+    put_n(out, b"split", sp.0);
+    if sp.0 != 1 || sp.1 > so.len() { return; }
+    let head = fcgi::copy(so.as_slice(), 0, sp.1);
+    match fcgi::cgi::fields_of(head.as_slice()) {
+        None => { put(out, b"fields", b"bad"); }
+        Some(fs) => {
+            let kd = fcgi::cgi::kind_of(fs.as_slice());
+            put_n(out, b"kind", kd.0);
+            put_n(out, b"status", kd.1);
+            for f in fs.as_slice() {
+                prefixed(out, b"F:", f.0.as_slice(), f.1.as_slice());
+            }
+        }
+    }
+    let body = fcgi::copy(so.as_slice(), sp.1, so.len() - sp.1);
+    put(out, b"body", body.as_slice());
+}
+
+#[unconfined]
+fn values(fd: u32, out: &mut Vec<u8>) {
+    let q = fcgi::values_query();
+    if io::write_all(fd, q.as_slice()).is_err() { put(out, b"result", b"io"); return; }
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let r = fcgi::values_reply(pending.as_slice());
+        if r.0 != 0 {
+            put(out, b"result", b"end");
+            put_n(out, b"vkind", r.0);
+            for p in r.1.as_slice() {
+                prefixed(out, b"V:", p.0.as_slice(), p.1.as_slice());
+            }
+            return;
+        }
+        match io::read(fd, &mut buf) {
+            Err(_) => { put(out, b"result", b"io"); return; }
+            Ok(n) => {
+                if n == 0 { put(out, b"result", b"eof"); return; }
+                pending.extend_from_copies(buf.split_at(n).0);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut out: Vec<u8> = Vec::new();
+    let Some(input) = read_all(0, 67108864) else { put(&mut out, b"result", b"input"); return finish(&out); };
+    let Some(ps) = fcgi::nv_list(input.as_slice()) else { put(&mut out, b"result", b"input"); return finish(&out); };
+    let mut sock: Vec<u8> = Vec::new();
+    let mut mode: Vec<u8> = Vec::new();
+    let mut d: Vec<Vec<u8>> = Vec::new();
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut body: Vec<u8> = Vec::new();
+    let mut https = false;
+    for p in ps.as_slice() {
+        let k = p.0.as_slice();
+        let v = p.1.as_slice();
+        if k == b"socket" { sock = fcgi::copy(v, 0, v.len()); }
+        else if k == b"mode" { mode = fcgi::copy(v, 0, v.len()); }
+        else if k == b"d" { d.push(fcgi::copy(v, 0, v.len())); }
+        else if k == b"https" { https = true; }
+        else if k == b"body" { body = fcgi::copy(v, 0, v.len()); }
+        else if k.len() >= 2 && k[0] == 72 && k[1] == 58 {
+            fs.push((fcgi::copy(k, 2, k.len() - 2), fcgi::copy(v, 0, v.len())));
+        }
+    }
+    let Some(fd) = connect(sock.as_slice()) else { put(&mut out, b"result", b"io"); return finish(&out); };
+    if mode.as_slice() == b"values" {
+        values(fd, &mut out);
+    } else {
+        let params = fcgi::cgi::params(d.as_slice(), https, fs.as_slice());
+        let req = fcgi::client::request(params.as_slice(), body.as_slice());
+        if io::write_all(fd, req.as_slice()).is_err() {
+            put(&mut out, b"result", b"io");
+        } else {
+            reply(fd, &mut out);
+        }
+    }
+    let _ = unsafe { linux::close(fd) };
+    finish(&out)
+}
