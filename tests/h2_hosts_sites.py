@@ -79,7 +79,7 @@ def streams(pairs):
     c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
     c.set_alpn_protocols(["h2"])
     s = socket.create_connection(("127.0.0.1", 8443), timeout=10)
-    t = c.wrap_socket(s, server_hostname="localhost")
+    t = c.wrap_socket(s, server_hostname=None)  # no SNI: matched by :authority alone (H12)
     t.sendall(PREFACE + frame(4, 0, 0) + b"".join(req(1 + 2 * i, a, p) for i, (a, p) in enumerate(pairs)))
     want = {1 + 2 * i for i in range(len(pairs))}
     buf, st, body, ended, end = b"", {}, {}, set(), time.time() + 10

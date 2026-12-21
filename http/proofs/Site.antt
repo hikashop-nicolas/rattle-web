@@ -7,13 +7,13 @@ from native.List use get_or, length-append
 from Rattle.std.specs.System.Linux use is_string, ends_at_first_zero
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, ◌∙◌
-from Rattle.http.specs use lower, ieq, known, site_host, in_names, w_site, w_localhost
+from Rattle.http.specs use lower, ieq, known, allows, site_host, in_names, w_site, w_localhost
 from Rattle.http.specs.Site use clean, good, bump, words, seg_byte, seg_bytes, seg_ok, all_ok, pscan, map_path, rjoin, rel, hexv,
     Cf, conf, cscan, conf_line, c0, need_root, dflt_index, w_index_html, path_ok, psegs, site_segs,
     locs_ok, nodup_from, has_pre, pre_ok, max_locs, Lc, Loc, segpre, longer, bscan, best, route, lopen, blen, bdir, tpath,
     target, sinf, Info, Bk, Hs, b_root, b_index, b_loc, blk, d_blk, bk_ok, bk_done, hs_ok, nlocs, all_names, dflt_ix, close,
-    d_host2, d_host, low, lows, hs0, fail, d_words, fresh, nd_names, ldh, lscan, names_ok, conf_good, host_line, nohost, end_host,
-    Ht, pick_in, pick, hroute, ht_names
+    d_host2, d_host, low, lows, hs0, fail, d_words, fresh, nd_names, ldh, lscan, names_ok, conf_good, host_line, d_cert, cert_ok, nohost, end_host,
+    Ht, pick_in, pick, hroute, ht_names, site_ix, sview, cert_file, w_privkey, w_fullchain
 
 -- ---- The path filter gives safe segments only (path-safe) ----
 
@@ -98,7 +98,7 @@ d_blk-good s w g =
     grind (g, R.0, R.1, I.0, I.1, L.0, L.1, L.2)
 
 pub hs_ok-snoc : (xs : List Hs) (h : Hs) → hs_ok xs ≡ true
-    → (ltb 0 (length h.0) && leb (length h.0) 8 && names_ok h.0 && bk_done h.2) ≡ true → hs_ok (xs ++ [ h ]) ≡ true
+    → (ltb 0 (length h.0) && leb (length h.0) 8 && names_ok h.0 && bk_done h.2 && cert_ok h.3) ≡ true → hs_ok (xs ++ [ h ]) ≡ true
 hs_ok-snoc [] h a b = grind (b)
 hs_ok-snoc (y ∷ ys) h a b = grind (a, hs_ok-snoc ys h (grind (a)) b)
 
@@ -126,7 +126,7 @@ close-good s g = go s.6 refl s.5.2.1 refl
     go false a b e = grind (g, a)
     go true a false e = grind (g, a, e)
     go true a true e =
-      let h : Hs = (s.5.0, s.5.1, dflt_ix s.5.2) in
+      let h : Hs = (s.5.0, s.5.1, dflt_ix s.5.2, s.5.3, s.5.4) in
       let E : close s ≡ (s.0, s.1, s.2, s.3, s.4 ++ [ h ], hs0, false, s.7) = grind (a, e) in
       let B : bk_ok s.5.2 ≡ true = grind (g, a) in
       let D = dflt_ix-done s.5.2 B e in
@@ -201,11 +201,15 @@ d_host-good s w g = go (eqb (close s).1 0) refl
 pub fail-good : (s : Cf) (e : ℕ) → good (fail s e) ≡ good s
 fail-good s e = grind
 
+-- Headline (conf-ok), step: a cert line keeps a config good (its folder a safe path, in a host site).
+pub d_cert-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_cert s w) ≡ true
+d_cert-good s w g = grind (g)
+
 pub d_words-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_words s w) ≡ true
 d_words-good s w g =
     let F6 : good (fail s 6) ≡ true = fail-good s 6 ∙ g in
     let F1 : good (fail s 1) ≡ true = fail-good s 1 ∙ g in
-    grind only (g, F6, F1, d_blk-good s w g, d_host-good s w g)
+    grind only (g, F6, F1, d_blk-good s w g, d_host-good s w g, d_cert-good s w g)
 
 pub conf_line-good : (s : Cf) (l : List ℕ) → good s ≡ true → good (conf_line s l) ≡ true
 conf_line-good s l g =
@@ -302,6 +306,23 @@ psegs-nz (c ∷ r) cur e = pnz c r cur (eqb c 47) refl e (psegs-nz r []) (psegs-
 pub root-string : (p : List ℕ) → path_ok p ≡ true → is_string (p ++ [ 0 ]) ≡ true
 root-string [] e = absurd (grind (e))
 root-string (c ∷ r) e = grind (e, psegs-nz r [] (grind (e)), length-append r [ 0 ])
+
+-- Nothing in r before the end of r ++ [ 0 ] is 0: whatever follows r is read as it is.
+pub efz-split : (r ys : List ℕ) → ends_at_first_zero (r ++ [ 0 ]) ≡ true → ends_at_first_zero (r ++ ys) ≡ ends_at_first_zero ys
+efz-split [] ys e = refl
+efz-split (zero ∷ r) ys e = absurd (grind (e))
+efz-split (suc k ∷ r) ys e = efz-split r ys (grind (e))
+
+-- A cert folder's files are C strings (H10).
+pub cert-string : (p : List ℕ) (key : Bool) → path_ok p ≡ true → is_string (cert_file p key) ≡ true
+cert-string [] key e = absurd (grind (e))
+cert-string (c ∷ r) key e =
+    let N : ends_at_first_zero ((c ∷ r) ++ [ 0 ]) ≡ true = grind (e, psegs-nz r [] (grind (e))) in
+    let T : (c ∷ r ++ cond key w_privkey w_fullchain) ++ [ 0 ] ≡ (c ∷ r) ++ (cond key w_privkey w_fullchain ++ [ 0 ]) =
+      append_assoc (c ∷ r) (cond key w_privkey w_fullchain) [ 0 ] in
+    let Z : ends_at_first_zero ((c ∷ r) ++ (cond key w_privkey w_fullchain ++ [ 0 ])) ≡ true =
+      efz-split (c ∷ r) (cond key w_privkey w_fullchain ++ [ 0 ]) N ∙ grind in
+    grind (e, T, Z, length-append (c ∷ r ++ cond key w_privkey w_fullchain) [ 0 ], length-append (c ∷ r) (cond key w_privkey w_fullchain))
 
 -- ---- A site's target is a string the kernel takes (D4) ----
 
@@ -595,3 +616,91 @@ pick-unique-go seen (y ∷ pre) post x h n e =
 pub pick-unique : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
     → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x
 pick-unique pre post x h n e = pick-unique-go [] pre post x h n e
+
+
+-- ---- The certificate's site and the connection's names (HOSTS-PLAN.md H11, H12) ----
+
+-- A host site chosen: some host site's names hold the name.
+pub pick_in-in : (hs : List Ht) (h : List ℕ) (x : Ht) → pick_in hs h ≡ Some x → in_names (ht_names hs) h ≡ true
+pick_in-in [] h x e = absurd (grind (e))
+pick_in-in (y ∷ ys) h x e = go (in_names y.0 h) refl (pick_in-in ys h x)
+  where
+    go : (z : Bool) → in_names y.0 h ≡ z → (pick_in ys h ≡ Some x → in_names (ht_names ys) h ≡ true) → in_names (ht_names (y ∷ ys)) h ≡ true
+    go true t r = grind (t, in_names-app y.0 (ht_names ys) h)
+    go false t r = grind (t, in_names-app y.0 (ht_names ys) h, r (grind (e, t)))
+
+-- No host site holds the server_name exactly when its site is the default one.
+pub site_ix-none : (hs : List Ht) (h : List ℕ) → site_ix hs h ≡ 0 → in_names (ht_names hs) h ≡ false
+site_ix-none [] h e = refl
+site_ix-none (y ∷ ys) h e = go (in_names y.0 h) refl (site_ix-none ys h)
+  where
+    go : (z : Bool) → in_names y.0 h ≡ z → (site_ix ys h ≡ 0 → in_names (ht_names ys) h ≡ false) → in_names (ht_names (y ∷ ys)) h ≡ false
+    go true t r = absurd (grind (e, t))
+    go false t r = grind (t, e, in_names-app y.0 (ht_names ys) h, r (grind (e, t)))
+
+pub site_ix-zero : (hs : List Ht) (h : List ℕ) → in_names (ht_names hs) h ≡ false → site_ix hs h ≡ 0
+site_ix-zero [] h e = refl
+site_ix-zero (y ∷ ys) h e =
+    let A : (in_names y.0 h || in_names (ht_names ys) h) ≡ false = sym (in_names-app y.0 (ht_names ys) h) ∙ e in
+    grind (A, site_ix-zero ys h (grind (A)))
+
+siu-go : (seen : List (List ℕ)) (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names seen (ht_names (pre ++ (x ∷ post))) ≡ true
+    → in_names x.0 h ≡ true → site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre)
+siu-go seen [] post x h n e = grind (e)
+siu-go seen (y ∷ pre) post x h n e =
+    go (in_names y.0 h) refl (siu-go (seen ++ y.0) pre post x h)
+      (sym (nd-app seen y.0 (ht_names (pre ++ (x ∷ post)))) ∙ n)
+  where
+    go : (z : Bool) → in_names y.0 h ≡ z
+      → (nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) ≡ true → in_names x.0 h ≡ true → site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre))
+      → (nd_names seen y.0 && nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post)))) ≡ true
+      → site_ix ((y ∷ pre) ++ (x ∷ post)) h ≡ suc (length (y ∷ pre))
+    go true t r n2 =
+      let I1 : in_names (seen ++ y.0) h ≡ true = grind (in_names-app seen y.0 h, t) in
+      let I2 : in_names (ht_names (pre ++ (x ∷ post))) h ≡ true =
+        grind (ht_names-app pre (x ∷ post), in_names-app (ht_names pre) (ht_names (x ∷ post)) h, in_names-app x.0 (ht_names post) h, e) in
+      absurd (grind (n2, nd-match (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) h I1 I2))
+    go false t r n2 = grind (t, r (grind (n2)) e)
+
+-- Headline 3: with no name twice (conf-ok), a host site x whose names hold the server_name h is the one
+-- whose certificate is chosen (entry 1 + its position), and the connection is held to x's names.
+pub site_ix-unique : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
+    → in_names x.0 h ≡ true
+    → (site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre)) × (sview (pre ++ (x ∷ post)) (Some h) ≡ [] ∷ x.0)
+site_ix-unique pre post x h n e = (siu-go [] pre post x h n e, grind (pick-unique pre post x h n e))
+
+-- Headline 3, the default: a server_name no host site holds gets the default site's certificate, and the
+-- connection the built-in names only.
+pub site_ix-default : (hs : List Ht) (h : List ℕ) → in_names (ht_names hs) h ≡ false
+    → (site_ix hs h ≡ 0) × (sview hs (Some h) ≡ [])
+site_ix-default hs h e = go (pick_in hs h) refl
+  where
+    go : (o : Option Ht) → pick_in hs h ≡ o → (site_ix hs h ≡ 0) × (sview hs (Some h) ≡ [])
+    go None p = (site_ix-zero hs h e, grind (p))
+    go (Some x) p =
+      let I : in_names x.0 h ≡ true = pick_in-holds hs h x p in
+      absurd (grind (e, pick_in-in hs h x p))
+
+-- Headline 4: on a connection whose server_name host site x holds, a host x's names do not hold, built-in
+-- or another site's, is refused (421); one they hold is allowed.
+pub sni-mismatch : (hs : List Ht) (s h : List ℕ) (x : Ht) → pick_in hs s ≡ Some x → in_names x.0 h ≡ false
+    → allows (sview hs (Some s)) h ≡ false
+sni-mismatch hs s h x p e = grind (p, e)
+
+pub sni-match : (hs : List Ht) (s h : List ℕ) (x : Ht) → pick_in hs s ≡ Some x → in_names x.0 h ≡ true
+    → allows (sview hs (Some s)) h ≡ true
+sni-match hs s h x p e = grind (p, e)
+
+-- A server_name of the default site: only the built-in names.
+pub sni-default : (hs : List Ht) (s h : List ℕ) → pick_in hs s ≡ None → allows (sview hs (Some s)) h ≡ site_host h
+sni-default hs s h p = grind (p)
+
+-- Without a server_name the check is phase 1's: every configured and built-in name (no configured name is
+-- empty: nd_names refuses built-in names, the empty one among them).
+pub sni-none : (hs : List Ht) (h : List ℕ) → nd_names [] (ht_names hs) ≡ true
+    → allows (sview hs None) h ≡ known (ht_names hs) h
+sni-none hs h n = go (ht_names hs) refl
+  where
+    go : (ns : List (List ℕ)) → ht_names hs ≡ ns → allows (sview hs None) h ≡ known (ht_names hs) h
+    go [] q = grind (q)
+    go (m ∷ ms) q = grind (q, n)

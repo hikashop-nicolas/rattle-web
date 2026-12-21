@@ -3,8 +3,8 @@
 One server answers several host names, each with its own folder: `host NAME [NAME...]` blocks in
 `/config/rattle.conf`, over HTTP/1.1 and HTTP/2, held to the standard of STATIC-PLAN.md and
 MAPPINGS-PLAN.md (spec, code proved equal to it, theorems about the spec, every system call in the
-order `tlsweb/specs/Lib.antt` allows). One certificate names every host; choosing a certificate by
-SNI is a later, separate step. Redirects, access rules, extra headers and FastCGI are out of scope;
+order `tlsweb/specs/Lib.antt` allows). Two phases: sites by Host (phase 1, H1 to H8), then one
+certificate per site, chosen by the ClientHello's server_name (phase 2, H9 to H15). Redirects, access rules, extra headers and FastCGI are out of scope;
 per-site options will be more fields of a site block.
 
 ## Decisions
@@ -53,10 +53,54 @@ per-site options will be more fields of a site block.
   same site.
 - **H6. HTTP/2.** The h2 engine of a site connection keeps `ns` next to its parked requests (`cstart_site ns`);
   `h2_answer` and `h2_want` take it. tlsweb picks the site of a parked request by its host, as for HTTP/1.1.
-- **H7. Certificates.** One `/certs/fullchain.pem` and `privkey.pem`, whose certificate lists every name;
-  the TLS crate is not touched. SNI is not compared with the host (see the open decisions).
+- **H7. Certificates (phase 1).** One `/certs/fullchain.pem` and `privkey.pem`, whose certificate lists
+  every name; the TLS crate is not touched. Phase 2 (H9 to H15) gives each site its own.
 - **H8. Cost.** Picking is linear in the names (at most 16 × 8 = 128 short comparisons) per request and
   per piece. No benchmark asked for; if wanted, one round per build on the benchmark box.
+
+### Phase 2: a certificate per site, by SNI
+
+- **H9. Syntax (decided: nginx style, files named in the config).** `cert FOLDER` in a host block reads
+  `FOLDER/fullchain.pem` and `FOLDER/privkey.pem`, the layout `/certs` already has and the one certbot
+  (`/etc/letsencrypt/live/NAME/`) and lego write: one line, one path to check, and no way to give a key
+  without its chain or the two in different places. nginx's two lines (`ssl_certificate`,
+  `ssl_certificate_key`) would allow that, for no case this server needs. FOLDER is a safe absolute path
+  as `root` takes it (error 22 otherwise); `cert` is given at most once per host block (3), only in a
+  host block (21: the default site's pair is `/certs`). A host site without `cert` uses the default
+  pair, so phase 1 configs keep working (open decision 6).
+- **H10. Loading (decided: at start only).** After the sites are opened, each `cert` folder is read in
+  file order, key then chain, with the checks `/certs` has: one PEM P-256 key, a chain of at least one
+  certificate. A failure stops the start with the line of the `cert` line: 23 the files cannot be read,
+  24 not one P-256 key and a chain. The server never obtains or renews a certificate: certbot or lego
+  renew outside, then the server is restarted.
+- **H11. The choice.** The ClientHello's server_name (RFC 6066 3) is its first entry when that is a
+  host_name of 1 to 255 bytes and the list fills the extension (`tls::sni_rec`, the only addition to the
+  TLS crate, a reader). The host site whose names hold it, compared as the Host is (H2), gives the chain
+  and key; no server_name, an unknown name or a built-in one gives the default pair (decided). The
+  handshake (`tls::hello_reply`) is unchanged and takes the chosen pair, so its proofs (signature,
+  transcript, key schedule) hold for whichever pair is chosen.
+- **H12. SNI and Host must agree (decided: 421, as nginx).** On a connection with a server_name, a
+  request whose Host (HTTP/1.1) or `:authority` (HTTP/2) names another site than the server_name gets 421.
+  The server_name names a host site when that site's names hold it, else the default site, which answers
+  the built-in names only. A connection without server_name is matched by the Host alone, as in phase 1.
+  The 421 check takes the connection's names (`cview`): without server_name every configured and built-in
+  name (phase 1's `ns`); with one naming host site j only j's names, marked by a leading empty name
+  (`allows`); with one naming the default site only the built-in names. An HTTP/1.0 request without Host
+  is never misdirected (http's `misdirected_req` needs a Host to compare), so the default site serves it on
+  any connection, as in phase 1 (open decision 7).
+- **H13. Tickets.** One ticket key for every site, as before. A ticket is only resumed by a client for a
+  server_name the first certificate is valid for (RFC 8446 4.6.1, the client's duty); the resumed
+  connection still gets H12's check on its own server_name.
+- **H14. Representation.** The chains are a list, entry 0 the default site's and entry i + 1 host site i's
+  (a copy of entry 0 without `cert`); the secrets are a list in the same order (`Keys`), each entry 96
+  bytes: the P-256 key, then the current and the previous ticket secrets, the same for every entry. A list
+  of entries, not one buffer cut in 96-byte slices, keeps the proofs free of products. The `req` and `rep`
+  stages keep the ClientHello record, so every reply sees the connection's server_name; HTTP/2 gets
+  `cview` at its start (`h2first`). The order theorems (`InOrder`, `H2Order`) say "for the connection's
+  ClientHello record": they hold for some record, the one the connection read.
+- **H15. Cost.** One server_name read per handshake (a walk of the extensions, as ALPN's) and an index
+  into the lists; per request the connection's names are built as phase 1 builds `ns`. The handshake is
+  a hot path: one benchmark round per build on the benchmark box, asked for when phase 2 is ready.
 
 ## Proofs
 
@@ -73,6 +117,19 @@ per-site options will be more fields of a site block.
 | `open_hosts`, `configure` contracts | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | each host site's root and locations opened once at start, in file order (`HOpen`), every call of it in the log (`HOpening`), a refusal naming the host line or the location line (`HFailed`) |
 | I/O spec | `tlsweb/specs/Lib.antt` | headline 2: every `openat2` of a request or of a file's piece is beneath the descriptor `hroute` gives for the request's host name (`sway site host path`), on HTTP/1.1 and HTTP/2; the host rides in `Req`, the h2 `Wq` and the piece source `Src` |
 
+Phase 2 adds:
+
+| Name | Where | What |
+|---|---|---|
+| `conf-code`, `conf-ok` (extended) | `http/src/site.rt`, `http/proofs/Site.antt` | `cert` parsed as the spec says; an accepted config's cert folders are safe paths, in host sites only |
+| `sni_rec` contract | `tls/src/lib.rt`, `tls/specs/Lib.antt` | the server_name read is the spec's `sni_rec` |
+| `site_ix-holds`, `site_ix-none`, `site_ix-unique` | `http/proofs/Site.antt` | headline 3: the certificate's site is exactly the host site whose names hold the server_name (with no name twice, as `conf-ok` gives), else the default site |
+| I/O spec, hello step, `cert_ix` | `tlsweb/specs/Lib.antt`, `tlsweb/src/main.rt` | the ServerHello flight is `hello_of` with the chain and key of entry `cix` of the lists `Boot` loads (rule `replied`); the TLS crate's theorems apply to that pair unchanged |
+| `cload-len`, `boot-cix` | `tlsweb/proofs/Lib.antt` | headline 3 for the running server: the lists hold the default pair then one per host site, so `cix` is always entry `cix0`: `site_ix` of the server_name, 0 without one |
+| `conn_names`, rules `answered`, `fanswered`, `keyed2` | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | every reply's 421 check (HTTP/1.1 and HTTP/2) takes `cview` of the connection's ClientHello record |
+| `sni-mismatch`, `sni-match`, `sni-none` | `http/proofs/Site.antt` | headline 4: on a connection with a server_name, a known host of another site is not allowed (421), one of the same site is; without a server_name the check is phase 1's |
+| `load_certs` contract, `Boot` | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | each `cert` folder's two files read once at start in file order, key then chain, with `/certs`' checks (`CLoad`); every read in the log (`CLoading`); a refusal naming the `cert` line (`CFailed`, 23 or 24, exit 28) |
+
 ## Phases
 
 | Phase | What |
@@ -81,13 +138,13 @@ per-site options will be more fields of a site block.
 | S2 | `ns` through the 421 check (http, h2), `known-nil`; `pick`, `sway` and their theorems |
 | S3 | tlsweb: open every site at start (`Configured`), pick the site per request and piece, H1 and H2 |
 | S4 | Socket tests (H1 and H2), negative controls, docs, release |
+| C1 | Parser (`cert`), spec, `conf-ok`; `tls::sni_rec`; `site_ix`, `cview`, `allows` and their theorems |
+| C2 | tlsweb: load the pairs at start (`Boot`), choose by server_name, the connection's names in the 421 check |
+| C3 | Socket tests (openssl s_client, curl, HTTP/2), negative controls, docs, release |
 
 ## Open decisions (for the owner)
 
-1. **SNI and Host.** TLS SNI is not compared with the request's host: a client may open a connection
-   for one name and ask for another one the certificate also names. RFC 9110 7.4 allows answering such
-   a request (421 is for names the server will not answer on this connection). Default: not checked.
-   Checking it would need the TLS crate to hand SNI up; it fits the SNI step.
+1. **SNI and Host.** Decided by the owner: 421 when they name different sites (H12).
 2. **The default site stays required.** `root` is required before the first `host` line, so `localhost`,
    the example name and an empty Host always have a site. Default: required. The alternative: without a
    default root, those names get 421.
@@ -96,6 +153,17 @@ per-site options will be more fields of a site block.
 4. **Caps.** 16 host sites, 8 names per `host` line, 64 locations in the whole file. Default: these.
 5. **No wildcards and no final dot.** `*.example.com` is refused; `www.example.com.` in a request does not
    match `www.example.com`. Default: both.
+6. **A host site without `cert`.** It uses the default pair (`/certs`), whose certificate must then list its
+   names. Default: allowed, so phase 1 configs keep working. The alternative: `cert` required in every
+   host block.
+7. **No Host with a server_name.** An HTTP/1.0 request without Host on a connection whose server_name
+   names a host site. Default: the default site serves it, unchanged from phase 1. The alternatives: 421,
+   or serve it from the server_name's site, as nginx does.
+
+## Later
+
+- ACME support: the server obtains and renews its own certificates, as Caddy does. Today certbot or lego
+  do it outside and the server is restarted (H10).
 
 ## Progress
 

@@ -35,10 +35,14 @@ index home.html
 | `index` | the file served for a folder | At most once; default `index.html`. One safe segment. |
 | `location` | a URL prefix, then a folder | Any number up to 64 in the whole file, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once in its site. The folder is a path as for `root`, and must open when the server starts. |
 | `host` | one to 8 host names | Starts a site; up to 16. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above (its `root` is required). A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port, no wildcard. Names are compared without case, and each is given once in the file; `localhost` and `rattle-web.example.com` belong to the default site and cannot be given. |
+| `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 
 The lines before the first `host` line are the default site, which answers `localhost`,
 `rattle-web.example.com` and requests without a host name; it needs its `root` even when there are host
 sites. A file without a `host` line serves exactly as before.
+
+The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
+config. Certificates are read only at start: renew them outside (certbot, lego), then restart the server.
 
 Reserved for later, refused today with "not supported yet": `redirect`, `allow`, `deny`, `header`. They
 will take more values on one line (`redirect /from CODE /to`, `header NAME VALUE`), so today's files stay
@@ -52,7 +56,7 @@ is at most 255 bytes.
 Anything else refuses to start: an unknown name, a missing or extra value, a second `root` or `index`
 in a site, a bad value, a prefix given twice in a site, a 65th `location`, a bad host name or one given
 twice, a 17th `host`, a host site without `root`, or a folder that does not open. The server writes one
-line to stderr and exits with code 27:
+line to stderr and exits with code 27 (28 for a `cert` folder whose files fail, below):
 
 ```
 rattle.conf:2: unknown directive
@@ -62,6 +66,16 @@ rattle.conf:5: location: the folder cannot be opened
 rattle.conf:7: host: name given twice
 rattle.conf:9: host: the site has no root
 rattle.conf:12: host: the site's root cannot be opened
+rattle.conf:3: cert: only in a host site; the default site's is /certs
+rattle.conf:6: cert: the folder is an absolute path of plain names
+```
+
+Then every host site's pair is loaded and checked in file order; the first that fails stops the start with
+the line of its `cert` line and exit code 28:
+
+```
+rattle.conf:8: cert: the files cannot be read
+rattle.conf:8: cert: expected one P-256 key and a chain
 ```
 
 A host site's own errors name the line of its `host` line; `rattle.conf:0: root is missing` is a file
@@ -87,7 +101,11 @@ without a default `root`.
 - Sites: the request's host name (the authority of an absolute target, else `Host`; `:authority` over
   HTTP/2), without its port and compared without case, picks the site, and the rules above apply in that
   site's folders only. `localhost`, `rattle-web.example.com` or no name: the default site. A name of no
-  site: 421, as without a config. Every file is opened beneath a folder of the chosen site. All sites
-  share the one certificate in `/certs` (the TLS name is not compared with the host name yet).
+  site: 421, as without a config. Every file is opened beneath a folder of the chosen site.
+- Certificates: the TLS server_name (SNI) picks the pair of the host site that has the name, compared as
+  the host name is; no server_name, an unknown name or a built-in one gets the default pair. On a
+  connection with a server_name, a request whose host name belongs to another site (the default site
+  included) gets 421. A connection without a server_name is matched by the host name alone, and a
+  request without a host name is served by the default site.
 - The same over HTTP/1.1 and HTTP/2. A file that changes while it is sent is cut short: over HTTP/1.1
   the connection closes, over HTTP/2 the stream is reset and the connection lives on.

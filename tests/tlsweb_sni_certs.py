@@ -1,0 +1,184 @@
+"""tlsweb with a certificate per site, chosen by the ClientHello's server_name (HOSTS-PLAN.md H9 to H13).
+
+Two host sites get their own P-256 pairs, made here with openssl for example names only. Checked:
+openssl s_client and Python's ssl see each site's certificate for each of its names; no server_name, an
+unknown one and a built-in one get the default pair from /certs; curl --resolve verifies each site
+against its own certificate over HTTP/1.1 and HTTP/2; a Host or :authority naming another site than the
+server_name gets 421 on both; a connection without server_name is matched by Host alone; a config whose
+pair is missing or bad is refused at start with the line of its `cert` line.
+
+Writes /config/rattle.conf and folders under /srv, so run it only in a throwaway container, as release.sh does:
+  docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-h2tools:local python3 /t/tests/tlsweb_sni_certs.py /t/out/tlsweb
+"""
+import hashlib, os, re, shutil, socket, ssl, subprocess, sys, time
+
+BIN = sys.argv[1]
+assert os.path.exists("/.dockerenv") or os.environ.get("RATTLE_THROWAWAY") == "1", "run in a throwaway container"
+
+def write(p, b):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f: f.write(b)
+
+fail = 0
+def check(name, ok, info=""):
+    global fail
+    print("PASS" if ok else "FAIL", name, str(info)[:200])
+    fail |= not ok
+
+def make_pair(folder, cn, names, kind="ec"):
+    os.makedirs(folder, exist_ok=True)
+    key = os.path.join(folder, "privkey.pem")
+    if kind == "ec":
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key], check=True,
+                       capture_output=True)
+    else:
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key], check=True,
+                       capture_output=True)
+    subprocess.run(["openssl", "req", "-x509", "-new", "-key", key, "-days", "2", "-subj", "/CN=" + cn,
+                    "-addext", "subjectAltName=" + ",".join("DNS:" + n for n in names),
+                    "-out", os.path.join(folder, "fullchain.pem")], check=True, capture_output=True)
+
+def der_of(folder):
+    with open(os.path.join(folder, "fullchain.pem")) as f:
+        return ssl.PEM_cert_to_DER_cert(f.read())
+
+shutil.rmtree("/srv", ignore_errors=True)
+write("/srv/site/index.html", b"default index\n")
+write("/srv/a/index.html", b"a index\n")
+write("/srv/b/index.html", b"b index\n")
+write("/srv/c/index.html", b"c index\n")
+make_pair("/srv/certs/a", "a.example.com", ["a.example.com", "www.a.example.com"])
+make_pair("/srv/certs/b", "b.example.org", ["b.example.org"])
+DEF, A, B = der_of("/certs"), der_of("/srv/certs/a"), der_of("/srv/certs/b")
+check("three distinct test certificates", len({DEF, A, B}) == 3)
+
+CONF = ("root /srv/site\n"
+        "host a.example.com www.a.example.com\nroot /srv/a\ncert /srv/certs/a\n"
+        "host b.example.org\nroot /srv/b\ncert /srv/certs/b\n"
+        "host c.example.net\nroot /srv/c\n")
+write("/config/rattle.conf", CONF.encode())
+
+def wait_up():
+    for _ in range(200):
+        try: socket.create_connection(("127.0.0.1", 8443), timeout=1).close(); return
+        except OSError: time.sleep(.05)
+
+def peer(sni):
+    """DER of the certificate the server sends for this server_name (None: no server_name)."""
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+    with socket.create_connection(("127.0.0.1", 8443), timeout=10) as s:
+        with c.wrap_socket(s, server_hostname=sni) as t:
+            return t.getpeercert(binary_form=True)
+
+def s_client(*args):
+    """Subject line of the certificate openssl s_client sees."""
+    p = subprocess.run(["openssl", "s_client", "-connect", "127.0.0.1:8443", *args], input=b"", capture_output=True, timeout=30)
+    m = re.search(rb"subject=([^\n]*)", p.stdout)
+    return m.group(1).decode().replace(" ", "") if m else "none"
+
+def h1(sni, host, path="/"):
+    """(status, body) of one HTTP/1.1 GET with this server_name and Host."""
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+    c.set_alpn_protocols(["http/1.1"])
+    with socket.create_connection(("127.0.0.1", 8443), timeout=10) as s:
+        with c.wrap_socket(s, server_hostname=sni) as t:
+            t.sendall(b"GET " + path.encode() + b" HTTP/1.1\r\nHost: " + host.encode() + b"\r\nConnection: close\r\n\r\n")
+            r = b""
+            while True:
+                d = t.recv(65536)
+                if not d: break
+                r += d
+    head, _, body = r.partition(b"\r\n\r\n")
+    return head[9:12].decode(), body
+
+def curl(name, proto, *args, ca=None, host=None):
+    """(status, body) of curl --resolve name to 127.0.0.1: the URL's name is the server_name."""
+    cmd = ["curl", "-s", proto, "--resolve", name + ":8443:127.0.0.1", "-o", "/tmp/body", "-w", "%{http_code}"]
+    cmd += ["--cacert", ca] if ca else ["-k"]
+    if host: cmd += ["-H", "Host: " + host]
+    p = subprocess.run(cmd + list(args) + ["https://%s:8443/" % name], capture_output=True, timeout=60)
+    body = open("/tmp/body", "rb").read() if os.path.exists("/tmp/body") else b""
+    if os.path.exists("/tmp/body"): os.remove("/tmp/body")
+    return p.stdout.decode(), body
+
+srv = subprocess.Popen([BIN])
+try:
+    wait_up()
+    # H11: the pair of the site whose names hold the server_name, compared without case.
+    for sni, want, what in [("a.example.com", A, "a"), ("www.a.example.com", A, "a"), ("WWW.A.Example.COM", A, "a"),
+                            ("b.example.org", B, "b"), ("c.example.net", DEF, "default (site without cert)"),
+                            (None, DEF, "default"), ("unknown.example.com", DEF, "default"), ("localhost", DEF, "default"),
+                            ("rattle-web.example.com", DEF, "default")]:
+        got = peer(sni)
+        check("server_name %s gets the %s certificate" % (sni, what), got == want, hashlib.sha256(got).hexdigest()[:16])
+    check("s_client -servername a.example.com", s_client("-servername", "a.example.com") == "CN=a.example.com",
+          s_client("-servername", "a.example.com"))
+    check("s_client -servername b.example.org", s_client("-servername", "b.example.org") == "CN=b.example.org",
+          s_client("-servername", "b.example.org"))
+    check("s_client -noservername gets /certs", s_client("-noservername") == "CN=localhost", s_client("-noservername"))
+    check("s_client -servername WWW.A.Example.COM", s_client("-servername", "WWW.A.Example.COM") == "CN=a.example.com")
+    check("s_client unknown server_name gets /certs", s_client("-servername", "nope.example.org") == "CN=localhost")
+
+    # curl verifies each site against its own certificate only.
+    for proto in ["--http1.1", "--http2"]:
+        for name, ca, want in [("a.example.com", "/srv/certs/a/fullchain.pem", b"a index\n"),
+                               ("www.a.example.com", "/srv/certs/a/fullchain.pem", b"a index\n"),
+                               ("b.example.org", "/srv/certs/b/fullchain.pem", b"b index\n")]:
+            st, body = curl(name, proto, ca=ca)
+            check("curl %s %s verified by its own certificate" % (proto, name), st == "200" and body == want, (st, body[:40]))
+        st, body = curl("b.example.org", proto, ca="/srv/certs/a/fullchain.pem")
+        check("curl %s b.example.org is not verified by a's certificate" % proto, st == "000", st)
+        # H12: SNI and Host (or :authority) naming different sites get 421.
+        for sni, host in [("a.example.com", "b.example.org"), ("b.example.org", "www.a.example.com"), ("a.example.com", "localhost"),
+                          ("b.example.org", "c.example.net"), ("localhost", "a.example.com"), ("unknown.example.com", "b.example.org")]:
+            st, body = curl(sni, proto, host=host)
+            check("curl %s server_name %s, Host %s: 421" % (proto, sni, host), st == "421", st)
+        for sni, host, want in [("a.example.com", "www.a.example.com", b"a index\n"), ("www.a.example.com", "A.example.com:8443", b"a index\n"),
+                                ("localhost", "rattle-web.example.com", b"default index\n"),
+                                ("unknown.example.com", "localhost", b"default index\n"),
+                                ("c.example.net", "c.example.net", b"c index\n")]:
+            st, body = curl(sni, proto, host=host)
+            check("curl %s server_name %s, Host %s: same site" % (proto, sni, host), st == "200" and body == want, (st, body[:40]))
+
+    # HTTP/1.1 by hand, and no server_name: Host alone picks the site (H12, as phase 1).
+    for sni, host, want in [(None, "a.example.com", "200"), (None, "b.example.org", "200"), (None, "localhost", "200"),
+                            (None, "nope.example.org", "421"), ("a.example.com", "b.example.org", "421"),
+                            ("b.example.org", "b.example.org", "200"), ("c.example.net", "a.example.com", "421")]:
+        st, _ = h1(sni, host)
+        check("HTTP/1.1 server_name %s, Host %s: %s" % (sni, host, want), st == want, st)
+finally:
+    srv.kill(); srv.wait()
+
+# H10: every pair is loaded and checked at start; a missing or bad one is refused with its line.
+def refused(name, text, line, reason):
+    write("/config/rattle.conf", text.encode())
+    p = subprocess.run([BIN], capture_output=True, timeout=20)
+    want = ("rattle.conf:%d: %s" % (line, reason)).encode()
+    code = 28 if "cert: the files" in reason or "cert: expected" in reason else 27
+    check("refused config: " + name, p.returncode == code and want in p.stderr, (p.returncode, p.stderr))
+
+make_pair("/srv/certs/rsa", "r.example.com", ["r.example.com"], kind="rsa")
+os.makedirs("/srv/certs/empty", exist_ok=True)
+os.makedirs("/srv/certs/keyonly", exist_ok=True)
+shutil.copy("/srv/certs/a/privkey.pem", "/srv/certs/keyonly/privkey.pem")
+os.makedirs("/srv/certs/nochain", exist_ok=True)
+shutil.copy("/srv/certs/a/privkey.pem", "/srv/certs/nochain/privkey.pem")
+write("/srv/certs/nochain/fullchain.pem", b"not a certificate\n")
+os.makedirs("/srv/certs/twokeys", exist_ok=True)
+write("/srv/certs/twokeys/privkey.pem", open("/srv/certs/a/privkey.pem", "rb").read() + open("/srv/certs/b/privkey.pem", "rb").read())
+shutil.copy("/srv/certs/a/fullchain.pem", "/srv/certs/twokeys/fullchain.pem")
+base = "root /srv/site\nhost a.example.com\nroot /srv/a\ncert /srv/certs/a\n"
+refused("cert outside a host site", "root /srv/site\ncert /srv/certs/a\n", 2, "cert: only in a host site; the default site's is /certs")
+refused("cert twice", base + "cert /srv/certs/b\n", 5, "directive given twice")
+refused("cert folder relative", base + "host b.example.org\nroot /srv/b\ncert srv/certs/b\n", 7, "cert: the folder is an absolute path of plain names")
+refused("cert folder with ..", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/../certs/b\n", 7, "cert: the folder is an absolute path of plain names")
+refused("cert folder missing", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/missing\n", 7, "cert: the files cannot be read")
+refused("cert folder empty", base + "host b.example.org\nroot /srv/b\n\ncert /srv/certs/empty\n", 8, "cert: the files cannot be read")
+refused("chain missing", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/keyonly\n", 7, "cert: the files cannot be read")
+refused("chain not PEM", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/nochain\n", 7, "cert: expected one P-256 key and a chain")
+refused("RSA key", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/rsa\n", 7, "cert: expected one P-256 key and a chain")
+refused("two keys", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/twokeys\n", 7, "cert: expected one P-256 key and a chain")
+refused("first site's pair bad, second good", "root /srv/site\nhost b.example.org\nroot /srv/b\ncert /srv/certs/rsa\nhost a.example.com\nroot /srv/a\ncert /srv/certs/a\n",
+        4, "cert: expected one P-256 key and a chain")
+os.remove("/config/rattle.conf")
+sys.exit(fail)

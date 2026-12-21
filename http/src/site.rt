@@ -9,11 +9,12 @@ ghost { from native.List use get_or };
 ghost { from Rattle.std.specs.System.Linux use is_string };
 
 // A site block (HOSTS-PLAN.md H5): (root, root given, index, index given, locations); a location is
-// (prefix, folder, line), MAPPINGS-PLAN.md M1. A host site: (names in lower case, line of its host line, block).
+// (prefix, folder, line), MAPPINGS-PLAN.md M1. A host site: (names in lower case, line of its host line, block,
+// cert folder or empty, line of its cert line), H9.
 // The config so far: (line, error, line of the error, default block, host sites closed, current host
 // site, whether the lines go to it, locations in the file).
 pub type Bk = (Vec<u8>, bool, Vec<u8>, bool, Vec<(Vec<u8>, Vec<u8>, usize)>);
-pub type Hs = (Vec<Vec<u8>>, usize, Bk);
+pub type Hs = (Vec<Vec<u8>>, usize, Bk, Vec<u8>, usize);
 pub type Cf = (usize, u8, usize, Bk, Vec<Hs>, Hs, bool, usize);
 
 // The byte at i, 0 past the end.
@@ -357,7 +358,7 @@ fn close(s: &mut Cf)
         s.2 = s.5.1;
         return;
     }
-    let mut h = core::mem::replace(&mut s.5, (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new())));
+    let mut h = core::mem::replace(&mut s.5, (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0));
     dflt_ix(&mut h.2);
     s.4.push(h);
     s.6 = false;
@@ -373,8 +374,21 @@ fn d_host2(s: &mut Cf, w: &[Vec<u8>])
     let mut seen = all_names(s.4.as_slice());
     if !fresh(&mut seen, ns) { return fail(s, 17); }
     if s.4.len() >= 16 { return fail(s, 18); }
-    s.5 = (lows(ns), s.0, (Vec::new(), false, Vec::new(), false, Vec::new()));
+    s.5 = (lows(ns), s.0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0);
     s.6 = true;
+}
+
+// cert FOLDER, in a host site (H9).
+#[total]
+fn d_cert(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_cert s.old w.now }
+{
+    if !s.6 { return fail(s, 21); }
+    if w.len() != 2 { return fail(s, 2); }
+    if s.5.3.len() > 0 { return fail(s, 3); }
+    if !path_ok(word(w, 1)) { return fail(s, 22); }
+    s.5.3 = bytes(word(w, 1));
+    s.5.4 = s.0;
 }
 
 #[total]
@@ -399,6 +413,7 @@ fn conf_line(s: &mut Cf, l: &[u8])
     if n.len() > 0 && at(n, 0) == b'#' { return; }
     if n == b"root" || n == b"index" || n == b"location" { return d_blk(s, w.as_slice()); }
     if n == b"host" { return d_host(s, w.as_slice()); }
+    if n == b"cert" { return d_cert(s, w.as_slice()); }
     if reserved(n) { return fail(s, 6); }
     fail(s, 1)
 }
@@ -409,7 +424,7 @@ fn conf_all(b: &[u8]) -> Cf
     ensures { result ≡ S.conf b.now }
 {
     let mut s: Cf = (0, 0, 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(),
-        (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new())), false, 0);
+        (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0), false, 0);
     if b.len() > 65536 {
         s.1 = 8;
         return s;
@@ -481,7 +496,11 @@ fn conf_reason(e: u8) -> &'static [u8]
     else if e == 17 { b"host: name given twice" }
     else if e == 18 { b"host: at most 16" }
     else if e == 19 { b"host: the site has no root" }
-    else { b"host: the site's root cannot be opened" }
+    else if e == 20 { b"host: the site's root cannot be opened" }
+    else if e == 21 { b"cert: only in a host site; the default site's is /certs" }
+    else if e == 22 { b"cert: the folder is an absolute path of plain names" }
+    else if e == 23 { b"cert: the files cannot be read" }
+    else { b"cert: expected one P-256 key and a chain" }
 }
 
 // The message for a refused config: rattle.conf:LINE: REASON and a newline.
@@ -505,6 +524,19 @@ pub fn conf(b: &[u8]) -> Cf
     ensures ok { (eqb result.1 0 ≡ true) → S.conf_good result ≡ true }
 {
     conf_all(b)
+}
+
+// FOLDER/privkey.pem (key) or FOLDER/fullchain.pem of a cert folder as a C string, for openat (H10).
+#[total]
+pub fn cert_file(c: &[u8], key: bool) -> Vec<u8>
+    ensures value { result ≡ S.cert_file c.now key }
+    ensures string { (S.path_ok c.now ≡ true) → (is_string result ≡ true) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    put(&mut v, c);
+    if key { put(&mut v, b"/privkey.pem"); } else { put(&mut v, b"/fullchain.pem"); }
+    v.push(0);
+    v
 }
 
 // An accepted root as a C string, for openat.
@@ -1368,7 +1400,7 @@ pub fn psplit(p: &[u8]) -> Vec<Vec<u8>>
 // ---- Host sites (HOSTS-PLAN.md H2, H5) ----
 
 // A host site as tlsweb holds it: (names in lower case, root's descriptor, index, locations).
-pub type Ht = (Vec<Vec<u8>>, u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>);
+pub type Ht = (Vec<Vec<u8>>, u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<u8>, usize);
 
 // The first host site whose names hold the host name h.
 #[total]
@@ -1410,6 +1442,38 @@ pub fn ht_names(hs: &[Ht]) -> Vec<Vec<u8>>
     let mut v: Vec<Vec<u8>> = Vec::new();
     for x in hs {
         push_all(&mut v, x.0.as_slice());
+    }
+    v
+}
+
+// The site of a server_name h (H11): 1 + the position of the host site whose names hold it, 0 for the default site.
+#[total]
+pub fn site_ix(hs: &[Ht], h: &[u8]) -> usize
+    ensures { result ≡ S.site_ix hs.now h.now }
+{
+    let mut i: usize = 0;
+    let mut rest = hs;
+    while let Some((x, tail)) = rest.split_first() {
+        i = i + 1;
+        if in_names(x.0.as_slice(), h) { return i; }
+        rest = tail;
+    }
+    0
+}
+
+// The hosts a connection with server_name n may ask for (H12): the names of the host site holding n behind an
+// empty name, or none (the built-in names only).
+#[total]
+pub fn sview_some(hs: &[Ht], n: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.sview hs.now (Some n.now) }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    match pick_in(hs, n) {
+        None => {}
+        Some(x) => {
+            v.push(Vec::new());
+            push_all(&mut v, x.0.as_slice());
+        }
     }
     v
 }

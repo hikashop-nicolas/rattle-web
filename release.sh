@@ -146,6 +146,8 @@ fi
 [[ -f "$work/snap/tests/h2_mappings.py" ]] && suite h2_mappings tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_mappings.py /rel/tlsweb
 # Sites by host name over HTTP/2 (HOSTS-PLAN.md), the same way.
 [[ -f "$work/snap/tests/h2_hosts_sites.py" ]] && suite h2_hosts_sites tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_hosts_sites.py /rel/tlsweb
+# A certificate per site by server_name (HOSTS-PLAN.md H9 to H13): openssl s_client and curl, HTTP/1.1 and HTTP/2.
+[[ -f "$work/snap/tests/tlsweb_sni_certs.py" ]] && suite tlsweb_sni_certs tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/tlsweb_sni_certs.py /rel/tlsweb
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Latest negative-control run, if any: logs/controls-*/summary.txt of this checkout (./controls.sh).

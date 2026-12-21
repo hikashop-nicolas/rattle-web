@@ -52,7 +52,7 @@ def connect():
 def ask(req, slow=False):
     s = connect()
     if slow: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-    with ctx.wrap_socket(s, server_hostname="localhost") as t:
+    with ctx.wrap_socket(s, server_hostname=None) as t:  # no SNI: matched by Host alone (H12)
         t.sendall(req)
         out = b""
         while True:
