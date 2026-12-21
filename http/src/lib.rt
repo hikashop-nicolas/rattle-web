@@ -2555,7 +2555,7 @@ pub const STREAM_MAX: usize = 67108864;
 const LINE_MAX: usize = 8192;
 
 #[total]
-fn dec_big(v: &[u8]) -> usize
+pub fn dec_big(v: &[u8]) -> usize
     ensures { result ≡ specs.dec_big 0 v.now }
 {
     let mut rest = v;
@@ -2647,4 +2647,51 @@ pub fn bfeed(cap: usize, s: &mut Bs, xs: &[u8], k: usize, out: &mut Vec<u8>) -> 
         rest = tail;
     }
     used
+}
+
+// ---- The test sink over HTTP/1.1 (BODIES-PLAN.md D16) ----
+
+/// A POST or PUT to /.rattle/sink: its framing under STREAM_MAX, and the content bytes the head holds.
+#[total]
+pub fn sink_head(xs: &[u8]) -> Option<((u8, usize), Vec<u8>)>
+    ensures { result ≡ specs.sink_head xs.now }
+{
+    match split_head(xs) {
+        None => None,
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => None,
+            Some((rl, fields)) => {
+                let (m, t, v) = parts(rl.as_slice());
+                if !((m == b"POST" || m == b"PUT") && t == b"/.rattle/sink" && byte_at(v, 5) == b'1') {
+                    return None;
+                }
+                if !host_ok(fields.as_slice(), byte_at(v, 7) != b'0') || expect_bad(rl.as_slice(), fields.as_slice()) {
+                    return None;
+                }
+                let mut c: Vec<u8> = Vec::new();
+                c.extend_from_copies(b);
+                Some((sframing(STREAM_MAX, rl.as_slice(), fields.as_slice()), c))
+            }
+        },
+    }
+}
+
+#[total]
+pub fn sstart(f: (u8, usize)) -> Bs
+    ensures { result ≡ specs.sstart f }
+{
+    if f.0 == 3 {
+        if f.1 == 10 { (5, 0, cinit(), 0) } else { (4, 0, cinit(), 0) }
+    } else {
+        bstart(f)
+    }
+}
+
+/// The sink's reply at time now once its decoder stopped: 204, 413 past the cap, else 400; Connection: close.
+#[total]
+pub fn sink_out(now: u64, s: &Bs) -> Vec<u8>
+    ensures { result ≡ specs.sink_out now s.now }
+{
+    let k = if s.0 == 3 { 2 } else if s.0 == 5 { 10 } else { 3 };
+    out(true, now, k, true, false)
 }
