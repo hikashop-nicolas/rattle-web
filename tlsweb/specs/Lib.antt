@@ -115,6 +115,14 @@ fed2 g t buf = ((sb (sstep g t buf)).0, (sb (sstep g t buf)).1 ++ (rb (sexpire (
 abbrev pub idle2 : C → List ℕ × C
 idle2 g = rb (sidle g)
 
+-- Why an HTTP/2 connection may end with close_notify (RFC 9113 5.4.1, 6.8): while the serve layer
+-- is open, at any time (the client gone or broken, the deadline before the preface); once it has
+-- closed (its GOAWAY was given), only when everything it gave is sent, or our record numbers are spent.
+pub data Quit2 : C → ℕ → List ℕ → Type 0 where
+  q_open : (g : C) (ss : ℕ) (out : List ℕ) → g.0.0 ≢ 3 → Quit2 g ss out
+  q_sent : (g : C) (ss : ℕ) (out : List ℕ) → out ≡ [] → Quit2 g ss out
+  q_spent : (g : C) (ss : ℕ) (out : List ℕ) → seq_cap ≤ ss → Quit2 g ss out
+
 -- One step: a system call, or a decision on what the client sent.
 pub data Move (chain : List (List ℕ)) (d : List ℕ) (fd : ℕ) : List Exchange → Phase → List ℕ → List Exchange → Phase → List ℕ → Type 0 where
   random : (prev next : List Exchange) (rr : List ℕ)
@@ -197,14 +205,15 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (fd : ℕ) : List Exchang
   -- Any other end of a connection with keys starts with close_notify (RFC 9112 9.8, RFC 8446 6.1).
   notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib ib2 : List ℕ)
     → Move chain d fd now (reading (req c s cs ss head pend)) ib now (writing bye (ap_alert s ss)) ib2
-  -- HTTP/2: an application data record, opened into the serve layer's buffer.
+  -- HTTP/2: an application data record, opened into the serve layer's buffer while it is open
+  -- (after its GOAWAY nothing more is read, RFC 9113 5.4.1).
   h2open : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib m : List ℕ)
-    → ready ib ≡ true → cs < seq_cap
+    → g.0.0 ≢ 3 → ready ib ≡ true → cs < seq_cap
     → ap_in c cs (take 5 (rec_of ib)) (drop 5 (rec_of ib)) ≡ Some m
     → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s (cs + 1) ss g (buf ++ m) out)) (rest_of ib)
-  -- A serve step at clock reading t; what it gives waits in out.
+  -- A serve step at clock reading t, while it is open; what it gives waits in out.
   h2fed : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t : ℕ)
-    → Ticked prev now t
+    → g.0.0 ≢ 3 → Ticked prev now t
     → Move chain d fd prev (reading (h2s c s cs ss g buf out)) ib
         now (reading (h2s c s cs ss (fed2 g t buf).2 (drop (fed2 g t buf).0 buf) (out ++ (fed2 g t buf).1))) ib
   -- What waits goes out in records of at most 2^14 bytes; frames may span records (the record layer
@@ -218,8 +227,9 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (fd : ℕ) : List Exchang
   -- The idle deadline: GOAWAY NO_ERROR waits to go out.
   h2idle : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ)
     → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s cs ss (idle2 g).1 buf (out ++ (idle2 g).0))) ib
-  -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1).
+  -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1), for a reason above.
   h2notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib ib2 : List ℕ)
+    → Quit2 g ss out
     → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib now (writing h2bye (ap_alert s ss)) ib2
 
 -- A connection between events, as the code holds it (tag 1, 2, 3, 4: hello, fin, req, h2s).
@@ -621,12 +631,12 @@ took (chunk _ _ _ _ _ _ _ _ _ _ _) = []
 took (closing _ _ _ _ _ _ _) = []
 took (kept _ _ _ _ _ _ _) = []
 took (notify _ _ _ _ _ _ _ _ _) = []
-took (h2open _ _ _ _ _ _ _ _ _ m _ _ _) = m
-took (h2fed _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2open _ _ _ _ _ _ _ _ _ m _ _ _ _) = m
+took (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2back _ _ _ _ _ _ _ _ _) = []
 took (h2idle _ _ _ _ _ _ _ _ _) = []
-took (h2notify _ _ _ _ _ _ _ _ _ _) = []
+took (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- What a step put in the server's records as a response (not the 100, not close_notify).
 unfoldable pub gave : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
@@ -651,12 +661,12 @@ gave (chunk _ _ _ _ _ rest _ _ _ _ _) = take 16384 rest
 gave (closing _ _ _ _ _ _ _) = []
 gave (kept _ _ _ _ _ _ _) = []
 gave (notify _ _ _ _ _ _ _ _ _) = []
-gave (h2open _ _ _ _ _ _ _ _ _ _ _ _ _) = []
-gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2sent _ _ _ _ _ _ _ out _ _ _) = take 16384 out
 gave (h2back _ _ _ _ _ _ _ _ _) = []
 gave (h2idle _ _ _ _ _ _ _ _ _) = []
-gave (h2notify _ _ _ _ _ _ _ _ _ _) = []
+gave (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- The clock reading a step took, if any.
 unfoldable pub tick : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
@@ -681,12 +691,12 @@ tick (chunk _ _ _ _ _ _ _ _ _ _ _) = []
 tick (closing _ _ _ _ _ _ _) = []
 tick (kept _ _ _ _ _ _ _) = []
 tick (notify _ _ _ _ _ _ _ _ _) = []
-tick (h2open _ _ _ _ _ _ _ _ _ _ _ _ _) = []
-tick (h2fed _ _ _ _ _ _ _ _ _ _ t _) = [ t ]
+tick (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (h2fed _ _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
 tick (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2back _ _ _ _ _ _ _ _ _) = []
 tick (h2idle _ _ _ _ _ _ _ _ _) = []
-tick (h2notify _ _ _ _ _ _ _ _ _ _) = []
+tick (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- All the client's request bytes a run of steps opened, and all the response bytes it sent.
 unfoldable pub heard : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}

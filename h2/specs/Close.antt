@@ -1,0 +1,224 @@
+-- The end of a connection (RFC 9113 5.4.1, 6.8): a step that closes an open connection gives a GOAWAY
+-- frame last, a closed connection gives nothing more, and a GOAWAY from the client changes nothing.
+-- Lemmas, kept with the specs so that tlsweb's proofs can use them.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, ℕ,
+    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from Rattle.http.specs use Resp
+from Rattle.h2.specs use Fr, render, render_all, frame_parse, payload, GOAWAY, PROTOCOL_ERROR, COMPRESSION_ERROR, SETTINGS_TIMEOUT
+from Rattle.h2.specs.Engine use St, Ev, Hr, recv, on_parsed, settle, dispatch, f_goaway, f_settings, with_ph, grant, finish
+from Rattle.h2.specs.Serve use C, R, Rq, Pd, cut, answer, malformed, complete, reply_q, open_rq, dec_c, on_block,
+    on_trailers, on_refused, on_body, on_event, pump, flush, sent_st, live_p, step, stale, note, tail, expire, idle, Fld, regulars
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+pub opt-fs : (o : Option (List Fld)) → (o ≡ None) ⊎ ((fs : List Fld) × (o ≡ Some fs))
+opt-fs None = inl refl
+opt-fs (Some fs) = inr (fs, refl)
+
+pub ra-append : (fs gs : List Fr) → render_all (fs ++ gs) ≡ render_all fs ++ render_all gs
+ra-append [] gs = refl
+ra-append (f ∷ fs) gs = grind (append_assoc, ra-append fs gs)
+
+-- ---- The engine ----
+
+-- Frames that end with a GOAWAY.
+abbrev pub GoawayLast : List Fr → Type 0
+GoawayLast fs = (pre : List Fr) × (last : ℕ) × (code : ℕ) × (fs ≡ pre ++ (f_goaway last code ∷ []))
+
+-- A connection error closes with GOAWAY alone; anything else leaves the connection open.
+pub settle-shuts : (n s : ℕ) (h : Hr) → (settle n s h).3.0 ≡ 3 → (settle n s h).1 ≡ f_goaway h.4.4 h.1 ∷ []
+settle-shuts n s h c = elim (bool-cases (eqb h.0 3)) [
+    inl a ↦ grind (a)
+  | inr a ↦ elim (bool-cases (eqb h.0 2)) [ inl b ↦ absurd (grind (a, b, c)) | inr b ↦ absurd (grind (a, b, c)) ] ]
+
+pub parsed-shuts : (st : St) (m : List ℕ) (o : Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)) → st.0 ≢ 3
+    → (on_parsed st m o).3.0 ≡ 3 → GoawayLast (on_parsed st m o).1
+parsed-shuts st m None n3 h = absurd (n3 h)
+parsed-shuts st m (Some v) n3 h = elim (bool-cases (eqb v.0 3)) [
+    inl e ↦ ([], st.4, v.1, grind (e))
+  | inr e ↦
+      let D : Hr = dispatch st v.0 v.1 v.2 v.3 v.4 (payload m) in
+      let r : on_parsed st m (Some v) ≡ settle (9 + v.5) v.4 D = grind (e) in
+      let L = settle-shuts (9 + v.5) v.4 D (rw (r) at h) in
+      ([], D.4.4, D.1, rw (r) (grind (L))) ]
+
+-- The engine: a step that closes an open connection gives GOAWAY last (goaway-last in proofs/Engine.antt
+-- also names its stream id).
+pub recv-shuts : (st : St) (m : List ℕ) → st.0 ≢ 3 → (recv st m).3.0 ≡ 3 → GoawayLast (recv st m).1
+recv-shuts st m n3 h =
+    let cases : (st.0 ≡ 0) ⊎ ((st.0 < 0) ⊎ (0 < st.0)) = omega in
+    elim cases [
+        inl z ↦ (f_settings ∷ [], st.4, 1, grind (z, h, n3))
+      | inr nz ↦ let r : recv st m ≡ on_parsed st m (frame_parse m) = grind (nz, n3) in
+          rw r (parsed-shuts st m (frame_parse m) n3 (rw (← r) h)) ]
+
+
+pub opt-v : (o : Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)) → (o ≡ None) ⊎ ((v : ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) × (o ≡ Some v))
+opt-v None = inl refl
+opt-v (Some v) = inr (v, refl)
+
+pub settle-n : (n s : ℕ) (h : Hr) → (settle n s h).0 ≡ n
+settle-n n s h = elim (bool-cases (eqb h.0 3)) [
+    inl a ↦ grind (a)
+  | inr a ↦ elim (bool-cases (eqb h.0 2)) [ inl b ↦ grind (a, b) | inr b ↦ grind (a, b) ] ]
+
+pub parsed-uses : (st : St) (m : List ℕ) (o : Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)) → st.0 ≢ 3
+    → (on_parsed st m o).3.0 ≡ 3 → 0 < (on_parsed st m o).0
+parsed-uses st m None n3 h = absurd (n3 h)
+parsed-uses st m (Some v) n3 h = elim (bool-cases (eqb v.0 3)) [
+    inl e ↦ grind (e, settle-n)
+  | inr e ↦ grind (e, settle-n) ]
+
+-- A step that closes an open connection uses bytes (the preface, or the frame it judged), so the
+-- serve layer never drops what it gives (step's "0 bytes used" case).
+pub closing-uses : (st : St) (m : List ℕ) → st.0 ≢ 3 → (recv st m).3.0 ≡ 3 → 0 < (recv st m).0
+closing-uses st m n3 h =
+    let cases : (st.0 ≡ 0) ⊎ ((st.0 < 0) ⊎ (0 < st.0)) = omega in
+    elim cases [
+        inl z ↦ grind (z, h, n3)
+      | inr nz ↦ let r : recv st m ≡ on_parsed st m (frame_parse m) = grind (nz, n3) in
+          rw r (parsed-uses st m (frame_parse m) n3 (rw (← r) h)) ]
+
+-- T-121: a GOAWAY from the client on an open connection, outside a field block, is used whole, sends
+-- nothing and leaves every stream, window and id as they were; its event (kind 6) is ignored below.
+pub goaway-received : (st : St) (m : List ℕ) (v : ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → st.0 ≡ 2 → st.1 ≡ 0
+    → frame_parse m ≡ Some v → v.0 ≡ 0 → v.2 ≡ GOAWAY
+    → recv st m ≡ (9 + v.5, [], (6, 0, 0, 0, 0), with_ph 2 st)
+goaway-received st m v p b f k t = grind (p, b, f, k, t)
+
+-- ---- The serve layer: what closes it ----
+
+-- A handler's result: if it closed the connection, its last frame is a GOAWAY.
+abbrev pub Shuts : R → Type 0
+Shuts r = r.1.0.0 ≡ 3 → GoawayLast r.0
+
+pub cut-shuts : (c : C) (code : ℕ) → Shuts (cut c code)
+cut-shuts c code _ = ([], c.0.4, code, refl)
+
+-- Every other handler keeps the engine's phase.
+pub answer-ph : (c : C) (s : ℕ) (r : Resp) → (answer c s r).1.0.0 ≡ c.0.0
+answer-ph c s r = grind
+
+pub reply-ph : (c : C) (s now : ℕ) (q : Rq) → (reply_q c s now q).1.0.0 ≡ c.0.0
+reply-ph c s now q = grind (answer-ph)
+
+pub complete-ph : (c : C) (s now : ℕ) → (complete c s now).1.0.0 ≡ c.0.0
+complete-ph c s now = grind (reply-ph)
+
+pub open-ph : (c : C) (now s e : ℕ) (fs : List Fld) → (open_rq c now s e fs).1.0.0 ≡ c.0.0
+open-ph c now s e fs = elim (bool-cases (eqb e 1)) [ inl a ↦ grind (a, complete-ph) | inr a ↦ grind (a) ]
+
+pub body-ph : (c : C) (now s e n : ℕ) → (on_body c now s e n).1.0.0 ≡ c.0.0
+body-ph c now s e n = elim (bool-cases (eqb e 1)) [ inl a ↦ grind (a, complete-ph) | inr a ↦ grind (a) ]
+
+pub sent-ph : (p : Pd) (g : ℕ × St) → (sent_st p g).0 ≡ g.1.0
+sent-ph p g = elim (bool-cases (eqb g.0 (length p.1))) [ inl a ↦ grind (a) | inr a ↦ grind (a) ]
+
+pub flush-ph : (st : St) (ps : List Pd) → (flush st ps).1.0 ≡ st.0
+flush-ph st [] = refl
+flush-ph st (p ∷ ps) = elim (bool-cases (eqb (grant st p.0 (length p.1)).0 0)) [
+    inl z ↦ grind (z, flush-ph (grant st p.0 (length p.1)).1 ps)
+  | inr nz ↦ grind (nz, flush-ph (sent_st p (grant st p.0 (length p.1))) ps, sent-ph p (grant st p.0 (length p.1))) ]
+
+pub pump-ph : (c : C) → (pump c).1.0.0 ≡ c.0.0
+pump-ph c = flush-ph c.0 (live_p c.0 c.2)
+
+pub block-shuts : (c : C) (now s e : ℕ) → c.0.0 ≢ 3 → Shuts (on_block c now s e)
+block-shuts c now s e n3 h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ ([], c.0.4, COMPRESSION_ERROR, grind (n))
+  | inr d ↦ elim (bool-cases (ltb c.7 s)) [
+        inl lt ↦ absurd (n3 (grind (h, d.1, lt, open-ph (dec_c c).1 now s e d.0)))
+      | inr ge ↦ absurd (n3 (grind (h, d.1, ge))) ] ]
+
+pub trailers-shuts : (c : C) (now s e : ℕ) → c.0.0 ≢ 3 → Shuts (on_trailers c now s e)
+trailers-shuts c now s e n3 h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ ([], c.0.4, COMPRESSION_ERROR, grind (n))
+  | inr d ↦ elim (bool-cases (eqb e 1 && regulars d.0)) [
+        inl ok ↦ absurd (n3 (grind (h, d.1, ok, complete-ph (dec_c c).1 s now)))
+      | inr bad ↦ absurd (n3 (grind (h, d.1, bad))) ] ]
+
+pub refused-shuts : (c : C) → c.0.0 ≢ 3 → Shuts (on_refused c)
+refused-shuts c n3 h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ ([], c.0.4, COMPRESSION_ERROR, grind (n))
+  | inr d ↦ absurd (n3 (grind (h, d.1))) ]
+
+pub event-shuts : (c : C) (now : ℕ) (ev : Ev) → c.0.0 ≢ 3 → Shuts (on_event c now ev)
+event-shuts c now ev n3 = elim (bool-cases (eqb ev.0 1)) [
+    inl e1 ↦ let r : on_event c now ev ≡ on_block c now ev.1 ev.2 = grind (e1) in rw r (block-shuts c now ev.1 ev.2 n3)
+  | inr n1 ↦ elim (bool-cases (eqb ev.0 2)) [
+        inl e2 ↦ let r : on_event c now ev ≡ on_trailers c now ev.1 ev.2 = grind (n1, e2) in rw r (trailers-shuts c now ev.1 ev.2 n3)
+      | inr n2 ↦ elim (bool-cases (eqb ev.0 3)) [
+            inl e3 ↦ let r : on_event c now ev ≡ on_refused c = grind (n1, n2, e3) in rw r (refused-shuts c n3)
+          | inr n3b ↦ elim (bool-cases (eqb ev.0 4)) [
+                inl e4 ↦ λ h. absurd (n3 (grind (h, n1, n2, n3b, e4, body-ph c now ev.1 ev.2 ev.4)))
+              | inr n4 ↦ λ h. absurd (n3 (grind (h, n1, n2, n3b, n4))) ] ] ] ]
+
+pub tail-shuts : (fs : List Fr) (r : R) → Shuts r → Shuts (tail fs r)
+tail-shuts fs r k h = elim (bool-cases (eqb r.1.0.0 3)) [
+    inl z ↦ let g = k (grind (z)) in (fs ++ g.0, g.1, g.2, grind (z, g.3, append_assoc))
+  | inr nz ↦ absurd (grind (nz, h, pump-ph r.1)) ]
+
+-- A serve step that closes an open connection gives a GOAWAY last: its own (PROTOCOL_ERROR for a stale
+-- id, COMPRESSION_ERROR for a block that does not decode) or the engine's (goaway-last).
+pub step-shuts : (c : C) (now : ℕ) (m : List ℕ) → c.0.0 ≢ 3 → (step c now m).2.0.0 ≡ 3 → GoawayLast (step c now m).1
+step-shuts c now m n3 h = elim (bool-cases (stale c m)) [
+    inl st ↦ ([], c.0.4, PROTOCOL_ERROR, grind (st))
+  | inr ok ↦ elim (bool-cases (eqb (recv c.0 m).0 0)) [
+        inl u0 ↦ absurd (grind (u0, closing-uses c.0 m n3 (grind (ok, u0, h))))
+      | inr u ↦ elim (bool-cases (eqb (recv c.0 m).3.0 3)) [
+            inl cl ↦
+              let g = recv-shuts c.0 m n3 (grind (cl)) in
+              (g.0, g.1, g.2, grind (ok, u, cl, g.3))
+          | inr op ↦
+              let N : C = note c now m (recv c.0 m).3 in
+              let E = event-shuts N now (recv c.0 m).2 (λ e. grind (op, e)) in
+              let T = tail-shuts (recv c.0 m).1 (on_event N now (recv c.0 m).2) E in
+              let r : step c now m ≡ ((recv c.0 m).0, (tail (recv c.0 m).1 (on_event N now (recv c.0 m).2)).0,
+                  (tail (recv c.0 m).1 (on_event N now (recv c.0 m).2)).1) = grind (ok, u, op) in
+              rw r (T (rw (r) at h)) ] ] ]
+
+-- The SETTINGS timeout (§6.5.3) closes with GOAWAY SETTINGS_TIMEOUT, else changes nothing.
+pub expire-shuts : (c : C) (now : ℕ) → c.0.0 ≢ 3 → Shuts (expire c now)
+expire-shuts c now n3 h = elim (bool-cases (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb 5 (now - c.6))) [
+    inl y ↦ ([], c.0.4, SETTINGS_TIMEOUT, grind (y))
+  | inr n ↦ absurd (n3 (grind (n, h))) ]
+
+-- ---- The serve layer: once closed ----
+
+-- After its GOAWAY nothing more is read or sent: a step uses no byte and gives no frame, and the
+-- SETTINGS timeout and the idle deadline (idle-quiet) give nothing.
+pub step-closed : (c : C) (now : ℕ) (m : List ℕ) → c.0.0 ≡ 3
+    → ((step c now m).0 ≡ 0) × ((step c now m).1 ≡ []) × ((step c now m).2.0.0 ≡ 3)
+step-closed c now m h =
+    let ns : stale c m ≡ false = elim (opt-v (frame_parse m)) [ inl n ↦ grind (n) | inr w ↦ grind (w.1, h) ] in
+    (grind (h, ns), grind (h, ns), grind (h, ns))
+
+pub expire-closed : (c : C) (now : ℕ) → c.0.0 ≡ 3 → expire c now ≡ ([], c)
+expire-closed c now h = grind (h)
+
+-- The idle deadline (also idle-goaway and idle-quiet in proofs/ServeTheorems.antt).
+pub idle-goaway2 : (c : C) → (c.0.0 ≡ 1) ⊎ (c.0.0 ≡ 2) → ((idle c).0 ≡ f_goaway c.0.4 0 ∷ []) × ((idle c).1.0.0 ≡ 3)
+idle-goaway2 c h = elim h [ inl a ↦ (grind (a), grind (a)) | inr a ↦ (grind (a), grind (a)) ]
+
+pub idle-quiet2 : (c : C) → c.0.0 ≢ 1 → c.0.0 ≢ 2 → idle c ≡ ([], c)
+idle-quiet2 c a b = grind (a, b)
+
+-- ---- A GOAWAY from the client (T-121) ----
+
+-- The serve layer ignores the event: no frame, no change.
+pub goaway-ignored : (c : C) (now : ℕ) (ev : Ev) → ev.0 ≡ 6 → on_event c now ev ≡ ([], c)
+goaway-ignored c now ev h = grind (h)
+
+-- Over a step: the client's GOAWAY gives what any frame without an event gives (the content waiting for
+-- the windows, pump), and every request entry stays: the streams already open are still answered.
+pub client-goaway : (c : C) (now : ℕ) (m : List ℕ) (v : ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → c.0.0 ≡ 2 → c.0.1 ≡ 0
+    → frame_parse m ≡ Some v → v.0 ≡ 0 → v.2 ≡ GOAWAY
+    → step c now m ≡ (9 + v.5, (pump (note c now m (with_ph 2 c.0))).0, (pump (note c now m (with_ph 2 c.0))).1)
+client-goaway c now m v p b f k t =
+    let ns : stale c m ≡ false = grind (f, t) in
+    grind (ns, goaway-received c.0 m v p b f k t)
