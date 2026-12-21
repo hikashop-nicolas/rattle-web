@@ -28,7 +28,12 @@ On a runner, `tools/ci-setup.sh` moves Docker to the large disk. It also archive
 volume, which holds the Rattle tree, the compiler, Bazel's install base and repository cache, and
 the checked standard library. The archive is cached under a key made from the hash of `pin.env` and
 `Dockerfile.prebuilt`. Changing either file starts a fresh warm-up, which the first `toolchain`
-job saves.
+job saves. The warm-up takes about 16 minutes and produces an archive of about 2.4 GB. A restore
+takes about 1.5 minutes.
+
+GitHub shows a branch only its own caches and those of `main`. Until a run on `main` has saved the
+cache, each new branch warms its own in its first run, which adds about 16 minutes. After that,
+every branch restores the cache from `main`.
 
 ### Evidence
 
@@ -88,6 +93,19 @@ Without `--controls`, `release.sh` keeps its old behaviour and takes the newest
 
 5. After the branch is merged into `main`, delete the remote branch:
    `git push origin --delete BRANCH`. The push of `main` runs the full controls.
+
+## Times
+
+These are wall-clock times from the first runs, on 2026-12-21, at the same sources as `main`
+6d31181. They are not benchmarks.
+
+| Check | Mac (one container, behind the lock) | GitHub |
+|---|---|---|
+| `./release.sh` | about 20 min of building and suites, plus however long it waits in the queue (about 50 min with other jobs) | about 10 min for the whole Release check: three parallel jobs (`trials` 6 to 7 min, `check` 5 to 7 min, `release` 10 min) on a cached toolchain; add about 16 min on a branch's first run |
+| all 828 controls | hours, with other jobs in the queue between trials | 22 min: 20 shards of 6 to 21 min each, then a merge |
+| controls a branch changed | minutes per control, in the queue | 3 to 4 min for a few controls |
+
+Both hosts built the same `tlsweb` and `web` bytes: `tlsweb` sha256 `793f7d41…`, `web` `2684f582…`.
 
 ## What stays on the Mac
 

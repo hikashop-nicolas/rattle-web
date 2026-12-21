@@ -57,13 +57,14 @@ while IFS=$'\t' read -r id name event st concl url started; do
             echo "--- $jname: end of the failed steps' log"
             # The failed step: from its "Run" group to its first error line.
             gh run view "$id" -R "$repo" --job "$jid" --log-failed 2>/dev/null | cut -f3- \
-                | perl -pe 's/^\xef\xbb\xbf//; s/\e\[[0-9;]*m//g; s/^[0-9T:.-]*Z //' | awk '/^##\[group\]Run / { n = 0 } { b[n++] = $0 } /^##\[error\]/ { for (i = 0; i < n; i++) print b[i]; exit }' | tail -40
+                | perl -pe 's/^\xef\xbb\xbf//; s/(\e|\^\[)\[[0-9;]*m//g; s/^[0-9T:.-]*Z //' | awk '/^##\[group\]Run / { n = 0 } { b[n++] = $0 } /^##\[error\]/ { for (i = 0; i < n; i++) print b[i]; exit }' | tail -40
         done <<<"$jobs"
     fi
     if [[ "$name" == "Negative controls" && "$st" == completed ]]; then
         tmp="$(mktemp -d)"
         if gh run download "$id" -R "$repo" -n controls-summary -D "$tmp" 2>/dev/null; then
-            echo "--- merged controls summary"; head -40 "$tmp/summary.txt"
+            echo "--- merged controls summary (compile-only refusals left out; see the artifact)"
+            grep -v -e '^compile-only:' -e '^shard:' "$tmp/summary.txt" | head -40
         fi
         rm -rf "$tmp"
     fi
