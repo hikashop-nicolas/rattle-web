@@ -4,12 +4,12 @@ from RattleGenerated.Prelude use
     None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ, min,
     ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
 from native.List use get_or, length-append, length-take, take-append, drop-append, take-length, drop-length,
-    drop_of_length-le, take-append_of_le, drop-append_of_le, get_or-append
+    drop_of_length-le, take-append_of_le, drop-append_of_le, get_or-append, drop-drop, length-drop
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, subst, ◌∙◌
 from Rattle.fcgi.specs use
     rec_parse, rec_bytes, head8, pad_of, ZEROS, r_version, r_type, r_id, r_len, r_pad, r_size, content, after, b2,
-    Rec, render, render_all, rec_ok, all_ok, rec_of, nv_len, nv_bytes, len_of, nv_with, nv_parse
+    Rec, render, render_all, rec_ok, all_ok, rec_of, nv_len, nv_bytes, len_of, nv_with, nv_parse, nv_item, nv_total, nv_list, nv_next, app_opt
 
 -- The 16-bit number written by head8 reads back.
 pub word2 : (v : ℕ) → v < 65536 → v / 256 % 256 * 256 + v % 256 ≡ v
@@ -149,3 +149,79 @@ nv-roundtrip k v rest hk hv =
       omega (length-append (nv_len (length k)) (nv_len (length v) ++ (k ++ (v ++ rest))),
              length-append (nv_len (length v)) (k ++ (v ++ rest)), length-append k (v ++ rest), length-append v rest) in
     subst P (sym (nv-split k v rest)) (rw (a, d, b, l) (grind))
+
+pub take-front : (p x : List ℕ) → take (length p) (p ++ x) ≡ p
+take-front p x =
+    let z : length p - length p ≡ 0 = omega in
+    rw (take-append (length p) p x, take-length p, z) (append-nil p)
+
+-- What a pair's name, value and size read as, on the pair followed by anything.
+pub nv-item-rt : (k v rest : List ℕ)
+    → (nv_item (nv_bytes k v ++ rest) (length k, length v, length (nv_len (length k)) + length (nv_len (length v))) ≡ (k, v))
+    × (drop (nv_total (Some (length k, length v, length (nv_len (length k)) + length (nv_len (length v))))) (nv_bytes k v ++ rest) ≡ rest)
+nv-item-rt k v rest =
+    let a = nv_len (length k) in
+    let b = nv_len (length v) in
+    let y = k ++ (v ++ rest) in
+    let d0 : drop (length a + length b) (a ++ (b ++ y)) ≡ y =
+      sym (drop-drop (length b) (length a) (a ++ (b ++ y))) ∙ rw (drop-front a (b ++ y)) (drop-front b y) in
+    let d1 : drop (length a + length b + length k) (a ++ (b ++ y)) ≡ v ++ rest =
+      sym (drop-drop (length k) (length a + length b) (a ++ (b ++ y))) ∙ rw d0 (drop-front k (v ++ rest)) in
+    let d2 : drop (length a + length b + length k + length v) (a ++ (b ++ y)) ≡ rest =
+      sym (drop-drop (length v) (length a + length b + length k) (a ++ (b ++ y))) ∙ rw d1 (drop-front v rest) in
+    let P : List ℕ → Type 0 = λ m.
+        (nv_item m (length k, length v, length a + length b) ≡ (k, v))
+        × (drop (nv_total (Some (length k, length v, length a + length b))) m ≡ rest) in
+    subst P (sym (nv-split k v rest))
+      (rw (d0, d1, take-front k (v ++ rest), take-front v rest) refl, d2)
+
+pub opt-cases : (o : Option (ℕ × ℕ × ℕ)) → (o ≡ None) ⊎ ((p : ℕ × ℕ × ℕ) × (o ≡ Some p))
+opt-cases None = inl refl
+opt-cases (Some p) = inr (p, refl)
+
+-- A pair that parses takes at least two bytes, and no more than there are.
+pub nv-fits : (m : List ℕ) (p : ℕ × ℕ × ℕ) → nv_parse m ≡ Some p → (2 ≤ p.2) × (p.2 + p.0 + p.1 ≤ length m)
+nv-fits m p e = (grind (e), grind (e))
+
+pub nv_list-fuel : (k j : ℕ) (m : List ℕ) → length m ≤ k → length m ≤ j → nv_list k m ≡ nv_list j m
+unfolding nv_list
+nv_list-fuel zero zero m _ _ = refl
+nv_list-fuel zero (suc j) m h1 h2 = grind (h1)
+nv_list-fuel (suc k) zero m h1 h2 = grind (h2)
+nv_list-fuel (suc k) (suc j) m h1 h2 =
+    let cs : (length m ≡ 0) ⊎ (0 < length m) = omega in
+    elim cs [
+      inl z ↦ grind (z)
+    | inr q ↦
+        elim (opt-cases (nv_parse m)) [
+          inl n ↦ rw n (grind (q))
+        | inr s ↦
+            let f = nv-fits m s.0 s.1 in
+            let l = length-drop (s.0.2 + s.0.0 + s.0.1) m in
+            let r = nv_list-fuel k j (drop (s.0.2 + s.0.0 + s.0.1) m) (omega (l, f.0, f.1, h1)) (omega (l, f.0, f.1, h2)) in
+            rw s.1 (grind (q, r)) ] ]
+
+-- ---- Steps of the pair list, for the decoder's loop ----
+
+pub nv_list-empty : (m : List ℕ) → length m ≡ 0 → nv_list (length m) m ≡ Some []
+unfolding nv_list
+nv_list-empty m h = rw h (grind (h))
+
+pub nv_list-pos : (m : List ℕ) → 0 < length m → nv_list (length m) m
+    ≡ nv_next m (nv_parse m) (nv_list (length (drop (nv_total (nv_parse m)) m)) (drop (nv_total (nv_parse m)) m))
+unfolding nv_list
+nv_list-pos m h =
+    elim (opt-cases (nv_parse m)) [
+      inl n ↦ let e : length m ≡ suc (length m - 1) = omega in rw (e, n) (grind (h))
+    | inr s ↦
+        let f = nv-fits m s.0 s.1 in
+        let l = length-drop (s.0.2 + s.0.0 + s.0.1) m in
+        let fu = nv_list-fuel (length m - 1) (length (drop (s.0.2 + s.0.0 + s.0.1) m)) (drop (s.0.2 + s.0.0 + s.0.1) m)
+            (omega (l, f.0, f.1, h)) (omega) in
+        let e : length m ≡ suc (length m - 1) = omega in
+        rw (e, s.1) (grind (h, fu)) ]
+
+pub app_opt-next : (xs : List (List ℕ × List ℕ)) (m : List ℕ) (p : ℕ × ℕ × ℕ) (r : Option (List (List ℕ × List ℕ)))
+    → app_opt xs (nv_next m (Some p) r) ≡ app_opt (xs ++ (nv_item m p ∷ [])) r
+app_opt-next xs m p None = refl
+app_opt-next xs m p (Some ys) = grind (append_assoc)

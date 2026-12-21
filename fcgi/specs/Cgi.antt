@@ -1,0 +1,109 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from Rattle.fcgi.specs use nv_bytes
+
+-- The CGI/1.1 environment sent as FCGI_PARAMS (RFC 3875 §4.1, FastCGI §6.2), and the CGI reply read
+-- from FCGI_STDOUT (RFC 3875 §6).
+
+abbrev pub Pair : Type 0
+Pair = List ℕ × List ℕ
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes xs ys = list_eq (λ x y. is_eq (nat_cmp x y)) xs ys
+
+-- The params stream: the pairs, encoded one after the other (§3.4, §5.2).
+abbrev pub enc : List Pair → List ℕ
+enc [] = []
+enc (p ∷ ps) = nv_bytes p.0 p.1 ++ enc ps
+
+-- ---- Meta-variables (§4.1) ----
+
+-- A request description is a list of 14 values, in this order (D1 of the integration fills it):
+-- 0 REQUEST_METHOD, 1 SCRIPT_FILENAME, 2 SCRIPT_NAME, 3 PATH_INFO, 4 QUERY_STRING, 5 REQUEST_URI,
+-- 6 DOCUMENT_ROOT, 7 SERVER_NAME, 8 SERVER_PORT, 9 SERVER_PROTOCOL, 10 REMOTE_ADDR, 11 REMOTE_PORT,
+-- 12 CONTENT_TYPE, 13 CONTENT_LENGTH. A missing value is empty.
+abbrev pub val : List (List ℕ) → ℕ → List ℕ
+val d i = get_or d i []
+
+-- Always sent, even empty (§4.1.7: "the server MUST set this variable; if the Script-URI does not
+-- include a query component, the QUERY_STRING MUST be defined as an empty string").
+abbrev pub always : List ℕ → List ℕ → List Pair
+always n v = (n, v) ∷ []
+
+-- Sent only when not empty: §4.1.2 CONTENT_LENGTH "If no data is attached, then this
+-- metavariable is either NULL or not set", §4.1.3 CONTENT_TYPE "If there is no content-type
+-- field ... the server MUST NOT set this variable", §4.1.5 PATH_INFO when there is none.
+abbrev pub unless_empty : List ℕ → List ℕ → List Pair
+unless_empty n v = cond (eqb (length v) 0) [] ((n, v) ∷ [])
+
+-- §4.1.4 GATEWAY_INTERFACE "CGI/1.1"; §4.1.17 SERVER_SOFTWARE "MUST be set".
+abbrev pub metas : List (List ℕ) → Bool → List Pair
+metas d https =
+    always (bytes "GATEWAY_INTERFACE") (bytes "CGI/1.1")
+    ++ always (bytes "SERVER_SOFTWARE") (bytes "rattle-web")
+    ++ always (bytes "REQUEST_METHOD") (val d 0)
+    ++ always (bytes "SCRIPT_FILENAME") (val d 1)
+    ++ always (bytes "SCRIPT_NAME") (val d 2)
+    ++ unless_empty (bytes "PATH_INFO") (val d 3)
+    ++ always (bytes "QUERY_STRING") (val d 4)
+    ++ always (bytes "REQUEST_URI") (val d 5)
+    ++ always (bytes "DOCUMENT_ROOT") (val d 6)
+    ++ always (bytes "SERVER_NAME") (val d 7)
+    ++ always (bytes "SERVER_PORT") (val d 8)
+    ++ always (bytes "SERVER_PROTOCOL") (val d 9)
+    ++ always (bytes "REMOTE_ADDR") (val d 10)
+    ++ always (bytes "REMOTE_PORT") (val d 11)
+    ++ unless_empty (bytes "CONTENT_TYPE") (val d 12)
+    ++ unless_empty (bytes "CONTENT_LENGTH") (val d 13)
+    ++ cond https (always (bytes "HTTPS") (bytes "on")) []
+
+-- ---- Header fields (§4.1.18) ----
+
+-- "The HTTP header field name is converted to upper case, has all occurrences of "-" replaced
+-- with "_" and has "HTTP_" prepended to give the meta-variable name."
+abbrev pub up : ℕ → ℕ
+up c = cond (eqb c 45) 95 (cond (leb 97 c && leb c 122) (c - 32) c)
+
+abbrev pub ups : List ℕ → List ℕ
+ups [] = []
+ups (c ∷ n) = up c ∷ ups n
+
+abbrev pub cgi_name : List ℕ → List ℕ
+cgi_name n = bytes "HTTP_" ++ ups n
+
+abbrev pub has_us : List ℕ → Bool
+has_us [] = false
+has_us (c ∷ n) = eqb c 95 || has_us n
+
+-- D8: dropped after conversion, so no spelling of the name gets through: Proxy (httpoxy,
+-- CVE-2016-5385), and Content-Type and Content-Length ("The server is not required to create
+-- meta-variables for all the header fields that it receives ... those carrying authentication
+-- information ... or that are available to the script in other meta-variables").
+abbrev pub dropped : List ℕ → Bool
+dropped x = eq_bytes x (bytes "HTTP_PROXY") || eq_bytes x (bytes "HTTP_CONTENT_TYPE")
+    || eq_bytes x (bytes "HTTP_CONTENT_LENGTH")
+
+-- D8: a name with "_" is dropped (it would collide with the same name spelled with "-").
+abbrev pub keep : List ℕ → Bool
+keep n = not (eqb (length n) 0) && not (has_us n) && not (dropped (cgi_name n))
+
+abbrev pub hdrs : List Pair → List Pair
+hdrs [] = []
+hdrs (f ∷ fs) = cond (keep f.0) ((cgi_name f.0, f.1) ∷ hdrs fs) (hdrs fs)
+
+-- All the params of a request: the description d, whether it came over TLS, its fields fs.
+abbrev pub pairs : List (List ℕ) → Bool → List Pair → List Pair
+pairs d https fs = metas d https ++ hdrs fs
+
+abbrev pub params : List (List ℕ) → Bool → List Pair → List ℕ
+params d https fs = enc (pairs d https fs)
+
+-- Whether some pair is named x.
+abbrev pub named : List ℕ → List Pair → Bool
+named x [] = false
+named x (p ∷ ps) = eq_bytes p.0 x || named x ps

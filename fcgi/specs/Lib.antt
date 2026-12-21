@@ -1,10 +1,12 @@
 pub mod Allows
 pub mod Client
+pub mod Cgi
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
     ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_or
+from text.TextBytes use bytes
 
 -- FastCGI 1.0 records (FastCGI Specification, Open Market, 1996, §3), as a Responder client sends
 -- and receives them. Section numbers below are the specification's.
@@ -175,3 +177,50 @@ app_status c = b4 c 0
 
 abbrev pub protocol_status : List ℕ → ℕ
 protocol_status c = get_or c 4 0
+
+-- ---- A list of name-value pairs, as FCGI_GET_VALUES_RESULT holds (§4.1) ----
+
+-- The bytes the pair at the start of m takes, when it parses.
+abbrev pub nv_total : Option (ℕ × ℕ × ℕ) → ℕ
+nv_total None = 0
+nv_total (Some p) = p.2 + p.0 + p.1
+
+abbrev pub nv_item : List ℕ → ℕ × ℕ × ℕ → List ℕ × List ℕ
+nv_item m p = (take p.0 (drop p.2 m), take p.1 (drop (p.2 + p.0) m))
+
+abbrev pub nv_next : List ℕ → Option (ℕ × ℕ × ℕ) → Option (List (List ℕ × List ℕ)) → Option (List (List ℕ × List ℕ))
+nv_next m None r = None
+nv_next m (Some p) None = None
+nv_next m (Some p) (Some ps) = Some (nv_item m p ∷ ps)
+
+-- The pairs of m, read one after the other (at most k of them); None if one does not fit.
+unfoldable pub nv_list : ℕ → List ℕ → Option (List (List ℕ × List ℕ))
+nv_list zero m = cond (eqb (length m) 0) (Some []) None
+nv_list (suc k) m = cond (eqb (length m) 0) (Some [])
+    (nv_next m (nv_parse m) (nv_list k (drop (nv_total (nv_parse m)) m)))
+
+abbrev pub app_opt : List (List ℕ × List ℕ) → Option (List (List ℕ × List ℕ)) → Option (List (List ℕ × List ℕ))
+app_opt xs None = None
+app_opt xs (Some ys) = Some (xs ++ ys)
+
+-- ---- §4.1: FCGI_GET_VALUES and its result; §4.2: FCGI_UNKNOWN_TYPE ----
+
+-- "The Web server can query specific variables within the application ... The application
+-- receives the query ... with all values empty": the three variables §4.1 defines, on request id 0.
+abbrev pub values_query : List ℕ
+values_query = render_all ((GET_VALUES, 0,
+    nv_bytes (bytes "FCGI_MAX_CONNS") [] ++ nv_bytes (bytes "FCGI_MAX_REQS") [] ++ nv_bytes (bytes "FCGI_MPXS_CONNS") []) ∷ [])
+
+abbrev pub vkind : Option (List (List ℕ × List ℕ)) → ℕ × List (List ℕ × List ℕ)
+vkind None = (2, [])
+vkind (Some ps) = (1, ps)
+
+-- The answer: (0, []) while incomplete; (1, pairs) for a FCGI_GET_VALUES_RESULT whose pairs parse;
+-- (3, []) for FCGI_UNKNOWN_TYPE (an application without GET_VALUES); (2, []) for anything else.
+abbrev pub on_values : List ℕ → Option (ℕ × ℕ × ℕ × ℕ × ℕ) → ℕ × List (List ℕ × List ℕ)
+on_values m None = (0, [])
+on_values m (Some v) = cond (eqb v.0 0 && eqb v.1 UNKNOWN_TYPE && eqb v.2 0) (3, [])
+    (cond (eqb v.0 0 && eqb v.1 GET_VALUES_RESULT && eqb v.2 0) (vkind (nv_list (length (content m)) (content m))) (2, []))
+
+abbrev pub values_reply : List ℕ → ℕ × List (List ℕ × List ℕ)
+values_reply m = on_values m (rec_parse m)

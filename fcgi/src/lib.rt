@@ -3,6 +3,8 @@
 
 // The request and its reply (§5, §6.2), as pure functions.
 pub mod client;
+// The CGI environment (RFC 3875 §4.1) and the CGI reply (§6).
+pub mod cgi;
 
 ghost { from native.List use get_or };
 
@@ -135,4 +137,64 @@ pub fn end_status(c: &[u8]) -> (usize, usize)
     ensures { result ≡ (specs.app_status c.now, specs.protocol_status c.now) }
 {
     (b4(c, 0), at(c, 4))
+}
+
+// n bytes from byte a.
+#[total]
+pub fn copy(m: &[u8], a: usize, n: usize) -> Vec<u8>
+    requires { a + n ≤ length m.now }
+    ensures { result ≡ take n (drop a m.now) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(m.split_at(a).1.split_at(n).0);
+    v
+}
+
+// The name-value pairs of m, None if one does not fit (§3.4).
+#[total]
+pub fn nv_list(m: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>>
+    ensures { result ≡ specs.nv_list (length m.now) m.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut rest = m;
+    while rest.len() > 0 {
+        let Some(p) = nv_parse(rest) else { return None; };
+        let k = copy(rest, p.2, p.0);
+        let v = copy(rest, p.2 + p.0, p.1);
+        out.push((k, v));
+        rest = rest.split_at(p.2 + p.0 + p.1).1;
+    }
+    Some(out)
+}
+
+// FCGI_GET_VALUES for FCGI_MAX_CONNS, FCGI_MAX_REQS and FCGI_MPXS_CONNS (§4.1).
+#[total]
+pub fn values_query() -> Vec<u8>
+    ensures { result ≡ specs.values_query }
+{
+    let mut c: Vec<u8> = Vec::new();
+    nv_render(&mut c, b"FCGI_MAX_CONNS", &[]);
+    nv_render(&mut c, b"FCGI_MAX_REQS", &[]);
+    nv_render(&mut c, b"FCGI_MPXS_CONNS", &[]);
+    let mut out: Vec<u8> = Vec::new();
+    rec_render(&mut out, 9, 0, c.as_slice());
+    out
+}
+
+// The answer to values_query: (0, []) incomplete, (1, pairs), (2, []) bad, (3, []) UNKNOWN_TYPE.
+#[total]
+pub fn values_reply(m: &[u8]) -> (usize, Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { result ≡ specs.values_reply m.now }
+{
+    let Some(v) = rec_parse(m) else { return (0, Vec::new()); };
+    if v.0 == 0 && v.1 == 11 && v.2 == 0 {
+        return (3, Vec::new());
+    }
+    if !(v.0 == 0 && v.1 == 10 && v.2 == 0) {
+        return (2, Vec::new());
+    }
+    match nv_list(m.split_at(8).1.split_at(v.3).0) {
+        None => (2, Vec::new()),
+        Some(ps) => (1, ps),
+    }
 }

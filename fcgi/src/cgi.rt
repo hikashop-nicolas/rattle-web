@@ -1,0 +1,122 @@
+// The CGI/1.1 environment sent as FCGI_PARAMS (RFC 3875 §4.1), and the CGI reply (§6).
+use crate::nv_render;
+
+ghost { use Rattle.fcgi.specs.Cgi as G };
+ghost { from text.TextBytes use bytes };
+
+// One pair, always sent.
+#[total]
+fn always(out: &mut Vec<u8>, n: &[u8], v: &[u8])
+    ensures { out.new ≡ out.old ++ G.enc (G.always n.now v.now) }
+{
+    nv_render(out, n, v);
+}
+
+// The value at i of the description, sent always or only when not empty.
+#[total]
+fn meta(out: &mut Vec<u8>, n: &[u8], d: &[Vec<u8>], i: usize, opt: bool)
+    ensures { out.new ≡ out.old ++ G.enc (cond opt (G.unless_empty n.now (G.val d.now i)) (G.always n.now (G.val d.now i))) }
+{
+    if i < d.len() {
+        let v = d[i].as_slice();
+        if !(opt && v.len() == 0) {
+            nv_render(out, n, v);
+        }
+    } else if !opt {
+        nv_render(out, n, &[]);
+    }
+}
+
+// §4.1.18: upper case, "-" to "_".
+#[total]
+fn up(c: u8) -> u8
+    ensures { result ≡ G.up c }
+{
+    if c == 45 { 95 } else if c >= 97 && c <= 122 { c - 32 } else { c }
+}
+
+#[total]
+pub fn cgi_name(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ G.cgi_name n.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(b"HTTP_");
+    for &c in n {
+        v.push(up(c));
+    }
+    v
+}
+
+#[total]
+fn has_us(n: &[u8]) -> bool
+    ensures { result ≡ G.has_us n.now }
+{
+    for &c in n {
+        if c == 95 {
+            return true;
+        }
+    }
+    false
+}
+
+// D8: which request fields become HTTP_* params.
+#[total]
+pub fn keep(n: &[u8]) -> bool
+    ensures { result ≡ G.keep n.now }
+{
+    if n.len() == 0 || has_us(n) {
+        return false;
+    }
+    let x = cgi_name(n);
+    let s = x.as_slice();
+    !(s == b"HTTP_PROXY" || s == b"HTTP_CONTENT_TYPE" || s == b"HTTP_CONTENT_LENGTH")
+}
+
+#[total]
+fn fields(out: &mut Vec<u8>, fs: &[(Vec<u8>, Vec<u8>)])
+    ensures { out.new ≡ out.old ++ G.enc (G.hdrs fs.now) }
+{
+    for f in fs {
+        if keep(f.0.as_slice()) {
+            let x = cgi_name(f.0.as_slice());
+            nv_render(out, x.as_slice(), f.1.as_slice());
+        }
+    }
+}
+
+// HTTPS=on over TLS.
+#[total]
+fn tls(out: &mut Vec<u8>, https: bool)
+    ensures { out.new ≡ out.old ++ G.enc (cond https (G.always (bytes "HTTPS") (bytes "on")) []) }
+{
+    if https {
+        always(out, b"HTTPS", b"on");
+    }
+}
+
+// The params of a request: description d (14 values, see the spec), TLS or not, request fields fs.
+#[total]
+pub fn params(d: &[Vec<u8>], https: bool, fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ G.params d.now https fs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    always(&mut out, b"GATEWAY_INTERFACE", b"CGI/1.1");
+    always(&mut out, b"SERVER_SOFTWARE", b"rattle-web");
+    meta(&mut out, b"REQUEST_METHOD", d, 0, false);
+    meta(&mut out, b"SCRIPT_FILENAME", d, 1, false);
+    meta(&mut out, b"SCRIPT_NAME", d, 2, false);
+    meta(&mut out, b"PATH_INFO", d, 3, true);
+    meta(&mut out, b"QUERY_STRING", d, 4, false);
+    meta(&mut out, b"REQUEST_URI", d, 5, false);
+    meta(&mut out, b"DOCUMENT_ROOT", d, 6, false);
+    meta(&mut out, b"SERVER_NAME", d, 7, false);
+    meta(&mut out, b"SERVER_PORT", d, 8, false);
+    meta(&mut out, b"SERVER_PROTOCOL", d, 9, false);
+    meta(&mut out, b"REMOTE_ADDR", d, 10, false);
+    meta(&mut out, b"REMOTE_PORT", d, 11, false);
+    meta(&mut out, b"CONTENT_TYPE", d, 12, true);
+    meta(&mut out, b"CONTENT_LENGTH", d, 13, true);
+    tls(&mut out, https);
+    fields(&mut out, fs);
+    out
+}
