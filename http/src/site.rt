@@ -903,3 +903,44 @@ pub fn site_head(now: u64, keep: bool, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], 
     }
     (site_reply(true, now, close, hd, sh_k(kind), b""), 0, 0, !close)
 }
+
+// What a site opens for a path: the relative path (NUL-ended, at most 4096 bytes), the name the type
+// comes from, and whether the path ended with '/'. None: refused (404).
+#[total]
+pub fn target(q: &[u8], index: &[u8]) -> Option<(Vec<u8>, Vec<u8>, bool)>
+    ensures value { result ≡ S.target q.now index.now }
+    ensures string { (S.seg_ok index.now ≡ true) → (is_string (S.tpath result) ≡ true) }
+{
+    match map_path(q) {
+        None => None,
+        Some((segs, sl)) => {
+            let ss = site_segs(segs, sl, index);
+            let p = rel(ss.as_slice());
+            if p.len() > 4096 {
+                return None;
+            }
+            Some((p, last_seg(ss.as_slice()), sl))
+        }
+    }
+}
+
+// A little-endian u64 at i, as secs_of reads one: 0 when its top bit is set.
+#[total]
+fn w64(b: &[u8], i: usize) -> u64
+    ensures { result ≡ S.w64 b.now i }
+{
+    if i > 1024 { return 0; }
+    if at(b, i + 7) >= 128 { return 0; }
+    at(b, i) as u64 + 256 * (at(b, i + 1) as u64 + 256 * (at(b, i + 2) as u64 + 256 * (at(b, i + 3) as u64
+        + 256 * (at(b, i + 4) as u64 + 256 * (at(b, i + 5) as u64 + 256 * (at(b, i + 6) as u64 + 256 * at(b, i + 7) as u64))))))
+}
+
+// What fstat gave (x86-64 struct stat): kind (0 a file, 1 a folder, 3 anything else), size, mtime.
+#[total]
+pub fn stat_info(b: &[u8]) -> (u8, u64, u64, u64)
+    ensures { result ≡ S.stat_info b.now }
+{
+    let t = at(b, 25) / 16;
+    let kind = if t == 8 { 0 } else if t == 4 { 1 } else { 3 };
+    (kind, w64(b, 48), w64(b, 88), w64(b, 96))
+}
