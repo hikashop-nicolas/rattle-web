@@ -172,5 +172,47 @@ python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); open(p, "w").write(
 wait "$pid"; rc=$?
 check "rewriting controls.sh during a run is safe" '[[ $rc -eq 0 && $(outcome self 1) == refused/proof ]] && grep -q "^refused: 1" "$top/self/out.txt"'
 
+# 9. Slices and line selections cover each control once; the merge tool joins and judges them.
+make_repo slice
+printf '# head\nfn base ||| fn base GOAL\nweb: fn base ||| fn base WEBPROOF\nfn base ||| fn base TYPE\nweb: fn base ||| fn base WEBPROOF again\nfn base ||| fn base FIELD\n' > "$top/slice/ctl.txt"
+for k in 1 2 3 4; do
+    run slice --slice "$k/4" ctl.txt; src_rc[$k]=$rc
+    mv "$top/slice/logs/run" "$top/slice/logs/s$k"
+done
+check "every slice of an all-refused file exits 0" '[[ ${src_rc[1]}${src_rc[2]}${src_rc[3]}${src_rc[4]} == 0000 ]]'
+check "slices cover each control exactly once" '[[ "$(cat "$top/slice/logs"/s*/results.tsv | grep -o "^L[0-9]*" | sort | tr "\n" " ")" == "L2 L3 L4 L5 L6 " ]]'
+check "a slice runs only the trials it needs" '! grep -q "webdev" "$top/slice/logs/s1/"baseline-* 2>/dev/null && ls "$top/slice/logs/s1" | grep -q "^baseline-dev.log$" && ! ls "$top/slice/logs/s1" | grep -q webdev'
+tools="$src/tools"
+"$tools/controls-merge.sh" --expect 4 --out "$top/slice/logs/merged" "$top/slice/logs"/s* > /dev/null; rc=$?
+check "merge of complete all-refused shards exits 0" '[[ $rc -eq 0 ]] && grep -q "^refused: 5$" "$top/slice/logs/merged/summary.txt" && grep -q "^survived: 0$" "$top/slice/logs/merged/summary.txt"'
+"$tools/controls-merge.sh" --expect 5 --out "$top/slice/logs/m2" "$top/slice/logs"/s* "$top/slice/logs/nosuch" > /dev/null; rc=$?
+check "merge with a missing shard fails" '[[ $rc -ne 0 ]] && grep -q "^missing shard: nosuch" "$top/slice/logs/m2/summary.txt"'
+run slice --slice 1/9 ctl.txt
+check "an empty slice exits 0 with a zero summary" '[[ $rc -eq 0 ]] && grep -q "^refused: 0$" "$top/slice/logs/run/summary.txt"'
+rm -rf "$top/slice/logs/run"
+printf 'fn base ||| fn base GOAL\nfn base ||| fn base SURVIVE\nfn base ||| fn base TYPE\n' > "$top/slice/ctl2.txt"
+run slice --lines 1,3 ctl2.txt
+check "--lines runs only the listed lines" '[[ $rc -eq 0 && $(outcome slice 1) == refused/proof && $(outcome slice 3) == refused/compile && -z "$(outcome slice 2)" ]]'
+mv "$top/slice/logs/run" "$top/slice/logs/l1"
+run slice --lines 2 ctl2.txt
+mv "$top/slice/logs/run" "$top/slice/logs/l2"
+"$tools/controls-merge.sh" --expect 2 --out "$top/slice/logs/m3" "$top/slice/logs/l1" "$top/slice/logs/l2" > /dev/null; rc=$?
+check "merge with a survivor fails and names it" '[[ $rc -ne 0 ]] && grep -q "^survived: L2-" "$top/slice/logs/m3/summary.txt"'
+run slice --lines x ctl2.txt
+check "bad --lines fails the setup (exit 2)" '[[ $rc -eq 2 ]]'
+run slice --slice 5/4 ctl2.txt
+check "bad --slice fails the setup (exit 2)" '[[ $rc -eq 2 ]]'
+
+# 10. controls-changed lists the control lines a commit adds or changes against its base.
+make_repo changed
+(cd "$top/changed" && printf '# c\nfn base ||| fn base GOAL\nfn base ||| fn base TYPE\n' > controls.txt && git add controls.txt \
+    && git -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -qm "test: controls" && git branch -q base \
+    && printf '# c\nfn base ||| fn base GOAL\n# new\nfn base ||| fn base FIELD\nfn base ||| fn base TYPE2\n' > controls.txt \
+    && git -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -qam "test: change")
+got="$(cd "$top/changed" && "$tools/controls-changed.sh" base)"
+check "controls-changed lists added and changed control lines only" '[[ "$got" == "4-5" ]]'
+got="$(cd "$top/changed" && "$tools/controls-changed.sh" HEAD)"
+check "controls-changed prints nothing without changes" '[[ -z "$got" ]]'
+
 [[ $fails -eq 0 ]] && echo "all controls runner tests pass" || echo "$fails controls runner test(s) failed"
 exit $((fails > 0))
