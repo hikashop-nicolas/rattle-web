@@ -12,7 +12,7 @@ per-site options will be more fields of a site block.
 - **H1. Syntax.** A `host NAME [NAME...]` line starts a site block; the `root`, `index` and `location`
   lines after it, up to the next `host` line, belong to that site. The lines before the first `host`
   line are the default site, as today. A config without a `host` line is exactly today's config
-  (`conf-nohost`, `pick-plain`, `known-nil` below).
+  (`conf-nohost`, `hroute-plain`, `known-nil` below).
   - In each block: `root` once and required, `index` at most once (default `index.html`),
     `location` lines as MAPPINGS-PLAN.md M1 (a prefix given twice is refused within a block; the same
     prefix in two sites is fine).
@@ -46,8 +46,8 @@ per-site options will be more fields of a site block.
 - **H5. Representation.** The parser keeps per block `(root, root given, index, index given,
   locations)` and per host site `(names, line, block)`. tlsweb's `Site` becomes `(root fd, index,
   locations, host sites)`, a host site being `(names, root fd, index, locations)`: the default site keeps
-  its three fields, so the mappings proofs keep their shape. One pure function `pick site h` gives the
-  chosen site's `(root fd, index, locations)`; `sway site h q` is `route` on it. The request the site
+  its three fields, so the mappings proofs keep their shape. The pure function `pick hs h` gives the chosen
+  host site (none: the default site) and `hroute` is `route` on it; tlsweb's `sway site h q` is `hroute`. The request the site
   answers carries its host name: `site_req`'s result and h2's parked request (`Wq`) get it as one more
   field, and a file reply's source (`Src`, h2's `Fsrc`) keeps it so every piece reopens beneath the
   same site.
@@ -66,10 +66,12 @@ per-site options will be more fields of a site block.
 | `conf-ok` (extended) | `http/proofs/Site.antt` | an accepted config: every block has a safe root and index and safe locations without a prefix twice; at most 64 locations in all and 16 host sites; every name a DNS name, no name twice (built-ins included) |
 | `conf-nohost` | `http/proofs/Site.antt` | a file with no `host` line gives no host site |
 | `known-nil` | `http/proofs/Site.antt` | with no configured name, a known host is exactly today's `site_host` |
-| `pick-name`, `pick-builtin`, `pick-unique` | `http/proofs/Site.antt` | headline 1: the chosen site is the host site whose names contain the host (case-insensitively) when there is one, the default site when the host is empty or built-in; with names unique, the site holding the host is the one chosen |
-| `pick-plain` | `http/proofs/Site.antt` | with no host site, `pick` is the default site: `sway` is today's `route` |
-| `site-known` | `http/proofs/Site.antt` | a request the site answers (`site_req`, `site_route`) has a known host, so `pick` never falls back for a configured name it should not |
-| I/O spec | `tlsweb/specs/Lib.antt` | headline 2: every `openat2` has the descriptor of the site `pick` chose for the request's host (which `Configured` ties to an `openat` of that site's folder at start) and a path from `route` |
+| `hroute-builtin`, `hroute-pick`, `pick_in-holds`, `pick_in-none` | `http/proofs/Site.antt` | headline 1: an empty or built-in host name goes to the default site; any other goes to a host site whose names hold it (case-insensitively), and to the default site only when no host site holds it (then the 421 check has refused it already) |
+| `pick-unique` (with `ieq-det`, `nd-match`) | `http/proofs/Site.antt` | headline 1, uniqueness: with no name twice, as `conf-ok` gives, the host site whose names hold the host is the one chosen |
+| `hroute-plain` | `http/proofs/Site.antt` | with no host site every request goes to the default site: `sway` is today's `route` |
+| `hopen-names`, `configured-unique` | `tlsweb/proofs/Lib.antt` | the started server's names are the file's (`HOpen` copies them), so `pick-unique` holds for the running site |
+| `open_hosts`, `configure` contracts | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | each host site's root and locations opened once at start, in file order (`HOpen`), every call of it in the log (`HOpening`), a refusal naming the host line or the location line (`HFailed`) |
+| I/O spec | `tlsweb/specs/Lib.antt` | headline 2: every `openat2` of a request or of a file's piece is beneath the descriptor `hroute` gives for the request's host name (`sway site host path`), on HTTP/1.1 and HTTP/2; the host rides in `Req`, the h2 `Wq` and the piece source `Src` |
 
 ## Phases
 

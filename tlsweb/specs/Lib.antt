@@ -1,5 +1,6 @@
 pub from Rattle.http.specs use rstate, answer, stop, served, keep, cont, r100, secs_of
-pub from Rattle.http.specs.Site use conf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info, route, sinf, Loc, Lc, psplit, locs_ok
+pub from Rattle.http.specs.Site use conf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info, route, sinf, Loc, Lc, psplit, locs_ok,
+    Ht, Hs, hroute, ht_names, conf_good, hs_ok
 from Rattle.http.specs use Resp
 from Rattle.tls.specs use hello_of, keys_of, ap_in_t as ap_in, pem_der, p256_key, tk_out_t as tk_out
 pub from Rattle.tls.specs use ap_out_t as ap_out, ap_alert_t as ap_alert, alpn_alert, alpn_rec, alpn_refused
@@ -81,27 +82,33 @@ due head pend = not (full (absorb head pend)) && not (cont head) && cont (absorb
 
 -- ---- One connection as a state machine ----
 
--- The site of static files (STATIC-PLAN.md): the root folder's descriptor (0: none, the built-in page),
--- the index file's name, and the locations (MAPPINGS-PLAN.md M5).
+-- The site of static files (STATIC-PLAN.md): the default site's root folder descriptor (0: none, the
+-- built-in page), index file's name and locations (MAPPINGS-PLAN.md M5), then the host sites
+-- (HOSTS-PLAN.md H5).
 abbrev pub Site : Type 0
-Site = ℕ × List ℕ × List Loc
+Site = ℕ × List ℕ × List Loc × List Ht
 
--- Where a request for path q goes (M2): the folder's descriptor, what to open beneath it, and whether q
+-- The names the host sites answer for, which the 421 check takes (H3).
+abbrev pub snames : Site → List (List ℕ)
+snames site = ht_names site.3
+
+-- Where a request for path q with host name h goes (M2, HOSTS-PLAN.md H2): the folder's descriptor, what to open beneath it, and whether q
 -- is a location's prefix itself (a folder: 301, nothing opened).
-abbrev pub sway : Site → List ℕ → ℕ × Option (List ℕ × List ℕ × Bool) × Bool
-sway site q = route site.0 site.2 q site.1
+abbrev pub sway : Site → List ℕ → List ℕ → ℕ × Option (List ℕ × List ℕ × Bool) × Bool
+sway site h q = hroute site.0 site.1 site.2 site.3 h q
 
--- A request the site answers (http's site_req): its path, HEAD, whether the connection stays open, its fields.
+-- A request the site answers (http's site_req): its path, HEAD, whether the connection stays open, its
+-- fields, its host name.
 abbrev pub Req : Type 0
-Req = List ℕ × Bool × Bool × List (List ℕ × List ℕ)
+Req = List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ
 
 -- Where the rest of a file reply comes from: the request's path, the offset of the next piece,
--- the bytes still to send, and the size and modification time the head promised.
+-- the bytes still to send, the size and modification time the head promised, and the request's host name.
 abbrev pub Src : Type 0
-Src = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+Src = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ
 
 abbrev pub no_src : Src
-no_src = ([], 0, 0, 0, 0, 0)
+no_src = ([], 0, 0, 0, 0, 0, [])
 
 -- ---- A site's files (STATIC-PLAN.md D4, D5) ----
 
@@ -178,8 +185,8 @@ FRead f src prev now = Appends (syscall "pread64" [ f,16384,src.1 ] []) prev now
 abbrev pub Piece : Site → Src → List Exchange → List Exchange → Option (List ℕ) → Type 0
 Piece site src prev now got =
     ((now ≡ prev) × (ltb 9223372036854775807 src.1 ≡ true) × (got ≡ None))
-  ⊎ ((o : FOpen (sway site src.0).0 (tpath (sway site src.0).1) prev now) × (fd_of o.call.result ≡ None) × (got ≡ None))
-  ⊎ ((f : ℕ) × (m1 m2 m3 : List Exchange) × (o : FOpen (sway site src.0).0 (tpath (sway site src.0).1) prev m1) × (fd_of o.call.result ≡ Some f)
+  ⊎ ((o : FOpen (sway site src.6 src.0).0 (tpath (sway site src.6 src.0).1) prev now) × (fd_of o.call.result ≡ None) × (got ≡ None))
+  ⊎ ((f : ℕ) × (m1 m2 m3 : List Exchange) × (o : FOpen (sway site src.6 src.0).0 (tpath (sway site src.6 src.0).1) prev m1) × (fd_of o.call.result ≡ Some f)
       × (st : FStat f m1 m2)
       × (((m3 ≡ m2) × (same src st.call ≡ false) × (got ≡ None))
         ⊎ ((same src st.call ≡ true) × (rd : FRead f src m2 m3) × (got ≡ piece_of src rd.call)))
@@ -196,7 +203,7 @@ abbrev pub Probing : ℕ → Option (List ℕ × List ℕ × Bool) → List Exch
 Probing root tg prev now = ProbePart root tg prev now ⊎ ((inf : Info) × Probe root tg prev now inf)
 
 abbrev pub PiecePart : Site → Src → List Exchange → List Exchange → Type 0
-PiecePart site src prev now = (f : ℕ) × (m1 : List Exchange) × (o : FOpen (sway site src.0).0 (tpath (sway site src.0).1) prev m1) × (fd_of o.call.result ≡ Some f)
+PiecePart site src prev now = (f : ℕ) × (m1 : List Exchange) × (o : FOpen (sway site src.6 src.0).0 (tpath (sway site src.6 src.0).1) prev m1) × (fd_of o.call.result ≡ Some f)
     × ((now ≡ m1) ⊎ FStat f m1 now ⊎ ((m2 : List Exchange) × (st : FStat f m1 m2) × (same src st.call ≡ true) × FRead f src m2 now))
 
 abbrev pub Piecing : Site → Src → List Exchange → List Exchange → Type 0
@@ -212,22 +219,22 @@ tname None = []
 tname (Some x) = x.1
 
 abbrev pub fhead : Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × Bool
-fhead site t r inf = site_head t r.2 r.1 r.3 r.0 (tsl (sway site r.0).1) (tname (sway site r.0).1) (sinf (sway site r.0).2 inf)
+fhead site t r inf = site_head t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
 
 abbrev pub fsrc : Site → Req → Info → ℕ → Src
-fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1, inf.2, inf.3)
+fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1, inf.2, inf.3, r.4)
 
 -- What is left of a source after a piece of n bytes.
 abbrev pub fnext : Src → ℕ → Src
-fnext src n = (src.0, src.1 + n, src.2 - n, src.3, src.4, src.5)
+fnext src n = (src.0, src.1 + n, src.2 - n, src.3, src.4, src.5, src.6)
 
 -- HTTP/2 (D7): the reply to the waiting request w (stream, path, HEAD, fields) at clock reading t, as a
 -- Resp with the first position and count of the file to send, and the source of its pieces.
 abbrev pub hresp : Site → ℕ → Wq → Info → Resp × ℕ × ℕ
-hresp site t w inf = site_resp t w.2 w.3 w.1 (tsl (sway site w.1).1) (tname (sway site w.1).1) (sinf (sway site w.1).2 inf)
+hresp site t w inf = site_resp t w.2 w.3 w.1 (tsl (sway site w.4 w.1).1) (tname (sway site w.4 w.1).1) (sinf (sway site w.4 w.1).2 inf)
 
 abbrev pub hsrc : Site → ℕ → Wq → Info → Src
-hsrc site t w inf = (w.1, (hresp site t w inf).1, (hresp site t w inf).2, inf.1, inf.2, inf.3)
+hsrc site t w inf = (w.1, (hresp site t w inf).1, (hresp site t w inf).2, inf.1, inf.2, inf.3, w.4)
 
 -- What the server holds between steps. rr: its 64 random bytes; rec: the ClientHello record;
 -- t4: the transcript; c, s: the client's and server's application traffic secrets.
@@ -269,7 +276,7 @@ idle2 g = rb (sidle g)
 
 -- The serve layer's first state: with a site, its requests wait for our lookups (STATIC-PLAN.md D7).
 abbrev pub h2first : Site → C
-h2first site = cond (eqb site.0 0) cstart cstart_site
+h2first site = cond (eqb site.0 0) cstart (cstart_site (snames site))
 
 -- D7: the reply on stream s that the serve layer sends for a site, r with src.2 bytes of the file to follow.
 abbrev pub filed2 : C → ℕ → Resp → Src → List ℕ × C
@@ -356,12 +363,12 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) 
   -- The http crate's response to a full head at clock reading t, and whether the connection stays open
   -- (no site, or a request the site does not answer).
   answered : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ)
-    → full head ≡ true → Ticked prev now t → (site.0 ≡ 0) ⊎ (site_req head ≡ None)
-    → Move chain d site fd prev (reading (req c s cs ss head pend)) ib now (writing (rep c s cs ss (served t head) (keep head) pend no_src) []) ib
+    → full head ≡ true → Ticked prev now t → (site.0 ≡ 0) ⊎ (site_req (snames site) head ≡ None)
+    → Move chain d site fd prev (reading (req c s cs ss head pend)) ib now (writing (rep c s cs ss (served (snames site) t head) (keep (snames site) head) pend no_src) []) ib
   -- A site's reply: the lookup beneath the root after the clock reading, then the head (D6).
   fanswered : (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (r : Req) (inf : Info)
-    → full head ≡ true → Ticked prev mid t → site.0 ≢ 0 → site_req head ≡ Some r
-    → Probe (sway site r.0).0 (sway site r.0).1 mid now inf
+    → full head ≡ true → Ticked prev mid t → site.0 ≢ 0 → site_req (snames site) head ≡ Some r
+    → Probe (sway site r.4 r.0).0 (sway site r.4 r.0).1 mid now inf
     → Move chain d site fd prev (reading (req c s cs ss head pend)) ib
         now (writing (rep c s cs ss (fhead site t r inf).0 (fhead site t r inf).3 pend (fsrc site r inf t)) []) ib
   -- The response in records of at most 2^14 bytes (5.1).
@@ -412,7 +419,7 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) 
   -- reply as the serve layer gives it.
   h2filed : (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t : ℕ) (w : Wq) (inf : Info)
     → g.0.0 ≢ 3 → site.0 ≢ 0 → (next_want g).0 ≡ Some w → Ticked prev mid t
-    → Probe (sway site w.1).0 (sway site w.1).1 mid now inf
+    → Probe (sway site w.4 w.1).0 (sway site w.4 w.1).1 mid now inf
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
         now (reading (h2s c s cs ss (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).1 buf
           (out ++ (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).0))) ib
@@ -495,13 +502,13 @@ unfoldable pub RMid : Site → Stage → List Exchange → List Exchange → Typ
 RMid site (hello rr) prev now = (true ≡ false)
 RMid site (flight rr rec t4) prev now = (true ≡ false)
 RMid site (fin rr rec t4 x) prev now = (true ≡ false)
-RMid site (req c s cs ss head pend) prev now = (r : Req) × (t : ℕ) × (full head ≡ true) × (site.0 ≢ 0) × (site_req head ≡ Some r)
-    × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (sway site r.0).0 (sway site r.0).1 mid now))
+RMid site (req c s cs ss head pend) prev now = (r : Req) × (t : ℕ) × (full head ≡ true) × (site.0 ≢ 0) × (site_req (snames site) head ≡ Some r)
+    × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (sway site r.4 r.0).0 (sway site r.4 r.0).1 mid now))
 RMid site (rep c s cs ss rest k pend src) prev now = (true ≡ false)
 RMid site bye prev now = (true ≡ false)
 RMid site (h2s c s cs ss g buf out) prev now = (g.0.0 ≢ 3)
     × (((w : Wq) × (t : ℕ) × (site.0 ≢ 0) × ((next_want g).0 ≡ Some w)
-        × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (sway site w.1).0 (sway site w.1).1 mid now)))
+        × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (sway site w.4 w.1).0 (sway site w.4 w.1).1 mid now)))
       ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × PiecePart site p.1 prev now))
 RMid site h2bye prev now = (true ≡ false)
 
@@ -688,14 +695,39 @@ abbrev pub LFailed : List Lc → List Exchange → List Exchange → ℕ → Typ
 LFailed cs a now line = (done rest : List Lc) × (ls : List Loc) × (prev : List Exchange) × (c : Lc) × LOpen a prev done ls
     × (cs ≡ done ++ (c ∷ rest)) × RootOpen c.1 prev now × (line ≡ c.2)
 
--- The site: none without a config file; else the accepted config's root folder, opened, its index, and
--- its locations' folders, opened.
+-- The host sites hs opened in file order after the default site (HOSTS-PLAN.md H4): each one's root
+-- folder with the root's call, then its locations' folders as LOpen. A host site is then its names, the
+-- root's descriptor, its index, its locations.
+pub data HOpen (a : List Exchange) : List Exchange → List Hs → List Ht → Type 0 where
+  hnone : HOpen a a [] []
+  hmore : (prev m1 next : List Exchange) (hs : List Hs) (ts : List Ht) (h : Hs) (f : ℕ) (ls : List Loc) → HOpen a prev hs ts
+    → (it : RootOpen h.2.0 prev m1) → it.call.result ≡ pos f → 3 ≤ f → LOpen m1 next h.2.4 ls
+    → HOpen a next (hs ++ [ h ]) (ts ++ [ (h.0, f, h.2.2, ls) ])
+
+-- Partway: some opened, and maybe the next one's root call made, or its root opened and its locations partway.
+abbrev pub HOpening : List Hs → List Exchange → List Exchange → Type 0
+HOpening hs a now = (done rest : List Hs) × (ts : List Ht) × (prev : List Exchange) × HOpen a prev done ts
+    × (((now ≡ prev) × (hs ≡ done ++ rest))
+      ⊎ ((h : Hs) × (hs ≡ done ++ (h ∷ rest)) × RootOpen h.2.0 prev now)
+      ⊎ ((h : Hs) × (f : ℕ) × (m1 : List Exchange) × (hs ≡ done ++ (h ∷ rest)) × (it : RootOpen h.2.0 prev m1)
+        × (it.call.result ≡ pos f) × (3 ≤ f) × LOpening h.2.4 m1 now))
+
+-- One did not open: msg says which, a host site's root (the line of its host line) or a location's folder.
+abbrev pub HFailed : List Hs → List Exchange → List Exchange → List ℕ → Type 0
+HFailed hs a now msg = (done rest : List Hs) × (ts : List Ht) × (prev : List Exchange) × (h : Hs) × HOpen a prev done ts
+    × (hs ≡ done ++ (h ∷ rest))
+    × ((RootOpen h.2.0 prev now × (msg ≡ conf_msg 20 h.1))
+      ⊎ ((f line : ℕ) × (m1 : List Exchange) × (it : RootOpen h.2.0 prev m1) × (it.call.result ≡ pos f) × (3 ≤ f)
+        × LFailed h.2.4 m1 now line × (msg ≡ conf_msg 14 line)))
+
+-- The site: none without a config file; else the accepted config's default root folder, opened, its
+-- index and its locations' folders, opened, then the host sites, opened.
 abbrev pub Configured : List Exchange → List Exchange → Site → Type 0
 Configured a now site =
-  (Absent conf_path a now × (site ≡ (0, [], [])))
-  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true)
-    × (it : RootOpen (conf b).1 mid m2) × (it.call.result ≡ pos site.0) × (3 ≤ site.0) × (site.1 ≡ (conf b).3)
-    × LOpen m2 now (conf b).7 site.2)
+  (Absent conf_path a now × (site ≡ (0, [], [], [])))
+  ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × (it : RootOpen (conf b).3.0 mid m2) × (it.call.result ≡ pos site.0) × (3 ≤ site.0) × (site.1 ≡ (conf b).3.2)
+    × LOpen m2 m3 (conf b).3.4 site.2 × HOpen m3 now (conf b).4 site.3 × (conf_good (conf b) ≡ true))
 
 -- Why the server will not start: rattle.conf:LINE: REASON, or a root folder that does not open.
 abbrev pub root_msg : List ℕ
@@ -703,20 +735,25 @@ root_msg = 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 46 ∷ 99 ∷ 111 ∷ 
 
 abbrev pub Refused : List Exchange → List Exchange → List ℕ → Type 0
 Refused a now msg =
-  ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).5 0 ≡ false) × (msg ≡ conf_msg (conf b).5 (conf b).6))
-  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true)
-    × RootOpen (conf b).1 mid now × (msg ≡ root_msg))
-  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × (line : ℕ) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true)
-    × RootOpen (conf b).1 mid m2 × LFailed (conf b).7 m2 now line × (msg ≡ conf_msg 14 line))
+  ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ false) × (msg ≡ conf_msg (conf b).1 (conf b).2))
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid now × (msg ≡ root_msg))
+  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × (line : ℕ) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid m2 × LFailed (conf b).3.4 m2 now line × (msg ≡ conf_msg 14 line))
+  ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × (ls : List Loc) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HFailed (conf b).4 m3 now msg)
 
--- The calls of reading the config: the file, the root folder, or the message to stderr before exit code 27.
+-- The calls of reading the config: the file, the root folder, the locations' folders, the host sites'
+-- folders, or the message to stderr before exit code 27.
 abbrev pub Configuring : List Exchange → List Exchange → Type 0
 Configuring a now =
   Slurping conf_path a now
-  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true) × RootOpen (conf b).1 mid now)
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true) × RootOpen (conf b).3.0 mid now)
   ⊎ ((mid : List Exchange) × (msg : List ℕ) × Refused a mid msg × Writes 2 msg mid now)
-  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true) × RootOpen (conf b).1 mid m2
-    × LOpening (conf b).7 m2 now)
+  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true) × RootOpen (conf b).3.0 mid m2
+    × LOpening (conf b).3.4 m2 now)
+  ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × (ls : List Loc) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HOpening (conf b).4 m3 now)
 
 -- The certificates, the ticket secret, then the site.
 abbrev pub Boot : List (List ℕ) → List ℕ → Site → List Exchange → Type 0
@@ -1034,8 +1071,8 @@ owed (writing st left) = owed_s st
 -- (no site, or a request the site does not answer), or a site's head after a lookup, then at most the
 -- file's bytes the head counts (fewer when the file can no longer be read: the connection then ends).
 abbrev pub Ans : Site → ℕ → List ℕ → List ℕ → ℕ → Type 0
-Ans site t h a n = ((a ≡ served t h) × (n ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req h ≡ None)))
-  ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (site.0 ≢ 0) × (site_req h ≡ Some r)
+Ans site t h a n = ((a ≡ served (snames site) t h) × (n ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req (snames site) h ≡ None)))
+  ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (site.0 ≢ 0) × (site_req (snames site) h ≡ Some r)
     × (a ≡ (fhead site t r inf).0 ++ body) × (length body + n ≤ (fhead site t r inf).2))
 
 -- Replies ys, one to each request of hs, the i-th at the i-th clock reading of ts.

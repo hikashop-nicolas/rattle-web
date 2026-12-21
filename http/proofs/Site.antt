@@ -532,3 +532,66 @@ pub hroute-pick : (root : ℕ) (index : List ℕ) (locs : List Loc) (hs : List H
       × (pick_in hs h ≡ None → (in_names (ht_names hs) h ≡ false) × (hroute root index locs hs h q ≡ route root locs q index))
 hroute-pick root index locs hs h q b =
     (λ x e. (pick_in-holds hs h x e, grind (b, e)), λ e. (pick_in-none hs h e, grind (b, e)))
+
+-- ---- Names are never twice, so the site chosen is the one (headline 1, uniqueness) ----
+
+-- Two names a host name matches are the same name (ieq h n: n is h in lower case).
+pub ieq-det : (h a b : List ℕ) → ieq h a ≡ true → ieq h b ≡ true → a ≡ b
+ieq-det [] [] [] x y = refl
+ieq-det [] [] (b ∷ bs) x y = absurd (grind (y))
+ieq-det [] (a ∷ xs) b x y = absurd (grind (x))
+ieq-det (c ∷ hs) [] b x y = absurd (grind (x))
+ieq-det (c ∷ hs) (a ∷ xs) [] x y = absurd (grind (y))
+ieq-det (c ∷ hs) (a ∷ xs) (b ∷ bs) x y = grind (x, y, ieq-det hs xs bs (grind (x)) (grind (y)))
+
+-- A name a host name matches is in lower case: it matches itself.
+pub ieq-self : (h a : List ℕ) → ieq h a ≡ true → ieq a a ≡ true
+ieq-self [] [] x = refl
+ieq-self [] (a ∷ xs) x = absurd (grind (x))
+ieq-self (c ∷ hs) [] x = absurd (grind (x))
+ieq-self (c ∷ hs) (a ∷ xs) x = grind (x, lower-idem c, ieq-self hs xs (grind (x)))
+
+-- A name y that h matches is among seen when h is.
+pub in_names-same : (seen : List (List ℕ)) (h y : List ℕ) → ieq h y ≡ true → in_names seen h ≡ true → in_names seen y ≡ true
+in_names-same [] h y m e = absurd (grind (e))
+in_names-same (n ∷ ns) h y m e = go (ieq h n) refl (in_names-same ns h y m)
+  where
+    go : (z : Bool) → ieq h n ≡ z → (in_names ns h ≡ true → in_names ns y ≡ true) → in_names (n ∷ ns) y ≡ true
+    go true t r = let E : n ≡ y = ieq-det h n y t m in grind (E, ieq-self h y m)
+    go false t r = grind (r (grind (e, t)))
+
+-- If h matches a name already seen, a later name h matches is given twice.
+pub nd-match : (seen ys : List (List ℕ)) (h : List ℕ) → in_names seen h ≡ true → in_names ys h ≡ true → nd_names seen ys ≡ false
+nd-match seen [] h s e = absurd (grind (e))
+nd-match seen (y ∷ r) h s e = go (ieq h y) refl (nd-match (seen ++ [ y ]) r h (grind (in_names-app seen [ y ] h, s)))
+  where
+    go : (z : Bool) → ieq h y ≡ z → (in_names r h ≡ true → nd_names (seen ++ [ y ]) r ≡ false) → nd_names seen (y ∷ r) ≡ false
+    go true t k = grind (in_names-same seen h y t s)
+    go false t k = grind (k (grind (e, t)))
+
+pub ht_names-app : (xs ys : List Ht) → ht_names (xs ++ ys) ≡ ht_names xs ++ ht_names ys
+ht_names-app [] ys = refl
+ht_names-app (x ∷ xs) ys = grind (ht_names-app xs ys, append_assoc x.0 (ht_names xs) (ht_names ys))
+
+pick-unique-go : (seen : List (List ℕ)) (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names seen (ht_names (pre ++ (x ∷ post))) ≡ true
+    → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x
+pick-unique-go seen [] post x h n e = grind (e)
+pick-unique-go seen (y ∷ pre) post x h n e =
+    go (in_names y.0 h) refl (pick-unique-go (seen ++ y.0) pre post x h)
+      (sym (nd-app seen y.0 (ht_names (pre ++ (x ∷ post)))) ∙ n)
+  where
+    go : (z : Bool) → in_names y.0 h ≡ z
+      → (nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) ≡ true → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x)
+      → (nd_names seen y.0 && nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post)))) ≡ true
+      → pick_in ((y ∷ pre) ++ (x ∷ post)) h ≡ Some x
+    go true t r n2 =
+      let I1 : in_names (seen ++ y.0) h ≡ true = grind (in_names-app seen y.0 h, t) in
+      let I2 : in_names (ht_names (pre ++ (x ∷ post))) h ≡ true =
+        grind (ht_names-app pre (x ∷ post), in_names-app (ht_names pre) (ht_names (x ∷ post)) h, in_names-app x.0 (ht_names post) h, e) in
+      absurd (grind (n2, nd-match (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) h I1 I2))
+    go false t r n2 = grind (t, r (grind (n2)) e)
+
+-- Headline 1, uniqueness: with no name twice (conf-ok), a host site x whose names hold h is the one chosen.
+pub pick-unique : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
+    → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x
+pick-unique pre post x h n e = pick-unique-go [] pre post x h n e
