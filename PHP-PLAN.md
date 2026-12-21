@@ -17,7 +17,7 @@ It builds on two branches that are not merged yet, and starts once both are:
   HTTP/2 credits on consumption), the 64 MiB `stream_max`, the body deadline of D15. The FastCGI
   handler is the second streaming handler, after the test sink.
 
-Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" with their default.
+Decisions marked *(owner)* are still open and listed under "Open decisions (for the owner)"; the others were settled with the owner on 2026-12-21.
 
 ## What a request to PHP looks like, in short
 
@@ -44,12 +44,12 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
   `host` line, or a `host` block), at most once each. `SOCKET` is the absolute path of PHP-FPM's Unix
   socket, safe segments (STATIC-PLAN.md D3), at most 107 bytes (`sun_path` holds 108 with the NUL).
   A site without `php` behaves and is proved exactly as today (`conf-nophp`, `dispatch-plain`).
-  Unix sockets only *(owner)*: no TCP, so the server never opens a network connection of its own,
+  Unix sockets only (decided 2026-12-21): no TCP, so the server never opens a network connection of its own,
   and a non-blocking `connect` on a Unix socket finishes at once (no EINPROGRESS state to model).
   Refused at start with `rattle.conf:LINE: REASON`, exit code 27: a second `php` in a block, a bad
   path. The socket is not checked at start (FPM may start after tlsweb): a missing socket is a 502
   per request.
-- **D2. Same paths in both filesystems** *(owner)*. `SCRIPT_FILENAME` is a path in FPM's filesystem;
+- **D2. Same paths in both filesystems** (decided 2026-12-21). `SCRIPT_FILENAME` is a path in FPM's filesystem;
   tlsweb sends `root ++ "/" ++ script`. The site's root must therefore be mounted at the same path in
   tlsweb and in FPM, as the rig does (`/srv/wordpress`, `/srv/joomla`). A translation
   (`php SOCKET FPM_ROOT`) is a later option.
@@ -87,9 +87,8 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
 ### Which requests go to PHP
 
 - **D7. Source never leaves the server.** In a PHP site a segment that *contains* `.php`, or ends in
-  `.phtml`, `.phar` or `.inc`, compared without case, is a *script-like* segment *(owner: the exact
-  list, and whether sites without `php` get the rule too; default: PHP sites only, so nothing changes
-  for the live site)*. A path with a script-like segment is never opened as a file to send: it goes to
+  `.phtml`, `.phar` or `.inc`, compared without case, is a *script-like* segment (decided
+  2026-12-21: this list, in PHP sites only, so nothing changes for the live site). A path with a script-like segment is never opened as a file to send: it goes to
   PHP if D8 says so, else 404. That covers `wp-config.php` and also `wp-config.php.bak`,
   `wp-config.php~`, `x.php5`, `x.PHP` (which FPM would refuse anyway, and an unwary front would send
   as `application/octet-stream`).
@@ -149,7 +148,7 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
   | `REQUEST_URI` | `/news?x=1`, raw | origin-form target, the path and query of an absolute-form one, `:path` over HTTP/2 |
   | `DOCUMENT_ROOT` | `/srv/joomla` | the site's root |
   | `SERVER_NAME` | `joomla.localhost` | the request's host name as matched (lowercase, no port; HOSTS-PLAN.md H2); `localhost` when the request has none |
-  | `SERVER_PORT` | `443` | constant *(owner)*: tlsweb listens on 8443 but is always reached on 443 |
+  | `SERVER_PORT` | `443` | `server_port PORT` (D30), default 443: tlsweb listens on 8443 but is reached on the public port |
   | `SERVER_PROTOCOL` | `HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0` | the connection |
   | `REMOTE_ADDR`, `REMOTE_PORT` | the client's IPv4 address and port | `accept4` with an address (new, P4) |
   | `SERVER_ADDR` | the local address | `getsockname` once at accept (new, P4) |
@@ -168,7 +167,7 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
   content, so the handler is known in time. A declared length over the cap is 413 before content,
   without connecting to FPM. Cap: `stream_max` (64 MiB) *(owner: or a `body_max SIZE` line per site;
   the rig needs 8 MiB, PHP's `post_max_size` refuses above it anyway)*.
-- **D14. Unknown lengths get 411** *(owner)*. PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
+- **D14. Unknown lengths get 411** (decided 2026-12-21). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
   ignores a body without it, so a chunked HTTP/1.1 body, or HTTP/2 DATA without `content-length` and
   without END_STREAM on HEADERS, cannot be streamed. Default: 411 Length Required before content, on
   both protocols (HTTP/2: the stream gets a 411 reply and the rest of its DATA is counted, credited and
@@ -200,8 +199,10 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
 - **D19. Status.** From `kind_of` (library D10): `Status: NNN` gives NNN; no Status and an absolute
   `Location` give 302; a local redirect (`Location: /path`, no Status) is sent as a 302 with that
   Location; no Status, no Location: 200. A status outside 200 to 599 (1xx included, so no `101` and no
-  interim replies) or a malformed block is 502. The reason phrase is the server's own table for the
-  code, empty for codes it does not know *(owner: or PHP's reason after checking it)*; HTTP/2 has none.
+  interim replies) or a malformed block is 502. The code is always PHP's (a 404 from the CMS is a 404). The
+  reason phrase (HTTP/1.1 only; HTTP/2 has none) is PHP's when its `Status` line gives one that is
+  `*( HTAB / SP / VCHAR / obs-text )` (RFC 9112 4), else the server's table, empty for codes it does
+  not know (decided 2026-12-21).
 - **D20. Fields.** PHP's fields are passed in order, names as received over HTTP/1.1 and lowercased
   over HTTP/2, with these dropped: `Status` (consumed), `Connection`, `Keep-Alive`, `Proxy-Connection`,
   `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Content-Length` *(owner)*, `Date` and `Server`
@@ -239,8 +240,11 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
   6.1: a truncation the client can detect), HTTP/1.0 the same (a close-delimited body has no other
   way to say it was cut), HTTP/2 sends RST_STREAM INTERNAL_ERROR.
   The 502, 503 and 504 replies are the server's own short `text/plain` pages with `no-store`.
-- **D25. STDERR** is read and dropped (at most 64 KiB a request, library D6) *(owner: or written to
-  tlsweb's stderr, one line per record, so the container log keeps PHP's warnings)*.
+- **D25. STDERR** is read and dropped (at most 64 KiB a request, library D6), decided 2026-12-21:
+  PHP's log belongs to PHP. FPM sends log lines on FCGI_STDERR only while `error_log` is unset and
+  `fastcgi.logging` is on (its default); `docs/config.md` says to set `error_log` in php.ini.
+- **D30. `server_port PORT`.** One line, before the first `host` line, at most once: the port the
+  clients use (1 to 65535), sent as `SERVER_PORT`; default 443. Decided 2026-12-21.
 
 ### The event loop
 
@@ -261,7 +265,7 @@ Decisions marked *(owner)* are repeated under "Open decisions (for the owner)" w
   the client again. HTTP/2's idle GOAWAY ignores a connection with a stream at PHP. The body deadline
   (BODIES-PLAN.md D15) still runs while FPM is slow to read STDIN; PHP reads POST bodies before it
   runs the script, so this binds only a stalled FPM.
-- **D28. Limits on concurrency** *(owner)*. At most 64 upstreams per process (tlsweb runs several
+- **D28. Limits on concurrency** (decided 2026-12-21). At most 64 upstreams per process (tlsweb runs several
   copies on the port, so per copy) and 4 per HTTP/2 connection. A request over a limit waits: an
   HTTP/1.1 slot keeps its head with nothing read past it, an HTTP/2 stream stays parked, in arrival
   order; after 5 s of waiting it gets 503. Descriptors: 256 clients + 64 upstreams + the listening
@@ -372,32 +376,50 @@ can run in parallel; P4 needs P1 to P3; P5 needs P4; P6 and P7 follow.
 | P6 | Controls, matrix rows (FCGI-PLAN.md C-004, C-006, C-008, C-009, C-017 from "passed through" to proved end to end; RFC 3875 server rows), `release.sh` | every control refused, `./release.sh` passes |
 | P7 | Rig: `slot/php.conf`, the acceptance run, the README's slot section; the owner's benchmark round | the comparison above; HTTP-PLAN.md progress line |
 
+## Decisions settled with the owner (2026-12-21)
+
+Unix socket only (D1); same paths in tlsweb and FPM (D2); the script-like segment list in PHP sites
+only (D7); 411 for bodies of unknown length (D14); `server_port` line, default 443 (D11, D30);
+PHP's reason phrase when it gives a valid one, else the table (D19); STDERR dropped, PHP logs through
+php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 503 (D28).
+
 ## Open decisions (for the owner)
 
-1. **Unix socket only (D1).** Default: yes; no TCP upstream, so tlsweb never opens a network
-   connection. Alternative: `php HOST:PORT` too, with non-blocking connect (EINPROGRESS, SO_ERROR).
-2. **Same paths in tlsweb and FPM (D2).** Default: yes. Alternative: `php SOCKET FPM_ROOT`.
-3. **No PHP in `location` folders (D3).** Default: locations are files only. Alternative: a `php`
-   option per location.
-4. **Which segments are never served as files, and where (D7).** Default: segments containing
-   `.php`, or ending in `.phtml`, `.phar`, `.inc`, in PHP sites only (the live site is unchanged).
-   Alternatives: a shorter list; the rule in every site.
-5. **Upload folders are listed by hand (`static`, D5).** Default: nothing is static until listed;
-   the rig lists `/wp-content/uploads` and `/images`. There is no safe automatic default.
-6. **Body cap for PHP (D13).** Default: `stream_max`, 64 MiB. Alternative: a `body_max SIZE` line
-   per site.
-7. **Bodies of unknown length (D14).** Default: 411. Alternative: buffer up to a small cap in memory.
-8. **`SERVER_PORT` (D11).** Default: the constant 443. Alternative: a config line.
-9. **Reason phrase (D19).** Default: the server's table. Alternative: PHP's, once checked.
-10. **PHP's `Content-Length` (D20, D22).** Default: dropped, the server frames. Alternative: kept,
-    and the reply aborted when the body does not match.
-11. **STDERR (D25).** Default: dropped. Alternative: copied to tlsweb's stderr.
-12. **Concurrency (D28).** Default: 64 upstreams per process, 4 per HTTP/2 connection, waiting up to
-    5 s then 503. Alternative: no server-side cap, FPM's backlog only (EAGAIN gives 502, as nginx).
-13. **Inherited from the rig's static run:** dot segments stay 404 and a directory without an index
-    stays 404 (nginx: 200 and 403). Default: keep the strict side; these two stay listed differences.
+1. **PHP in `location` folders (D3).** A `location /prefix /folder` serves another folder under a
+   URL prefix. Default: whatever lies there is served as files, and a `.php` there is a 404 (never
+   run, never shown). The alternative is a `php` option per location, for a second PHP application
+   kept outside the root (`location /shop /srv/shop`); it then needs its own `SCRIPT_FILENAME` and
+   `DOCUMENT_ROOT`, the folder mounted in FPM too, and its own `front` lines.
+2. **Upload folders listed by hand (`static`, D5).** PHP receives an upload in `upload_tmp_dir`
+   (outside the site), and the CMS then moves it with `move_uploaded_file` into a folder inside the
+   site, so the server can send it: WordPress into `/wp-content/uploads/YYYY/MM/`, Joomla into
+   `/images/`. The danger is a `.php` landing there (a plugin's bug, a bad extension check) and then
+   being run by asking for its URL: the classic way a CMS site is taken over. `static` tells the
+   server never to run PHP under those folders. The server cannot learn where a CMS moves files, so
+   they are listed in the config (as nginx hardening guides do). Default: none until listed.
+3. **Body cap for PHP (D13).** PHP enforces `post_max_size` and `upload_max_filesize`, but only
+   after reading: past the limit it still receives the whole body, then drops it. The server's cap
+   refuses a too-large declared length with 413 before a byte is uploaded or an FPM worker is taken.
+   Memory does not depend on it (bodies are streamed). nginx caps at 1 MiB by default
+   (`client_max_body_size`), Caddy has no cap by default. Options: the constant `stream_max`
+   (64 MiB) from body-streaming; no server cap for PHP (php.ini decides, as Caddy); a `body_max`
+   line per site. Proposed: no server cap for PHP by default, with an optional `body_max` line.
+4. **PHP's `Content-Length` (D20, D22).** nginx passes it to the client and frames the reply with it;
+   a short body ends in a cut connection. Caddy's FastCGI client reads it into the response, and Go's
+   server enforces it the same way. Proposed: do as both, keep it and cut the reply (D24) when the
+   body does not match it exactly, so downloads show their size; HTTP/2 sends it as a field too.
+5. **Dot segments and a directory without an index.** RFC 9110 4.2.3 and RFC 3986 6.2.2.3 treat
+   removing `.` and `..` as normalisation for comparing URIs; no RFC requires a server to accept or
+   refuse them. nginx and Caddy (which cleans the path before joining it to the root) serve
+   `/wp-includes/../readme.html` as `readme.html`; we answer 404, simpler to prove and browsers never
+   send them. A directory without an index: RFC 9110 15.5.4 lets a server answer 404 instead of 403 to
+   hide that a resource exists; Caddy answers 404 (without `browse`), nginx 403. Proposed: keep both
+   404.
 
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
   and `http/body-streaming` (phases done, not merged).
+- 2026-12-21: owner's answers: D1, D2, D7, D14, D28 as drafted; `server_port` line (D30); PHP's
+  reason phrase when valid (D19); STDERR dropped (D25). Still open: PHP in locations, upload folders,
+  body cap, PHP's Content-Length, dot segments and directories without an index.
