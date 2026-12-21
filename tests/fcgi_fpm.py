@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fcgi crate against a real PHP-FPM (FCGI-PLAN.md, phase F5).
+"""The fcgi crate against a real PHP-FPM (FCGI-PLAN.md, phase F5; PHP-PLAN.md P1).
 
 Usage: python3 tests/fcgi_fpm.py PROBE [IMAGE]
 
@@ -8,7 +8,8 @@ php:8.3-fpm. The driver runs on the host and needs Docker. It starts one throwaw
 with no network, the test scripts and the probe mounted read-only, and FPM listening on a Unix socket
 inside the container. Each case runs the probe there (docker exec): the probe reads a job on stdin,
 makes the request through the proved library (params, request records, reply engine, CGI split and
-fields) and prints what it got. Both directions use FastCGI name-value pairs. One PASS or FAIL line
+fields) and prints what it got. The request is streamed as tlsweb will send it (PHP-PLAN.md D15:
+the opening, STDIN records of at most 16384 bytes, the empty STDIN record) unless a job says whole. Both directions use FastCGI name-value pairs. One PASS or FAIL line
 per check; exit 1 if any fails.
 """
 import json
@@ -59,7 +60,21 @@ SCRIPTS = {
     "fatal.php": "<?php no_such_function();",
     "slow.php": "<?php sleep(10); echo 'late';",
     "post.php": "<?php echo count($_POST), ':', strlen(file_get_contents('php://input'));",
+    "sha.php": "<?php echo hash('sha256', file_get_contents('php://input')), ':', $_SERVER['CONTENT_LENGTH'] ?? '-';",
+    "fields.php": (
+        "<?php foreach (['Connection: close', 'Keep-Alive: timeout=5', 'Proxy-Connection: keep-alive',"
+        " 'Transfer-Encoding: chunked', 'TE: trailers', 'Trailer: X-T', 'Upgrade: h2c',"
+        " 'Date: Mon, 01 Jan 2001 00:00:00 GMT', 'Server: php', 'Strict-Transport-Security: max-age=1',"
+        " 'X-Accel-Redirect: /x', 'X-Accel-Buffering: no', 'X-Keep: yes', 'Content-Length: 2'] as $h)"
+        " { header($h); } setcookie('a', '1'); setcookie('b', '2'); setcookie('c', '3'); echo 'ok';"
+    ),
+    "reason.php": "<?php header('HTTP/1.1 299 Custom Thing'); echo 'r';",
+    "clen2.php": "<?php header('Content-Length: 5, 5'); echo 'hello';",
 }
+
+# PHP-PLAN.md D20: never passed from PHP to the client.
+NOT_PASSED = {"status", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer",
+              "upgrade", "date", "server", "strict-transport-security"}
 
 checks = {"pass": 0, "fail": 0}
 
@@ -101,13 +116,17 @@ def nv_decode(b):
     return out
 
 
-def job(script, method="GET", query="", body=b"", ctype="", headers=(), https=True, uri=None, path_info=""):
+def job(script, method="GET", query="", body=b"", ctype="", headers=(), https=True, uri=None, path_info="",
+        whole=False):
     d = [method, f"{ROOT}/{script}", f"/{script}", path_info, query,
          uri or (f"/{script}" + (f"?{query}" if query else "")), ROOT, "rattle-web.example.com", "443",
-         "HTTP/1.1", "127.0.0.1", "50000", ctype, str(len(body)) if body else ""]
+         "HTTP/1.1", "127.0.0.1", "50000", ctype, str(len(body)) if body else "",
+         "https" if https else "http", "127.0.0.2", f"/{script}", "200"]
     b = nv("socket", SOCK) + nv("mode", "request") + b"".join(nv("d", x) for x in d)
     if https:
         b += nv("https", "1")
+    if whole:
+        b += nv("whole", "1")
     for k, v in headers:
         b += nv("H:" + k, v)
     return b + nv("body", body)
@@ -144,13 +163,17 @@ class Fpm:
                            capture_output=True, timeout=timeout)
         res = {}
         fields = []
+        passed = []
         for k, v in nv_decode(r.stdout):
             k = k.decode()
             if k.startswith("F:"):
                 fields.append((k[2:], v.decode("latin-1")))
+            elif k.startswith("P:"):
+                passed.append((k[2:], v.decode("latin-1")))
             else:
                 res[k] = v
         res["fields"] = fields
+        res["passed"] = passed
         res["code"] = r.returncode
         return res
 
@@ -208,6 +231,17 @@ def cases(fpm):
     r = fpm.run(job("echo.php", "PUT", body=big_body, ctype="application/octet-stream"))
     check("put 256000 bytes: echoed whole", r.get("body", b"")[:len(big_body)] == big_body, len(r.get("body", b"")))
 
+    # The streamed request (PHP-PLAN.md D15) around the STDIN record size, and the whole one.
+    import hashlib
+    for n in (0, 1, 16383, 16384, 16385, 1048576):
+        data = bytes((i * 7 + 3) % 256 for i in range(n))
+        r = fpm.run(job("sha.php", "POST" if n else "GET", body=data, ctype="application/octet-stream" if n else ""))
+        want = hashlib.sha256(data).hexdigest() + ":" + (str(n) if n else "-")
+        check(f"streamed body of {n} bytes reaches PHP whole", s(r, "body") == want, (s(r, "result"), s(r, "body")))
+    r = fpm.run(job("echo.php", "PUT", body=big_body, ctype="application/octet-stream", whole=True))
+    check("whole request (request()): 256000 bytes echoed", r.get("body", b"")[:len(big_body)] == big_body,
+          len(r.get("body", b"")))
+
     # The params PHP sees (C-003 to C-017, D8, httpoxy).
     hdrs = [("User-Agent", "probe/1"), ("Proxy", "http://evil.example:1"), ("X_Spoof", "1"),
             ("X-Forwarded-For", "192.0.2.1"), ("Authorization", "Bearer t"), ("Content-Type", "text/evil"),
@@ -231,6 +265,10 @@ def cases(fpm):
           == ("rattle-web.example.com", "443", "HTTP/1.1"))
     check("env: REMOTE_ADDR, REMOTE_PORT", (env.get("REMOTE_ADDR"), env.get("REMOTE_PORT")) == ("127.0.0.1", "50000"))
     check("env: HTTPS=on", env.get("HTTPS") == "on")
+    check("env: REQUEST_SCHEME, SERVER_ADDR, DOCUMENT_URI, REDIRECT_STATUS (PHP-PLAN.md D11)",
+          (env.get("REQUEST_SCHEME"), env.get("SERVER_ADDR"), env.get("DOCUMENT_URI"), env.get("REDIRECT_STATUS"))
+          == ("https", "127.0.0.2", "/env.php", "200"),
+          (env.get("REQUEST_SCHEME"), env.get("SERVER_ADDR"), env.get("DOCUMENT_URI"), env.get("REDIRECT_STATUS")))
     check("env: HTTP_USER_AGENT", env.get("HTTP_USER_AGENT") == "probe/1")
     check("env: HTTP_X_FORWARDED_FOR", env.get("HTTP_X_FORWARDED_FOR") == "192.0.2.1")
     check("env: HTTP_AUTHORIZATION forwarded (D8)", env.get("HTTP_AUTHORIZATION") == "Bearer t")
@@ -259,6 +297,33 @@ def cases(fpm):
     check("status: X-Test passed on", field(r, "X-Test") == "one", r["fields"])
     check("status: Set-Cookie passed on", (field(r, "Set-Cookie") or "").startswith("a=b"), r["fields"])
     check("status: body", s(r, "body") == "not here")
+
+    check("status: sent 404 with PHP's reason (D19)", (s(r, "sent"), s(r, "phrase")) == ("404", "Not Found"),
+          (s(r, "sent"), s(r, "phrase")))
+    check("status: Status not passed on (D20)", all(k.lower() != "status" for k, _ in r["passed"]), r["passed"])
+    r = fpm.run(job("reason.php"))
+    check("reason: 299 with PHP's own reason phrase", (s(r, "sent"), s(r, "phrase")) == ("299", "Custom Thing"),
+          (s(r, "sent"), s(r, "phrase"), r["fields"]))
+
+    # D20: hop-by-hop, the server's own and X-Accel-* fields dropped; the rest kept in order.
+    r = fpm.run(job("fields.php"))
+    got = {k.lower() for k, _ in r["fields"]}
+    check("fields: PHP sent D20's fields", {"transfer-encoding", "x-accel-redirect", "strict-transport-security",
+          "connection", "server"} <= got, sorted(got))
+    names = [k.lower() for k, _ in r["passed"]]
+    check("fields: none of D20's set passed", not (set(names) & NOT_PASSED) and not any(n.startswith("x-accel-") for n in names),
+          names)
+    check("fields: X-Keep and Content-Length passed", "x-keep" in names and "content-length" in names, names)
+    check("fields: three Set-Cookie passed apart", [v.split(";")[0] for k, v in r["passed"] if k.lower() == "set-cookie"]
+          == ["a=1", "b=2", "c=3"], r["passed"])
+    check("fields: passed = PHP's minus D20's set, in order", r["passed"] == [(k, v) for k, v in r["fields"]
+          if k.lower() not in NOT_PASSED and not k.lower().startswith("x-accel-")], (r["passed"], r["fields"]))
+    check("content-length: one digit value read (D32)", (s(r, "clen"), s(r, "clen_n")) == ("1", "2"),
+          (s(r, "clen"), s(r, "clen_n")))
+    r = fpm.run(job("clen2.php"))
+    check("content-length: '5, 5' refused (D32)", s(r, "clen") == "2", (s(r, "clen"), r["fields"]))
+    r = fpm.run(job("hello.php"))
+    check("content-length: none from PHP", s(r, "clen") == "0" and s(r, "sent") == "200", (s(r, "clen"), s(r, "sent")))
 
     # Location (C-021, C-022): PHP adds "Status: 302 Found" itself.
     r = fpm.run(job("redirect.php"))
