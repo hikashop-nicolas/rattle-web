@@ -84,7 +84,7 @@ What this branch adds is listed under the phases below.
 |---|---|---|
 | B1 | `framing` with identical duplicate Content-Length (D2) | spec + contract; socket tests; matrix M-055, S-106..S-108 |
 | B2 | 417 and the 100 rule (D3): reply 15 in the serializer, `expect_bad` in `decide`/`early`, `cont` needs content | `out-gram`, `render-ok`, `resp-wf` extended to 15; socket tests (web and tlsweb) |
-| B3 | Headline theorem: on a kept connection the body ends exactly where framing says (`kept-exact`), so the bytes left over are the next request's and nothing is read twice or skipped; method-generic framing (`framing-method-free`) | proofs in `http/proofs/Bodies.antt`; pipelining socket tests |
+| B3 | Headline theorems: on a kept connection the body ends exactly where framing says (`kept-length`: head plus n bytes; `kept-chunked`: the last byte ends the chunked body and no shorter prefix does), so the bytes left over are the next request's and nothing is read twice or skipped; method-generic framing (`framing-method-free`, `early-method-free`, `reads-method-free`) | proofs in `http/proofs/Bodies.antt`; pipelining socket tests |
 | B4 | Content decoder (`content_of`, `dstep`) and its theorem: for a chunked body built from chunks, the content is their data concatenated (`content-chunks`) | proofs in `Bodies.antt` |
 | B5 | tlsweb slow-body deadline (D8) | `until` within 30 s of `born` while a head is read, sweep unchanged; socket test |
 | B6 | Tests: `tests/conformance.py` (web) and `tests/tlsweb_bodies.py` (TLS keep-alive), HTTP/2 cases | `./check.sh`, `./release.sh` |
@@ -104,4 +104,21 @@ What this branch adds is listed under the phases below.
 
 ## Status
 
-See the end of this file once the phases are done.
+2026-12-21: phases B1 to B7 done on branch http/request-bodies.
+
+- **Proved:** Content-Length lists and repeated lines accepted only when every element is the same
+  1*DIGIT (`cl_value`, D2); 417 and the 100 rule (`expect_bad`, `reads`, `cont`; reply 15 in
+  `out-gram`, `render-ok`, `resp-wf`, h2 `status`); where a kept request ends (`kept-length`,
+  `kept-chunked`, `kept-done`, `kept-gate`) and that framing ignores the method
+  (`framing-method-free`, `early-method-free`, `reads-method-free`); the handler's content
+  (`content_bytes`, `dstep`, `body_events`, `content-chunks`); the 30 s bound itself (`cap`).
+- **Tested only:** that tlsweb's `on_event` applies `cap` while a request is read (slow-body socket
+  test, cut at about 30 s); HTTP/2 DATA counting, the content-length check and grant on arrival
+  (`tests/tlsweb_h2cases.py` case 11; their proofs predate this branch).
+- **Checks:** `./dev.sh`, `./h2dev.sh`, `./tlswebdev.sh`; `./verdict.sh`, `./h2verdict.sh`,
+  `./tlswebverdict.sh`, `./garden.sh`; `./check.sh` (301 cases); `tests/tlsweb_bodies.py` (41);
+  `tests/tlsweb_h2.sh` (52 checks, h2spec 146 of 146); 27 of 27 new controls refused
+  (`logs/controls-bodies`), every older anchor still matches once (one re-aimed: the Content-Length
+  digit check moved into `cl_step`). Matrix: 8 rows Proved, 4 stay Excluded; counts recomputed.
+- **Still open:** B-1, B-2, B-3 (Garden's reference servers are not built here; `out/garden`
+  builds with the new framing).
