@@ -78,6 +78,11 @@ due head pend = not (full (absorb head pend)) && not (cont head) && cont (absorb
 
 -- ---- One connection as a state machine ----
 
+-- The site of static files (STATIC-PLAN.md): the root folder's descriptor (0: none, the built-in page)
+-- and the index file's name.
+abbrev pub Site : Type 0
+Site = ℕ × List ℕ
+
 -- What the server holds between steps. rr: its 64 random bytes; rec: the ClientHello record;
 -- t4: the transcript; c, s: the client's and server's application traffic secrets.
 -- From the ServerHello on, rr also holds what the tls crate keeps for the client Finished.
@@ -116,111 +121,111 @@ abbrev pub idle2 : C → List ℕ × C
 idle2 g = rb (sidle g)
 
 -- One step: a system call, or a decision on what the client sent.
-pub data Move (chain : List (List ℕ)) (d : List ℕ) (fd : ℕ) : List Exchange → Phase → List ℕ → List Exchange → Phase → List ℕ → Type 0 where
+pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) : List Exchange → Phase → List ℕ → List Exchange → Phase → List ℕ → Type 0 where
   random : (prev next : List Exchange) (rr : List ℕ)
     → (it : Appends (syscall "getrandom" [ 64,0 ] []) prev next) → it.call.result ≡ pos 64
     → length rr ≡ 64 → take (length (get_or it.call.received 0 [])) rr ≡ get_or it.call.received 0 []
-    → Move chain d fd prev fresh [] next (reading (hello rr)) []
+    → Move chain d site fd prev fresh [] next (reading (hello rr)) []
   more : (prev next : List Exchange) (st : Stage) (ib : List ℕ)
     → ready ib ≡ false → fits ib ≡ true
     → (r : Reads fd 4096 prev next) → 0 < count_of r.call
-    → Move chain d fd prev (reading st) ib next (reading st) (ib ++ bytes_read r.call)
+    → Move chain d site fd prev (reading st) ib next (reading st) (ib ++ bytes_read r.call)
   -- The socket does not block: a read may find nothing yet (EAGAIN).
   again : (prev next : List Exchange) (st : Stage) (ib : List ℕ)
     → ready ib ≡ false → fits ib ≡ true
     → (r : Reads fd 4096 prev next) → r.call.result ≡ negsuc 10
-    → Move chain d fd prev (reading st) ib next (reading st) ib
+    → Move chain d site fd prev (reading st) ib next (reading st) ib
   -- The client closed its side, or the read failed: no bytes (RFC 9112 9.8).
   hangup : (prev next : List Exchange) (st : Stage) (ib : List ℕ)
     → ready ib ≡ false → fits ib ≡ true
     → (r : Reads fd 4096 prev next) → count_of r.call ≡ 0
-    → Move chain d fd prev (reading st) ib next (reading st) ib
+    → Move chain d site fd prev (reading st) ib next (reading st) ib
   sent : (prev next : List Exchange) (st : Stage) (left ib : List ℕ)
     → (w : Writes fd left prev next)
-    → Move chain d fd prev (writing st left) ib next (writing st (drop (count_of w.call) left)) ib
+    → Move chain d site fd prev (writing st left) ib next (writing st (drop (count_of w.call) left)) ib
   -- ServerHello, change_cipher_spec and the encrypted flight, for the first record (4.1.3, D.4).
   replied : (now : List Exchange) (rr ib out t4 kp : List ℕ) (t : ℕ)
     → ready ib ≡ true → hello_of rr (rec_of ib) chain d t ≡ Some (out, t4, kp)
-    → Move chain d fd now (reading (hello rr)) ib now (writing (flight (rr ++ kp) (rec_of ib) t4) out) (rest_of ib)
+    → Move chain d site fd now (reading (hello rr)) ib now (writing (flight (rr ++ kp) (rec_of ib) t4) out) (rest_of ib)
   -- Or, when the client's ALPN names no protocol we speak, no_application_protocol, then the end (RFC 7301 3.2).
   refused : (now : List Exchange) (rr ib : List ℕ)
     → ready ib ≡ true → alpn_refused rr (rec_of ib) ≡ true
-    → Move chain d fd now (reading (hello rr)) ib now (writing bye alpn_alert) []
+    → Move chain d site fd now (reading (hello rr)) ib now (writing bye alpn_alert) []
   flown : (now : List Exchange) (rr rec t4 ib : List ℕ)
-    → Move chain d fd now (writing (flight rr rec t4) []) ib now (reading (fin rr rec t4 false)) ib
+    → Move chain d site fd now (writing (flight rr rec t4) []) ib now (reading (fin rr rec t4 false)) ib
   -- A change_cipher_spec record from the client is dropped (D.4).
   skipped : (now : List Exchange) (rr rec t4 ib : List ℕ)
     → ready ib ≡ true → get_or (rec_of ib) 0 0 ≡ 20
-    → Move chain d fd now (reading (fin rr rec t4 false)) ib now (reading (fin rr rec t4 true)) (rest_of ib)
+    → Move chain d site fd now (reading (fin rr rec t4 false)) ib now (reading (fin rr rec t4 true)) (rest_of ib)
   -- The client Finished checks (4.4.4); the application traffic secrets (7.1), then a NewSessionTicket (4.6.1).
   keyed : (now : List Exchange) (rr rec t4 : List ℕ) (x : Bool) (ib c s nst : List ℕ) (t : ℕ)
     → ready ib ≡ true → (x ≡ true) ⊎ (eqb (get_or (rec_of ib) 0 0) 20 ≡ false)
     → eqb (alpn_rec rec) 4 ≡ false
     → keys_of rr t4 (rec_of ib) d t ≡ Some (c, s, nst)
-    → Move chain d fd now (reading (fin rr rec t4 x)) ib now (writing (req c s 0 1 [] []) (tk_out s nst)) (rest_of ib)
+    → Move chain d site fd now (reading (fin rr rec t4 x)) ib now (writing (req c s 0 1 [] []) (tk_out s nst)) (rest_of ib)
   -- The same when ALPN chose h2: the connection then speaks HTTP/2 from a fresh serve state.
   keyed2 : (now : List Exchange) (rr rec t4 : List ℕ) (x : Bool) (ib c s nst : List ℕ) (t : ℕ)
     → ready ib ≡ true → (x ≡ true) ⊎ (eqb (get_or (rec_of ib) 0 0) 20 ≡ false)
     → eqb (alpn_rec rec) 4 ≡ true
     → keys_of rr t4 (rec_of ib) d t ≡ Some (c, s, nst)
-    → Move chain d fd now (reading (fin rr rec t4 x)) ib now (writing (h2s c s 0 1 cstart [] []) (tk_out s nst)) (rest_of ib)
+    → Move chain d site fd now (reading (fin rr rec t4 x)) ib now (writing (h2s c s 0 1 cstart [] []) (tk_out s nst)) (rest_of ib)
   -- An application data record, opened once the bytes before it are used.
   opened : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head ib m : List ℕ)
     → ready ib ≡ true → full head ≡ false → cs < seq_cap
     → ap_in c cs (take 5 (rec_of ib)) (drop 5 (rec_of ib)) ≡ Some m
-    → Move chain d fd now (reading (req c s cs ss head [])) ib now (reading (req c s (cs + 1) ss head m)) (rest_of ib)
+    → Move chain d site fd now (reading (req c s cs ss head [])) ib now (reading (req c s (cs + 1) ss head m)) (rest_of ib)
   -- Opened bytes fed to the head until it is full; the rest wait for the next request.
   fed : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ)
     → full head ≡ false → due head pend ≡ false
-    → Move chain d fd now (reading (req c s cs ss head pend)) ib now (reading (req c s cs ss (absorb head pend) (left head pend))) ib
+    → Move chain d site fd now (reading (req c s cs ss head pend)) ib now (reading (req c s cs ss (absorb head pend) (left head pend))) ib
   -- Or, when that ends a head that waits for it, 100 (Continue) before any more is read (RFC 9110 10.1.1).
   continued : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ)
     → full head ≡ false → due head pend ≡ true → ss < seq_cap
-    → Move chain d fd now (reading (req c s cs ss head pend)) ib
+    → Move chain d site fd now (reading (req c s cs ss head pend)) ib
         now (writing (req c s cs (ss + 1) (absorb head pend) (left head pend)) (ap_out s ss r100)) ib
   resumed : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ)
-    → Move chain d fd now (writing (req c s cs ss head pend) []) ib now (reading (req c s cs ss head pend)) ib
+    → Move chain d site fd now (writing (req c s cs ss head pend) []) ib now (reading (req c s cs ss head pend)) ib
   -- The http crate's response to a full head at clock reading t, and whether the connection stays open.
   answered : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ)
     → full head ≡ true → Ticked prev now t
-    → Move chain d fd prev (reading (req c s cs ss head pend)) ib now (writing (rep c s cs ss (served t head) (keep head) pend) []) ib
+    → Move chain d site fd prev (reading (req c s cs ss head pend)) ib now (writing (rep c s cs ss (served t head) (keep head) pend) []) ib
   -- The response in records of at most 2^14 bytes (5.1).
   chunk : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (rest : List ℕ) (k : Bool) (pend ib : List ℕ)
     → 0 < length rest → ss < seq_cap
-    → Move chain d fd now (writing (rep c s cs ss rest k pend) []) ib
+    → Move chain d site fd now (writing (rep c s cs ss rest k pend) []) ib
         now (writing (rep c s cs (ss + 1) (drop 16384 rest) k pend) (ap_out s ss (take 16384 rest))) ib
   -- Then close_notify (6.1), or the next request.
   closing : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (pend ib : List ℕ)
-    → Move chain d fd now (writing (rep c s cs ss [] false pend) []) ib now (writing bye (ap_alert s ss)) ib
+    → Move chain d site fd now (writing (rep c s cs ss [] false pend) []) ib now (writing bye (ap_alert s ss)) ib
   kept : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (pend ib : List ℕ)
-    → Move chain d fd now (writing (rep c s cs ss [] true pend) []) ib now (reading (req c s cs ss [] pend)) ib
+    → Move chain d site fd now (writing (rep c s cs ss [] true pend) []) ib now (reading (req c s cs ss [] pend)) ib
   -- Any other end of a connection with keys starts with close_notify (RFC 9112 9.8, RFC 8446 6.1).
   notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib ib2 : List ℕ)
-    → Move chain d fd now (reading (req c s cs ss head pend)) ib now (writing bye (ap_alert s ss)) ib2
+    → Move chain d site fd now (reading (req c s cs ss head pend)) ib now (writing bye (ap_alert s ss)) ib2
   -- HTTP/2: an application data record, opened into the serve layer's buffer.
   h2open : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib m : List ℕ)
     → ready ib ≡ true → cs < seq_cap
     → ap_in c cs (take 5 (rec_of ib)) (drop 5 (rec_of ib)) ≡ Some m
-    → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s (cs + 1) ss g (buf ++ m) out)) (rest_of ib)
+    → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s (cs + 1) ss g (buf ++ m) out)) (rest_of ib)
   -- A serve step at clock reading t; what it gives waits in out.
   h2fed : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t : ℕ)
     → Ticked prev now t
-    → Move chain d fd prev (reading (h2s c s cs ss g buf out)) ib
+    → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
         now (reading (h2s c s cs ss (fed2 g t buf).2 (drop (fed2 g t buf).0 buf) (out ++ (fed2 g t buf).1))) ib
   -- What waits goes out in records of at most 2^14 bytes; frames may span records (the record layer
   -- does not care where they end).
   h2sent : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ)
     → 0 < length out → ss < seq_cap
-    → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib
+    → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib
         now (writing (h2s c s cs (ss + 1) g buf (drop 16384 out)) (ap_out s ss (take 16384 out))) ib
   h2back : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ)
-    → Move chain d fd now (writing (h2s c s cs ss g buf out) []) ib now (reading (h2s c s cs ss g buf out)) ib
+    → Move chain d site fd now (writing (h2s c s cs ss g buf out) []) ib now (reading (h2s c s cs ss g buf out)) ib
   -- The idle deadline: GOAWAY NO_ERROR waits to go out.
   h2idle : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ)
-    → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s cs ss (idle2 g).1 buf (out ++ (idle2 g).0))) ib
+    → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s cs ss (idle2 g).1 buf (out ++ (idle2 g).0))) ib
   -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1).
   h2notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib ib2 : List ℕ)
-    → Move chain d fd now (reading (h2s c s cs ss g buf out)) ib now (writing h2bye (ap_alert s ss)) ib2
+    → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (writing h2bye (ap_alert s ss)) ib2
 
 -- A connection between events, as the code holds it (tag 1, 2, 3, 4: hello, fin, req, h2s).
 -- An HTTP/2 connection keeps its unused bytes in pend and what waits to go out in head.
@@ -263,11 +268,11 @@ Calm tag c s cs head ib wb K = (eqb tag 0 ≡ true) ⊎ (Sound tag c s cs head K
 
 
 -- Steps from one state to another.
-pub data Seg (chain : List (List ℕ)) (d : List ℕ) (fd : ℕ) (a : List Exchange) (ph : Phase) (ib : List ℕ)
+pub data Seg (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) (a : List Exchange) (ph : Phase) (ib : List ℕ)
     : List Exchange → Phase → List ℕ → Type 0 where
-  stay : Seg chain d fd a ph ib a ph ib
+  stay : Seg chain d site fd a ph ib a ph ib
   step : (b c : List Exchange) (ph1 ph2 : Phase) (ib1 ib2 : List ℕ)
-    → Seg chain d fd a ph ib b ph1 ib1 → Move chain d fd b ph1 ib1 c ph2 ib2 → Seg chain d fd a ph ib c ph2 ib2
+    → Seg chain d site fd a ph ib b ph1 ib1 → Move chain d site fd b ph1 ib1 c ph2 ib2 → Seg chain d site fd a ph ib c ph2 ib2
 
 -- The call a state allows next, whatever its answer.
 abbrev pub Next : ℕ → Phase → List ℕ → List Exchange → List Exchange → Type 0
@@ -276,10 +281,10 @@ Next fd (reading st) ib prev now = (ready ib ≡ false) × (fits ib ≡ true) ×
 Next fd (writing st left) ib prev now = Writes fd left prev now
 
 -- Where a connection may be: in some state, or just after a call that state allows.
-abbrev pub Stopped : List (List ℕ) → List ℕ → ℕ → List Exchange → Phase → List ℕ → List Exchange → Type 0
-Stopped chain d fd a ph ib now =
-  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d fd a ph ib now ph2 ib2)
-  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d fd a ph ib prev ph2 ib2 × Next fd ph2 ib2 prev now)
+abbrev pub Stopped : List (List ℕ) → List ℕ → Site → ℕ → List Exchange → Phase → List ℕ → List Exchange → Type 0
+Stopped chain d site fd a ph ib now =
+  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2)
+  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd ph2 ib2 prev now)
 
 -- ---- Graceful close (RFC 9112 9.8) ----
 
@@ -319,18 +324,18 @@ bare (writing st left) = false
 -- Where a connection may end: in a quiet state, right after a call of a state without keys,
 -- or right after a write that failed. So a connection with keys ends after close_notify,
 -- unless a write failed or the record numbers ran out.
-abbrev pub Shut : List (List ℕ) → List ℕ → ℕ → List Exchange → Phase → List ℕ → List Exchange → Type 0
-Shut chain d fd a ph ib now =
-  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d fd a ph ib now ph2 ib2 × (closable ph2 ≡ true))
-  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d fd a ph ib prev ph2 ib2 × Next fd ph2 ib2 prev now × (bare ph2 ≡ true))
-  ⊎ ((prev : List Exchange) × (st : Stage) × (left ib2 : List ℕ) × Seg chain d fd a ph ib prev (writing st left) ib2
+abbrev pub Shut : List (List ℕ) → List ℕ → Site → ℕ → List Exchange → Phase → List ℕ → List Exchange → Type 0
+Shut chain d site fd a ph ib now =
+  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2 × (closable ph2 ≡ true))
+  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd ph2 ib2 prev now × (bare ph2 ≡ true))
+  ⊎ ((prev : List Exchange) × (st : Stage) × (left ib2 : List ℕ) × Seg chain d site fd a ph ib prev (writing st left) ib2
     × (w : Writes fd left prev now) × (count_of w.call ≡ 0))
 
 -- One step of the code on a connection: 0 when it ended; 3 when the socket took nothing of the record
 -- being written (wb is what is left; the connection may wait there, or end); else reading at st.
-abbrev pub Stepped : List (List ℕ) → List ℕ → ℕ → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
-Stepped chain d fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d fd a ph ib now)
-  (cond (eqb r 3) (Seg chain d fd a ph ib now (writing st wb) ib2 × Shut chain d fd a ph ib now) (Seg chain d fd a ph ib now (reading st) ib2))
+abbrev pub Stepped : List (List ℕ) → List ℕ → Site → ℕ → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
+Stepped chain d site fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d site fd a ph ib now)
+  (cond (eqb r 3) (Seg chain d site fd a ph ib now (writing st wb) ib2 × Shut chain d site fd a ph ib now) (Seg chain d site fd a ph ib now (reading st) ib2))
 
 -- One epoll_ctl(EPOLL_CTL_MOD) on a connection: what epoll waits for on it.
 abbrev pub Watching : ℕ → ℕ → List Exchange → List Exchange → Type 0
@@ -417,8 +422,8 @@ Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t
 
 -- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915), then the ticket secret.
 -- d: the P-256 key, then the ticket secret (32 bytes each).
-abbrev pub Boot : List (List ℕ) → List ℕ → List Exchange → Type 0
-Boot chain d now =
+abbrev pub Boot : List (List ℕ) → List ℕ → Site → List Exchange → Type 0
+Boot chain d site now =
   (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 t2 cb
   × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (p256_key k ≡ Some dk)
   × Ticketed dk t2 now d
@@ -480,17 +485,17 @@ abbrev pub Ending : ℕ → List Exchange → List Exchange → Type 0
 Ending fd a now = Appends (syscall "shutdown" [ fd,1 ] []) a now ⊎ Ended fd a now
 
 -- One connection's part in a pass of the loop: it moved on, or it ended where it stopped.
-abbrev pub Turn : List (List ℕ) → List ℕ → Live → List Exchange → Live → List Exchange → Type 0
-Turn chain d free a l2 now = (l2 ≡ free) × (now ≡ a)
-Turn chain d (live fd ph ib) a l2 now =
-  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d fd a ph ib now ph2 ib2 × (l2 ≡ live fd ph2 ib2))
-  ⊎ ((sent : List Exchange) × Shut chain d fd a ph ib sent × Ended fd sent now × (l2 ≡ free))
+abbrev pub Turn : List (List ℕ) → List ℕ → Site → Live → List Exchange → Live → List Exchange → Type 0
+Turn chain d site free a l2 now = (l2 ≡ free) × (now ≡ a)
+Turn chain d site (live fd ph ib) a l2 now =
+  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2 × (l2 ≡ live fd ph2 ib2))
+  ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ended fd sent now × (l2 ≡ free))
 
 -- The same, at any call on the way.
-abbrev pub TurnPart : List (List ℕ) → List ℕ → Live → List Exchange → List Exchange → Type 0
-TurnPart chain d free a now = now ≡ a
-TurnPart chain d (live fd ph ib) a now =
-  Stopped chain d fd a ph ib now ⊎ ((sent : List Exchange) × Shut chain d fd a ph ib sent × Ending fd sent now)
+abbrev pub TurnPart : List (List ℕ) → List ℕ → Site → Live → List Exchange → List Exchange → Type 0
+TurnPart chain d site free a now = now ≡ a
+TurnPart chain d site (live fd ph ib) a now =
+  Stopped chain d site fd a ph ib now ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ending fd sent now)
 
 abbrev pub slots : ℕ
 slots = 256
@@ -499,69 +504,69 @@ abbrev pub empty : List Live
 empty = replicate slots free
 
 -- One step of the loop. Each connection only makes the calls its own state machine allows.
-pub data Step (chain : List (List ℕ)) (d : List ℕ) (s ep : ℕ) : List Live → List Exchange → List Live → List Exchange → Type 0 where
+pub data Step (chain : List (List ℕ)) (d : List ℕ) (site : Site) (s ep : ℕ) : List Live → List Exchange → List Live → List Exchange → Type 0 where
   -- Up to 64 events of 12 bytes, waiting at most a second.
   waited : (w : List Live) (prev now : List Exchange)
-    → Appends (syscall "epoll_wait" [ ep,64,1000 ] []) prev now → Step chain d s ep w prev w now
+    → Appends (syscall "epoll_wait" [ ep,64,1000 ] []) prev now → Step chain d site s ep w prev w now
   clocked : (w : List Live) (prev now : List Exchange)
-    → Appends (syscall "clock_gettime" [ 1 ] []) prev now → Step chain d s ep w prev w now
+    → Appends (syscall "clock_gettime" [ 1 ] []) prev now → Step chain d site s ep w prev w now
   tried : (w : List Live) (prev now : List Exchange)
-    → Appends (syscall "accept4_no_address" [ s,0,0,2048 ] []) prev now → Step chain d s ep w prev w now
+    → Appends (syscall "accept4_no_address" [ s,0,0,2048 ] []) prev now → Step chain d site s ep w prev w now
   -- A new connection takes a free slot. Its descriptor is in no other.
   joined : (w : List Live) (i fd : ℕ) (prev mid now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ free → i < length w → Unheld fd w → fd ≢ ep → Accepted s fd prev mid
     → (it : Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now) → it.call.result ≡ pos 0
-    → Step chain d s ep w prev (set w i (live fd fresh [])) now
+    → Step chain d site s ep w prev (set w i (live fd fresh [])) now
   -- Or it is closed at once: no free slot, or epoll refused it.
   ejected : (w : List Live) (fd : ℕ) (prev mid added now : List Exchange)
     → Unheld fd w → fd ≢ ep → Accepted s fd prev mid
     → ((mid ≡ added) ⊎ ((ev : List ℕ) × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid added))
     → Appends (syscall "close" [ fd ] []) added now
-    → Step chain d s ep w prev w now
+    → Step chain d site s ep w prev w now
   moved : (w : List Live) (i fd : ℕ) (ph ph2 : Phase) (ib ib2 : List ℕ) (prev now : List Exchange)
     → get_or w i free ≡ live fd ph ib
-    → Seg chain d fd prev ph ib now ph2 ib2
-    → Step chain d s ep w prev (set w i (live fd ph2 ib2)) now
+    → Seg chain d site fd prev ph ib now ph2 ib2
+    → Step chain d site s ep w prev (set w i (live fd ph2 ib2)) now
   -- epoll watches a connection for writing (EPOLLOUT) while a record waits, else for reading.
   watched : (w : List Live) (fd : ℕ) (prev now : List Exchange) (ev : List ℕ)
-    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) prev now → Step chain d s ep w prev w now
+    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) prev now → Step chain d site s ep w prev w now
   -- A connection ends where it may (Shut): shut the write side, then close.
   dropped : (w : List Live) (i fd : ℕ) (ph : Phase) (ib : List ℕ) (prev sent shut now : List Exchange)
     → get_or w i free ≡ live fd ph ib
-    → Shut chain d fd prev ph ib sent
+    → Shut chain d site fd prev ph ib sent
     → Appends (syscall "shutdown" [ fd,1 ] []) sent shut
     → Appends (syscall "close" [ fd ] []) shut now
-    → Step chain d s ep w prev (set w i free) now
+    → Step chain d site s ep w prev (set w i free) now
 
-pub data Run (chain : List (List ℕ)) (d : List ℕ) (s ep : ℕ) (w0 : List Live) (a : List Exchange) : List Live → List Exchange → Type 0 where
-  origin : Run chain d s ep w0 a w0 a
+pub data Run (chain : List (List ℕ)) (d : List ℕ) (site : Site) (s ep : ℕ) (w0 : List Live) (a : List Exchange) : List Live → List Exchange → Type 0 where
+  origin : Run chain d site s ep w0 a w0 a
   onward : (w : List Live) (prev : List Exchange) (w2 : List Live) (now : List Exchange)
-    → Run chain d s ep w0 a w prev → Step chain d s ep w prev w2 now → Run chain d s ep w0 a w2 now
+    → Run chain d site s ep w0 a w prev → Step chain d site s ep w prev w2 now → Run chain d site s ep w0 a w2 now
 
 -- Inside a step of several calls.
-abbrev pub Partway : List (List ℕ) → List ℕ → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
-Partway chain d s ep w prev now =
+abbrev pub Partway : List (List ℕ) → List ℕ → Site → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
+Partway chain d site s ep w prev now =
   (prev ≡ now)
-  ⊎ ((i fd : ℕ) × (ph : Phase) × (ib : List ℕ) × (get_or w i free ≡ live fd ph ib) × Stopped chain d fd prev ph ib now)
+  ⊎ ((i fd : ℕ) × (ph : Phase) × (ib : List ℕ) × (get_or w i free ≡ live fd ph ib) × Stopped chain d site fd prev ph ib now)
   ⊎ ((i fd : ℕ) × (ph : Phase) × (ib : List ℕ) × (sent : List Exchange) × (get_or w i free ≡ live fd ph ib)
-    × Shut chain d fd prev ph ib sent × Appends (syscall "shutdown" [ fd,1 ] []) sent now)
+    × Shut chain d site fd prev ph ib sent × Appends (syscall "shutdown" [ fd,1 ] []) sent now)
   ⊎ ((fd : ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd prev mid
     × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
 
 -- Some steps from (w, a), then partway through one more.
-abbrev pub Within : List (List ℕ) → List ℕ → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
-Within chain d s ep w a now = (w1 : List Live) × (b : List Exchange) × Run chain d s ep w a w1 b × Partway chain d s ep w1 b now
+abbrev pub Within : List (List ℕ) → List ℕ → Site → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
+Within chain d site s ep w a now = (w1 : List Live) × (b : List Exchange) × Run chain d site s ep w a w1 b × Partway chain d site s ep w1 b now
 
-abbrev pub Listening : List (List ℕ) → List ℕ → ℕ → List Exchange → Type 0
-Listening chain d s now = (b before : List Exchange) × Boot chain d b × Bound s b before
+abbrev pub Listening : List (List ℕ) → List ℕ → Site → ℕ → List Exchange → Type 0
+Listening chain d site s now = (b before : List Exchange) × Boot chain d site b × Bound s b before
   × (it : Appends (syscall "listen" [ s,128 ] []) before now) × (it.call.result ≡ pos 0)
 
-abbrev pub Created : List (List ℕ) → List ℕ → ℕ → ℕ → List Exchange → Type 0
-Created chain d s ep now = (prev : List Exchange) × Listening chain d s prev
+abbrev pub Created : List (List ℕ) → List ℕ → Site → ℕ → ℕ → List Exchange → Type 0
+Created chain d site s ep now = (prev : List Exchange) × Listening chain d site s prev
   × (it : Appends (syscall "epoll_create1" [ 524288 ] []) prev now) × (it.call.result ≡ pos ep) × (3 ≤ ep) × (ep ≢ s)
 
-abbrev pub Polling : List (List ℕ) → List ℕ → ℕ → ℕ → List Exchange → Type 0
-Polling chain d s ep now = (prev : List Exchange) × (ev : List ℕ) × Created chain d s ep prev
+abbrev pub Polling : List (List ℕ) → List ℕ → Site → ℕ → ℕ → List Exchange → Type 0
+Polling chain d site s ep now = (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev
   × (it : Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now) × (it.call.result ≡ pos 0)
 
 -- A predicate on every prefix ending at a modeled system call of the program.
@@ -570,7 +575,7 @@ Legal now =
   Slurping key_path [] now
   ⊎ (((t1 : List Exchange) × (kb : List ℕ) × Slurped key_path [] t1 kb × Slurping chain_path t1 now)
     ⊎ ((t2 : List Exchange) × Loaded t2 × Slurping tk_path t2 now))
-  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (b : List Exchange) × Boot chain d b
+  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (site : Site) × (b : List Exchange) × Boot chain d site b
     × (Appends (syscall "socket" [ 2,1,0 ] []) b now
       ⊎ ((s : ℕ) × (prev : List Exchange) × Sock s b prev
         × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
@@ -578,12 +583,12 @@ Legal now =
         × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
       ⊎ ((s : ℕ) × (prev : List Exchange) × Reused s b prev × Appends (syscall "bind" [ s,1,16 ] [ addr ]) prev now)
       ⊎ ((s : ℕ) × (prev : List Exchange) × Bound s b prev × Appends (syscall "listen" [ s,128 ] []) prev now)))
-  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (s : ℕ) × (prev : List Exchange) × Listening chain d s prev
+  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (site : Site) × (s : ℕ) × (prev : List Exchange) × Listening chain d site s prev
     × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
-  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created chain d s ep prev
+  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (site : Site) × (s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev
     × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
-  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (s ep : ℕ) × (b0 : List Exchange) × Polling chain d s ep b0
-    × (w : List Live) × (prev : List Exchange) × Run chain d s ep empty b0 w prev × Partway chain d s ep w prev now)
+  ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (site : Site) × (s ep : ℕ) × (b0 : List Exchange) × Polling chain d site s ep b0
+    × (w : List Live) × (prev : List Exchange) × Run chain d site s ep empty b0 w prev × Partway chain d site s ep w prev now)
 
 -- ---- Responses in order (RFC 9112 9.3.2) ----
 
@@ -598,8 +603,8 @@ replies ts [] = []
 replies ts (h ∷ hs) = served (get_or ts 0 0) h ++ replies (drop 1 ts) hs
 
 -- What a step opened from the client's records.
-unfoldable pub took : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
-    → Move chain d fd a p i b p2 i2 → List ℕ
+unfoldable pub took : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Move chain d site fd a p i b p2 i2 → List ℕ
 took (random _ _ _ _ _ _ _) = []
 took (more _ _ _ _ _ _ _ _) = []
 took (again _ _ _ _ _ _ _ _) = []
@@ -628,8 +633,8 @@ took (h2idle _ _ _ _ _ _ _ _ _) = []
 took (h2notify _ _ _ _ _ _ _ _ _ _) = []
 
 -- What a step put in the server's records as a response (not the 100, not close_notify).
-unfoldable pub gave : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
-    → Move chain d fd a p i b p2 i2 → List ℕ
+unfoldable pub gave : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Move chain d site fd a p i b p2 i2 → List ℕ
 gave (random _ _ _ _ _ _ _) = []
 gave (more _ _ _ _ _ _ _ _) = []
 gave (again _ _ _ _ _ _ _ _) = []
@@ -658,8 +663,8 @@ gave (h2idle _ _ _ _ _ _ _ _ _) = []
 gave (h2notify _ _ _ _ _ _ _ _ _ _) = []
 
 -- The clock reading a step took, if any.
-unfoldable pub tick : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
-    → Move chain d fd a p i b p2 i2 → List ℕ
+unfoldable pub tick : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Move chain d site fd a p i b p2 i2 → List ℕ
 tick (random _ _ _ _ _ _ _) = []
 tick (more _ _ _ _ _ _ _ _) = []
 tick (again _ _ _ _ _ _ _ _) = []
@@ -688,18 +693,18 @@ tick (h2idle _ _ _ _ _ _ _ _ _) = []
 tick (h2notify _ _ _ _ _ _ _ _ _ _) = []
 
 -- All the client's request bytes a run of steps opened, and all the response bytes it sent.
-unfoldable pub heard : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
-    → Seg chain d fd a p i b p2 i2 → List ℕ
+unfoldable pub heard : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Seg chain d site fd a p i b p2 i2 → List ℕ
 heard stay = []
 heard (step _ _ _ _ _ _ g m) = heard g ++ took m
 
-unfoldable pub ticks : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
-    → Seg chain d fd a p i b p2 i2 → List ℕ
+unfoldable pub ticks : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Seg chain d site fd a p i b p2 i2 → List ℕ
 ticks stay = []
 ticks (step _ _ _ _ _ _ g m) = ticks g ++ tick m
 
-unfoldable pub said : {chain : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
-    → Seg chain d fd a p i b p2 i2 → List ℕ
+unfoldable pub said : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Seg chain d site fd a p i b p2 i2 → List ℕ
 said stay = []
 said (step _ _ _ _ _ _ g m) = said g ++ gave m
 

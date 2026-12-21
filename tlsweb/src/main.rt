@@ -6,6 +6,9 @@ use std::io;
 use std::os::linux;
 use tls::secret::Secret8;
 
+// The site of static files: the root folder's descriptor (0: none, the built-in page) and the index name.
+type Site = (u32, Vec<u8>);
+
 #[total]
 fn at(v: &[u8], i: usize) -> u8
     ensures { result ≡ specs.get_or v.now i 0 }
@@ -213,12 +216,12 @@ fn vacant() -> Conn
 
 // A new connection: 64 random bytes, then it waits for the ClientHello.
 #[never_panics]
-fn start(fd: u32, until: u64, chain: &[Vec<u8>], d: &[Secret8]) -> Option<Conn>
+fn start(fd: u32, until: u64, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> Option<Conn>
     always io { specs.Own (specs.Next fd specs.fresh [] io.old) io.log }
     ensures io {
         elim result [
-          Some k ↦ specs.Seg chain.now (specs.vals (λ y. y.field-0) d.now) fd io.old specs.fresh [] io.new (specs.reading (specs.stage_of k.tag k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2)) k.inbox
-        | None ↦ specs.Shut chain.now (specs.vals (λ y. y.field-0) d.now) fd io.old specs.fresh [] io.new ]
+          Some k ↦ specs.Seg chain.now (specs.vals (λ y. y.field-0) d.now) site.now fd io.old specs.fresh [] io.new (specs.reading (specs.stage_of k.tag k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2)) k.inbox
+        | None ↦ specs.Shut chain.now (specs.vals (λ y. y.field-0) d.now) site.now fd io.old specs.fresh [] io.new ]
     }
     ensures {
         elim result [
@@ -268,9 +271,9 @@ fn drain(fd: u32, wb: &mut Vec<u8>) -> u8
 
 // no_application_protocol (RFC 7301 3.2), in clear since there are no keys yet; the connection then ends.
 #[never_panics]
-fn refuse(fd: u32, chain: &[Vec<u8>], d: &[Secret8])
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ x. x.field-0) d.now) fd io.old (specs.writing specs.bye specs.alpn_alert) []) io.log }
-    ensures io { specs.Shut chain.now (specs.vals (λ x. x.field-0) d.now) fd io.old (specs.writing specs.bye specs.alpn_alert) [] io.new }
+fn refuse(fd: u32, chain: &[Vec<u8>], d: &[Secret8], site: &Site)
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ x. x.field-0) d.now) site.now fd io.old (specs.writing specs.bye specs.alpn_alert) []) io.log }
+    ensures io { specs.Shut chain.now (specs.vals (λ x. x.field-0) d.now) site.now fd io.old (specs.writing specs.bye specs.alpn_alert) [] io.new }
 {
     match io::write_all(fd, tls::alpn_alert().as_slice()) {
         Err(_) => {}
@@ -280,10 +283,10 @@ fn refuse(fd: u32, chain: &[Vec<u8>], d: &[Secret8])
 
 // close_notify under the server's key (RFC 8446 6.1), before a connection with keys ends.
 #[never_panics]
-fn notify(fd: u32, chain: &[Vec<u8>], d: &[Secret8], s: &[Secret8], ks: &tls::Keys, ss: u64)
+fn notify(fd: u32, chain: &[Vec<u8>], d: &[Secret8], site: &Site, s: &[Secret8], ks: &tls::Keys, ss: u64)
     requires { specs.Keyed (specs.vals (λ x. x.field-0) s.now) (specs.vals (λ x. x.field-0) ks.now.0) ks.now.1 (specs.map (specs.s4 (λ x. x.field-0)) ks.now.2) ks.now.3.field-0 }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ x. x.field-0) d.now) fd io.old (specs.writing specs.bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) []) io.log }
-    ensures io { specs.Shut chain.now (specs.vals (λ x. x.field-0) d.now) fd io.old (specs.writing specs.bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) [] io.new }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ x. x.field-0) d.now) site.now fd io.old (specs.writing specs.bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) []) io.log }
+    ensures io { specs.Shut chain.now (specs.vals (λ x. x.field-0) d.now) site.now fd io.old (specs.writing specs.bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) [] io.new }
 {
     match io::write_all(fd, tls::alert_seal_k(s, ks, ss).as_slice()) {
         Err(_) => {}
@@ -293,10 +296,10 @@ fn notify(fd: u32, chain: &[Vec<u8>], d: &[Secret8], s: &[Secret8], ks: &tls::Ke
 
 // close_notify ending an HTTP/2 connection (RFC 8446 6.1).
 #[never_panics]
-fn notify2(fd: u32, chain: &[Vec<u8>], d: &[Secret8], s: &[Secret8], ks: &tls::Keys, ss: u64)
+fn notify2(fd: u32, chain: &[Vec<u8>], d: &[Secret8], site: &Site, s: &[Secret8], ks: &tls::Keys, ss: u64)
     requires { specs.Keyed (specs.vals (λ x. x.field-0) s.now) (specs.vals (λ x. x.field-0) ks.now.0) ks.now.1 (specs.map (specs.s4 (λ x. x.field-0)) ks.now.2) ks.now.3.field-0 }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ x. x.field-0) d.now) fd io.old (specs.writing specs.h2bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) []) io.log }
-    ensures io { specs.Shut chain.now (specs.vals (λ x. x.field-0) d.now) fd io.old (specs.writing specs.h2bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) [] io.new }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ x. x.field-0) d.now) site.now fd io.old (specs.writing specs.h2bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) []) io.log }
+    ensures io { specs.Shut chain.now (specs.vals (λ x. x.field-0) d.now) site.now fd io.old (specs.writing specs.h2bye (specs.ap_alert (specs.vals (λ x. x.field-0) s.now) ss)) [] io.new }
 {
     match io::write_all(fd, tls::alert_seal_k(s, ks, ss).as_slice()) {
         Err(_) => {}
@@ -306,10 +309,10 @@ fn notify2(fd: u32, chain: &[Vec<u8>], d: &[Secret8], s: &[Secret8], ks: &tls::K
 
 // The ServerHello flight, once the ClientHello record is in. 0: stop, 1: moved, 2: waits for bytes.
 #[never_panics]
-fn hello_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn hello_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { k.old.tag ≡ 1 }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -324,7 +327,7 @@ fn hello_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
     let (out, t4, kp) = match tls::hello_reply(k.rr.as_slice(), rec.as_slice(), chain, d, now) {
         None => {
             if tls::alpn_refused(k.rr.as_slice(), rec.as_slice()) {
-                refuse(k.fd, chain, d);
+                refuse(k.fd, chain, d, site);
             }
             return 0;
         }
@@ -345,10 +348,10 @@ fn hello_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
 
 // The client Finished, after an optional change_cipher_spec (D.4): the application traffic secrets.
 #[never_panics]
-fn fin_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn fin_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { k.old.tag ≡ 2 }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -397,10 +400,10 @@ fn fin_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
 
 // Requests: open a record, feed the head, and answer it once it is full.
 #[never_panics]
-fn req_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn req_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires { (k.old.tag ≡ 3) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × (k.old.state ≡ specs.rstate k.old.head) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -410,7 +413,7 @@ fn req_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
     if k.pend.len() == 0 {
         // Out of record numbers from the client: close.
         if k.cs >= 1048576 {
-            notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+            notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             return 0;
         }
         let r = match take_record(&mut k.inbox) {
@@ -418,14 +421,14 @@ fn req_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
             Some(r) => r,
         };
         if r.len() < 5 {
-            notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+            notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             return 0;
         }
         let (h, b) = r.split_at(5);
         // A record that does not open (a forgery, or the client's own alert): close.
         let m = match tls::app_open_k(k.c.as_slice(), &k.kc, k.cs, h, b) {
             None => {
-                notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+                notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
                 return 0;
             }
             Some(m) => m,
@@ -438,14 +441,14 @@ fn req_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
     let (f, l) = absorb(&mut k.head, &mut k.state, k.pend.as_slice());
     k.pend = l;
     if f {
-        return answer(k, chain, d);
+        return answer(k, chain, d, site);
     }
     if was || !http::cont(k.head.as_slice()) {
         return 1;
     }
     // The head waits for 100 (Continue): send it before reading the content (RFC 9110 10.1.1).
     if k.ss >= 1048576 {
-        notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         return 0;
     }
     let cb = http::continue_bytes();
@@ -495,10 +498,10 @@ fn has_record(inbox: &[u8]) -> bool
 
 // One record of what waits (at most 2^14 bytes); 3 when the socket took nothing of it (tag 8).
 #[never_panics]
-fn h2_flush(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn h2_flush(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × (0 < length k.old.head) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -506,7 +509,7 @@ fn h2_flush(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
     }
 {
     if k.ss >= 1048576 {
-        notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         return 0;
     }
     let n = if k.head.len() > 16384 { 16384 } else { k.head.len() };
@@ -522,10 +525,10 @@ fn h2_flush(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
 
 // A serve step on the bytes not used yet, at a clock reading, then the SETTINGS timeout check.
 #[never_panics]
-fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -542,7 +545,7 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
     k.pend = after(k.pend.as_slice(), n);
     if n == 0 {
         // whole guessed wrong: never loop on it.
-        notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         return 0;
     }
     1
@@ -550,10 +553,10 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
 
 // The next record, opened into the bytes not used yet.
 #[never_panics]
-fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -562,7 +565,7 @@ fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
 {
     // Out of record numbers from the client, or more unused bytes than any frame needs: close.
     if k.cs >= 1048576 || k.pend.len() > 32768 {
-        notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         return 0;
     }
     let r = match take_record(&mut k.inbox) {
@@ -570,14 +573,14 @@ fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
         Some(r) => r,
     };
     if r.len() < 5 {
-        notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         return 0;
     }
     let (h, b) = r.split_at(5);
     // A record that does not open (a forgery, or the client's own alert): close.
     let m = match tls::app_open_k(k.c.as_slice(), &k.kc, k.cs, h, b) {
         None => {
-            notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+            notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             return 0;
         }
         Some(m) => m,
@@ -590,10 +593,10 @@ fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
 // One move of an HTTP/2 connection: send once the serve layer closed or much waits, step when a frame is in,
 // else open the next record, else send what waits, else wait for bytes.
 #[never_panics]
-fn h2_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn h2_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -602,7 +605,7 @@ fn h2_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
 {
     if k.h2.0.0 == 3 {
         if k.head.len() > 0 {
-            return h2_flush(k, chain, d);
+            return h2_flush(k, chain, d, site);
         }
         // close_notify, which may wait for the socket (tag 7).
         k.wb = tls::alert_seal_k(k.s.as_slice(), &k.ks, k.ss);
@@ -614,16 +617,16 @@ fn h2_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
         return 0;
     }
     if k.head.len() >= 16384 {
-        return h2_flush(k, chain, d);
+        return h2_flush(k, chain, d, site);
     }
     if whole(k.h2.0.0, k.pend.as_slice()) {
-        return h2_feed(k, chain, d);
+        return h2_feed(k, chain, d, site);
     }
     if has_record(k.inbox.as_slice()) {
-        return h2_open(k, chain, d);
+        return h2_open(k, chain, d, site);
     }
     if k.head.len() > 0 {
-        return h2_flush(k, chain, d);
+        return h2_flush(k, chain, d, site);
     }
     2
 }
@@ -643,13 +646,13 @@ fn tick() -> u64
 // The rest of a response (tag 5: in head, keep in x) in records of at most 2^14 bytes, then close_notify
 // (tag 6) or the next request (tag 3). Stops when the socket takes nothing (3).
 #[never_panics]
-fn respond(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn respond(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires {
         (k.old.tag ≡ 5) × (k.old.wb ≡ []) × (length (specs.vals (λ y. y.field-0) k.old.c) ≡ 33) × (length (specs.vals (λ y. y.field-0) k.old.s) ≡ 33)
         × (k.old.cs ≤ specs.seq_cap) × (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0)
     }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3))
@@ -687,15 +690,15 @@ fn respond(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
 
 // The response to a full head, then close_notify or the next request.
 #[never_panics]
-fn answer(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
+fn answer(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     requires {
         (k.old.tag ≡ 3) × (length (specs.vals (λ y. y.field-0) k.old.c) ≡ 33) × (length (specs.vals (λ y. y.field-0) k.old.s) ≡ 33)
         × (k.old.cs ≤ specs.seq_cap) × (k.old.state ≡ specs.rstate k.old.head)
         × (specs.full k.old.head ≡ true)
         × (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0)
     }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3))
@@ -708,15 +711,15 @@ fn answer(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8]) -> u8
     k.x = keep;
     k.wb = Vec::new();
     k.tag = 5;
-    respond(k, chain, d)
+    respond(k, chain, d, site)
 }
 
 // One move of a live connection, by its stage.
 #[never_panics]
-fn stage(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn stage(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
@@ -724,22 +727,22 @@ fn stage(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
     }
 {
     if k.tag == 1 {
-        hello_step(k, chain, d, now)
+        hello_step(k, chain, d, site, now)
     } else if k.tag == 2 {
-        fin_step(k, chain, d, now)
+        fin_step(k, chain, d, site, now)
     } else if k.tag == 4 {
-        h2_step(k, chain, d)
+        h2_step(k, chain, d, site)
     } else {
-        req_step(k, chain, d)
+        req_step(k, chain, d, site)
     }
 }
 
 // Uses up what the inbox holds. 0: the connection is over; 1: it waits for bytes; 3: for the socket.
 #[never_panics]
-fn pump(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn pump(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3))
@@ -748,7 +751,7 @@ fn pump(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
     }
 {
     loop {
-        let r = stage(k, chain, d, now);
+        let r = stage(k, chain, d, site, now);
         if r == 0 {
             return 0;
         }
@@ -763,19 +766,19 @@ fn pump(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
         return 1;
     }
     if k.tag == 3 {
-        notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
     } else if k.tag == 4 {
-        notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
     }
     0
 }
 
 // One read on a reading connection, then pump. 2: the read found nothing (no progress).
 #[never_panics]
-fn serve(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn serve(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) × (specs.ready k.old.inbox ≡ false) × (specs.fits k.old.inbox ≡ true) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 2) ⊎ (result ≡ 3))
@@ -787,24 +790,24 @@ fn serve(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
         // The client closed its side (maybe without close_notify) or the read failed (RFC 9112 9.8).
         None => {
             if k.tag == 3 {
-                notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+                notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             } else if k.tag == 4 {
-                notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+                notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             }
             0
         }
         Some(false) => 2,
-        Some(true) => pump(k, chain, d, now),
+        Some(true) => pump(k, chain, d, site, now),
     }
 }
 
 // A slot waiting for the socket (EPOLLOUT): the rest of its record, then on (the response, close_notify,
 // or reading again).
 #[never_panics]
-fn resume(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn resume(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { specs.Waits k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox) io.log }
-    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2) k.old.wb) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3))
@@ -822,12 +825,12 @@ fn resume(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
     if k.tag == 8 {
         k.tag = 4;
     } else {
-        let r2 = respond(k, chain, d);
+        let r2 = respond(k, chain, d, site);
         if r2 != 1 {
             return r2;
         }
     }
-    pump(k, chain, d, now)
+    pump(k, chain, d, site, now)
 }
 
 // The end of a live connection: shut the write side, close, free the slot.
@@ -857,17 +860,17 @@ fn later(now: u64) -> u64
 // An event on a slot: serve it (or send what waits), then keep it or end it. Bytes read or written
 // push its deadline back. 1: epoll should now watch it for writing; 2: for reading again; 0: no change.
 #[never_panics]
-fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
+fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { specs.Calm k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head k.old.inbox k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
-    always io { specs.Own (specs.TurnPart chain.now (specs.vals (λ y. y.field-0) d.now) (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old) io.log }
-    ensures io { specs.Turn chain.now (specs.vals (λ y. y.field-0) d.now) (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.inbox k.new.wb) io.new }
+    always io { specs.Own (specs.TurnPart chain.now (specs.vals (λ y. y.field-0) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old) io.log }
+    ensures io { specs.Turn chain.now (specs.vals (λ y. y.field-0) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.inbox k.new.wb) io.new }
     ensures { specs.Calm k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.inbox k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head) }
 {
     if k.tag == 0 {
         return 0;
     }
     let was = k.tag >= 5;
-    let r = if was { resume(k, chain, d, now) } else { serve(k, chain, d, now) };
+    let r = if was { resume(k, chain, d, site, now) } else { serve(k, chain, d, site, now) };
     if r == 0 {
         finish(k);
     } else if r != 2 {
@@ -878,54 +881,54 @@ fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64) -> u8
 
 // The idle deadline on HTTP/2 (RFC 9113 6.8): GOAWAY NO_ERROR, then what waits, then close_notify.
 #[never_panics]
-fn h2_end(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64)
+fn h2_end(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64)
     requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Shut chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox io.new }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Shut chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox io.new }
     ensures { k.new.fd ≡ k.old.fd }
 {
     let g = core::mem::replace(&mut k.h2, h2::serve::start());
     let (o, g2) = h2::serve::idle(g);
     k.h2 = g2;
     k.head.extend_from_copies(o.as_slice());
-    if pump(k, chain, d, now) == 1 {
+    if pump(k, chain, d, site, now) == 1 {
         if k.tag == 3 {
-            notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+            notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         } else if k.tag == 4 {
-            notify2(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+            notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         }
     }
 }
 
 // A sound slot at its deadline: close_notify (HTTP/2: GOAWAY first), or nothing to send.
 #[never_panics]
-fn close_out(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64)
+fn close_out(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64)
     requires { specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
-    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
-    ensures io { specs.Shut chain.now (specs.vals (λ y. y.field-0) d.now) k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox io.new }
+    always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox) io.log }
+    ensures io { specs.Shut chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2)) k.old.inbox io.new }
     ensures { k.new.fd ≡ k.old.fd }
 {
     if k.tag == 3 {
-        notify(k.fd, chain, d, k.s.as_slice(), &k.ks, k.ss);
+        notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
     } else if k.tag == 4 {
-        h2_end(k, chain, d, now);
+        h2_end(k, chain, d, site, now);
     }
 }
 
 // A slot whose deadline passed is ended, with close_notify once it has keys (RFC 9112 9.5).
 #[never_panics]
-fn expire(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], now: u64)
+fn expire(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64)
     requires { specs.Calm k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head k.old.inbox k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
-    always io { specs.Own (specs.TurnPart chain.now (specs.vals (λ y. y.field-0) d.now) (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old) io.log }
-    ensures io { specs.Turn chain.now (specs.vals (λ y. y.field-0) d.now) (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.inbox k.new.wb) io.new }
+    always io { specs.Own (specs.TurnPart chain.now (specs.vals (λ y. y.field-0) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old) io.log }
+    ensures io { specs.Turn chain.now (specs.vals (λ y. y.field-0) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.inbox k.new.wb) io.new }
     ensures { specs.Calm k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.inbox k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head) }
     ensures { (k.old.until < now → k.new.tag ≡ 0) × ((k.new.tag ≡ 0) ⊎ (k.new.until ≡ k.old.until)) }
 {
     if k.tag != 0 && k.until < now {
         // A slot waiting for the socket tries it once more, and ends there unless that finished its record.
-        let r = if k.tag >= 5 { resume(k, chain, d, now) } else { 1 };
+        let r = if k.tag >= 5 { resume(k, chain, d, site, now) } else { 1 };
         if r == 1 {
-            close_out(k, chain, d, now);
+            close_out(k, chain, d, site, now);
         }
         finish(k);
     }
@@ -1012,10 +1015,10 @@ fn watch(ep: u32, fd: u32, w: u8)
 
 // A new connection on the listening socket: a slot, epoll, then start.
 #[never_panics]
-fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<u8>], d: &[Secret8])
+fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<u8>], d: &[Secret8], site: &Site)
     requires { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.old }
-    always io { specs.Own (specs.Within chain.now (specs.vals (λ y. y.field-0) d.now) server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.inbox k.wb) conns.old) io.old) io.log }
-    ensures io { specs.Run chain.now (specs.vals (λ y. y.field-0) d.now) server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.inbox k.wb) conns.new) io.new }
+    always io { specs.Own (specs.Within chain.now (specs.vals (λ y. y.field-0) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.inbox k.wb) conns.old) io.old) io.log }
+    ensures io { specs.Run chain.now (specs.vals (λ y. y.field-0) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.inbox k.wb) conns.new) io.new }
     ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
 {
     let incoming = linux::accept4_no_address(server, 0, 0, 2048);
@@ -1039,7 +1042,7 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<u8>
         unsafe { linux::close(fd) };
         return;
     }
-    match start(fd, later(now), chain, d) {
+    match start(fd, later(now), chain, d, site) {
         None => {
             linux::shutdown(fd, 1);
             // No owning file object exists for this descriptor. Never retry close.
@@ -1134,6 +1137,7 @@ fn main() -> u8
     if linux::epoll_ctl_add(ep, 1, server, Some(&event(server))) != 0 {
         return 7;
     }
+    let site: Site = (0, Vec::new());
     let mut conns: Vec<Conn> = Vec::new();
     while conns.len() < 256 {
         conns.push(vacant());
@@ -1147,12 +1151,12 @@ fn main() -> u8
         while j < 64 && (j as isize) < n {
             let fd = data_fd(&events, j);
             if fd == server {
-                admit(&mut conns, server, ep, now, chain.as_slice(), d.as_slice());
+                admit(&mut conns, server, ep, now, chain.as_slice(), d.as_slice(), &site);
             } else {
                 match slot_of(conns.as_slice(), fd) {
                     None => {}
                     Some(i) => {
-                        let w = on_event(&mut conns[i], chain.as_slice(), d.as_slice(), now);
+                        let w = on_event(&mut conns[i], chain.as_slice(), d.as_slice(), &site, now);
                         watch(ep, fd, w);
                     }
                 }
@@ -1161,7 +1165,7 @@ fn main() -> u8
         }
         let mut i: usize = 0;
         while i < conns.len() {
-            expire(&mut conns[i], chain.as_slice(), d.as_slice(), now);
+            expire(&mut conns[i], chain.as_slice(), d.as_slice(), &site, now);
             i += 1;
         }
         swept(conns.as_slice(), now);
