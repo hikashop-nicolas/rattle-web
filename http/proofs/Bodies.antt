@@ -1,0 +1,247 @@
+-- BODIES-PLAN.md B3: where a request ends. The reader of a connection that stays open stops
+-- exactly where the framing (RFC 9112 6.3) puts the end of the content: no content, the
+-- declared length, or the end of the chunked body, not a byte before or after. tlsweb feeds
+-- the reader one byte at a time while it has not stopped (specs.absorb), and the bytes it does
+-- not take start the next request (specs.left), so no byte is part of two requests or skipped.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, not, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, refl,
+    ltb, leb, length, ◌++◌, ◌-◌, ◌+◌, ◌≤◌, take
+from std.Path use ap, sym, ◌∙◌
+from native.List use get_or, length-append
+from std.List use append-nil, append_assoc
+from Rattle.http.specs use
+    find, exts, chunk_line, cstep, CState, Wire, fields_wire, ddata, dscan, content_of, h1_gate, body_events,
+    after_body, after_on, by_method, method_of, target_of, version_of, decide, early, framing, host_ok, cscan, cinit,
+    body_max, routed, keeps_code, keep_with, split_head, split_from, parse_head, stop, stop_after, expect_bad, reads,
+    chop, cfinal
+from Rattle.http.crate.proofs.Reader use split-none-snoc, split-some-snoc, snoc-view
+from Rattle.http.crate.proofs.Chunked use chop-snoc, ends-cr-snoc, line0, chunk_line-wire, hexdigs-avoid, exts-avoid,
+    zeros-hex, hex-zeros, Chunk, chunk_ok, chunks_ok, chunk_wire, chunks_wire, chunked_wire, chunked_ok, content, hexdigs, zeros
+from Rattle.http.crate.proofs.Head use find-append-none
+
+-- An early reply never keeps the connection: 505, 400, 413, 501 or 417.
+pub framing-closes : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (framing rl fs).0 3 ≡ true
+    → keeps_code (framing rl fs).1 ≡ false
+framing-closes rl fs h = grind (h)
+
+pub early-closes-c : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (v h f : Bool)
+    → not (eqb (get_or (version_of rl) 5 0) 49) ≡ v → not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48))) ≡ h
+    → eqb (framing rl fs).0 3 ≡ f → early rl fs ≡ true → keeps_code (decide rl fs) ≡ false
+early-closes-c rl fs true _ _ ev _ _ _ = grind (ev)
+early-closes-c rl fs false true _ ev eh _ _ = grind (ev, eh)
+early-closes-c rl fs false false true ev eh ef _ = grind (ev, eh, ef, framing-closes rl fs ef)
+early-closes-c rl fs false false false ev eh ef e = grind (ev, eh, ef, e)
+
+pub early-closes : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → early rl fs ≡ true → keeps_code (decide rl fs) ≡ false
+early-closes rl fs e = early-closes-c rl fs _ _ _ refl refl refl e
+
+-- A kept request had no early reply.
+pub kept-late : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) → keep_with rl fs b ≡ true → early rl fs ≡ false
+kept-late rl fs b k = go (early rl fs) refl
+  where
+    go : (e : Bool) → early rl fs ≡ e → early rl fs ≡ false
+    go true e = absurd (grind (k, e, early-closes rl fs e))
+    go false e = e
+
+-- A kept request with a Content-Length got at least that many bytes.
+pub kept-enough : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) → keep_with rl fs b ≡ true
+    → eqb (framing rl fs).0 1 ≡ true → ltb (length b) (framing rl fs).1 ≡ false
+kept-enough rl fs b k f = go (ltb (length b) (framing rl fs).1) refl
+  where
+    go : (c : Bool) → ltb (length b) (framing rl fs).1 ≡ c → ltb (length b) (framing rl fs).1 ≡ false
+    go true c = absurd (grind (k, f, c, kept-late rl fs b k))
+    go false c = c
+
+-- A kept chunked request reached the end of its chunked body.
+pub kept-done : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) → keep_with rl fs b ≡ true
+    → eqb (framing rl fs).0 2 ≡ true → eqb (cscan cinit b).0 5 ≡ true
+kept-done rl fs b k f = go (eqb (cscan cinit b).0 5) refl
+  where
+    go : (c : Bool) → eqb (cscan cinit b).0 5 ≡ c → eqb (cscan cinit b).0 5 ≡ true
+    go true c = c
+    go false c = absurd (grind (k, f, c, kept-late rl fs b k))
+
+-- With one byte fewer, the head is the same and the content one byte shorter.
+pub split-back : (xs h r : List ℕ) (x y : ℕ) → split_head (xs ++ [ x ]) ≡ Some (h, r ++ [ y ])
+    → split_head xs ≡ Some (h, r)
+split-back xs h r x y e = go (split_head xs) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → split_head xs ≡ Some (h, r)
+    go None e2 = absurd (grind (e, split-none-snoc [] xs x e2, length-append r [ y ]))
+    go (Some hr) e2 =
+      let s = sym (split-some-snoc [] xs hr.0 hr.1 x e2) ∙ e in
+      let a : hr.0 ≡ h = grind (s) in
+      let c : hr.1 ++ [ x ] ≡ r ++ [ y ] = grind (s) in
+      let d : hr.1 ≡ r = sym (chop-snoc hr.1 x) ∙ ap chop c ∙ chop-snoc r y in
+      grind (e2, a, d)
+
+pub chop-len : (b : List ℕ) → 1 ≤ length b → length b ≡ length (chop b) + 1
+chop-len b n =
+    let v : b ≡ chop b ++ [ get_or b (length b - 1) 0 ] = snoc-view b n in
+    grind (v, length-append (chop b) [ get_or b (length b - 1) 0 ])
+
+-- The reader that had not stopped one byte earlier.
+pub before-last : (xs h b : List ℕ) (x : ℕ) (p : List ℕ × List (List ℕ × List ℕ)) → stop xs ≡ false
+    → split_head (xs ++ [ x ]) ≡ Some (h, b) → parse_head h ≡ Some p → 1 ≤ length b
+    → stop_after h (chop b) ≡ false
+before-last xs h b x p s e ph n =
+    let v : b ≡ chop b ++ [ get_or b (length b - 1) 0 ] = snoc-view b n in
+    let e2 : split_head (xs ++ [ x ]) ≡ Some (h, chop b ++ [ get_or b (length b - 1) 0 ]) = grind (e, v) in
+    let sb = split-back xs h (chop b) x (get_or b (length b - 1) 0) e2 in
+    grind (s, sb)
+
+-- No content: the request ends with its head.
+pub kept-none : (xs h b : List ℕ) (x : ℕ) (p : List ℕ × List (List ℕ × List ℕ)) → stop xs ≡ false
+    → split_head (xs ++ [ x ]) ≡ Some (h, b) → parse_head h ≡ Some p → keep_with p.0 p.1 b ≡ true
+    → eqb (framing p.0 p.1).0 0 ≡ true → length b ≡ 0
+kept-none xs h b x p s e ph k f = go (length b) refl
+  where
+    go : (n : ℕ) → length b ≡ n → length b ≡ 0
+    go zero l = l
+    go (suc n) l = absurd (grind (before-last xs h b x p s e ph (grind (l)), ph, f, kept-late p.0 p.1 b k))
+
+-- Content-Length n: the request ends after exactly n bytes of content.
+pub kept-length : (xs h b : List ℕ) (x : ℕ) (p : List ℕ × List (List ℕ × List ℕ)) → stop xs ≡ false
+    → split_head (xs ++ [ x ]) ≡ Some (h, b) → parse_head h ≡ Some p → keep_with p.0 p.1 b ≡ true
+    → eqb (framing p.0 p.1).0 1 ≡ true → length b ≡ (framing p.0 p.1).1
+kept-length xs h b x p s e ph k f = go (length b) refl
+  where
+    low : ltb (length b) (framing p.0 p.1).1 ≡ false
+    low = kept-enough p.0 p.1 b k f
+    go : (n : ℕ) → length b ≡ n → length b ≡ (framing p.0 p.1).1
+    go zero l = grind (l, low)
+    go (suc n) l =
+      let hi = before-last xs h b x p s e ph (grind (l)) in
+      let ln = chop-len b (grind (l)) in
+      grind (hi, ph, f, l, low, ln, kept-late p.0 p.1 b k)
+
+-- Chunked: the request ends with the last byte of the chunked body, and not a byte before.
+pub kept-chunked : (xs h b : List ℕ) (x : ℕ) (p : List ℕ × List (List ℕ × List ℕ)) → stop xs ≡ false
+    → split_head (xs ++ [ x ]) ≡ Some (h, b) → parse_head h ≡ Some p → keep_with p.0 p.1 b ≡ true
+    → eqb (framing p.0 p.1).0 2 ≡ true → (eqb (cscan cinit b).0 5 && not (cfinal (cscan cinit (chop b)))) ≡ true
+kept-chunked xs h b x p s e ph k f = go (length b) refl
+  where
+    done : eqb (cscan cinit b).0 5 ≡ true
+    done = kept-done p.0 p.1 b k f
+    go : (n : ℕ) → length b ≡ n → (eqb (cscan cinit b).0 5 && not (cfinal (cscan cinit (chop b)))) ≡ true
+    go zero l = absurd (grind (l, done))
+    go (suc n) l =
+      let hi = before-last xs h b x p s e ph (grind (l)) in
+      grind (hi, ph, f, done, kept-late p.0 p.1 b k)
+
+-- Every method is framed the same way: framing, the early replies and the 100 (Continue)
+-- decision look at the request line's version only, never at its method or target.
+pub framing-method-free : (r1 r2 : List ℕ) (fs : List (List ℕ × List ℕ)) → version_of r1 ≡ version_of r2
+    → framing r1 fs ≡ framing r2 fs
+framing-method-free r1 r2 fs e = grind (e)
+
+pub early-method-free : (r1 r2 : List ℕ) (fs : List (List ℕ × List ℕ)) → version_of r1 ≡ version_of r2
+    → early r1 fs ≡ early r2 fs
+early-method-free r1 r2 fs e = grind (e, framing-method-free r1 r2 fs e)
+
+pub reads-method-free : (r1 r2 : List ℕ) (fs : List (List ℕ × List ℕ)) → version_of r1 ≡ version_of r2
+    → reads r1 fs ≡ reads r2 fs
+reads-method-free r1 r2 fs e = grind (early-method-free r1 r2 fs e, framing-method-free r1 r2 fs e)
+
+-- ---- What a handler gets (D6) ----
+
+pub take-all : (n : ℕ) (l : List ℕ) → length l ≤ n → take n l ≡ l
+take-all n [] h = grind
+take-all zero (x ∷ r) h = absurd (grind (h))
+take-all (suc n) (x ∷ r) h = grind (take-all n r (grind (h)))
+
+-- Content is a prefix of the bytes, then the rest: as a stream.
+pub dscan-append : (s : CState) (xs ys : List ℕ) → dscan s (xs ++ ys) ≡ dscan s xs ++ dscan (cscan s xs) ys
+dscan-append s [] ys = refl
+dscan-append s (x ∷ r) ys = grind (dscan-append (cstep s x) r ys, append_assoc (ddata s x) (dscan (cstep s x) r) (dscan (cscan (cstep s x) r) ys))
+
+-- A line being read in phase 0 carries no content.
+pub line0-quiet : (l xs : List ℕ) → find 10 xs ≡ None → dscan (0, l, 0) xs ≡ []
+line0-quiet l [] _ = refl
+line0-quiet l (x ∷ r) h =
+    let hr : find 10 r ≡ None = grind (h) in
+    let step : cstep (0, l, 0) x ≡ (0, l ++ [ x ], 0) = grind (h) in
+    grind (step, line0-quiet (l ++ [ x ]) r hr)
+
+-- From the trailer on (phase 4 and after) nothing is content.
+pub late-quiet : (s : CState) (xs : List ℕ) → leb 4 s.0 ≡ true → dscan s xs ≡ []
+late-quiet s [] _ = refl
+late-quiet s (x ∷ r) h = grind (late-quiet (cstep s x) r (grind (h)), h)
+
+-- A size line and its CRLF: no content, then the state its size gives.
+pub size-quiet : (l rest : List ℕ) → find 10 l ≡ None
+    → dscan (0, [], 0) (l ++ (13 ∷ (10 ∷ rest)))
+      ≡ dscan (elim (chunk_line l) [ None ↦ (6, [], 0) | Some n ↦ cond (eqb n 0) (4, [], 0) (1, [], n) ]) rest
+size-quiet l rest h =
+    let a = dscan-append (0, [], 0) l (13 ∷ (10 ∷ rest)) in
+    let q = line0-quiet [] l h in
+    let c : cscan (0, [], 0) l ≡ (0, l, 0) = grind (line0 [] l [] h, append-nil l) in
+    grind (a, q, c, ends-cr-snoc l, chop-snoc l 13)
+
+-- A chunk's data is its content.
+pub data-out : (d rest : List ℕ) → leb 1 (length d) ≡ true → dscan (1, [], length d) (d ++ rest) ≡ d ++ dscan (2, [], 0) rest
+data-out [] rest h = absurd (grind (h))
+data-out (x ∷ []) rest _ = refl
+data-out (x ∷ (y ∷ r)) rest _ = grind (data-out (y ∷ r) rest (grind))
+
+pub chunk-out : (c : Chunk) (rest : List ℕ) → chunk_ok c ≡ true
+    → dscan (0, [], 0) (chunk_wire c ++ rest) ≡ c.2 ++ dscan (0, [], 0) rest
+chunk-out c rest ok =
+    let h1 : leb 1 (length c.0) ≡ true = grind (ok) in
+    let hs : hexdigs c.0 ≡ true = grind (ok) in
+    let he : exts 0 c.1 ≡ true = grind (ok) in
+    let hd : leb 1 (length c.2) ≡ true = grind (ok) in
+    let n10 : find 10 (c.0 ++ c.1) ≡ None =
+      find-append-none 10 c.0 c.1 (hexdigs-avoid 10 refl c.0 hs) (exts-avoid 10 refl 0 c.1 he) in
+    let size : chunk_line (c.0 ++ c.1) ≡ Some (length c.2) = chunk_line-wire c.0 c.1 h1 hs he ∙ grind (ok) in
+    let shape : chunk_wire c ++ rest ≡ (c.0 ++ c.1) ++ (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ rest))))) =
+      append_assoc c.0 (c.1 ++ (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ [])))))) rest
+      ∙ ap (λ w. c.0 ++ w) (append_assoc c.1 (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ []))))) rest
+          ∙ ap (λ w. c.1 ++ (13 ∷ (10 ∷ w))) (append_assoc c.2 (13 ∷ (10 ∷ [])) rest))
+      ∙ sym (append_assoc c.0 c.1 (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ rest)))))) in
+    let q = size-quiet (c.0 ++ c.1) (c.2 ++ (13 ∷ (10 ∷ rest))) n10 in
+    let d = data-out c.2 (13 ∷ (10 ∷ rest)) hd in
+    ap (dscan (0, [], 0)) shape ∙ q ∙ grind (size, hd, d)
+
+pub chunks-out : (cs : List Chunk) (rest : List ℕ) → chunks_ok cs ≡ true
+    → dscan (0, [], 0) (chunks_wire cs ++ rest) ≡ content cs ++ dscan (0, [], 0) rest
+chunks-out [] rest _ = refl
+chunks-out (c ∷ cs) rest ok =
+    ap (dscan (0, [], 0)) (append_assoc (chunk_wire c) (chunks_wire cs) rest)
+      ∙ chunk-out c (chunks_wire cs ++ rest) (grind (ok))
+      ∙ ap (λ w. c.2 ++ w) (chunks-out cs rest (grind (ok)))
+      ∙ sym (append_assoc c.2 (content cs) (dscan (0, [], 0) rest))
+
+-- The handler gets exactly the chunks' data: no size, extension, CRLF or trailer byte.
+pub content-chunks : (cs : List Chunk) (z e : List ℕ) (ts : List Wire) → chunked_ok cs z e ts ≡ true
+    → dscan cinit (chunked_wire cs z e ts) ≡ content cs
+content-chunks cs z e ts ok =
+    let hz : zeros z ≡ true = grind (ok) in
+    let he : exts 0 e ≡ true = grind (ok) in
+    let n10 : find 10 (z ++ e) ≡ None =
+      find-append-none 10 z e (hexdigs-avoid 10 refl z (zeros-hex z hz)) (exts-avoid 10 refl 0 e he) in
+    let size : chunk_line (z ++ e) ≡ Some 0 = chunk_line-wire z e (grind (ok)) (zeros-hex z hz) he ∙ ap Some (hex-zeros z hz) in
+    let shape : z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts))) ≡ (z ++ e) ++ (13 ∷ (10 ∷ fields_wire ts)) = sym (append_assoc z e _) in
+    let last = size-quiet (z ++ e) (fields_wire ts) n10 in
+    let tail : dscan (0, [], 0) (z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts)))) ≡ [] =
+      ap (dscan (0, [], 0)) shape ∙ last ∙ grind (size, late-quiet (4, [], 0) (fields_wire ts) refl) in
+    chunks-out cs _ (grind (ok)) ∙ ap (λ w. content cs ++ w) tail ∙ append-nil (content cs)
+
+-- A kept request's content was read whole: its handler gets End, never Abort.
+pub kept-gate : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) → keep_with rl fs b ≡ true
+    → h1_gate rl fs b ≡ None
+kept-gate rl fs b k = go (eqb (framing rl fs).0 1) (eqb (framing rl fs).0 2) refl refl
+  where
+    go : (f1 f2 : Bool) → eqb (framing rl fs).0 1 ≡ f1 → eqb (framing rl fs).0 2 ≡ f2 → h1_gate rl fs b ≡ None
+    go true _ e1 _ = grind (e1, kept-late rl fs b k, kept-enough rl fs b k e1)
+    go false true e1 e2 = grind (e1, e2, kept-late rl fs b k, kept-done rl fs b k e2)
+    go false false e1 e2 = grind (e1, e2, kept-late rl fs b k)
+
+-- With Content-Length, a kept request's content is all of its body bytes.
+pub kept-content : (xs h b : List ℕ) (x : ℕ) (p : List ℕ × List (List ℕ × List ℕ)) → stop xs ≡ false
+    → split_head (xs ++ [ x ]) ≡ Some (h, b) → parse_head h ≡ Some p → keep_with p.0 p.1 b ≡ true
+    → eqb (framing p.0 p.1).0 1 ≡ true → content_of p.0 p.1 b ≡ b
+kept-content xs h b x p s e ph k f =
+    let l = kept-length xs h b x p s e ph k f in
+    grind (f, take-all (framing p.0 p.1).1 b (grind (l)))
