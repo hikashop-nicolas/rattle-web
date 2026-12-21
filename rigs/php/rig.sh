@@ -2,7 +2,9 @@
 # PHP test rig driver. ./rig.sh up builds, starts, installs, seeds and snapshots from nothing.
 #   up      everything (idempotent: an existing install is kept, only missing steps run)
 #   reset   back to the seeded snapshot (databases and writable folders)
-#   selftest  compare.py nginx-a nginx-b (must find nothing), then nginx-a nginx-broken (must find differences)
+#   selftest  nginx-a against nginx-b over HTTP/1.1 and HTTP/2 (must find nothing, h1 against h2 too),
+#             then nginx-a against nginx-broken over each protocol (must find differences)
+#   slot nginx|tlsweb [CONF]|stop  (re)start the slot front: the reference nginx, or ../../out/tlsweb
 #   status  the containers
 #   down    stop and remove containers and volumes (the .env stays; --all removes it too)
 set -euo pipefail
@@ -40,11 +42,45 @@ broken_conf() {
   done
 }
 
+venv() {
+  # compare.py's HTTP/2 client, pinned by hash in requirements.txt.
+  if [ ! -x .venv/bin/python3 ] || ! .venv/bin/python3 -c 'import h2' 2>/dev/null; then
+    python3 -m venv .venv
+    .venv/bin/python3 -m pip install -q --disable-pip-version-check --require-hashes --only-binary=:all: -r requirements.txt
+  fi
+}
+
+slot() {
+  case "${1:-}" in
+    nginx)
+      "${DC[@]}" --profile slot up -d --force-recreate front ;;
+    tlsweb)
+      local bin="${TLSWEB:-../../out/tlsweb}" conf="${2:-./slot/static.conf}"
+      [ -x "$bin" ] || { echo "no tlsweb binary at $bin: run ../../tlswebverdict.sh, or set TLSWEB" >&2; return 1; }
+      TLSWEB="$bin" SLOT_CONF="$conf" SLOT_PORT=8443 \
+        "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot up -d --force-recreate front
+      wait_slot ;;
+    stop)
+      "${DC[@]}" --profile slot rm -sf front ;;
+    *) echo "usage: $0 slot nginx|tlsweb [CONF]|stop" >&2; return 2 ;;
+  esac
+}
+
+wait_slot() {
+  # tlsweb accepts only its own host names today, so any reply (421 included) means it is up.
+  for _ in $(seq 1 30); do
+    if curl -sk -o /dev/null --resolve "wp.localhost:18454:127.0.0.1" "https://wp.localhost:18454/"; then return 0; fi
+    sleep 1
+  done
+  echo "the slot on :18454 did not answer: docker compose logs front" >&2; return 1
+}
+
 tool() { "${DC[@]}" exec -T fpm rig-tool "$@"; }
 wwwexec() { "${DC[@]}" exec -T -u www-data fpm "$@"; }
 
 up() {
   make_env
+  venv
   broken_conf
   "${DC[@]}" build -q fpm
   "${DC[@]}" up -d db fpm
@@ -78,18 +114,24 @@ case "${1:-}" in
   up) up ;;
   reset) tool reset ;;
   selftest)
-    if ./compare.py nginx-a nginx-b; then echo "selftest 1/2: identical fronts, no difference (normalisation holds)"
-    else echo "selftest 1/2 FAILED: identical fronts differ" >&2; exit 1; fi
-    if ./compare.py nginx-a nginx-broken >/dev/null; then echo "selftest 2/2 FAILED: the broken front was not caught" >&2; exit 1; fi
-    echo "selftest 2/2: the broken front is caught: $(head -1 "$(ls -td out/compare-*nginx-broken | head -1)/summary.txt")"
+    if ./compare.py --proto both nginx-a nginx-b; then
+      echo "selftest 1/3: identical fronts, no difference over h1, h2, or h1 against h2 (normalisation holds)"
+    else echo "selftest 1/3 FAILED: identical fronts differ" >&2; exit 1; fi
+    for p in h1 h2; do
+      if ./compare.py --proto "$p" nginx-a nginx-broken >/dev/null; then
+        echo "selftest FAILED: the broken front was not caught over $p" >&2; exit 1; fi
+      echo "selftest $([ "$p" = h1 ] && echo 2 || echo 3)/3: the broken front is caught over $p:" \
+        "$(sed -n 3p "$(ls -td out/compare-*nginx-broken* | head -1)/summary.txt")"
+    done
     ;;
+  slot) shift; slot "$@" ;;
   status) "${DC[@]}" ps ;;
   down)
-    "${DC[@]}" --profile slot down -v --remove-orphans
+    "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot down -v --remove-orphans
     [ -f .env ] && grep -v '^WP_APP_PASSWORD=' .env > .env.tmp && chmod 600 .env.tmp && mv .env.tmp .env
     rm -rf .state
     if [ "${2:-}" = "--all" ]; then rm -f .env; fi
     ;;
   set-env) set_env "$2" "$3" ;;
-  *) echo "usage: $0 up|reset|selftest|status|down [--all]" >&2; exit 2 ;;
+  *) echo "usage: $0 up|reset|selftest|slot|status|down [--all]" >&2; exit 2 ;;
 esac

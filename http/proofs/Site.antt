@@ -8,7 +8,9 @@ from Rattle.std.specs.System.Linux use is_string, ends_at_first_zero
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, ◌∙◌
 from Rattle.http.specs.Site use clean, good, d_root, d_index, bump, words, seg_byte, seg_bytes, seg_ok, all_ok, pscan, map_path, rjoin, rel, hexv,
-    Cf, conf, cscan, conf_line, c0, need_root, dflt_index, w_index_html, path_ok, psegs, site_segs
+    Cf, conf, cscan, conf_line, c0, need_root, dflt_index, w_index_html, path_ok, psegs, site_segs,
+    d_loc, locs_ok, nodup_from, has_pre, pre_ok, max_locs, Lc, Loc, segpre, longer, bscan, best, route, lopen, blen, bdir, tpath,
+    noloc, loc_line, target, sinf, Info
 
 -- ---- The path filter gives safe segments only (path-safe) ----
 
@@ -64,16 +66,52 @@ d_root-good s w g = grind (g)
 pub d_index-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_index s w) ≡ true
 d_index-good s w g = grind (g)
 
+pub locs_ok-snoc : (xs : List Lc) (x : Lc) → locs_ok xs ≡ true → pre_ok x.0 ≡ true → path_ok x.1 ≡ true
+    → locs_ok (xs ++ [ x ]) ≡ true
+locs_ok-snoc [] x a b c = grind (b, c)
+locs_ok-snoc (y ∷ ys) x a b c = grind (a, locs_ok-snoc ys x (grind (a)) b c)
+
+pub nodup-snoc : (seen xs : List Lc) (y : Lc)
+    → nodup_from seen (xs ++ [ y ]) ≡ (nodup_from seen xs && not (has_pre (seen ++ xs) y.0))
+nodup-snoc seen [] y = grind (append-nil seen)
+nodup-snoc seen (x ∷ xs) y = grind (nodup-snoc (seen ++ [ x ]) xs y, append_assoc seen [ x ] xs)
+
+pub d_loc-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_loc s w) ≡ true
+d_loc-good s w g = grind (g, locs_ok-snoc s.7 (get_or w 1 [], get_or w 2 [], s.0),
+    nodup-snoc [] s.7 (get_or w 1 [], get_or w 2 [], s.0), length-append s.7 [ (get_or w 1 [], get_or w 2 [], s.0) ])
+
 pub conf_line-good : (s : Cf) (l : List ℕ) → good s ≡ true → good (conf_line s l) ≡ true
-conf_line-good s l g = grind (g, d_root-good (bump s) (words l) g, d_index-good (bump s) (words l) g)
+conf_line-good s l g = grind (g, d_root-good (bump s) (words l) g, d_index-good (bump s) (words l) g, d_loc-good (bump s) (words l) g)
 
 pub cscan-good : (b cur : List ℕ) (s : Cf) → good s ≡ true → good (cscan b cur s) ≡ true
 cscan-good [] cur s g = conf_line-good s cur g
 cscan-good (c ∷ r) cur s g = grind (cscan-good r [] (conf_line s cur) (conf_line-good s cur g), cscan-good r (cur ++ [ c ]) s g)
 
--- Accepted (error 0): the root is an absolute path of safe segments and the index a safe name.
+-- Accepted (error 0): the root is an absolute path of safe segments and the index a safe name; every
+-- location's prefix and folder are safe, there are at most 64, and no prefix is given twice.
 pub conf-ok : (b : List ℕ) → eqb (conf b).5 0 ≡ true → (path_ok (conf b).1 ≡ true) × (seg_ok (conf b).3 ≡ true)
+    × (locs_ok (conf b).7 ≡ true) × (length (conf b).7 ≤ 64) × (nodup_from [] (conf b).7 ≡ true)
 conf-ok b e = let G = cscan-good b [] c0 refl in grind (e, G)
+
+-- ---- A file without location lines has no location (conf-plain) ----
+
+pub conf_line-plain : (s : Cf) (l : List ℕ) → loc_line l ≡ false → (conf_line s l).7 ≡ s.7
+conf_line-plain s l h = grind (h)
+
+cplain-go : (c : ℕ) (r cur : List ℕ) (s : Cf) → noloc (c ∷ r) cur ≡ true
+    → ((s' : Cf) → noloc r [] ≡ true → (cscan r [] s').7 ≡ s'.7)
+    → ((s' : Cf) → noloc r (cur ++ [ c ]) ≡ true → (cscan r (cur ++ [ c ]) s').7 ≡ s'.7)
+    → (z : Bool) → eqb c 10 ≡ z → (cscan (c ∷ r) cur s).7 ≡ s.7
+cplain-go c r cur s h i1 i2 true e = grind (e, i1 (conf_line s cur) (grind (e, h)), conf_line-plain s cur (grind (e, h)))
+cplain-go c r cur s h i1 i2 false e = grind (e, i2 s (grind (e, h)))
+
+pub cscan-plain : (b cur : List ℕ) (s : Cf) → noloc b cur ≡ true → (cscan b cur s).7 ≡ s.7
+cscan-plain [] cur s h = conf_line-plain s cur (grind (h))
+cscan-plain (c ∷ r) cur s h = cplain-go c r cur s h (cscan-plain r []) (cscan-plain r (cur ++ [ c ])) (eqb c 10) refl
+
+-- Headline 3 (MAPPINGS-PLAN.md), the parser's half: no location line, no location.
+pub conf-plain : (b : List ℕ) → noloc b [] ≡ true → (conf b).7 ≡ []
+conf-plain b h = grind (h, cscan-plain b [] c0 h)
 
 
 -- ---- An accepted root is a C string (for openat) ----
@@ -133,3 +171,170 @@ pub target-string : (q : List ℕ) (segs : List (List ℕ)) (sl : Bool) (index p
 target-string q segs sl index p m ix e n =
     let C = rel-clean (site_segs segs sl index) (site_segs-ok segs sl index (path-safe q segs sl m) ix) in
     grind (e, n, clean-nz (rjoin (site_segs segs sl index) true) true C)
+
+-- ---- Choosing a location (MAPPINGS-PLAN.md M2) ----
+
+-- l is one of the locations.
+abbrev pub Mem : Loc → List Loc → Type 0
+Mem l [] = (true ≡ false)
+Mem l (x ∷ xs) = (l ≡ x) ⊎ Mem l xs
+
+-- Once a location is chosen, the scan keeps one at least as long.
+some-go : (l : Loc) (ls : List Loc) (qs : List (List ℕ)) (c : ℕ × ℕ)
+    → ((d : ℕ × ℕ) → (n f : ℕ) × (bscan ls qs (Some d) ≡ Some (n, f)) × (d.0 ≤ n))
+    → (z : Bool) → (segpre l.0 qs && ltb c.0 (length l.0)) ≡ z → (n f : ℕ) × (bscan (l ∷ ls) qs (Some c) ≡ Some (n, f)) × (c.0 ≤ n)
+some-go l ls qs c ih true h = let R = ih (length l.0, l.1) in (R.0, R.1, grind (h, R.2), grind (h, R.3))
+some-go l ls qs c ih false h = let R = ih c in (R.0, R.1, grind (h, R.2), R.3)
+
+pub bscan-some : (ls : List Loc) (qs : List (List ℕ)) (c : ℕ × ℕ)
+    → (n f : ℕ) × (bscan ls qs (Some c) ≡ Some (n, f)) × (c.0 ≤ n)
+bscan-some [] qs c = (c.0, c.1, grind tt, grind tt)
+bscan-some (l ∷ ls) qs c = some-go l ls qs c (bscan-some ls qs) (segpre l.0 qs && ltb c.0 (length l.0)) refl
+
+src-go : (l : Loc) (ls : List Loc) (qs : List (List ℕ)) (cur : Option (ℕ × ℕ)) (n f : ℕ) → bscan (l ∷ ls) qs cur ≡ Some (n, f)
+    → ((c : Option (ℕ × ℕ)) → bscan ls qs c ≡ Some (n, f)
+      → (c ≡ Some (n, f)) ⊎ ((x : Loc) × Mem x ls × (segpre x.0 qs ≡ true) × (length x.0 ≡ n) × (x.1 ≡ f)))
+    → (z : Bool) → (segpre l.0 qs && longer cur (length l.0)) ≡ z
+    → (cur ≡ Some (n, f)) ⊎ ((x : Loc) × Mem x (l ∷ ls) × (segpre x.0 qs ≡ true) × (length x.0 ≡ n) × (x.1 ≡ f))
+src-go l ls qs cur n f e ih true h = elim (ih (Some (length l.0, l.1)) (grind (h, e))) [
+    inl a ↦ inr (l, inl refl, grind (h), grind (a), grind (a))
+  | inr b ↦ inr (b.0, inr b.1, b.2, b.3, b.4)
+  ]
+src-go l ls qs cur n f e ih false h = elim (ih cur (grind (h, e))) [
+    inl a ↦ inl a
+  | inr b ↦ inr (b.0, inr b.1, b.2, b.3, b.4)
+  ]
+
+-- What the scan gives is where it started, or a matching location of the list.
+pub bscan-src : (ls : List Loc) (qs : List (List ℕ)) (cur : Option (ℕ × ℕ)) (n f : ℕ) → bscan ls qs cur ≡ Some (n, f)
+    → (cur ≡ Some (n, f)) ⊎ ((l : Loc) × Mem l ls × (segpre l.0 qs ≡ true) × (length l.0 ≡ n) × (l.1 ≡ f))
+bscan-src [] qs cur n f e = inl e
+bscan-src (l ∷ ls) qs cur n f e = src-go l ls qs cur n f e (λ c. bscan-src ls qs c n f) (segpre l.0 qs && longer cur (length l.0)) refl
+
+-- A matching location at the head of the scan: what the scan gives is at least as long.
+pub bscan-hit : (x : Loc) (xs : List Loc) (qs : List (List ℕ)) (cur : Option (ℕ × ℕ)) → segpre x.0 qs ≡ true
+    → (n f : ℕ) × (bscan (x ∷ xs) qs cur ≡ Some (n, f)) × (length x.0 ≤ n)
+bscan-hit x xs qs None s = let R = bscan-some xs qs (length x.0, x.1) in (R.0, R.1, grind (s, R.2), R.3)
+bscan-hit x xs qs (Some c) s = go (ltb c.0 (length x.0)) refl
+  where
+    go : (z : Bool) → ltb c.0 (length x.0) ≡ z → (n f : ℕ) × (bscan (x ∷ xs) qs (Some c) ≡ Some (n, f)) × (length x.0 ≤ n)
+    go true h = let R = bscan-some xs qs (length x.0, x.1) in (R.0, R.1, grind (s, h, R.2), R.3)
+    go false h = let R = bscan-some xs qs c in (R.0, R.1, grind (s, h, R.2), grind (h, R.3))
+
+pub bscan-longest : (l : Loc) (ls : List Loc) (qs : List (List ℕ)) (cur : Option (ℕ × ℕ)) → Mem l ls → segpre l.0 qs ≡ true
+    → (n f : ℕ) × (bscan ls qs cur ≡ Some (n, f)) × (length l.0 ≤ n)
+bscan-longest l [] qs cur m s = absurd (grind (m))
+bscan-longest l (x ∷ xs) qs cur m s = elim m [
+    inl e ↦ let R = bscan-hit x xs qs cur (grind (e, s)) in (R.0, R.1, R.2, grind (e, R.3))
+  | inr t ↦ bscan-longest l xs qs (cond (segpre x.0 qs && longer cur (length x.0)) (Some (length x.0, x.1)) cur) t s
+  ]
+
+-- Headline 1: the location chosen for the request's segments qs is one of the list, and its prefix is
+-- made of qs's first segments, byte for byte (whole segments: /docs is not a prefix of /docsx).
+pub best-match : (locs : List Loc) (qs : List (List ℕ)) (n f : ℕ) → best locs qs ≡ Some (n, f)
+    → (l : Loc) × Mem l locs × (segpre l.0 qs ≡ true) × (length l.0 ≡ n) × (l.1 ≡ f)
+best-match locs qs n f e = elim (bscan-src locs qs None n f e) [
+    inl a ↦ absurd (grind (a))
+  | inr b ↦ b
+  ]
+
+-- No matching location has a longer prefix than the one chosen.
+pub best-longest : (locs : List Loc) (qs : List (List ℕ)) (l : Loc) → Mem l locs → segpre l.0 qs ≡ true
+    → (n f : ℕ) × (best locs qs ≡ Some (n, f)) × (length l.0 ≤ n)
+best-longest locs qs l m s = bscan-longest l locs qs None m s
+
+-- None is chosen (root serves the request) only when no location matches.
+pub best-none : (locs : List Loc) (qs : List (List ℕ)) (l : Loc) → best locs qs ≡ None → Mem l locs → segpre l.0 qs ≡ false
+best-none locs qs l e m = go (segpre l.0 qs) refl
+  where
+    go : (z : Bool) → segpre l.0 qs ≡ z → segpre l.0 qs ≡ false
+    go true h = absurd (let R = best-longest locs qs l m h in grind (e, R.2))
+    go false h = h
+
+-- ---- What a route opens (MAPPINGS-PLAN.md M2, M4) ----
+
+pub map-safe : (q : List ℕ) → all_ok (outsegs (map_path q)) ≡ true
+map-safe q = grind (pscan-safe (drop 1 q) [] [] 0 0 refl)
+
+pub all_ok-drop : (n : ℕ) (xs : List (List ℕ)) → all_ok xs ≡ true → all_ok (drop n xs) ≡ true
+all_ok-drop zero xs a = a
+all_ok-drop (suc n) [] a = refl
+all_ok-drop (suc n) (x ∷ xs) a = all_ok-drop n xs (grind (a))
+
+pub lopen-safe : (segs : List (List ℕ)) (sl : Bool) (index : List ℕ) (x : List ℕ × List ℕ × Bool) → all_ok segs ≡ true
+    → seg_ok index ≡ true → lopen segs sl index ≡ Some x → (ss : List (List ℕ)) × (all_ok ss ≡ true) × (x.0 ≡ rel ss)
+lopen-safe segs sl index x a ix e = go (leb (length (rel (site_segs segs sl index))) 4096) refl
+  where
+    go : (z : Bool) → leb (length (rel (site_segs segs sl index))) 4096 ≡ z → (ss : List (List ℕ)) × (all_ok ss ≡ true) × (x.0 ≡ rel ss)
+    go true h = (site_segs segs sl index, site_segs-ok segs sl index a ix, grind (h, e))
+    go false h = absurd (grind (h, e))
+
+pub lopen-string : (segs : List (List ℕ)) (sl : Bool) (index : List ℕ) → all_ok segs ≡ true → seg_ok index ≡ true
+    → is_string (tpath (lopen segs sl index)) ≡ true
+lopen-string segs sl index a ix = go (leb (length (rel (site_segs segs sl index))) 4096) refl
+  where
+    go : (z : Bool) → leb (length (rel (site_segs segs sl index))) 4096 ≡ z → is_string (tpath (lopen segs sl index)) ≡ true
+    go true h =
+      let C = rel-clean (site_segs segs sl index) (site_segs-ok segs sl index a ix) in
+      grind (h, clean-nz (rjoin (site_segs segs sl index) true) true C)
+    go false h = grind (h)
+
+-- The segments left after the chosen prefix are safe.
+pub rest-safe : (locs : List Loc) (q : List ℕ) (m : List (List ℕ) × Bool) → map_path q ≡ Some m
+    → all_ok (drop (blen (best locs m.0)) m.0) ≡ true
+rest-safe locs q m b =
+    let M = map-safe q in
+    let A : all_ok m.0 ≡ true = rw (b) at M in
+    all_ok-drop (blen (best locs m.0)) m.0 A
+
+route-string-m : (root : ℕ) (locs : List Loc) (q index : List ℕ) (m : List (List ℕ) × Bool) → seg_ok index ≡ true → map_path q ≡ Some m
+    → (z : Bool) → (ltb 0 (blen (best locs m.0)) && not m.1 && eqb (blen (best locs m.0)) (length m.0)) ≡ z
+    → is_string (tpath (route root locs q index).1) ≡ true
+route-string-m root locs q index m a b true h = grind (a, b, h)
+route-string-m root locs q index m a b false h =
+    grind (a, b, h, lopen-string (drop (blen (best locs m.0)) m.0) m.1 index (rest-safe locs q m b) a)
+
+-- The path a route opens is a C string the kernel takes (D4).
+pub route-string : (root : ℕ) (locs : List Loc) (q index : List ℕ) → is_string (tpath (route root locs q index).1) ≡ true
+route-string root locs q index = go (seg_ok index) refl (map_path q) refl
+  where
+    go : (z : Bool) → seg_ok index ≡ z → (o : Option (List (List ℕ) × Bool)) → map_path q ≡ o
+      → is_string (tpath (route root locs q index).1) ≡ true
+    go false a o b = grind (a)
+    go true a None b = grind (a, b)
+    go true a (Some m) b = route-string-m root locs q index m a b
+      (ltb 0 (blen (best locs m.0)) && not m.1 && eqb (blen (best locs m.0)) (length m.0)) refl
+
+route-safe-m : (root : ℕ) (locs : List Loc) (q index : List ℕ) (x : List ℕ × List ℕ × Bool) (m : List (List ℕ) × Bool)
+    → seg_ok index ≡ true → map_path q ≡ Some m → (route root locs q index).1 ≡ Some x
+    → (z : Bool) → (ltb 0 (blen (best locs m.0)) && not m.1 && eqb (blen (best locs m.0)) (length m.0)) ≡ z
+    → (ss : List (List ℕ)) × (all_ok ss ≡ true) × (x.0 ≡ rel ss)
+route-safe-m root locs q index x m a b e true h = absurd (grind (a, b, e, h))
+route-safe-m root locs q index x m a b e false h =
+    lopen-safe (drop (blen (best locs m.0)) m.0) m.1 index x (rest-safe locs q m b) a (grind (a, b, e, h))
+
+-- Headline 2, the pure half: what is opened beneath the chosen folder is the relative path of safe
+-- segments, so (rel-clean) no empty, "." or ".." component, no leading '/', no NUL.
+pub route-safe : (root : ℕ) (locs : List Loc) (q index : List ℕ) (x : List ℕ × List ℕ × Bool) → (route root locs q index).1 ≡ Some x
+    → (ss : List (List ℕ)) × (all_ok ss ≡ true) × (x.0 ≡ rel ss)
+route-safe root locs q index x e = go (seg_ok index) refl (map_path q) refl
+  where
+    go : (z : Bool) → seg_ok index ≡ z → (o : Option (List (List ℕ) × Bool)) → map_path q ≡ o
+      → (ss : List (List ℕ)) × (all_ok ss ≡ true) × (x.0 ≡ rel ss)
+    go false a o b = absurd (grind (a, e))
+    go true a None b = absurd (grind (a, b, e))
+    go true a (Some m) b = route-safe-m root locs q index x m a b e
+      (ltb 0 (blen (best locs m.0)) && not m.1 && eqb (blen (best locs m.0)) (length m.0)) refl
+
+-- Headline 3: with no location, a route is the root, today's target, and never a prefix itself.
+pub route-plain : (root : ℕ) (q index : List ℕ) → route root [] q index ≡ (root, target q index, false)
+route-plain root q index = go (seg_ok index) refl (map_path q) refl
+  where
+    go : (z : Bool) → seg_ok index ≡ z → (o : Option (List (List ℕ) × Bool)) → map_path q ≡ o
+      → route root [] q index ≡ (root, target q index, false)
+    go false a o b = grind (a)
+    go true a None b = grind (a, b)
+    go true a (Some m) b = grind (a, b)
+
+pub sinf-plain : (inf : Info) → sinf false inf ≡ inf
+sinf-plain inf = refl

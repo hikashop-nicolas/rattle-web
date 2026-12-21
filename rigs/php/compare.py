@@ -3,10 +3,12 @@
 
     ./compare.py [options] FRONT_A FRONT_B
 
-FRONT is nginx-a, nginx-b, nginx-broken, slot, or HOST:PORT. Each front gets the same
-requests (cases.py) on a freshly reset rig, then the replies are normalised (what
-legitimately differs between two runs) and compared: status, headers, body.
-Writes out/compare-<time>-<A>-vs-<B>/{summary.txt,diff.txt,A/,B/}; exit 0 when nothing differs
+FRONT is nginx-a, nginx-b, nginx-broken, slot, or HOST:PORT, optionally followed by @h1 or @h2
+to fix its protocol. Each front gets the same requests (cases.py) on a freshly reset rig, then
+the replies are normalised (what legitimately differs between two runs) and compared: status,
+headers, body. With --proto both, each front runs over HTTP/1.1 and HTTP/2: A against B on
+each protocol, and each front's HTTP/1.1 against its own HTTP/2.
+Writes out/compare-<time>-<A>-vs-<B>/{summary.txt,diff.txt,<run>/}; exit 0 when nothing differs
 and every expectation holds, 1 otherwise.
 """
 import argparse
@@ -20,11 +22,19 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 
-import riglib
-from cases import CASES
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENV_PY = os.path.join(HERE, ".venv", "bin", "python3")
+# HTTP/2 needs the pinned h2 package from .venv (./rig.sh up makes it): rerun under it.
+if os.path.exists(VENV_PY) and os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(HERE, ".venv")):
+    os.execv(VENV_PY, [VENV_PY, os.path.abspath(__file__)] + sys.argv[1:])
 
-# Hop-by-hop and framing fields, and fields a front writes about itself.
+import riglib  # noqa: E402
+from cases import CASE_SETS  # noqa: E402
+
+# Hop-by-hop and framing fields, and fields a front writes about itself. HSTS is not compared
+# value by value: tlsweb always sends it and nginx here never does; the summary counts it per run.
 IGNORED_HEADERS = {"date", "server", "connection", "keep-alive", "transfer-encoding", "content-length",
                    "strict-transport-security", "alt-svc"}
 TEXT_TYPES = ("text/", "application/json", "application/vnd.api+json", "application/xml", "application/rss+xml",
@@ -49,6 +59,9 @@ NONCE_OBJECT = re.compile(r"[Nn]onces?\"\s*:\s*\{([^{}]*)\}")
 TEN_HEX = re.compile(r"\"([0-9a-f]{10})\"")
 NUMERIC_REF = re.compile(r"&#(?:(\d{1,7})|[xX]([0-9a-fA-F]{1,6}));")
 COOKIE_VALUE = re.compile(r"^\s*([^=;\s]+)=([^;]*)")
+# WordPress derives Max-Age from an expiry time, so it is off by one when a second ticks between: minutes.
+SCHEMA_HITS = re.compile(r"(\"userInteractionCount\":)\d+")
+MAX_AGE = re.compile(r"(?i)\bMax-Age=(\d{3,})")
 
 MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
 SHORT = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
@@ -76,10 +89,10 @@ REL_TIME = re.compile(r"\b(?:Today|Yesterday), \d{1,2}:\d{2}\s?[ap]m|\b\d+ (?:se
 
 
 class Run:
-    """One front's replay: its address, cookie jars, learned variables and replies."""
+    """One front's replay over one protocol: its address, cookie jars, learned variables and replies."""
 
-    def __init__(self, label, addr, env):
-        self.label, self.addr, self.env = label, addr, env
+    def __init__(self, label, addr, env, proto="h1", host=None):
+        self.label, self.addr, self.env, self.proto, self.host = label, addr, env, proto, host
         self.vars = {}
         self.jars = {site: {} for site in riglib.SITES}
         self.results = []  # (case, response or None, error or None, request line)
@@ -112,8 +125,9 @@ def run_cases(run, cases):
         method = case.get("method", "GET")
         line = f"{method} {path}"
         try:
-            r = riglib.request(run.addr, riglib.SITES[site], method, path, headers, body)
-        except OSError as e:
+            r = riglib.request(run.addr, riglib.SITES[site], method, path, headers, body,
+                               proto=run.proto, host=run.host)
+        except (OSError, ImportError) as e:
             run.results.append((case, None, f"connection: {e}", line))
             continue
         if use_jar:
@@ -202,6 +216,9 @@ def normalise_text(text, tokens, now):
                 d = d.replace(tzinfo=dt.timezone.utc)
             return "<NOW>" if abs(d - now) <= WINDOW else m.group(0)
         text = pat.sub(repl, text)
+    # Joomla's schema.org block shows a hit count that is 1 or 2 on the same request from the same
+    # snapshot, whatever the front or protocol (seen 2026-12-21); visible hit counts stay compared.
+    text = SCHEMA_HITS.sub(r"\1<hits>", text)
     # WordPress writes "1 min ago" or the date, depending on the second: both are <NOW>.
     return REL_TIME.sub("<NOW>", text)
 
@@ -223,10 +240,19 @@ def normalise(run, now):
             k = k.lower()
             if k in IGNORED_HEADERS:
                 continue
+            # A 204 has no content, so no type to compare: nginx sends one over HTTP/1.1, not over HTTP/2.
+            if k == "content-type" and r.status == 204:
+                continue
             if k == "etag":
                 v = "<etag present>"
+            elif k == "location":
+                # Relative or absolute, the same target (RFC 9110 10.2.2): tlsweb writes "/wp-admin/".
+                v = normalise_text(urllib.parse.urljoin(f"https://{riglib.SITES[case['site']]}{line.split(' ', 1)[1]}", v),
+                                   tokens, now)
             else:
                 v = normalise_text(v, tokens, now)
+                if k == "set-cookie":
+                    v = MAX_AGE.sub(lambda m: f"Max-Age={round(int(m.group(1)) / 60) * 60}", v)
             hdrs.setdefault(k, []).append(v)
         ctype = r.header("Content-Type") or ""
         if case.get("body_cmp") == "ignore":
@@ -260,86 +286,164 @@ def render(n):
 
 
 def reset_rig():
-    subprocess.run([os.path.join(riglib.HERE, "rig.sh"), "reset"], check=True)
+    subprocess.run([os.path.join(HERE, "rig.sh"), "reset"], check=True)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("front_a")
-    ap.add_argument("front_b")
-    ap.add_argument("--only", help="fnmatch pattern on case names, e.g. 'wp/*' or '*static*'")
-    ap.add_argument("--no-reset", action="store_true", help="do not reset the rig before each front")
-    ap.add_argument("--out", help="report folder (default out/compare-<time>-A-vs-B)")
-    ap.add_argument("--max-diff-lines", type=int, default=120)
-    args = ap.parse_args()
+def parse_front(spec, proto):
+    """FRONT[@h1|@h2] into (name, protocols)."""
+    name, _, p = spec.partition("@")
+    if p and p not in ("h1", "h2"):
+        raise SystemExit(f"bad protocol in {spec!r}: use @h1 or @h2")
+    riglib.front_addr(name)
+    return name, ([p] if p else (["h1", "h2"] if proto == "both" else [proto]))
 
-    env = riglib.load_env()
-    cases = [c for c in CASES if not args.only or fnmatch.fnmatch(c["name"], args.only)]
-    names = [c["name"] for c in cases]
-    assert len(names) == len(set(names)), "duplicate case names"
 
-    labels = [args.front_a, args.front_b]
-    if labels[0] == labels[1]:
-        labels = [labels[0] + "#1", labels[1] + "#2"]
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    safe = [re.sub(r"[^\w.-]", "_", x) for x in labels]
-    outdir = args.out or os.path.join(riglib.HERE, "out", f"compare-{stamp}-{safe[0]}-vs-{safe[1]}")
-    os.makedirs(outdir, exist_ok=True)
-
-    now = dt.datetime.now(dt.timezone.utc)
-    norm = []
-    for label, spec, sub in zip(labels, (args.front_a, args.front_b), safe):
-        if not args.no_reset:
-            reset_rig()
-        run = Run(label, riglib.front_addr(spec), env)
-        print(f"{label}: {len(cases)} requests")
-        run_cases(run, cases)
-        n = normalise(run, now)
-        norm.append(n)
-        os.makedirs(os.path.join(outdir, sub), exist_ok=True)
-        for i, c in enumerate(cases):
-            fn = f"{i:03d}-{c['name'].replace('/', '_')}.txt"
-            with open(os.path.join(outdir, sub, fn), "w") as f:
-                f.write(n[c["name"]]["line"] + "\n" + "\n".join(render(n[c["name"]])) + "\n")
-
-    diffs, expects, summary, detail = 0, 0, [], []
+def compare(cases, a, b, max_lines):
+    """(summary lines, diff text, number of differing cases, expectation failures) for runs a, b."""
+    la, lb = a["label"], b["label"]
+    diffs, expects, summary, detail, tally = 0, 0, [], [], {}
     for c in cases:
-        a, b = norm[0][c["name"]], norm[1][c["name"]]
+        x, y = a["norm"][c["name"]], b["norm"][c["name"]]
         what = []
-        if a.get("error") or b.get("error"):
-            if a.get("error") != b.get("error"):
+        if x.get("error") or y.get("error"):
+            if x.get("error") != y.get("error"):
                 what.append("error")
         else:
-            if a["status"] != b["status"]:
-                what.append(f"status {a['status']} vs {b['status']}")
-            hk = sorted(k for k in set(a["headers"]) | set(b["headers"]) if a["headers"].get(k) != b["headers"].get(k))
+            if x["status"] != y["status"]:
+                what.append(f"status {x['status']} vs {y['status']}")
+            hk = sorted(k for k in set(x["headers"]) | set(y["headers"]) if x["headers"].get(k) != y["headers"].get(k))
             if hk:
                 what.append("headers " + ", ".join(hk))
-            if a["body"] != b["body"]:
+                for k in hk:
+                    tally[k] = tally.get(k, 0) + 1
+            if x["body"] != y["body"]:
                 what.append("body")
-        for label, n in zip(labels, (a, b)):
+        for label, n in ((la, x), (lb, y)):
             e = expectation(c, n)
             if e:
                 expects += 1
                 summary.append(f"EXPECT {c['name']} on {label}: {e}  ({n['line']})")
         if what:
             diffs += 1
-            summary.append(f"DIFF   {c['name']}: {'; '.join(what)}  ({a['line']})")
-            ud = list(difflib.unified_diff(render(a), render(b), labels[0], labels[1], n=2, lineterm=""))
-            if len(ud) > args.max_diff_lines:
-                ud = ud[:args.max_diff_lines] + [f"... {len(ud) - args.max_diff_lines} more lines (see the A/ and B/ dumps)"]
-            detail.append(f"=== {c['name']}  {a['line']}\n" + "\n".join(ud) + "\n")
+            summary.append(f"DIFF   {c['name']}: {'; '.join(what)}  ({x['line']})")
+            ud = list(difflib.unified_diff(render(x), render(y), la, lb, n=2, lineterm=""))
+            if len(ud) > max_lines:
+                ud = ud[:max_lines] + [f"... {len(ud) - max_lines} more lines (see the run dumps)"]
+            detail.append(f"=== {la} vs {lb}: {c['name']}  {x['line']}\n" + "\n".join(ud) + "\n")
+    head = f"{la} vs {lb}: {len(cases)} requests, {diffs} differ, {expects} expectation failures"
+    if tally:
+        summary.insert(0, "FIELDS " + ", ".join(f"{k} {n}" for k, n in sorted(tally.items(), key=lambda t: (-t[1], t[0]))))
+    return [head] + [f"  {s}" for s in info_lines(a, b)] + summary, "\n".join(detail), diffs, expects
 
-    head = [f"{labels[0]} vs {labels[1]}: {len(cases)} requests, {diffs} differ, {expects} expectation failures",
-            f"report: {outdir}"]
+
+def info_lines(a, b):
+    """What is known to differ and is reported, not compared: HSTS and the ETag format."""
+    out = []
+    parts = []
+    for r in (a, b):
+        n, total = r["hsts"], r["replies"]
+        parts.append(f"{r['label']} {'present' if n == total and total else 'absent' if n == 0 else 'on some'} "
+                     f"({n}/{total})")
+    out.append("INFO   strict-transport-security: " + ", ".join(parts))
+    out.append("INFO   etag format: " + ", ".join(f"{r['label']} {r['etag'] or 'none'}" for r in (a, b)))
+    return out
+
+
+def etag_shape(v):
+    """An ETag's format: "6745a1b2-1f0e" becomes "<8 hex>-<4 hex>"."""
+    return re.sub(r"[0-9a-fA-F]+", lambda m: f"<{len(m.group(0))} hex>", v)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("front_a")
+    ap.add_argument("front_b")
+    ap.add_argument("--proto", choices=("h1", "h2", "both"), default="h1",
+                    help="HTTP/1.1, HTTP/2, or both (A vs B on each, and each front h1 vs h2)")
+    ap.add_argument("--set", choices=sorted(CASE_SETS), default="all",
+                    help="the request list: all, or static (files a front serves without PHP)")
+    ap.add_argument("--only", help="fnmatch pattern on case names, e.g. 'wp/*' or '*static*'")
+    ap.add_argument("--host-as", action="append", default=[], metavar="FRONT=NAME",
+                    help="send NAME as Host and :authority to FRONT (SNI stays the site's)")
+    ap.add_argument("--no-reset", action="store_true", help="do not reset the rig before each run")
+    ap.add_argument("--out", help="report folder (default out/compare-<time>-A-vs-B)")
+    ap.add_argument("--max-diff-lines", type=int, default=120)
+    args = ap.parse_args()
+
+    env = riglib.load_env()
+    cases = [c for c in CASE_SETS[args.set] if not args.only or fnmatch.fnmatch(c["name"], args.only)]
+    names = [c["name"] for c in cases]
+    assert len(names) == len(set(names)), "duplicate case names"
+    hosts = dict(h.split("=", 1) for h in args.host_as)
+
+    fronts = [parse_front(args.front_a, args.proto), parse_front(args.front_b, args.proto)]
+    # The runs, each a (front, protocol) once, and the pairs to compare.
+    runs, pairs = [], []
+
+    def run_of(i, p):
+        if (i, p) not in runs:
+            runs.append((i, p))
+        return runs.index((i, p))
+    for p in [p for p in ("h1", "h2") if p in fronts[0][1] and p in fronts[1][1]]:
+        pairs.append((run_of(0, p), run_of(1, p)))
+    if not pairs:  # explicit and different protocols: nginx-a@h1 nginx-a@h2
+        pairs.append((run_of(0, fronts[0][1][0]), run_of(1, fronts[1][1][0])))
+    for i in (0, 1):
+        if len(fronts[i][1]) == 2 and (i == 0 or fronts[1] != fronts[0]):
+            pairs.append((run_of(i, "h1"), run_of(i, "h2")))
+
+    labels = []
+    for i, p in runs:
+        lab = f"{fronts[i][0]}@{p}"
+        labels.append(lab + "#2" if lab in labels else lab)
+    safe = [re.sub(r"[^\w.@#-]", "_", x) for x in labels]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tag = "-vs-".join(re.sub(r"[^\w.@-]", "_", f) for f in (args.front_a, args.front_b))
+    tag += ("" if args.proto == "h1" else f"-{args.proto}") + ("" if args.set == "all" else f"-{args.set}")
+    outdir = args.out or os.path.join(HERE, "out", f"compare-{stamp}-{tag}")
+    os.makedirs(outdir, exist_ok=True)
+
+    now = dt.datetime.now(dt.timezone.utc)
+    done = []
+    for (i, p), label, sub in zip(runs, labels, safe):
+        name = fronts[i][0]
+        if not args.no_reset:
+            reset_rig()
+        run = Run(label, riglib.front_addr(name), env, p, hosts.get(name))
+        print(f"{label}: {len(cases)} requests")
+        run_cases(run, cases)
+        replies = [r for _, r, _, _ in run.results if r is not None]
+        # The ETag format from the first static file, else the first reply that has one.
+        etags = [r.header("ETag") for c, r, _, _ in run.results if r is not None and r.header("ETag")
+                 and c["name"].endswith("/static-get")]
+        etags += [r.header("ETag") for r in replies if r.header("ETag")]
+        done.append(dict(label=label, norm=normalise(run, now), replies=len(replies),
+                         hsts=sum(1 for r in replies if r.header("Strict-Transport-Security")),
+                         etag=etag_shape(etags[0]) if etags else None))
+        os.makedirs(os.path.join(outdir, sub), exist_ok=True)
+        for i, c in enumerate(cases):
+            fn = f"{i:03d}-{c['name'].replace('/', '_')}.txt"
+            n = done[-1]["norm"][c["name"]]
+            with open(os.path.join(outdir, sub, fn), "w") as f:
+                f.write(n["line"] + "\n" + "\n".join(render(n)) + "\n")
+
+    lines, details, bad = [], [], False
+    for x, y in pairs:
+        s, d, diffs, expects = compare(cases, done[x], done[y], args.max_diff_lines)
+        lines += s + [""]
+        if d:
+            details.append(d)
+        bad = bad or diffs or expects
+    head = [f"report: {outdir}", ""]
     with open(os.path.join(outdir, "summary.txt"), "w") as f:
-        f.write("\n".join(head + summary) + "\n")
+        f.write("\n".join(head + lines))
     with open(os.path.join(outdir, "diff.txt"), "w") as f:
-        f.write("\n".join(detail) if detail else "no differences\n")
-    print("\n".join(head + summary[:60]))
-    if len(summary) > 60:
-        print(f"... {len(summary) - 60} more lines in summary.txt")
-    return 0 if diffs == 0 and expects == 0 else 1
+        f.write("\n".join(details) if details else "no differences\n")
+    shown = head + lines
+    print("\n".join(shown[:80]))
+    if len(shown) > 80:
+        print(f"... {len(shown) - 80} more lines in summary.txt")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

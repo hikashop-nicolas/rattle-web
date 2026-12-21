@@ -60,32 +60,65 @@ w_index = [ 105, 110, 100, 101, 120 ]
 abbrev pub w_index_html : List ℕ
 w_index_html = [ 105, 110, 100, 101, 120, 46, 104, 116, 109, 108 ]
 
--- Directives of later steps (several locations, redirects, access rules, extra headers).
+abbrev pub w_location : List ℕ
+w_location = [ 108, 111, 99, 97, 116, 105, 111, 110 ]
+
+-- Directives of later steps (redirects, access rules, extra headers).
 abbrev pub reserved : List ℕ → Bool
-reserved n = eq_bytes n [ 108, 111, 99, 97, 116, 105, 111, 110 ] || eq_bytes n [ 114, 101, 100, 105, 114, 101, 99, 116 ]
+reserved n = eq_bytes n [ 114, 101, 100, 105, 114, 101, 99, 116 ]
     || eq_bytes n [ 97, 108, 108, 111, 119 ] || eq_bytes n [ 100, 101, 110, 121 ] || eq_bytes n [ 104, 101, 97, 100, 101, 114 ]
 
--- (lines read, root, root given, index, index given, error, line of the error). Errors: 1 unknown
+-- A location as the file gives it (MAPPINGS-PLAN.md M1): prefix, folder, line.
+abbrev pub Lc : Type 0
+Lc = List ℕ × List ℕ × ℕ
+
+-- (lines read, root, root given, index, index given, error, line of the error, locations). Errors: 1 unknown
 -- directive, 2 not one value, 3 given twice, 4 bad root, 5 bad index, 6 not supported yet, 7 no root,
--- 8 file over 64 KiB.
+-- 8 file over 64 KiB, 9 bad prefix, 10 bad folder, 11 prefix given twice, 12 too many locations,
+-- 13 not two values, 14 a location's folder does not open (tlsweb).
 abbrev pub Cf : Type 0
-Cf = ℕ × List ℕ × Bool × List ℕ × Bool × ℕ × ℕ
+Cf = ℕ × List ℕ × Bool × List ℕ × Bool × ℕ × ℕ × List Lc
 
 abbrev pub fail : Cf → ℕ → Cf
-fail s e = (s.0, s.1, s.2, s.3, s.4, e, s.0)
+fail s e = (s.0, s.1, s.2, s.3, s.4, e, s.0, s.7)
 
 abbrev pub bump : Cf → Cf
-bump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6)
+bump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7)
 
 -- root PATH
 abbrev pub d_root : Cf → List (List ℕ) → Cf
 d_root s w = cond (not (eqb (length w) 2)) (fail s 2) (cond s.2 (fail s 3)
-    (cond (not (path_ok (get_or w 1 []))) (fail s 4) (s.0, get_or w 1 [], true, s.3, s.4, s.5, s.6)))
+    (cond (not (path_ok (get_or w 1 []))) (fail s 4) (s.0, get_or w 1 [], true, s.3, s.4, s.5, s.6, s.7)))
 
 -- index NAME
 abbrev pub d_index : Cf → List (List ℕ) → Cf
 d_index s w = cond (not (eqb (length w) 2)) (fail s 2) (cond s.4 (fail s 3)
-    (cond (not (seg_ok (get_or w 1 []))) (fail s 5) (s.0, s.1, s.2, get_or w 1 [], true, s.5, s.6)))
+    (cond (not (seg_ok (get_or w 1 []))) (fail s 5) (s.0, s.1, s.2, get_or w 1 [], true, s.5, s.6, s.7)))
+
+-- A prefix is matched byte for byte against decoded segments, so it holds no '%'.
+abbrev pub no_pct : List ℕ → Bool
+no_pct [] = true
+no_pct (c ∷ r) = not (eqb c 37) && no_pct r
+
+abbrev pub pre_ok : List ℕ → Bool
+pre_ok p = path_ok p && no_pct p
+
+-- Some location has prefix p.
+abbrev pub has_pre : List Lc → List ℕ → Bool
+has_pre [] p = false
+has_pre (l ∷ ls) p = eq_bytes l.0 p || has_pre ls p
+
+abbrev pub max_locs : ℕ
+max_locs = 64
+
+-- location PREFIX FOLDER
+abbrev pub d_loc : Cf → List (List ℕ) → Cf
+d_loc s w = cond (not (eqb (length w) 3)) (fail s 13)
+    (cond (not (pre_ok (get_or w 1 []))) (fail s 9)
+      (cond (not (path_ok (get_or w 2 []))) (fail s 10)
+        (cond (has_pre s.7 (get_or w 1 [])) (fail s 11)
+          (cond (leb max_locs (length s.7)) (fail s 12)
+            (s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7 ++ [ (get_or w 1 [], get_or w 2 [], s.0) ])))))
 
 -- A line's words: none (blank), a comment, or a directive.
 abbrev pub d_words : Cf → List (List ℕ) → Cf
@@ -93,7 +126,8 @@ d_words s w = cond (eqb (length w) 0) s
     (cond (ltb 0 (length (get_or w 0 [])) && eqb (get_or (get_or w 0 []) 0 0) 35) s
       (cond (eq_bytes (get_or w 0 []) w_root) (d_root s w)
         (cond (eq_bytes (get_or w 0 []) w_index) (d_index s w)
-          (cond (reserved (get_or w 0 [])) (fail s 6) (fail s 1)))))
+          (cond (eq_bytes (get_or w 0 []) w_location) (d_loc s w)
+            (cond (reserved (get_or w 0 [])) (fail s 6) (fail s 1))))))
 
 -- One line: counted, then read, unless an error came first.
 abbrev pub conf_line : Cf → List ℕ → Cf
@@ -106,16 +140,16 @@ cscan (c ∷ r) cur s = cond (eqb c 10) (cscan r [] (conf_line s cur)) (cscan r 
 
 -- A file without root is refused; without index, index.html.
 abbrev pub need_root : Cf → Cf
-need_root s = cond (eqb s.5 0 && not s.2) (s.0, s.1, s.2, s.3, s.4, 7, 0) s
+need_root s = cond (eqb s.5 0 && not s.2) (s.0, s.1, s.2, s.3, s.4, 7, 0, s.7) s
 
 abbrev pub dflt_index : Cf → Cf
-dflt_index s = cond (eqb s.5 0 && not s.4) (s.0, s.1, s.2, w_index_html, s.4, s.5, s.6) s
+dflt_index s = cond (eqb s.5 0 && not s.4) (s.0, s.1, s.2, w_index_html, s.4, s.5, s.6, s.7) s
 
 abbrev pub c0 : Cf
-c0 = (0, [], false, [], false, 0, 0)
+c0 = (0, [], false, [], false, 0, 0, [])
 
 abbrev pub conf : List ℕ → Cf
-conf b = cond (ltb 65536 (length b)) (0, [], false, [], false, 8, 0) (dflt_index (need_root (cscan b [] c0)))
+conf b = cond (ltb 65536 (length b)) (0, [], false, [], false, 8, 0, []) (dflt_index (need_root (cscan b [] c0)))
 
 -- ---- The request path (D3) ----
 
@@ -158,9 +192,28 @@ abbrev pub clean : List ℕ → Bool → Bool
 clean [] p = true
 clean (c ∷ r) p = not (p && (eqb c 46 || eqb c 47)) && not (eqb c 0) && clean r (eqb c 47)
 
--- What a config keeps true: a root given is a safe absolute path, an index given a safe name.
+-- Every location seen so far has a prefix not among those before it.
+abbrev pub nodup_from : List Lc → List Lc → Bool
+nodup_from seen [] = true
+nodup_from seen (l ∷ ls) = not (has_pre seen l.0) && nodup_from (seen ++ [ l ]) ls
+
+-- Every location's prefix and folder are safe.
+abbrev pub locs_ok : List Lc → Bool
+locs_ok [] = true
+locs_ok (l ∷ ls) = pre_ok l.0 && path_ok l.1 && locs_ok ls
+
+-- What a config keeps true: a root given is a safe absolute path, an index given a safe name, the
+-- locations safe, at most 64, no prefix twice.
 abbrev pub good : Cf → Bool
-good s = (not s.2 || path_ok s.1) && (not s.4 || seg_ok s.3)
+good s = (not s.2 || path_ok s.1) && (not s.4 || seg_ok s.3) && locs_ok s.7 && leb (length s.7) max_locs && nodup_from [] s.7
+
+-- No line of a file starts with the word "location" (for conf-plain).
+abbrev pub loc_line : List ℕ → Bool
+loc_line l = eq_bytes (get_or (words l) 0 []) w_location
+
+abbrev pub noloc : List ℕ → List ℕ → Bool
+noloc [] cur = not (loc_line cur)
+noloc (c ∷ r) cur = cond (eqb c 10) (not (loc_line cur) && noloc r []) (noloc r (cur ++ [ c ]))
 
 -- ---- Numbers in replies ----
 
@@ -492,7 +545,13 @@ conf_reason e = cond (eqb e 1) [ 117, 110, 107, 110, 111, 119, 110, 32, 100, 105
     (cond (eqb e 5) [ 105, 110, 100, 101, 120, 58, 32, 97, 32, 112, 108, 97, 105, 110, 32, 102, 105, 108, 101, 32, 110, 97, 109, 101 ]
     (cond (eqb e 6) [ 110, 111, 116, 32, 115, 117, 112, 112, 111, 114, 116, 101, 100, 32, 121, 101, 116 ]
     (cond (eqb e 7) [ 114, 111, 111, 116, 32, 105, 115, 32, 109, 105, 115, 115, 105, 110, 103 ]
-    ([ 116, 104, 101, 32, 102, 105, 108, 101, 32, 105, 115, 32, 111, 118, 101, 114, 32, 54, 52, 32, 75, 105, 66 ])))))))
+    (cond (eqb e 8) [ 116, 104, 101, 32, 102, 105, 108, 101, 32, 105, 115, 32, 111, 118, 101, 114, 32, 54, 52, 32, 75, 105, 66 ]
+    (cond (eqb e 9) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115, 44, 32, 119, 105, 116, 104, 111, 117, 116, 32, 37 ]
+    (cond (eqb e 10) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 102, 111, 108, 100, 101, 114, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115 ]
+    (cond (eqb e 11) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 112, 114, 101, 102, 105, 120, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101 ]
+    (cond (eqb e 12) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 97, 116, 32, 109, 111, 115, 116, 32, 54, 52 ]
+    (cond (eqb e 13) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 112, 114, 101, 102, 105, 120, 32, 97, 110, 100, 32, 97, 32, 102, 111, 108, 100, 101, 114 ]
+    [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 102, 111, 108, 100, 101, 114, 32, 99, 97, 110, 110, 111, 116, 32, 98, 101, 32, 111, 112, 101, 110, 101, 100 ]))))))))))))
 
 abbrev pub conf_msg : ℕ → ℕ → List ℕ
 conf_msg e line = [ 114, 97, 116, 116, 108, 101, 46, 99, 111, 110, 102, 58 ] ++ (decs line ++ ([ 58, 32 ] ++ (conf_reason e ++ [ 10 ])))
@@ -576,6 +635,61 @@ target q index = cond (not (seg_ok index)) None (elim (map_path q) [
 abbrev pub tpath : Option (List ℕ × List ℕ × Bool) → List ℕ
 tpath None = [ 0 ]
 tpath (Some x) = x.0
+
+-- ---- Locations (MAPPINGS-PLAN.md M2, M3) ----
+
+-- A location as tlsweb holds it: the prefix's segments and its folder's descriptor.
+abbrev pub Loc : Type 0
+Loc = List (List ℕ) × ℕ
+
+-- ps are the first segments of qs, byte for byte.
+abbrev pub segpre : List (List ℕ) → List (List ℕ) → Bool
+segpre [] qs = true
+segpre (p ∷ ps) [] = false
+segpre (p ∷ ps) (q ∷ qs) = eq_bytes p q && segpre ps qs
+
+-- The best so far (length of its prefix, its descriptor) is beaten by a matching prefix of n segments.
+abbrev pub longer : Option (ℕ × ℕ) → ℕ → Bool
+longer None n = true
+longer (Some b) n = ltb b.0 n
+
+abbrev pub bscan : List Loc → List (List ℕ) → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+bscan [] qs cur = cur
+bscan (l ∷ ls) qs cur = bscan ls qs (cond (segpre l.0 qs && longer cur (length l.0)) (Some (length l.0, l.1)) cur)
+
+-- The location with the longest prefix of segments qs, as (length of the prefix, descriptor); None: root.
+abbrev pub best : List Loc → List (List ℕ) → Option (ℕ × ℕ)
+best locs qs = bscan locs qs None
+
+abbrev pub bdir : ℕ → Option (ℕ × ℕ) → ℕ
+bdir root None = root
+bdir root (Some b) = b.1
+
+abbrev pub blen : Option (ℕ × ℕ) → ℕ
+blen None = 0
+blen (Some b) = b.0
+
+-- What a site opens beneath a folder for segments segs: as target (relative path, name, final '/').
+abbrev pub lopen : List (List ℕ) → Bool → List ℕ → Option (List ℕ × List ℕ × Bool)
+lopen segs sl index = cond (leb (length (rel (site_segs segs sl index))) 4096)
+    (Some (rel (site_segs segs sl index), last_seg (site_segs segs sl index), sl)) None
+
+-- A request q: the folder's descriptor, what to open beneath it, and whether q is a location's prefix
+-- itself without the final '/' (a folder, so 301 with no lookup, M3).
+abbrev pub route : ℕ → List Loc → List ℕ → List ℕ → ℕ × Option (List ℕ × List ℕ × Bool) × Bool
+route root locs q index = cond (not (seg_ok index)) (root, None, false) (elim (map_path q) [
+    None ↦ (root, None, false)
+  | Some m ↦ cond (ltb 0 (blen (best locs m.0)) && not m.1 && eqb (blen (best locs m.0)) (length m.0))
+      (bdir root (best locs m.0), None, true)
+      (bdir root (best locs m.0), lopen (drop (blen (best locs m.0)) m.0) m.1 index, false) ])
+
+-- A location's prefix as tlsweb holds it: its segments.
+abbrev pub psplit : List ℕ → List (List ℕ)
+psplit p = elim (map_path p) [ None ↦ [] | Some m ↦ m.0 ]
+
+-- What the lookup found, a folder when q is a location's prefix itself.
+abbrev pub sinf : Bool → Info → Info
+sinf ex inf = cond ex (1, inf.1, inf.2, inf.3) inf
 
 -- ---- What fstat gave (x86-64 struct stat) ----
 
