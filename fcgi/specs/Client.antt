@@ -1,0 +1,117 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.fcgi.specs use
+    Rec, render_all, rec_parse, r_size, content, begin_body, app_status, protocol_status, RID,
+    BEGIN_REQUEST, ABORT_REQUEST, END_REQUEST, PARAMS, STDIN, STDOUT, STDERR
+
+-- A Responder request and its reply (§5, §6.2, Appendix B), one request per connection (D2), as
+-- pure functions: the bytes to send, and a step that reads one record and gives an event.
+
+-- ---- Sending ----
+
+-- D5: the largest multiple of 8 below 65536, so full chunks need no padding.
+abbrev pub CHUNK : ℕ
+CHUNK = 65528
+
+-- §5.2, §5.3: a stream is nonempty records, then "an empty record" that ends it.
+unfoldable pub chunks : ℕ → ℕ → List ℕ → List Rec
+chunks zero t c = []
+chunks (suc k) t c = cond (eqb (length c) 0) [] ((t, RID, take CHUNK c) ∷ chunks k t (drop CHUNK c))
+
+abbrev pub stream : ℕ → List ℕ → List Rec
+stream t c = chunks (length c) t c ++ ((t, RID, []) ∷ [])
+
+-- §6.2: "The Web server sends a FCGI_BEGIN_REQUEST record", then the CGI environment on FCGI_PARAMS,
+-- then the request body on FCGI_STDIN; p is the encoded name-value pairs, b the body.
+abbrev pub request_recs : List ℕ → List ℕ → List Rec
+request_recs p b = (BEGIN_REQUEST, RID, begin_body) ∷ (stream PARAMS p ++ stream STDIN b)
+
+abbrev pub request : List ℕ → List ℕ → List ℕ
+request p b = render_all (request_recs p b)
+
+-- §5.4: "The Web server sends a FCGI_ABORT_REQUEST record to abort a request" (D7: on a timeout).
+abbrev pub abort : List ℕ
+abort = render_all ((ABORT_REQUEST, RID, []) ∷ [])
+
+-- ---- Receiving ----
+
+-- D6: STDERR is held and logged, so it has a limit; STDOUT is passed on as it comes and has none.
+abbrev pub MAX_ERR : ℕ
+MAX_ERR = 65536
+
+-- The state: (phase, STDERR total, STDOUT ended, STDERR ended).
+-- Phases: 0 reading, 1 done (END_REQUEST read), 2 failed.
+abbrev pub St : Type 0
+St = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub init : St
+init = (0, 0, 0, 0)
+
+-- Events (kind, a, b): 0 more bytes needed; 1 STDOUT data of a bytes, at byte 8 of the record
+-- (a = 0 ends the stream); 2 the same for STDERR; 3 END_REQUEST with appStatus a and
+-- protocolStatus b; 4 failure with reason a; 5 nothing more to read (done or failed).
+-- Reasons: 1 version, 2 request id, 3 record type, 4 END_REQUEST size, 5 not used (was a STDOUT
+-- limit, dropped in D6), 6 STDERR over MAX_ERR, 7 data after the end of its stream.
+abbrev pub Ev : Type 0
+Ev = ℕ × ℕ × ℕ
+
+-- A step: (bytes used, event, next state).
+abbrev pub Step : Type 0
+Step = ℕ × Ev × St
+
+abbrev pub fail : St → ℕ → Step
+fail s r = (0, (4, r, 0), (2, s.1, s.2, s.3))
+
+-- §5.3: STDOUT is a byte stream ended by an empty record; nothing may follow its end.
+abbrev pub on_out : St → List ℕ → ℕ → Step
+on_out s m n = cond (eqb s.2 1) (fail s 7) (r_size m, (1, n, 0), (0, s.1, cond (eqb n 0) 1 0, s.3))
+
+abbrev pub on_err : St → List ℕ → ℕ → Step
+on_err s m n = cond (eqb s.3 1) (fail s 7)
+    (cond (ltb MAX_ERR (s.1 + n)) (fail s 6)
+    (r_size m, (2, n, 0), (0, s.1 + n, s.2, cond (eqb n 0) 1 0)))
+
+-- §5.5: FCGI_EndRequestBody is 8 bytes; it ends the request.
+abbrev pub on_end : St → List ℕ → ℕ → Step
+on_end s m n = cond (not (eqb n 8)) (fail s 4)
+    (r_size m, (3, app_status (content m), protocol_status (content m)), (1, s.1, s.2, s.3))
+
+-- D2: only records for our request id; §6.2: a Responder sends STDOUT, STDERR and END_REQUEST.
+abbrev pub on_rec : St → List ℕ → ℕ → ℕ → ℕ → Step
+on_rec s m t id n = cond (not (eqb id RID)) (fail s 2)
+    (cond (eqb t STDOUT) (on_out s m n)
+    (cond (eqb t STDERR) (on_err s m n)
+    (cond (eqb t END_REQUEST) (on_end s m n) (fail s 3))))
+
+abbrev pub on_parsed : St → List ℕ → Option (ℕ × ℕ × ℕ × ℕ × ℕ) → Step
+on_parsed s m None = (0, (0, 0, 0), s)
+on_parsed s m (Some v) = cond (not (eqb v.0 0)) (fail s 1) (on_rec s m v.1 v.2 v.3)
+
+-- The record at the start of m, read in state s.
+abbrev pub step : St → List ℕ → Step
+step s m = cond (not (eqb s.0 0)) (0, (5, 0, 0), s) (on_parsed s m (rec_parse m))
+
+-- ---- What a reply delivers ----
+
+-- The data of a step's STDOUT or STDERR event: a bytes at byte 8 of m.
+abbrev pub data_of : Step → List ℕ → List ℕ
+data_of r m = take r.1.1 (drop 8 m)
+
+-- (STDOUT, STDERR, last event, bytes used) after more data, given the rest of the run.
+abbrev pub with_out : List ℕ → ℕ → List ℕ × List ℕ × Ev × ℕ → List ℕ × List ℕ × Ev × ℕ
+with_out d u r = (d ++ r.0, r.1, r.2, u + r.3)
+
+abbrev pub with_err : List ℕ → ℕ → List ℕ × List ℕ × Ev × ℕ → List ℕ × List ℕ × Ev × ℕ
+with_err d u r = (r.0, d ++ r.1, r.2, u + r.3)
+
+abbrev pub pick : Step → List ℕ → List ℕ × List ℕ × Ev × ℕ → List ℕ × List ℕ × Ev × ℕ
+pick r m next = cond (eqb r.1.0 1) (with_out (data_of r m) r.0 next)
+    (cond (eqb r.1.0 2) (with_err (data_of r m) r.0 next) ([], [], r.1, r.0))
+
+-- Steps from state s over m, at most k of them, until an event other than data: the STDOUT and
+-- STDERR delivered, the event that stopped the run, and the bytes used.
+unfoldable pub run : ℕ → St → List ℕ → List ℕ × List ℕ × Ev × ℕ
+run zero s m = ([], [], (0, 0, 0), 0)
+run (suc k) s m = pick (step s m) m (run k (step s m).2 (drop (step s m).0 m))

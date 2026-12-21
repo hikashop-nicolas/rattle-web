@@ -32,7 +32,10 @@ targets=("|          http/src/lib.rt       ./dev.sh"
          "h2|        h2/src/lib.rt         ./h2dev.sh"
          "h2engine|  h2/src/engine.rt      ./h2dev.sh"
          "hpack|     h2/src/hpack.rt       ./h2dev.sh"
-         "h2serve|   h2/src/serve.rt       ./h2dev.sh")
+         "h2serve|   h2/src/serve.rt       ./h2dev.sh"
+         "fcgi|      fcgi/src/lib.rt       ./fcgidev.sh"
+         "fcgiclient| fcgi/src/client.rt   ./fcgidev.sh"
+         "fcgicgi|   fcgi/src/cgi.rt       ./fcgidev.sh")
 
 die() { echo "controls: setup failed: $*" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"

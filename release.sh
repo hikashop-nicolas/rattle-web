@@ -58,12 +58,15 @@ if ! docker run "${flags[@]}" "$image" test -f /build/.ready; then
     docker run "${flags[@]}" "$image" touch /build/.ready
 fi
 pkgs=(http tls tlsweb); [[ -d "$work/snap/h2" ]] && pkgs+=(h2)
+# FastCGI library: verdict build only; its PHP-FPM test waits for tlsweb integration (FCGI-PLAN.md F7).
+[[ -d "$work/snap/fcgi" ]] && pkgs+=(fcgi)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
 targets="//http:http //tls:tls //web:web //tlsweb:tlsweb"; [[ -d "$work/snap/h2" ]] && targets+=" //h2:h2"
+[[ -d "$work/snap/fcgi" ]] && targets+=" //fcgi:fcgi"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=6 --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict

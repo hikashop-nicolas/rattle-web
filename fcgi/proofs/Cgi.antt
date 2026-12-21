@@ -1,0 +1,433 @@
+-- CGI theorems: the params are exactly the description's and the kept fields', httpoxy is closed.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, subst, ◌∙◌
+from text.TextBytes use bytes
+from native.List use length-append, take-append-drop
+from Rattle.fcgi.specs use nv_list, nv_bytes, nv_len, values_reply, values_query, render, GET_VALUES_RESULT
+from Rattle.fcgi.crate.proofs.Records use nv-roundtrip, nv-item-rt, nv_list-fuel, rec-roundtrip
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.fcgi.specs.Cgi use put_field, merge, uniq, lookup, gather, jn, sep
+from Rattle.fcgi.specs.Cgi use Pair, enc, metas, hdrs, pairs, params, keep, cgi_name, ups, up, has_us, dropped, eq_bytes, named, scan, blank_at, split, lim, MAX_HEAD, head_of,
+    HSt, hstep, hrun, hinit, fields_of, tchar, vbyte, kind_of, emit, hmode, hname, hvalue, ws
+
+pub enc-append : (ps qs : List Pair) → enc (ps ++ qs) ≡ enc ps ++ enc qs
+enc-append [] qs = refl
+enc-append (p ∷ ps) qs = grind (append_assoc, enc-append ps qs)
+
+pub named-append : (x : List ℕ) (ps qs : List Pair) → named x (ps ++ qs) ≡ (named x ps || named x qs)
+named-append x [] qs = refl
+named-append x (p ∷ ps) qs = grind (named-append x ps qs)
+
+pub hdrs-no-proxy : (fs : List Pair) → named (bytes "HTTP_PROXY") (hdrs fs) ≡ false
+hdrs-no-proxy [] = refl
+hdrs-no-proxy (f ∷ fs) = grind (hdrs-no-proxy fs)
+
+pub metas-no-proxy : (d : List (List ℕ)) (h : Bool) → named (bytes "HTTP_PROXY") (metas d h) ≡ false
+metas-no-proxy d h = grind (named-append)
+
+-- ---- D9: duplicate fields merged ----
+
+pub eqb-true : (a b : List ℕ) → eq_bytes a b ≡ true → a ≡ b
+eqb-true a b h = (same_bytes a b).0 h
+
+pub eqb-self : (a : List ℕ) → eq_bytes a a ≡ true
+eqb-self a = (same_bytes a a).1 refl
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases b = grind
+
+pub eqb-flip : (a b : List ℕ) → eq_bytes a b ≡ false → eq_bytes b a ≡ false
+eqb-flip a b h = elim (bool-cases (eq_bytes b a)) [
+    inl t ↦ let e = eqb-true b a t in absurd (grind (subst (λ y. eq_bytes a y ≡ false) e h, eqb-self a))
+  | inr t ↦ t ]
+
+pub named-put : (x : List ℕ) (qs : List Pair) (p : Pair) → named x (put_field qs p) ≡ (named x qs || eq_bytes p.0 x)
+named-put x [] p = grind
+named-put x (q ∷ qs) p = elim (bool-cases (eq_bytes q.0 p.0)) [
+    inl t ↦ let f : eq_bytes q.0 x ≡ eq_bytes p.0 x = ap (λ y. eq_bytes y x) (eqb-true q.0 p.0 t) in grind (t, f)
+  | inr t ↦ grind (t, named-put x qs p) ]
+
+pub named-merge : (x : List ℕ) (acc ps : List Pair) → named x (merge acc ps) ≡ (named x acc || named x ps)
+named-merge x acc [] = grind
+named-merge x acc (p ∷ ps) = grind (named-merge x (put_field acc p) ps, named-put x acc p)
+
+pub uniq-put : (qs : List Pair) (p : Pair) → uniq qs ≡ true → uniq (put_field qs p) ≡ true
+uniq-put [] p _ = refl
+uniq-put (q ∷ qs) p u = elim (bool-cases (eq_bytes q.0 p.0)) [
+    inl t ↦ grind (t, u)
+  | inr t ↦ grind (t, u, named-put q.0 qs p, eqb-flip q.0 p.0 t, uniq-put qs p (grind (u))) ]
+
+pub uniq-merge : (acc ps : List Pair) → uniq acc ≡ true → uniq (merge acc ps) ≡ true
+uniq-merge acc [] u = u
+uniq-merge acc (p ∷ ps) u = uniq-merge (put_field acc p) ps (uniq-put acc p u)
+
+-- merged-uniq: no two HTTP_* params share a name.
+pub merged-uniq : (fs : List Pair) → uniq (merge [] (hdrs fs)) ≡ true
+merged-uniq fs = uniq-merge [] (hdrs fs) refl
+
+pub lookup-put : (x : List ℕ) (qs : List Pair) (p : Pair)
+    → lookup x (put_field qs p) ≡ cond (eq_bytes p.0 x) (jn x (lookup x qs) p.1) (lookup x qs)
+lookup-put x [] p = grind
+lookup-put x (q ∷ qs) p = elim (bool-cases (eq_bytes q.0 p.0)) [
+    inl t ↦
+      let f : eq_bytes q.0 x ≡ eq_bytes p.0 x = ap (λ y. eq_bytes y x) (eqb-true q.0 p.0 t) in
+      elim (bool-cases (eq_bytes q.0 x)) [
+          inl u ↦ let sx : sep q.0 ≡ sep x = ap sep (eqb-true q.0 x u) in grind (t, f, u, sx)
+        | inr u ↦ grind (t, f, u) ]
+  | inr t ↦
+      elim (bool-cases (eq_bytes q.0 x)) [
+          inl u ↦
+            let pf : eq_bytes p.0 x ≡ false = elim (bool-cases (eq_bytes p.0 x)) [
+                inl v ↦ absurd (grind (t, subst (λ y. eq_bytes q.0 y ≡ true) (sym (eqb-true p.0 x v)) u))
+              | inr v ↦ v ] in
+            grind (t, u, pf)
+        | inr u ↦ grind (t, u, lookup-put x qs p) ] ]
+
+pub lookup-merge : (x : List ℕ) (acc ps : List Pair) → lookup x (merge acc ps) ≡ gather x (lookup x acc) ps
+lookup-merge x acc [] = refl
+lookup-merge x acc (p ∷ ps) = lookup-merge x (put_field acc p) ps ∙ ap (λ o. gather x o ps) (lookup-put x acc p)
+
+-- merged-values: the param named x holds the values of every kept field named x, joined in order.
+pub merged-values : (x : List ℕ) (fs : List Pair) → lookup x (merge [] (hdrs fs)) ≡ gather x None (hdrs fs)
+merged-values x fs = lookup-merge x [] (hdrs fs)
+
+-- httpoxy: whatever the description and the fields, no param is named HTTP_PROXY.
+pub httpoxy : (d : List (List ℕ)) (h : Bool) (fs : List Pair) → named (bytes "HTTP_PROXY") (pairs d h fs) ≡ false
+httpoxy d h fs = grind (named-append (bytes "HTTP_PROXY") (metas d h) (merge [] (hdrs fs)), metas-no-proxy d h,
+    named-merge (bytes "HTTP_PROXY") [] (hdrs fs), hdrs-no-proxy fs)
+
+pub vec-merge : merge [] (hdrs ((bytes "Accept", bytes "a") ∷ (bytes "Cookie", bytes "x=1") ∷ (bytes "accept", bytes "b")
+        ∷ (bytes "Cookie", bytes "y=2") ∷ []))
+    ≡ (bytes "HTTP_ACCEPT", bytes "a, b") ∷ (bytes "HTTP_COOKIE", bytes "x=1; y=2") ∷ []
+vec-merge = refl
+
+-- params-exact: each field gives its own param, or none, in order; nothing else comes from fields.
+pub hdrs-append : (fs gs : List Pair) → hdrs (fs ++ gs) ≡ hdrs fs ++ hdrs gs
+hdrs-append [] gs = refl
+hdrs-append (f ∷ fs) gs = grind (hdrs-append fs gs)
+
+pub hdrs-one : (f : Pair) → hdrs (f ∷ []) ≡ cond (keep f.0) ((cgi_name f.0, f.1) ∷ []) []
+hdrs-one f = grind
+
+-- ---- Evaluated cases ----
+
+pub vec-user-agent : cgi_name (bytes "User-Agent") ≡ bytes "HTTP_USER_AGENT"
+vec-user-agent = refl
+
+pub vec-forwarded : cgi_name (bytes "x-forwarded-for") ≡ bytes "HTTP_X_FORWARDED_FOR"
+vec-forwarded = refl
+
+pub vec-proxy : (keep (bytes "Proxy") ≡ false) × (keep (bytes "PROXY") ≡ false) × (keep (bytes "pRoXy") ≡ false)
+vec-proxy = (refl, refl, refl)
+
+pub vec-underscore : keep (bytes "X_Forwarded_For") ≡ false
+vec-underscore = refl
+
+pub vec-content : (keep (bytes "Content-Type") ≡ false) × (keep (bytes "content-length") ≡ false)
+vec-content = (refl, refl)
+
+pub vec-kept : (keep (bytes "Authorization") ≡ true) × (keep (bytes "Cookie") ≡ true) × (keep (bytes "Host") ≡ true)
+vec-kept = (refl, refl, refl)
+
+pub vec-empty-name : keep [] ≡ false
+vec-empty-name = refl
+
+-- ---- What the application reads back ----
+
+abbrev pub pairs_ok : List Pair → Bool
+pairs_ok [] = true
+pairs_ok (p ∷ ps) = ltb (length p.0) 2147483648 && ltb (length p.1) 2147483648 && pairs_ok ps
+
+-- nv-list-enc: decoding encoded pairs gives exactly those pairs, in order.
+pub nv-list-enc : (ps : List Pair) → pairs_ok ps ≡ true → nv_list (length (enc ps)) (enc ps) ≡ Some ps
+unfolding nv_list
+nv-list-enc [] _ = refl
+nv-list-enc (p ∷ ps) ok =
+    let rt = nv-roundtrip p.0 p.1 (enc ps) (grind (ok)) (grind (ok)) in
+    let it = nv-item-rt p.0 p.1 (enc ps) in
+    let ih = nv-list-enc ps (grind (ok)) in
+    let lp = length-append (nv_bytes p.0 p.1) (enc ps) in
+    let ln : 2 ≤ length (nv_bytes p.0 p.1) = grind in
+    let fu = nv_list-fuel (length (enc ps) + length (nv_bytes p.0 p.1) - 1) (length (enc ps)) (enc ps) (omega (ln)) (omega) in
+    let sp : length (nv_bytes p.0 p.1 ++ enc ps) ≡ suc (length (enc ps) + length (nv_bytes p.0 p.1) - 1) = omega (lp, ln) in
+    rw (sp) (grind (rt, it.0, it.1, ih, fu, lp, ln))
+
+-- params-read: PHP-FPM, decoding our params stream, gets exactly the description's meta-variables
+-- and the kept fields, in order, and nothing else.
+pub params-read : (d : List (List ℕ)) (h : Bool) (fs : List Pair) → pairs_ok (pairs d h fs) ≡ true
+    → nv_list (length (params d h fs)) (params d h fs) ≡ Some (pairs d h fs)
+params-read d h fs ok = nv-list-enc (pairs d h fs) ok
+
+-- GET_VALUES_RESULT read back: a result record holding encoded pairs gives exactly those pairs.
+pub values-rt : (ps : List Pair) (rest : List ℕ) → pairs_ok ps ≡ true → length (enc ps) < 65536
+    → values_reply (render (GET_VALUES_RESULT, 0, enc ps) ++ rest) ≡ (1, ps)
+values-rt ps rest ok h =
+    let r = rec-roundtrip GET_VALUES_RESULT 0 (enc ps) rest h (omega) in
+    let n = nv-list-enc ps ok in
+    grind (r.0, r.1, n)
+
+-- The query, byte for byte: one record of 56 bytes (48 of content, no padding).
+pub vec-values-query : values_query ≡ (1 ∷ 9 ∷ 0 ∷ 0 ∷ 0 ∷ 48 ∷ 0 ∷ 0 ∷ []) ++ (14 ∷ 0 ∷ []) ++ bytes "FCGI_MAX_CONNS"
+    ++ (13 ∷ 0 ∷ []) ++ bytes "FCGI_MAX_REQS" ++ (15 ∷ 0 ∷ []) ++ bytes "FCGI_MPXS_CONNS"
+vec-values-query = refl
+
+-- ---- The reply: scanning for the blank line ----
+
+pub opt-cases-n : (o : Option ℕ) → (o ≡ None) ⊎ ((j : ℕ) × (o ≡ Some j))
+opt-cases-n None = inl refl
+opt-cases-n (Some j) = inr (j, refl)
+
+pub scan-pos : (k : ℕ) (m : List ℕ) (i : ℕ) → 0 < k → scan k m i ≡ cond (blank_at m i) (Some i) (scan (k - 1) m (i + 1))
+unfolding scan
+scan-pos zero m i h = absurd (omega (h))
+scan-pos (suc k) m i _ = grind
+
+pub scan-zero : (m : List ℕ) (i : ℕ) → scan 0 m i ≡ None
+unfolding scan
+scan-zero m i = refl
+
+pub scan-some : (k : ℕ) (m : List ℕ) (i j : ℕ) → scan k m i ≡ Some j
+    → (i ≤ j) × (j < i + k) × (blank_at m j ≡ true) × ((l : ℕ) → i ≤ l → l < j → blank_at m l ≡ false)
+unfolding scan
+scan-some zero m i j e = absurd (grind (e))
+scan-some (suc k) m i j e =
+    let cs : (blank_at m i ≡ true) ⊎ (blank_at m i ≡ false) = grind in
+    elim cs [
+      inl b ↦ let ij : i ≡ j = grind (e, b) in (omega (ij), omega (ij), rw (sym ij) b, λ l h1 h2. absurd (omega (ij, h1, h2)))
+    | inr b ↦
+        let r = scan-some k m (i + 1) j (grind (e, b)) in
+        (omega (r.0), omega (r.1), r.2,
+         λ l h1 h2. let c2 : (l ≡ i) ⊎ (i + 1 ≤ l) = omega (h1) in
+           elim c2 [ inl q ↦ rw q b | inr q ↦ r.3 l q h2 ]) ]
+
+pub scan-none : (k : ℕ) (m : List ℕ) (i : ℕ) → scan k m i ≡ None
+    → (l : ℕ) → i ≤ l → l < i + k → blank_at m l ≡ false
+unfolding scan
+scan-none zero m i e l h1 h2 = absurd (omega (h1, h2))
+scan-none (suc k) m i e l h1 h2 =
+    let cs : (blank_at m i ≡ true) ⊎ (blank_at m i ≡ false) = grind in
+    elim cs [
+      inl b ↦ absurd (grind (e, b))
+    | inr b ↦
+        let c2 : (l ≡ i) ⊎ (i + 1 ≤ l) = omega (h1) in
+        elim c2 [ inl q ↦ rw q b | inr q ↦ scan-none k m (i + 1) (grind (e, b)) l q (omega (h2)) ] ]
+
+-- split-exact: the header block and the body joined are the STDOUT bytes; the block ends with the
+-- first empty line, within MAX_HEAD bytes, and no empty line ends before it.
+pub split-exact : (m : List ℕ) (e : ℕ) → split m ≡ (1, e)
+    → (take e m ++ drop e m ≡ m) × (0 < e) × (e ≤ MAX_HEAD) × (e ≤ length m) × (blank_at m (e - 1) ≡ true)
+    × ((l : ℕ) → l < e - 1 → blank_at m l ≡ false)
+split-exact m e h =
+    elim (opt-cases-n (scan (lim m) m 0)) [
+      inl n ↦ absurd (grind (h, n))
+    | inr s ↦
+        let r = scan-some (lim m) m 0 s.0 s.1 in
+        let ee : e ≡ s.0 + 1 = grind (h, s.1) in
+        (take-append-drop e m, omega (ee), grind (ee, r.1), grind (ee, r.1), rw ee (grind (r.2)),
+         λ l hl. r.3 l (omega) (omega (ee, hl))) ]
+
+-- No empty line in the first MAX_HEAD bytes: the block is refused (D6).
+pub split-too-big : (m : List ℕ) → split m ≡ (2, 0)
+    → (MAX_HEAD ≤ length m) × ((l : ℕ) → l < MAX_HEAD → blank_at m l ≡ false)
+split-too-big m h =
+    elim (opt-cases-n (scan (lim m) m 0)) [
+      inl n ↦ let big : MAX_HEAD ≤ length m = grind (h, n) in
+        (big, λ l hl. scan-none (lim m) m 0 n l (omega) (grind (big, hl)))
+    | inr s ↦ absurd (grind (h, s.1)) ]
+
+-- ---- Fields we pass on are safe (C-024): token names, values without CR, LF, NUL ----
+
+abbrev pub tchars : List ℕ → Bool
+tchars [] = true
+tchars (c ∷ n) = tchar c && tchars n
+
+abbrev pub vbytes : List ℕ → Bool
+vbytes [] = true
+vbytes (c ∷ v) = vbyte c && vbytes v
+
+abbrev pub fields_safe : List Pair → Bool
+fields_safe [] = true
+fields_safe (f ∷ fs) = not (eqb (length f.0) 0) && tchars f.0 && vbytes f.1 && fields_safe fs
+
+abbrev pub hsafe : HSt → Bool
+hsafe s = tchars s.1 && vbytes s.2 && vbytes s.3 && fields_safe s.4
+    && (not (eqb s.0 1 || eqb s.0 2) || not (eqb (length s.1) 0))
+
+pub tchars-append : (xs ys : List ℕ) → tchars (xs ++ ys) ≡ (tchars xs && tchars ys)
+tchars-append [] ys = refl
+tchars-append (x ∷ xs) ys = grind (tchars-append xs ys)
+
+pub vbytes-append : (xs ys : List ℕ) → vbytes (xs ++ ys) ≡ (vbytes xs && vbytes ys)
+vbytes-append [] ys = refl
+vbytes-append (x ∷ xs) ys = grind (vbytes-append xs ys)
+
+pub fields_safe-append : (fs gs : List Pair) → fields_safe (fs ++ gs) ≡ (fields_safe fs && fields_safe gs)
+fields_safe-append [] gs = refl
+fields_safe-append (f ∷ fs) gs = grind (fields_safe-append fs gs)
+
+pub emit-safe : (s : HSt) → hsafe s ≡ true → not (eqb (length s.1) 0) ≡ true → hsafe (emit s) ≡ true
+emit-safe s h n = let f = fields_safe-append s.4 ((s.1, s.2) ∷ []) in grind only (h, n, f)
+
+pub hmode-safe : (k : ℕ) (s : HSt) → hsafe s ≡ true → (eqb k 1 || eqb k 2) ≡ false → hsafe (hmode k s) ≡ true
+hmode-safe k s h n = grind only (h, n)
+
+pub hname-safe : (s : HSt) (c : ℕ) → s.0 ≡ 0 → hsafe s ≡ true → hsafe (hname s c) ≡ true
+hname-safe s c z h =
+    let a = tchars-append s.1 (c ∷ []) in
+    let c1 : (eqb (length s.1) 0 && eqb c 10) ≡ true ⊎ (eqb (length s.1) 0 && eqb c 10) ≡ false = grind in
+    elim c1 [
+      inl y ↦ grind (y, hmode-safe 4 s h refl)
+    | inr y ↦
+        let c2 : (eqb (length s.1) 0 && eqb c 13) ≡ true ⊎ (eqb (length s.1) 0 && eqb c 13) ≡ false = grind in
+        elim c2 [
+          inl y2 ↦ grind (y, y2, hmode-safe 5 s h refl)
+        | inr y2 ↦ grind (y, y2, z, h, a) ] ]
+
+pub hvalue-safe : (s : HSt) (c : ℕ) → (eqb s.0 1 || eqb s.0 2) ≡ true → hsafe s ≡ true → hsafe (hvalue s c) ≡ true
+hvalue-safe s c m h =
+    let n : not (eqb (length s.1) 0) ≡ true = grind (m, h) in
+    let e = emit-safe s h n in
+    let b = vbytes-append s.3 (c ∷ []) in
+    let d = vbytes-append s.2 (s.3 ++ (c ∷ [])) in
+    let c1 : (eqb c 10 ≡ true) ⊎ (eqb c 10 ≡ false) = grind in
+    elim c1 [
+      inl y ↦ grind only (y, e)
+    | inr y ↦
+        let c2 : (eqb c 13 ≡ true) ⊎ (eqb c 13 ≡ false) = grind in
+        elim c2 [
+          inl y2 ↦ grind (y, y2, h, n)
+        | inr y2 ↦
+            let c3 : (ws c ≡ true) ⊎ (ws c ≡ false) = grind in
+            elim c3 [
+              inl w ↦
+                let c4 : (eqb (length s.2) 0 ≡ true) ⊎ (eqb (length s.2) 0 ≡ false) = grind in
+                elim c4 [
+                  inl z ↦ let e1 : hvalue s c ≡ s = grind (y, y2, w, z) in rw e1 h
+                | inr z ↦
+                    let e1 : hvalue s c ≡ (1, s.1, s.2, s.3 ++ (c ∷ []), s.4) = grind (y, y2, w, z) in
+                    rw e1 (grind (h, b, w)) ]
+            | inr w ↦
+                let c5 : (vbyte c ≡ true) ⊎ (vbyte c ≡ false) = grind in
+                elim c5 [
+                  inl v ↦
+                    let e1 : hvalue s c ≡ (1, s.1, s.2 ++ s.3 ++ (c ∷ []), [], s.4) = grind (y, y2, w, v) in
+                    let d2 = vbytes-append (s.2 ++ s.3) (c ∷ []) in
+                    let d3 = vbytes-append s.2 s.3 in
+                    rw e1 (grind (h, b, d, d2, d3, v))
+                | inr v ↦
+                    let e1 : hvalue s c ≡ (3, s.1, s.2, s.3, s.4) = grind (y, y2, w, v) in
+                    rw e1 (grind (h)) ] ] ] ]
+
+pub hstep-safe : (s : HSt) (c : ℕ) → hsafe s ≡ true → hsafe (hstep s c) ≡ true
+hstep-safe s c h =
+    let cs : (s.0 ≡ 0) ⊎ (s.0 ≡ 1) ⊎ (s.0 ≡ 2) ⊎ (s.0 ≡ 5) ⊎ (s.0 ≡ 4) ⊎ ((s.0 ≢ 0) × (s.0 ≢ 1) × (s.0 ≢ 2) × (s.0 ≢ 5) × (s.0 ≢ 4)) =
+      let d0 : (s.0 ≡ 0) ⊎ (s.0 ≢ 0) = grind in
+      elim d0 [ inl a ↦ inl a | inr a ↦
+      let d1 : (s.0 ≡ 1) ⊎ (s.0 ≢ 1) = grind in
+      elim d1 [ inl b ↦ inr (inl b) | inr b ↦
+      let d2 : (s.0 ≡ 2) ⊎ (s.0 ≢ 2) = grind in
+      elim d2 [ inl c2 ↦ inr (inr (inl c2)) | inr c2 ↦
+      let d5 : (s.0 ≡ 5) ⊎ (s.0 ≢ 5) = grind in
+      elim d5 [ inl c5 ↦ inr (inr (inr (inl c5))) | inr c5 ↦
+      let d4 : (s.0 ≡ 4) ⊎ (s.0 ≢ 4) = grind in
+      elim d4 [ inl c4 ↦ inr (inr (inr (inr (inl c4)))) | inr c4 ↦ inr (inr (inr (inr (inr (a, b, c2, c5, c4))))) ] ] ] ] ] in
+    elim cs [
+      inl a ↦ grind (a, hname-safe s c a h)
+    | inr r1 ↦ elim r1 [
+      inl b ↦ grind (b, hvalue-safe s c (grind (b)) h)
+    | inr r2 ↦ elim r2 [
+      inl c2 ↦ grind (c2, hvalue-safe s 10 (grind (c2)) h, emit-safe s h (grind (c2, h)), hmode-safe 3 s h refl)
+    | inr r3 ↦ elim r3 [
+      inl c5 ↦ grind (c5, hmode-safe 4 s h refl, hmode-safe 3 s h refl)
+    | inr r4 ↦ elim r4 [
+      inl c4 ↦ grind (c4, hmode-safe 3 s h refl)
+    | inr o ↦ grind (o.0, o.1, o.2, o.3, o.4, h) ] ] ] ] ]
+
+pub hrun-safe : (s : HSt) (cs : List ℕ) → hsafe s ≡ true → hsafe (hrun s cs) ≡ true
+hrun-safe s [] h = h
+hrun-safe s (c ∷ cs) h = hrun-safe (hstep s c) cs (hstep-safe s c h)
+
+-- fields-safe: every field a header block gives has a nonempty token name and a value of visible
+-- bytes, SP and HTAB only, so no CR, LF or NUL reaches the client (no response splitting).
+pub fields-safe : (h : List ℕ) (fs : List Pair) → fields_of h ≡ Some fs → fields_safe fs ≡ true
+fields-safe h fs e =
+    let r = hrun-safe hinit h refl in
+    grind (e, r)
+
+pub vbyte-clean : (c : ℕ) → vbyte c ≡ true → (c ≢ 0) × (c ≢ 10) × (c ≢ 13)
+vbyte-clean c h = (λ e. absurd (grind (h, e)), λ e. absurd (grind (h, e)), λ e. absurd (grind (h, e)))
+
+-- ---- Evaluated cases ----
+
+-- PHP's usual reply head, CR LF lines.
+pub vec-php-head : fields_of (bytes "Status: 404 Not Found\r\nContent-type: text/html; charset=UTF-8\r\n\r\n")
+    ≡ Some ((bytes "Status", bytes "404 Not Found") ∷ (bytes "Content-type", bytes "text/html; charset=UTF-8") ∷ [])
+vec-php-head = refl
+
+-- LF lines, whitespace around the value dropped, an empty value kept.
+pub vec-lf-head : fields_of (bytes "X-A:  1 2 \t\nX-B:\n\n") ≡ Some ((bytes "X-A", bytes "1 2") ∷ (bytes "X-B", []) ∷ [])
+vec-lf-head = refl
+
+-- An obs-fold, a bare CR, a NUL in a value, a space before the colon, a missing colon: refused.
+pub vec-fold : fields_of (bytes "X-A: 1\r\n 2\r\n\r\n") ≡ None
+vec-fold = refl
+
+pub vec-bare-cr : fields_of (bytes "X-A: 1\r2\r\n\r\n") ≡ None
+vec-bare-cr = refl
+
+pub vec-nul : fields_of ((bytes "X-A: 1") ++ (0 ∷ []) ++ bytes "\r\n\r\n") ≡ None
+vec-nul = refl
+
+pub vec-space-name : fields_of (bytes "X-A : 1\r\n\r\n") ≡ None
+vec-space-name = refl
+
+pub vec-no-colon : fields_of (bytes "X-A\r\n\r\n") ≡ None
+vec-no-colon = refl
+
+-- The split: at the first empty line, CR LF or LF.
+pub vec-split-crlf : split (bytes "A: 1\r\n\r\nbody\r\n\r\n") ≡ (1, 8)
+unfolding scan
+vec-split-crlf = refl
+
+pub vec-split-lf : split (bytes "A: 1\n\nbody") ≡ (1, 6)
+unfolding scan
+vec-split-lf = refl
+
+pub vec-split-more : split (bytes "A: 1\r\nB: 2\r\n") ≡ (0, 0)
+unfolding scan
+vec-split-more = refl
+
+-- No header at all: the body starts after the first line.
+pub vec-split-empty : split (bytes "\r\nbody") ≡ (1, 2)
+unfolding scan
+vec-split-empty = refl
+
+-- Status, Location and their absence (§6.2, §6.3.3).
+pub vec-kind-status : kind_of ((bytes "Status", bytes "404 Not Found") ∷ []) ≡ (1, 404)
+vec-kind-status = refl
+
+pub vec-kind-status-bare : kind_of ((bytes "status", bytes "503") ∷ []) ≡ (1, 503)
+vec-kind-status-bare = refl
+
+pub vec-kind-default : kind_of ((bytes "Content-Type", bytes "text/html") ∷ []) ≡ (1, 200)
+vec-kind-default = refl
+
+pub vec-kind-local : kind_of ((bytes "Location", bytes "/wp-admin/") ∷ []) ≡ (2, 0)
+vec-kind-local = refl
+
+pub vec-kind-client : kind_of ((bytes "Location", bytes "https://rattle-web.example.com/") ∷ []) ≡ (3, 302)
+vec-kind-client = refl
+
+pub vec-kind-scheme-relative : kind_of ((bytes "Location", bytes "//rattle-web.example.com/") ∷ []) ≡ (3, 302)
+vec-kind-scheme-relative = refl
+
+pub vec-kind-redirect-status : kind_of ((bytes "Status", bytes "301 Moved Permanently") ∷ (bytes "Location", bytes "/new") ∷ []) ≡ (1, 301)
+vec-kind-redirect-status = refl
+
+pub vec-kind-bad-status : (kind_of ((bytes "Status", bytes "4040") ∷ []) ≡ (0, 0)) × (kind_of ((bytes "Status", bytes "099 x") ∷ []) ≡ (0, 0))
+    × (kind_of ((bytes "Status", bytes "200 OK") ∷ (bytes "Status", bytes "500 Oops") ∷ []) ≡ (0, 0))
+vec-kind-bad-status = (refl, refl, refl)

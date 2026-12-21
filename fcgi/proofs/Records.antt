@@ -1,0 +1,227 @@
+-- Record theorems (§3.3): round trip, the bytes a record takes, unambiguity, prefix stability.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ, min,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append, length-take, take-append, drop-append, take-length, drop-length,
+    drop_of_length-le, take-append_of_le, drop-append_of_le, get_or-append, drop-drop, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, subst, ◌∙◌
+from Rattle.fcgi.specs use
+    rec_parse, rec_bytes, head8, pad_of, ZEROS, r_version, r_type, r_id, r_len, r_pad, r_size, content, after, b2,
+    Rec, render, render_all, rec_ok, all_ok, rec_of, nv_len, nv_bytes, len_of, nv_with, nv_parse, nv_item, nv_total, nv_list, nv_next, app_opt
+
+-- The 16-bit number written by head8 reads back.
+pub word2 : (v : ℕ) → v < 65536 → v / 256 % 256 * 256 + v % 256 ≡ v
+word2 v h = omega
+
+pub pad-small : (n : ℕ) → pad_of n < 8
+pad-small n = omega
+
+pub pad-length : (n : ℕ) → length (take (pad_of n) ZEROS) ≡ pad_of n
+pad-length n = let l = length-take (pad_of n) ZEROS in grind (l)
+
+-- Content and padding fill the record to a multiple of 8 bytes.
+pub pad-aligned : (n : ℕ) → (n + pad_of n) % 8 ≡ 0
+pad-aligned n = omega
+
+pub bytes-length : (t id : ℕ) (c : List ℕ) → length (rec_bytes t id c) ≡ 8 + length c + pad_of (length c)
+bytes-length t id c = omega (length-append c (take (pad_of (length c)) ZEROS), pad-length (length c))
+
+-- The record followed by anything: the header, then the content, the padding and the rest.
+pub bytes-split : (t id : ℕ) (c rest : List ℕ)
+    → rec_bytes t id c ++ rest ≡ head8 t id (length c) (pad_of (length c)) ++ (c ++ (take (pad_of (length c)) ZEROS ++ rest))
+bytes-split t id c rest =
+    append_assoc (head8 t id (length c) (pad_of (length c))) (c ++ take (pad_of (length c)) ZEROS) rest
+    ∙ ap (λ x. head8 t id (length c) (pad_of (length c)) ++ x) (append_assoc c (take (pad_of (length c)) ZEROS) rest)
+
+-- Every header field reads back.
+pub rec-fields : (t id : ℕ) (c rest : List ℕ) → length c < 65536 → id < 65536
+    → (r_version (rec_bytes t id c ++ rest) ≡ 1) × (r_type (rec_bytes t id c ++ rest) ≡ t)
+    × (r_id (rec_bytes t id c ++ rest) ≡ id) × (r_len (rec_bytes t id c ++ rest) ≡ length c)
+    × (r_pad (rec_bytes t id c ++ rest) ≡ pad_of (length c))
+    × (drop 8 (rec_bytes t id c ++ rest) ≡ c ++ (take (pad_of (length c)) ZEROS ++ rest))
+rec-fields t id c rest hc hi =
+    let P : List ℕ → Type 0 = λ m. (r_version m ≡ 1) × (r_type m ≡ t) × (r_id m ≡ id) × (r_len m ≡ length c)
+        × (r_pad m ≡ pad_of (length c)) × (drop 8 m ≡ c ++ (take (pad_of (length c)) ZEROS ++ rest)) in
+    subst P (sym (bytes-split t id c rest)) (refl, refl, word2 id hi, word2 (length c) hc, refl, refl)
+
+pub content-rt : (t id : ℕ) (c rest : List ℕ) → length c < 65536 → id < 65536
+    → content (rec_bytes t id c ++ rest) ≡ c
+content-rt t id c rest hc hi =
+    let f = rec-fields t id c rest hc hi in
+    let z : length c - length c ≡ 0 = omega in
+    rw (f.3, f.5, take-append (length c) c (take (pad_of (length c)) ZEROS ++ rest), take-length c, z) (append-nil c)
+
+pub after-rt : (t id : ℕ) (c rest : List ℕ) → length c < 65536 → id < 65536
+    → after (rec_bytes t id c ++ rest) ≡ rest
+after-rt t id c rest hc hi =
+    let f = rec-fields t id c rest hc hi in
+    let d : drop (8 + length c + pad_of (length c)) (rec_bytes t id c ++ rest)
+        ≡ drop (8 + length c + pad_of (length c)) (rec_bytes t id c) ++ drop (8 + length c + pad_of (length c) - length (rec_bytes t id c)) rest =
+      drop-append (8 + length c + pad_of (length c)) (rec_bytes t id c) rest in
+    let bl = bytes-length t id c in
+    let d1 : drop (8 + length c + pad_of (length c)) (rec_bytes t id c) ≡ [] = drop_of_length-le (rec_bytes t id c) (omega (bl)) in
+    let d2 : 8 + length c + pad_of (length c) - length (rec_bytes t id c) ≡ 0 = omega (bl) in
+    rw (f.3, f.4, d, d1, d2) refl
+
+-- rec-roundtrip: the parser reads back what the renderer wrote, takes exactly its bytes, and
+-- leaves the rest untouched.
+pub rec-roundtrip : (t id : ℕ) (c rest : List ℕ) → length c < 65536 → id < 65536
+    → (rec_parse (rec_bytes t id c ++ rest) ≡ Some (0, t, id, length c, pad_of (length c)))
+    × (content (rec_bytes t id c ++ rest) ≡ c) × (after (rec_bytes t id c ++ rest) ≡ rest)
+rec-roundtrip t id c rest hc hi =
+    let f = rec-fields t id c rest hc hi in
+    let len : length (rec_bytes t id c ++ rest) ≡ 8 + length c + pad_of (length c) + length rest =
+      omega (length-append (rec_bytes t id c) rest, bytes-length t id c) in
+    (grind (f.0, f.1, f.2, f.3, f.4, len), content-rt t id c rest hc hi, after-rt t id c rest hc hi)
+
+-- ---- The decoder never reads past its input ----
+
+-- A record the parser accepts lies inside the input.
+pub parse-inside : (m : List ℕ) (t id n p : ℕ) → rec_parse m ≡ Some (0, t, id, n, p)
+    → (8 + n + p ≤ length m) × (r_size m ≡ 8 + n + p) × (r_len m ≡ n)
+parse-inside m t id n p e = grind (e)
+
+-- Bytes after the record change nothing: the parser looks at no byte past what it reports.
+pub parse-extends : (m more : List ℕ) (v : ℕ × ℕ × ℕ × ℕ × ℕ) → rec_parse m ≡ Some v → rec_parse (m ++ more) ≡ Some v
+parse-extends m more v e =
+    let h : 8 ≤ length m = grind (e) in
+    let l = length-append m more in
+    let g0 = get_or-append m more 0 0 (omega (h)) in
+    let g1 = get_or-append m more 0 1 (omega (h)) in
+    let g2 = get_or-append m more 0 2 (omega (h)) in
+    let g3 = get_or-append m more 0 3 (omega (h)) in
+    let g4 = get_or-append m more 0 4 (omega (h)) in
+    let g5 = get_or-append m more 0 5 (omega (h)) in
+    let g6 = get_or-append m more 0 6 (omega (h)) in
+    grind (e, h, l, g0, g1, g2, g3, g4, g5, g6)
+
+-- ---- Unambiguity: a byte string is the rendering of at most one list of records ----
+
+pub render-nonempty : (r : Rec) (rest : List ℕ) → render r ++ rest ≢ []
+render-nonempty r rest e = omega (ap length e)
+
+pub rec_of-rt : (r : Rec) (rest : List ℕ) → rec_ok r ≡ true → rec_of (render r ++ rest) ≡ r
+rec_of-rt r rest ok =
+    let f = rec-fields r.0 r.1 r.2 rest (grind (ok)) (grind (ok)) in
+    let c = content-rt r.0 r.1 r.2 rest (grind (ok)) (grind (ok)) in
+    rw (f.1, f.2, c) refl
+
+pub render-unique : (rs qs : List Rec) → all_ok rs ≡ true → all_ok qs ≡ true → render_all rs ≡ render_all qs → rs ≡ qs
+render-unique [] [] _ _ _ = refl
+render-unique [] (q ∷ qs) _ _ e = absurd (render-nonempty q (render_all qs) (sym e))
+render-unique (r ∷ rs) [] _ _ e = absurd (render-nonempty r (render_all rs) e)
+render-unique (r ∷ rs) (q ∷ qs) hr hq e =
+    let okr : rec_ok r ≡ true = grind (hr) in
+    let okq : rec_ok q ≡ true = grind (hq) in
+    let er : r ≡ q = sym (rec_of-rt r (render_all rs) okr) ∙ ap rec_of e ∙ rec_of-rt q (render_all qs) okq in
+    let ea : render_all rs ≡ render_all qs = sym (after-rt r.0 r.1 r.2 (render_all rs) (grind (okr)) (grind (okr)))
+        ∙ ap after e ∙ after-rt q.0 q.1 q.2 (render_all qs) (grind (okq)) (grind (okq)) in
+    rw (er, render-unique rs qs (grind (hr)) (grind (hq)) ea) refl
+
+-- ---- §3.4: name-value pairs read back ----
+
+pub len-rt : (n : ℕ) (x : List ℕ) → n < 2147483648 → len_of (nv_len n ++ x) ≡ (n, length (nv_len n))
+len-rt n x h =
+    let c : (n < 128) ⊎ (128 ≤ n) = omega in
+    elim c [ inl a ↦ grind (a) | inr b ↦ grind (b) ]
+
+pub drop-front : (p x : List ℕ) → drop (length p) (p ++ x) ≡ x
+drop-front p x =
+    let z : length p - length p ≡ 0 = omega in
+    rw (drop-append (length p) p x, drop-length p, z) refl
+
+pub nv-split : (k v rest : List ℕ)
+    → nv_bytes k v ++ rest ≡ nv_len (length k) ++ (nv_len (length v) ++ (k ++ (v ++ rest)))
+nv-split k v rest = simp (append_assoc)
+
+-- nv-roundtrip: a pair reads back: its two lengths, and where its name starts.
+pub nv-roundtrip : (k v rest : List ℕ) → length k < 2147483648 → length v < 2147483648
+    → nv_parse (nv_bytes k v ++ rest) ≡ Some (length k, length v, length (nv_len (length k)) + length (nv_len (length v)))
+nv-roundtrip k v rest hk hv =
+    let P : List ℕ → Type 0 = λ m. nv_parse m ≡ Some (length k, length v, length (nv_len (length k)) + length (nv_len (length v))) in
+    let m = nv_len (length k) ++ (nv_len (length v) ++ (k ++ (v ++ rest))) in
+    let a = len-rt (length k) (nv_len (length v) ++ (k ++ (v ++ rest))) hk in
+    let d = drop-front (nv_len (length k)) (nv_len (length v) ++ (k ++ (v ++ rest))) in
+    let b = len-rt (length v) (k ++ (v ++ rest)) hv in
+    let l : length m ≡ length (nv_len (length k)) + length (nv_len (length v)) + length k + length v + length rest =
+      omega (length-append (nv_len (length k)) (nv_len (length v) ++ (k ++ (v ++ rest))),
+             length-append (nv_len (length v)) (k ++ (v ++ rest)), length-append k (v ++ rest), length-append v rest) in
+    subst P (sym (nv-split k v rest)) (rw (a, d, b, l) (grind))
+
+pub take-front : (p x : List ℕ) → take (length p) (p ++ x) ≡ p
+take-front p x =
+    let z : length p - length p ≡ 0 = omega in
+    rw (take-append (length p) p x, take-length p, z) (append-nil p)
+
+-- What a pair's name, value and size read as, on the pair followed by anything.
+pub nv-item-rt : (k v rest : List ℕ)
+    → (nv_item (nv_bytes k v ++ rest) (length k, length v, length (nv_len (length k)) + length (nv_len (length v))) ≡ (k, v))
+    × (drop (nv_total (Some (length k, length v, length (nv_len (length k)) + length (nv_len (length v))))) (nv_bytes k v ++ rest) ≡ rest)
+nv-item-rt k v rest =
+    let a = nv_len (length k) in
+    let b = nv_len (length v) in
+    let y = k ++ (v ++ rest) in
+    let d0 : drop (length a + length b) (a ++ (b ++ y)) ≡ y =
+      sym (drop-drop (length b) (length a) (a ++ (b ++ y))) ∙ rw (drop-front a (b ++ y)) (drop-front b y) in
+    let d1 : drop (length a + length b + length k) (a ++ (b ++ y)) ≡ v ++ rest =
+      sym (drop-drop (length k) (length a + length b) (a ++ (b ++ y))) ∙ rw d0 (drop-front k (v ++ rest)) in
+    let d2 : drop (length a + length b + length k + length v) (a ++ (b ++ y)) ≡ rest =
+      sym (drop-drop (length v) (length a + length b + length k) (a ++ (b ++ y))) ∙ rw d1 (drop-front v rest) in
+    let P : List ℕ → Type 0 = λ m.
+        (nv_item m (length k, length v, length a + length b) ≡ (k, v))
+        × (drop (nv_total (Some (length k, length v, length a + length b))) m ≡ rest) in
+    subst P (sym (nv-split k v rest))
+      (rw (d0, d1, take-front k (v ++ rest), take-front v rest) refl, d2)
+
+pub opt-cases : (o : Option (ℕ × ℕ × ℕ)) → (o ≡ None) ⊎ ((p : ℕ × ℕ × ℕ) × (o ≡ Some p))
+opt-cases None = inl refl
+opt-cases (Some p) = inr (p, refl)
+
+-- A pair that parses takes at least two bytes, and no more than there are.
+pub nv-fits : (m : List ℕ) (p : ℕ × ℕ × ℕ) → nv_parse m ≡ Some p → (2 ≤ p.2) × (p.2 + p.0 + p.1 ≤ length m)
+nv-fits m p e = (grind (e), grind (e))
+
+pub nv_list-fuel : (k j : ℕ) (m : List ℕ) → length m ≤ k → length m ≤ j → nv_list k m ≡ nv_list j m
+unfolding nv_list
+nv_list-fuel zero zero m _ _ = refl
+nv_list-fuel zero (suc j) m h1 h2 = grind (h1)
+nv_list-fuel (suc k) zero m h1 h2 = grind (h2)
+nv_list-fuel (suc k) (suc j) m h1 h2 =
+    let cs : (length m ≡ 0) ⊎ (0 < length m) = omega in
+    elim cs [
+      inl z ↦ grind (z)
+    | inr q ↦
+        elim (opt-cases (nv_parse m)) [
+          inl n ↦ rw n (grind (q))
+        | inr s ↦
+            let f = nv-fits m s.0 s.1 in
+            let l = length-drop (s.0.2 + s.0.0 + s.0.1) m in
+            let r = nv_list-fuel k j (drop (s.0.2 + s.0.0 + s.0.1) m) (omega (l, f.0, f.1, h1)) (omega (l, f.0, f.1, h2)) in
+            rw s.1 (grind (q, r)) ] ]
+
+-- ---- Steps of the pair list, for the decoder's loop ----
+
+pub nv_list-empty : (m : List ℕ) → length m ≡ 0 → nv_list (length m) m ≡ Some []
+unfolding nv_list
+nv_list-empty m h = rw h (grind (h))
+
+pub nv_list-pos : (m : List ℕ) → 0 < length m → nv_list (length m) m
+    ≡ nv_next m (nv_parse m) (nv_list (length (drop (nv_total (nv_parse m)) m)) (drop (nv_total (nv_parse m)) m))
+unfolding nv_list
+nv_list-pos m h =
+    elim (opt-cases (nv_parse m)) [
+      inl n ↦ let e : length m ≡ suc (length m - 1) = omega in rw (e, n) (grind (h))
+    | inr s ↦
+        let f = nv-fits m s.0 s.1 in
+        let l = length-drop (s.0.2 + s.0.0 + s.0.1) m in
+        let fu = nv_list-fuel (length m - 1) (length (drop (s.0.2 + s.0.0 + s.0.1) m)) (drop (s.0.2 + s.0.0 + s.0.1) m)
+            (omega (l, f.0, f.1, h)) (omega) in
+        let e : length m ≡ suc (length m - 1) = omega in
+        rw (e, s.1) (grind (h, fu)) ]
+
+pub app_opt-next : (xs : List (List ℕ × List ℕ)) (m : List ℕ) (p : ℕ × ℕ × ℕ) (r : Option (List (List ℕ × List ℕ)))
+    → app_opt xs (nv_next m (Some p) r) ≡ app_opt (xs ++ (nv_item m p ∷ [])) r
+app_opt-next xs m p None = refl
+app_opt-next xs m p (Some ys) = grind (append_assoc)
