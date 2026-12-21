@@ -1,8 +1,10 @@
 // Test tool: one FastCGI request to PHP-FPM through the fcgi crate, for tests/fcgi_fpm.py.
 // Reads a job from stdin and writes the result to stdout, both as FastCGI name-value pairs:
-//   in:  socket, mode (request | values), d (14 times, the description), https, H:<name> (fields), body
+//   in:  socket, mode (request | values), d (18 times, the description), https, H:<name> (fields), body,
+//        whole (send the request at once; else streamed: opening, STDIN records of 16384, the end)
 //   out: result (end | fail | eof | io | input), reason, app, proto, stdout_len, trailing, split,
-//        kind, status, F:<name> (reply fields), body, stderr; for values: vkind, V:<name>
+//        kind, status, sent, phrase, clen, clen_n, F:<name> (reply fields), P:<name> (fields passed
+//        on), body, stderr; for values: vkind, V:<name>
 // The library calls are proved; this I/O shell has no proof.
 #![targets("x86_64-linux")]
 
@@ -156,8 +158,20 @@ fn reply(fd: u32, out: &mut Vec<u8>) {
             let kd = fcgi::cgi::kind_of(fs.as_slice());
             put_n(out, b"kind", kd.0);
             put_n(out, b"status", kd.1);
+            put_n(out, b"sent", fcgi::cgi::status_of(fs.as_slice()));
+            match fcgi::cgi::reason_of(fs.as_slice()) {
+                None => {}
+                Some(r) => put(out, b"phrase", r.as_slice()),
+            }
+            let cl = fcgi::cgi::clen_of(fs.as_slice());
+            put_n(out, b"clen", cl.0);
+            put_n(out, b"clen_n", cl.1);
             for f in fs.as_slice() {
                 prefixed(out, b"F:", f.0.as_slice(), f.1.as_slice());
+            }
+            let ps = fcgi::cgi::passed(fs.as_slice());
+            for f in ps.as_slice() {
+                prefixed(out, b"P:", f.0.as_slice(), f.1.as_slice());
             }
         }
     }
@@ -191,6 +205,25 @@ fn values(fd: u32, out: &mut Vec<u8>) {
     }
 }
 
+// The request as it would be streamed (PHP-PLAN.md D15): the opening, the body in STDIN records of
+// at most 16384 bytes, each written as made, then the empty STDIN record.
+#[unconfined]
+fn send_streamed(fd: u32, params: &[u8], body: &[u8]) -> bool {
+    let o = fcgi::client::opening(params);
+    if io::write_all(fd, o.as_slice()).is_err() { return false; }
+    let mut off: usize = 0;
+    while off < body.len() {
+        let n = if body.len() - off > 16384 { 16384 } else { body.len() - off };
+        let c = fcgi::copy(body, off, n);
+        if c.len() == 0 || c.len() > 16384 { return false; }
+        let r = fcgi::client::stdin(c.as_slice());
+        if io::write_all(fd, r.as_slice()).is_err() { return false; }
+        off += n;
+    }
+    let e = fcgi::client::stdin_end();
+    io::write_all(fd, e.as_slice()).is_ok()
+}
+
 #[unconfined]
 fn main() -> u8 {
     let mut out: Vec<u8> = Vec::new();
@@ -202,6 +235,7 @@ fn main() -> u8 {
     let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut body: Vec<u8> = Vec::new();
     let mut https = false;
+    let mut whole = false;
     for p in ps.as_slice() {
         let k = p.0.as_slice();
         let v = p.1.as_slice();
@@ -209,6 +243,7 @@ fn main() -> u8 {
         else if k == b"mode" { mode = fcgi::copy(v, 0, v.len()); }
         else if k == b"d" { d.push(fcgi::copy(v, 0, v.len())); }
         else if k == b"https" { https = true; }
+        else if k == b"whole" { whole = true; }
         else if k == b"body" { body = fcgi::copy(v, 0, v.len()); }
         else if k.len() >= 2 && k[0] == 72 && k[1] == 58 {
             fs.push((fcgi::copy(k, 2, k.len() - 2), fcgi::copy(v, 0, v.len())));
@@ -219,8 +254,13 @@ fn main() -> u8 {
         values(fd, &mut out);
     } else {
         let params = fcgi::cgi::params(d.as_slice(), https, fs.as_slice());
-        let req = fcgi::client::request(params.as_slice(), body.as_slice());
-        if io::write_all(fd, req.as_slice()).is_err() {
+        let sent = if whole {
+            let req = fcgi::client::request(params.as_slice(), body.as_slice());
+            io::write_all(fd, req.as_slice()).is_ok()
+        } else {
+            send_streamed(fd, params.as_slice(), body.as_slice())
+        };
+        if !sent {
             put(&mut out, b"result", b"io");
         } else {
             reply(fd, &mut out);

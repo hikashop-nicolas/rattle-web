@@ -9,7 +9,8 @@ from std.List use append-nil, append_assoc
 from std.Path use ap, sym, subst, ◌∙◌
 from Rattle.fcgi.specs use Rec, render, render_all, RID, all_ok, rec_ok, begin_body, r_version, r_id, r_size, r_type, r_len, content,
     BEGIN_REQUEST, PARAMS, STDIN, STDOUT, STDERR, END_REQUEST, app_status, protocol_status
-from Rattle.fcgi.specs.Client use chunks, CHUNK, stream, request_recs, St, step, MAX_ERR, data_of, run, pick
+from Rattle.fcgi.specs.Client use chunks, CHUNK, stream, request_recs, request, St, step, MAX_ERR, data_of, run, pick,
+    opening, opening_recs, stdin, stdin_end, STDIN_MAX, pieces_ok, stdin_recs, stdins, joined, streamed
 from Rattle.fcgi.crate.proofs.Records use rec-roundtrip, rec-fields, bytes-length
 
 pub render_all-append : (rs qs : List Rec) → render_all (rs ++ qs) ≡ render_all rs ++ render_all qs
@@ -117,6 +118,63 @@ request-ok p b =
     let a1 = all_ok-append o.0 ((PARAMS, RID, []) ∷ (o.1 ++ (STDIN, RID, []) ∷ [])) in
     let a2 = all_ok-append o.1 ((STDIN, RID, []) ∷ []) in
     subst (λ x. all_ok x ≡ true) (sym o.2) (grind (a1, a2, data-ok PARAMS o.0 omega o.4, data-ok STDIN o.1 omega o.6))
+
+-- ---- request-order-streamed: the body sent as it comes (PHP-PLAN.md D15) ----
+
+-- The whole request is the opening, the body's chunks, and the empty STDIN record.
+pub request-split : (p b : List ℕ) → request p b ≡ opening p ++ render_all (chunks (length b) STDIN b) ++ stdin_end
+request-split p b =
+    let a1 = render_all-append (stream PARAMS p) (stream STDIN b) in
+    let a2 = render_all-append (chunks (length b) STDIN b) ((STDIN, RID, []) ∷ []) in
+    grind (a1, a2, append_assoc, append-nil)
+
+pub stdins-recs : (cs : List (List ℕ)) → stdins cs ≡ render_all (stdin_recs cs)
+stdins-recs [] = refl
+stdins-recs (c ∷ cs) = grind (stdins-recs cs)
+
+pub pieces-data : (cs : List (List ℕ)) → pieces_ok cs ≡ true
+    → (contents (stdin_recs cs) ≡ joined cs) × (all_data STDIN (stdin_recs cs) ≡ true)
+pieces-data [] _ = (refl, refl)
+pieces-data (c ∷ cs) h =
+    let r = pieces-data cs (grind (h)) in
+    let l : length c ≤ CHUNK = grind (h) in
+    (grind (r.0), grind (h, l, r.1))
+
+-- request-order-streamed: the opening, any number of nonempty STDIN records of at most STDIN_MAX
+-- bytes, then the empty STDIN record, are the records of request-order: BEGIN_REQUEST, nonempty
+-- PARAMS records holding the params, the empty PARAMS, nonempty STDIN records whose contents joined
+-- are the pieces joined, the empty STDIN, and nothing else.
+pub request-order-streamed : (p : List ℕ) (cs : List (List ℕ)) → pieces_ok cs ≡ true
+    → (ps bs : List Rec) × (streamed p cs ≡ render_all ((BEGIN_REQUEST, RID, begin_body) ∷ (ps ++ (PARAMS, RID, []) ∷ (bs ++ (STDIN, RID, []) ∷ []))))
+    × (contents ps ≡ p) × (all_data PARAMS ps ≡ true) × (contents bs ≡ joined cs) × (all_data STDIN bs ≡ true)
+request-order-streamed p cs h =
+    let ps = chunks (length p) PARAMS p in
+    let bs = stdin_recs cs in
+    let pp = chunks-ok (length p) PARAMS p (omega) in
+    let bb = pieces-data cs h in
+    let a1 = render_all-append (ps ++ (PARAMS, RID, []) ∷ []) (bs ++ (STDIN, RID, []) ∷ []) in
+    let a2 = render_all-append bs ((STDIN, RID, []) ∷ []) in
+    let a3 = append_assoc ps ((PARAMS, RID, []) ∷ []) (bs ++ (STDIN, RID, []) ∷ []) in
+    let e : streamed p cs ≡ render_all ((BEGIN_REQUEST, RID, begin_body) ∷ (ps ++ (PARAMS, RID, []) ∷ (bs ++ (STDIN, RID, []) ∷ []))) =
+      grind (stdins-recs cs, a1, a2, a3, append_assoc, append-nil) in
+    (ps, bs, e, pp.0, pp.1, bb.0, bb.1)
+
+-- Every record of a streamed request is one we may send, so render-unique applies to it too.
+pub streamed-ok : (p : List ℕ) (cs : List (List ℕ)) → pieces_ok cs ≡ true
+    → all_ok ((BEGIN_REQUEST, RID, begin_body) ∷ (chunks (length p) PARAMS p ++ (PARAMS, RID, []) ∷ (stdin_recs cs ++ (STDIN, RID, []) ∷ []))) ≡ true
+streamed-ok p cs h =
+    let ps = chunks (length p) PARAMS p in
+    let bs = stdin_recs cs in
+    let a1 = all_ok-append ps ((PARAMS, RID, []) ∷ (bs ++ (STDIN, RID, []) ∷ [])) in
+    let a2 = all_ok-append bs ((STDIN, RID, []) ∷ []) in
+    let d1 = data-ok PARAMS ps omega (chunks-ok (length p) PARAMS p (omega)).1 in
+    let d2 = data-ok STDIN bs omega (pieces-data cs h).1 in
+    grind (a1, a2, d1, d2)
+
+-- The records, byte for byte: a piece "ab" padded to 8, and the empty STDIN record.
+pub vec-stdin : (stdin (97 ∷ 98 ∷ []) ≡ 1 ∷ 5 ∷ 0 ∷ 1 ∷ 0 ∷ 2 ∷ 6 ∷ 0 ∷ 97 ∷ 98 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [])
+    × (stdin_end ≡ 1 ∷ 5 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [])
+vec-stdin = (refl, refl)
 
 -- ---- The reply engine ----
 
