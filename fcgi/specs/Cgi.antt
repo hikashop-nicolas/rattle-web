@@ -1,0 +1,283 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from Rattle.fcgi.specs use nv_bytes
+
+-- The CGI/1.1 environment sent as FCGI_PARAMS (RFC 3875 §4.1, FastCGI §6.2), and the CGI reply read
+-- from FCGI_STDOUT (RFC 3875 §6).
+
+abbrev pub Pair : Type 0
+Pair = List ℕ × List ℕ
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes xs ys = list_eq (λ x y. is_eq (nat_cmp x y)) xs ys
+
+-- The params stream: the pairs, encoded one after the other (§3.4, §5.2).
+abbrev pub enc : List Pair → List ℕ
+enc [] = []
+enc (p ∷ ps) = nv_bytes p.0 p.1 ++ enc ps
+
+-- ---- Meta-variables (§4.1) ----
+
+-- A request description is a list of 14 values, in this order (D1 of the integration fills it):
+-- 0 REQUEST_METHOD, 1 SCRIPT_FILENAME, 2 SCRIPT_NAME, 3 PATH_INFO, 4 QUERY_STRING, 5 REQUEST_URI,
+-- 6 DOCUMENT_ROOT, 7 SERVER_NAME, 8 SERVER_PORT, 9 SERVER_PROTOCOL, 10 REMOTE_ADDR, 11 REMOTE_PORT,
+-- 12 CONTENT_TYPE, 13 CONTENT_LENGTH. A missing value is empty.
+abbrev pub val : List (List ℕ) → ℕ → List ℕ
+val d i = get_or d i []
+
+-- Always sent, even empty (§4.1.7: "the server MUST set this variable; if the Script-URI does not
+-- include a query component, the QUERY_STRING MUST be defined as an empty string").
+abbrev pub always : List ℕ → List ℕ → List Pair
+always n v = (n, v) ∷ []
+
+-- Sent only when not empty: §4.1.2 CONTENT_LENGTH "If no data is attached, then this
+-- metavariable is either NULL or not set", §4.1.3 CONTENT_TYPE "If there is no content-type
+-- field ... the server MUST NOT set this variable", §4.1.5 PATH_INFO when there is none.
+abbrev pub unless_empty : List ℕ → List ℕ → List Pair
+unless_empty n v = cond (eqb (length v) 0) [] ((n, v) ∷ [])
+
+-- §4.1.4 GATEWAY_INTERFACE "CGI/1.1"; §4.1.17 SERVER_SOFTWARE "MUST be set".
+abbrev pub metas : List (List ℕ) → Bool → List Pair
+metas d https =
+    always (bytes "GATEWAY_INTERFACE") (bytes "CGI/1.1")
+    ++ always (bytes "SERVER_SOFTWARE") (bytes "rattle-web")
+    ++ always (bytes "REQUEST_METHOD") (val d 0)
+    ++ always (bytes "SCRIPT_FILENAME") (val d 1)
+    ++ always (bytes "SCRIPT_NAME") (val d 2)
+    ++ unless_empty (bytes "PATH_INFO") (val d 3)
+    ++ always (bytes "QUERY_STRING") (val d 4)
+    ++ always (bytes "REQUEST_URI") (val d 5)
+    ++ always (bytes "DOCUMENT_ROOT") (val d 6)
+    ++ always (bytes "SERVER_NAME") (val d 7)
+    ++ always (bytes "SERVER_PORT") (val d 8)
+    ++ always (bytes "SERVER_PROTOCOL") (val d 9)
+    ++ always (bytes "REMOTE_ADDR") (val d 10)
+    ++ always (bytes "REMOTE_PORT") (val d 11)
+    ++ unless_empty (bytes "CONTENT_TYPE") (val d 12)
+    ++ unless_empty (bytes "CONTENT_LENGTH") (val d 13)
+    ++ cond https (always (bytes "HTTPS") (bytes "on")) []
+
+-- ---- Header fields (§4.1.18) ----
+
+-- "The HTTP header field name is converted to upper case, has all occurrences of "-" replaced
+-- with "_" and has "HTTP_" prepended to give the meta-variable name."
+abbrev pub up : ℕ → ℕ
+up c = cond (eqb c 45) 95 (cond (leb 97 c && leb c 122) (c - 32) c)
+
+abbrev pub ups : List ℕ → List ℕ
+ups [] = []
+ups (c ∷ n) = up c ∷ ups n
+
+abbrev pub cgi_name : List ℕ → List ℕ
+cgi_name n = bytes "HTTP_" ++ ups n
+
+abbrev pub has_us : List ℕ → Bool
+has_us [] = false
+has_us (c ∷ n) = eqb c 95 || has_us n
+
+-- D8: dropped after conversion, so no spelling of the name gets through: Proxy (httpoxy,
+-- CVE-2016-5385), and Content-Type and Content-Length ("The server is not required to create
+-- meta-variables for all the header fields that it receives ... those carrying authentication
+-- information ... or that are available to the script in other meta-variables").
+abbrev pub dropped : List ℕ → Bool
+dropped x = eq_bytes x (bytes "HTTP_PROXY") || eq_bytes x (bytes "HTTP_CONTENT_TYPE")
+    || eq_bytes x (bytes "HTTP_CONTENT_LENGTH")
+
+-- D8: a name with "_" is dropped (it would collide with the same name spelled with "-").
+abbrev pub keep : List ℕ → Bool
+keep n = not (eqb (length n) 0) && not (has_us n) && not (dropped (cgi_name n))
+
+abbrev pub hdrs : List Pair → List Pair
+hdrs [] = []
+hdrs (f ∷ fs) = cond (keep f.0) ((cgi_name f.0, f.1) ∷ hdrs fs) (hdrs fs)
+
+-- D9: fields with the same CGI name become one, values joined in order (RFC 9110 §5.3), with "; "
+-- for cookies (RFC 9113 §8.2.3, RFC 6265 §5.4).
+abbrev pub sep : List ℕ → List ℕ
+sep n = cond (eq_bytes n (bytes "HTTP_COOKIE")) (bytes "; ") (bytes ", ")
+
+abbrev pub put_field : List Pair → Pair → List Pair
+put_field [] p = p ∷ []
+put_field (q ∷ qs) p = cond (eq_bytes q.0 p.0) ((q.0, q.1 ++ sep q.0 ++ p.1) ∷ qs) (q ∷ put_field qs p)
+
+abbrev pub merge : List Pair → List Pair → List Pair
+merge acc [] = acc
+merge acc (p ∷ ps) = merge (put_field acc p) ps
+
+-- All the params of a request: the description d, whether it came over TLS, its fields fs.
+abbrev pub pairs : List (List ℕ) → Bool → List Pair → List Pair
+pairs d https fs = metas d https ++ merge [] (hdrs fs)
+
+abbrev pub params : List (List ℕ) → Bool → List Pair → List ℕ
+params d https fs = enc (pairs d https fs)
+
+-- Whether some pair is named x.
+abbrev pub named : List ℕ → List Pair → Bool
+named x [] = false
+named x (p ∷ ps) = eq_bytes p.0 x || named x ps
+
+-- No two pairs share a name.
+abbrev pub uniq : List Pair → Bool
+uniq [] = true
+uniq (p ∷ ps) = not (named p.0 ps) && uniq ps
+
+-- The value of the first pair named x.
+abbrev pub lookup : List ℕ → List Pair → Option (List ℕ)
+lookup x [] = None
+lookup x (p ∷ ps) = cond (eq_bytes p.0 x) (Some p.1) (lookup x ps)
+
+-- The values named x in ps, joined in order after o.
+abbrev pub jn : List ℕ → Option (List ℕ) → List ℕ → Option (List ℕ)
+jn x None v = Some v
+jn x (Some a) v = Some (a ++ sep x ++ v)
+
+abbrev pub gather : List ℕ → Option (List ℕ) → List Pair → Option (List ℕ)
+gather x o [] = o
+gather x o (p ∷ ps) = gather x (cond (eq_bytes p.0 x) (jn x o p.1) o) ps
+
+-- ---- The CGI reply (RFC 3875 §6) ----
+
+-- D6: the header block, blank line included, is at most 16384 bytes.
+abbrev pub MAX_HEAD : ℕ
+MAX_HEAD = 16384
+
+-- §6: "The response comprises a message-header and a message-body, separated by a blank line."
+-- D10: lines end in LF or CR LF. An empty line ends at byte i when m has LF at i and the line holds
+-- nothing, or only a CR.
+abbrev pub starts : List ℕ → ℕ → Bool
+starts m j = eqb j 0 || eqb (get_or m (j - 1) 0) 10
+
+abbrev pub blank_at : List ℕ → ℕ → Bool
+blank_at m i = eqb (get_or m i 0) 10
+    && (starts m i || (ltb 0 i && eqb (get_or m (i - 1) 0) 13 && starts m (i - 1)))
+
+-- The first empty line among k positions from i: the position of its LF.
+unfoldable pub scan : ℕ → List ℕ → ℕ → Option ℕ
+scan zero m i = None
+scan (suc k) m i = cond (blank_at m i) (Some i) (scan k m (i + 1))
+
+abbrev pub lim : List ℕ → ℕ
+lim m = cond (ltb (length m) MAX_HEAD) (length m) MAX_HEAD
+
+-- Where the header block ends in the STDOUT bytes m received so far: (0, 0) not yet, (1, e) the
+-- block is take e m and the body drop e m, (2, 0) no blank line in the first MAX_HEAD bytes.
+abbrev pub head_of : List ℕ → Option ℕ → ℕ × ℕ
+head_of m (Some i) = (1, i + 1)
+head_of m None = cond (ltb (length m) MAX_HEAD) (0, 0) (2, 0)
+
+abbrev pub split : List ℕ → ℕ × ℕ
+split m = head_of m (scan (lim m) m 0)
+
+-- ---- Header lines (§6.3) ----
+
+-- RFC 9110 §5.6.2: tchar.
+abbrev pub tchar : ℕ → Bool
+tchar c = eqb c 33 || eqb c 35 || eqb c 36 || eqb c 37 || eqb c 38 || eqb c 39 || eqb c 42
+    || eqb c 43 || eqb c 45 || eqb c 46 || eqb c 94 || eqb c 95 || eqb c 96 || eqb c 124
+    || eqb c 126 || (leb 48 c && leb c 57) || (leb 65 c && leb c 90) || (leb 97 c && leb c 122)
+
+abbrev pub ws : ℕ → Bool
+ws c = eqb c 32 || eqb c 9
+
+-- RFC 9110 §5.5: field-vchar, SP and HTAB; no CR, LF, NUL or other control (D10, C-024).
+abbrev pub vbyte : ℕ → Bool
+vbyte c = eqb c 9 || (leb 32 c && not (eqb c 127))
+
+-- Reading the block a byte at a time. State (mode, name, value, pending whitespace, fields).
+-- Modes: 0 in a name, 1 in a value, 2 after a CR in a value, 3 refused, 4 the blank line read,
+-- 5 after a CR that starts a line. Whitespace before a value is skipped; whitespace after it is held
+-- and dropped at the end of the line (RFC 9110 §5.5: OWS).
+abbrev pub HSt : Type 0
+HSt = ℕ × List ℕ × List ℕ × List ℕ × List Pair
+
+abbrev pub hinit : HSt
+hinit = (0, [], [], [], [])
+
+abbrev pub hbad : HSt → HSt
+hbad s = (3, s.1, s.2, s.3, s.4)
+
+abbrev pub hmode : ℕ → HSt → HSt
+hmode k s = (k, s.1, s.2, s.3, s.4)
+
+abbrev pub emit : HSt → HSt
+emit s = (0, [], [], [], s.4 ++ ((s.1, s.2) ∷ []))
+
+-- A line that starts with SP or HTAB (obs-fold) fails as a name; so does an empty name.
+abbrev pub hname : HSt → ℕ → HSt
+hname s c = cond (eqb (length s.1) 0 && eqb c 10) (hmode 4 s)
+    (cond (eqb (length s.1) 0 && eqb c 13) (hmode 5 s)
+    (cond (eqb c 58 && not (eqb (length s.1) 0)) (hmode 1 s)
+    (cond (tchar c) (0, s.1 ++ (c ∷ []), s.2, s.3, s.4) (hbad s))))
+
+abbrev pub hvalue : HSt → ℕ → HSt
+hvalue s c = cond (eqb c 10) (emit s)
+    (cond (eqb c 13) (hmode 2 s)
+    (cond (ws c) (cond (eqb (length s.2) 0) s (1, s.1, s.2, s.3 ++ (c ∷ []), s.4))
+    (cond (vbyte c) (1, s.1, s.2 ++ s.3 ++ (c ∷ []), [], s.4) (hbad s))))
+
+abbrev pub hstep : HSt → ℕ → HSt
+hstep s c = cond (eqb s.0 0) (hname s c)
+    (cond (eqb s.0 1) (hvalue s c)
+    (cond (eqb s.0 2) (cond (eqb c 10) (emit s) (hbad s))
+    (cond (eqb s.0 5) (cond (eqb c 10) (hmode 4 s) (hbad s))
+    (cond (eqb s.0 4) (hbad s) s))))
+
+abbrev pub hrun : HSt → List ℕ → HSt
+hrun s [] = s
+hrun s (c ∷ cs) = hrun (hstep s c) cs
+
+-- The fields of a header block (blank line included), or None if a line is malformed.
+abbrev pub hdone : HSt → Option (List Pair)
+hdone s = cond (eqb s.0 4) (Some s.4) None
+
+abbrev pub fields_of : List ℕ → Option (List Pair)
+fields_of h = hdone (hrun hinit h)
+
+-- ---- Status and Location (§6.2, §6.3) ----
+
+-- Field names compare without case (RFC 9110 §5.1); x is lower case.
+abbrev pub lower : ℕ → ℕ
+lower c = cond (leb 65 c && leb c 90) (c + 32) c
+
+abbrev pub lowers : List ℕ → List ℕ
+lowers [] = []
+lowers (c ∷ n) = lower c ∷ lowers n
+
+abbrev pub count : List ℕ → List Pair → ℕ
+count x [] = 0
+count x (f ∷ fs) = cond (eq_bytes (lowers f.0) x) 1 0 + count x fs
+
+abbrev pub first : List ℕ → List Pair → List ℕ
+first x [] = []
+first x (f ∷ fs) = cond (eq_bytes (lowers f.0) x) f.1 (first x fs)
+
+abbrev pub digit : ℕ → Bool
+digit c = leb 48 c && leb c 57
+
+-- §6.3.3: "Status: status-code SP reason-phrase"; we take a final status, 200 to 599.
+abbrev pub code_of : List ℕ → ℕ
+code_of v = (get_or v 0 0 - 48) * 100 + (get_or v 1 0 - 48) * 10 + (get_or v 2 0 - 48)
+
+abbrev pub status_ok : List ℕ → Bool
+status_ok v = leb 3 (length v) && digit (get_or v 0 0) && digit (get_or v 1 0) && digit (get_or v 2 0)
+    && (eqb (length v) 3 || eqb (get_or v 3 0) 32) && leb 200 (code_of v) && leb (code_of v) 599
+
+-- §6.2.2: a local Location is an abs-path ("/" not followed by "/").
+abbrev pub local : List ℕ → Bool
+local v = eqb (get_or v 0 0) 47 && not (eqb (get_or v 1 0) 47)
+
+-- What the reply is: (0, 0) malformed (D10: 502); (1, code) a document, with Status's code or 200;
+-- (2, 0) a local redirect (§6.2.2: Location only, no Status); (3, 302) a client redirect
+-- (§6.2.3: an absolute Location with no Status gets 302 Found).
+abbrev pub kind_of : List Pair → ℕ × ℕ
+kind_of fs = cond (ltb 1 (count (bytes "status") fs) || ltb 1 (count (bytes "location") fs)) (0, 0)
+    (cond (eqb (count (bytes "status") fs) 1)
+        (cond (status_ok (first (bytes "status") fs)) (1, code_of (first (bytes "status") fs)) (0, 0))
+    (cond (eqb (count (bytes "location") fs) 1)
+        (cond (local (first (bytes "location") fs)) (2, 0) (3, 302))
+    (1, 200)))

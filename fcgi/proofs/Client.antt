@@ -1,0 +1,237 @@
+-- Request and reply theorems: the order of what we send, the events we accept, the limits.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ, min,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append, length-take, length-drop, take-append, drop-append, take-length, take-append-drop,
+    drop-length, drop_of_length-le, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, subst, ◌∙◌
+from Rattle.fcgi.specs use Rec, render, render_all, RID, all_ok, rec_ok, begin_body, r_version, r_id, r_size, r_type, r_len, content,
+    BEGIN_REQUEST, PARAMS, STDIN, STDOUT, STDERR, END_REQUEST, app_status, protocol_status
+from Rattle.fcgi.specs.Client use chunks, CHUNK, stream, request_recs, St, step, MAX_ERR, data_of, run, pick
+from Rattle.fcgi.crate.proofs.Records use rec-roundtrip, rec-fields, bytes-length
+
+pub render_all-append : (rs qs : List Rec) → render_all (rs ++ qs) ≡ render_all rs ++ render_all qs
+render_all-append [] qs = refl
+render_all-append (r ∷ rs) qs = grind (append_assoc, render_all-append rs qs)
+
+-- ---- Chunks: the fuel only has to be large enough ----
+
+pub chunks-nil : (k t : ℕ) → chunks k t [] ≡ []
+unfolding chunks
+chunks-nil zero t = refl
+chunks-nil (suc k) t = refl
+
+pub chunks-fuel : (k j t : ℕ) (c : List ℕ) → length c ≤ k → length c ≤ j → chunks k t c ≡ chunks j t c
+unfolding chunks
+chunks-fuel zero zero t c _ _ = refl
+chunks-fuel zero (suc j) t c h1 h2 = grind (h1)
+chunks-fuel (suc k) zero t c h1 h2 = grind (h2)
+chunks-fuel (suc k) (suc j) t c h1 h2 =
+    let cs : (length c ≡ 0) ⊎ (0 < length c) = omega in
+    elim cs [
+      inl z ↦ grind (z)
+    | inr p ↦
+        let l = length-drop CHUNK c in
+        let r = chunks-fuel k j t (drop CHUNK c) (omega (l, h1, p)) (omega (l, h2, p)) in
+        grind (r, p) ]
+
+pub chunks-pos : (k t : ℕ) (c : List ℕ) → 0 < length c → length c ≤ k
+    → chunks k t c ≡ (t, RID, take CHUNK c) ∷ chunks (length (drop CHUNK c)) t (drop CHUNK c)
+unfolding chunks
+chunks-pos zero t c p h = absurd (omega (p, h))
+chunks-pos (suc k) t c p h =
+    let l = length-drop CHUNK c in
+    let f = chunks-fuel k (length (drop CHUNK c)) t (drop CHUNK c) (omega (l, h, p)) (omega) in
+    grind (p, f)
+
+pub chunks-empty : (t : ℕ) (c : List ℕ) → length c ≡ 0 → chunks (length c) t c ≡ []
+unfolding chunks
+chunks-empty t c h = rw h refl
+
+-- A stream longer than a chunk: one full chunk, then the rest.
+pub chunks-more : (t : ℕ) (c : List ℕ) → CHUNK < length c
+    → chunks (length c) t c ≡ (t, RID, take CHUNK c) ∷ chunks (length (drop CHUNK c)) t (drop CHUNK c)
+chunks-more t c h = chunks-pos (length c) t c (omega) (omega)
+
+-- The last chunk: all that is left.
+pub chunks-last : (t : ℕ) (c : List ℕ) → 0 < length c → length c ≤ CHUNK
+    → chunks (length c) t c ≡ (t, RID, c) ∷ []
+chunks-last t c p h =
+    let e = chunks-pos (length c) t c p (omega) in
+    let d : drop CHUNK c ≡ [] = drop_of_length-le c h in
+    let tk : take CHUNK c ≡ c = take_of_length-le c h in
+    rw (e, d, tk, chunks-nil 0 t) refl
+
+-- ---- request-order: what the application reads ----
+
+abbrev pub contents : List Rec → List ℕ
+contents [] = []
+contents (r ∷ rs) = r.2 ++ contents rs
+
+-- Records of type t for our request, each nonempty and at most CHUNK bytes.
+abbrev pub all_data : ℕ → List Rec → Bool
+all_data t [] = true
+all_data t (r ∷ rs) = eqb r.0 t && eqb r.1 RID && ltb 0 (length r.2) && leb (length r.2) CHUNK && all_data t rs
+
+pub chunks-ok : (k t : ℕ) (c : List ℕ) → length c ≤ k → (contents (chunks k t c) ≡ c) × (all_data t (chunks k t c) ≡ true)
+unfolding chunks
+chunks-ok zero t c h = let z : c ≡ [] = grind (h) in rw z (refl, refl)
+chunks-ok (suc k) t c h =
+    let cs : (length c ≡ 0) ⊎ (0 < length c) = omega in
+    elim cs [
+      inl z ↦ let e : c ≡ [] = grind (z) in rw e (refl, refl)
+    | inr p ↦
+        let l = length-drop CHUNK c in
+        let r = chunks-ok k t (drop CHUNK c) (omega (l, h, p)) in
+        let lt = length-take CHUNK c in
+        let td = take-append-drop CHUNK c in
+        (grind (p, r.0, td), grind (p, r.1, lt)) ]
+
+-- request-order: the request is BEGIN_REQUEST, nonempty PARAMS records holding the params, the
+-- empty PARAMS, nonempty STDIN records holding the body, the empty STDIN, and nothing else.
+pub request-order : (p b : List ℕ)
+    → (ps bs : List Rec) × (request_recs p b ≡ (BEGIN_REQUEST, RID, begin_body) ∷ (ps ++ (PARAMS, RID, []) ∷ (bs ++ (STDIN, RID, []) ∷ [])))
+    × (contents ps ≡ p) × (all_data PARAMS ps ≡ true) × (contents bs ≡ b) × (all_data STDIN bs ≡ true)
+request-order p b =
+    let pp = chunks-ok (length p) PARAMS p (omega) in
+    let bb = chunks-ok (length b) STDIN b (omega) in
+    (chunks (length p) PARAMS p, chunks (length b) STDIN b,
+     ap (λ x. (BEGIN_REQUEST, RID, begin_body) ∷ x) (append_assoc (chunks (length p) PARAMS p) ((PARAMS, RID, []) ∷ []) (stream STDIN b)),
+     pp.0, pp.1, bb.0, bb.1)
+
+-- Every record of the request is one we may send, so render-unique applies: the application
+-- reads back exactly these records from the bytes.
+pub all_ok-append : (rs qs : List Rec) → all_ok (rs ++ qs) ≡ (all_ok rs && all_ok qs)
+all_ok-append [] qs = refl
+all_ok-append (r ∷ rs) qs = grind (all_ok-append rs qs)
+
+pub data-ok : (t : ℕ) (rs : List Rec) → t < 256 → all_data t rs ≡ true → all_ok rs ≡ true
+data-ok t [] h e = refl
+data-ok t (r ∷ rs) h e = grind (e, data-ok t rs h (grind (e)))
+
+pub request-ok : (p b : List ℕ) → all_ok (request_recs p b) ≡ true
+request-ok p b =
+    let o = request-order p b in
+    let a1 = all_ok-append o.0 ((PARAMS, RID, []) ∷ (o.1 ++ (STDIN, RID, []) ∷ [])) in
+    let a2 = all_ok-append o.1 ((STDIN, RID, []) ∷ []) in
+    subst (λ x. all_ok x ≡ true) (sym o.2) (grind (a1, a2, data-ok PARAMS o.0 omega o.4, data-ok STDIN o.1 omega o.6))
+
+-- ---- The reply engine ----
+
+-- A step in a state that is not reading consumes nothing and stays put.
+pub step-stopped : (s : St) (m : List ℕ) → s.0 ≢ 0 → step s m ≡ (0, (5, 0, 0), s)
+step-stopped s m h = grind
+
+-- own-id: STDOUT, STDERR and END_REQUEST events come from a version-1 record for request id 1,
+-- and use exactly that record's bytes, which lie inside the input.
+pub own-id : (s : St) (m : List ℕ) → 1 ≤ (step s m).1.0 → (step s m).1.0 ≤ 3
+    → (r_version m ≡ 1) × (r_id m ≡ RID) × ((step s m).0 ≡ r_size m) × (r_size m ≤ length m)
+own-id s m h1 h2 = grind
+
+-- bounded: the STDERR total never passes its limit.
+pub bounded : (s : St) (m : List ℕ) → s.1 ≤ MAX_ERR → (step s m).2.1 ≤ MAX_ERR
+bounded s m h = grind
+
+-- A step never uses more bytes than it has.
+pub step-inside : (s : St) (m : List ℕ) → (step s m).0 ≤ length m
+step-inside s m = grind
+
+-- STDOUT data is the record's content; STDERR data too, and the STDERR total grows by its length.
+pub out-data : (s : St) (m : List ℕ) → (step s m).1.0 ≡ 1
+    → (r_type m ≡ STDOUT) × (data_of (step s m) m ≡ content m)
+out-data s m h = grind
+
+pub err-data : (s : St) (m : List ℕ) → (step s m).1.0 ≡ 2
+    → (r_type m ≡ STDERR) × (data_of (step s m) m ≡ content m) × ((step s m).2.1 ≡ s.1 + r_len m)
+err-data s m h = grind
+
+-- END_REQUEST ends the request: the engine is done and reads nothing more.
+pub end-done : (s : St) (m : List ℕ) → (step s m).1.0 ≡ 3
+    → (r_type m ≡ END_REQUEST) × ((step s m).2.0 ≡ 1) × ((m' : List ℕ) → step (step s m).2 m' ≡ (0, (5, 0, 0), (step s m).2))
+end-done s m h = (grind, grind, λ m'. grind)
+
+-- ---- ends-at-end: a whole reply ----
+
+-- Reply data records: STDOUT or STDERR, for our request, nonempty, at most 65535 bytes.
+abbrev pub data_recs : List Rec → Bool
+data_recs [] = true
+data_recs (r ∷ rs) = (eqb r.0 STDOUT || eqb r.0 STDERR) && eqb r.1 RID && ltb 0 (length r.2)
+    && ltb (length r.2) 65536 && data_recs rs
+
+abbrev pub outs : List Rec → List ℕ
+outs [] = []
+outs (r ∷ rs) = cond (eqb r.0 STDOUT) r.2 [] ++ outs rs
+
+abbrev pub errs : List Rec → List ℕ
+errs [] = []
+errs (r ∷ rs) = cond (eqb r.0 STDERR) r.2 [] ++ errs rs
+
+-- One data record, read in a reading state with its stream open (and, for STDERR, room under the limit).
+pub step-out : (s : St) (r : Rec) (x : List ℕ) → r.0 ≡ STDOUT → r.1 ≡ RID → 0 < length r.2 → length r.2 < 65536
+    → s.0 ≡ 0 → s.2 ≡ 0
+    → (step s (render r ++ x) ≡ (length (render r), (1, length r.2, 0), (0, s.1, 0, s.3)))
+    × (take (length r.2) (drop 8 (render r ++ x)) ≡ r.2) × (drop (length (render r)) (render r ++ x) ≡ x)
+step-out s r x t i h1 h2 h3 h4 =
+    let rr = rec-roundtrip r.0 r.1 r.2 x h2 (omega (i)) in
+    let f = rec-fields r.0 r.1 r.2 x h2 (omega (i)) in
+    let bl = bytes-length r.0 r.1 r.2 in
+    (grind (rr.0, f.3, f.4, bl, t, i, h1, h3, h4), grind (rr.1, f.3), grind (rr.2, f.3, f.4, bl))
+
+pub step-err : (s : St) (r : Rec) (x : List ℕ) → r.0 ≡ STDERR → r.1 ≡ RID → 0 < length r.2 → length r.2 < 65536
+    → s.0 ≡ 0 → s.3 ≡ 0 → s.1 + length r.2 ≤ MAX_ERR
+    → (step s (render r ++ x) ≡ (length (render r), (2, length r.2, 0), (0, s.1 + length r.2, s.2, 0)))
+    × (take (length r.2) (drop 8 (render r ++ x)) ≡ r.2) × (drop (length (render r)) (render r ++ x) ≡ x)
+step-err s r x t i h1 h2 h3 h4 h5 =
+    let rr = rec-roundtrip r.0 r.1 r.2 x h2 (omega (i)) in
+    let f = rec-fields r.0 r.1 r.2 x h2 (omega (i)) in
+    let bl = bytes-length r.0 r.1 r.2 in
+    (grind (rr.0, f.3, f.4, bl, t, i, h1, h3, h4, h5), grind (rr.1, f.3), grind (rr.2, f.3, f.4, bl))
+
+pub step-end : (s : St) (c x : List ℕ) → length c ≡ 8 → s.0 ≡ 0
+    → step s (render (END_REQUEST, RID, c) ++ x)
+      ≡ (length (render (END_REQUEST, RID, c)), (3, app_status c, protocol_status c), (1, s.1, s.2, s.3))
+step-end s c x h1 h2 =
+    let r = rec-roundtrip END_REQUEST RID c x (omega) (omega) in
+    let f = rec-fields END_REQUEST RID c x (omega) (omega) in
+    let bl = bytes-length END_REQUEST RID c in
+    grind (r.0, r.1, f.3, f.4, bl, h1, h2)
+
+pub run-suc : (k : ℕ) (s : St) (m : List ℕ) → run (suc k) s m ≡ pick (step s m) m (run k (step s m).2 (drop (step s m).0 m))
+unfolding run
+run-suc k s m = refl
+
+-- ends-at-end: a reply of data records then END_REQUEST, read from a fresh-enough state, delivers
+-- exactly its STDOUT and STDERR, stops at END_REQUEST with its statuses, and uses exactly the reply's
+-- bytes: whatever follows END_REQUEST is never read.
+pub ends-at-end : (rs : List Rec) (s : St) (c rest : List ℕ) → data_recs rs ≡ true → s.0 ≡ 0 → s.2 ≡ 0 → s.3 ≡ 0
+    → s.1 + length (errs rs) ≤ MAX_ERR → length c ≡ 8
+    → run (suc (length rs)) s (render_all rs ++ (render (END_REQUEST, RID, c) ++ rest))
+      ≡ (outs rs, errs rs, (3, app_status c, protocol_status c), length (render_all rs) + length (render (END_REQUEST, RID, c)))
+ends-at-end [] s c rest _ h0 _ _ _ hc =
+    let e = step-end s c rest hc h0 in
+    let u = run-suc 0 s (render (END_REQUEST, RID, c) ++ rest) in
+    grind (e, u)
+ends-at-end (r ∷ rs) s c rest d h0 h2 h3 he hc =
+    let x = render_all rs ++ (render (END_REQUEST, RID, c) ++ rest) in
+    let m : render_all (r ∷ rs) ++ (render (END_REQUEST, RID, c) ++ rest) ≡ render r ++ x =
+      append_assoc (render r) (render_all rs) (render (END_REQUEST, RID, c) ++ rest) in
+    let ls = length-append (render r) (render_all rs) in
+    let u = run-suc (suc (length rs)) s (render r ++ x) in
+    let cs : (r.0 ≡ STDOUT) ⊎ (r.0 ≡ STDERR) = grind (d) in
+    let goal : run (suc (suc (length rs))) s (render r ++ x)
+        ≡ (outs (r ∷ rs), errs (r ∷ rs), (3, app_status c, protocol_status c), length (render_all (r ∷ rs)) + length (render (END_REQUEST, RID, c))) =
+      elim cs [
+        inl o ↦
+          let so = step-out s r x o (grind (d)) (grind (d)) (grind (d)) h0 h2 in
+          let ih = ends-at-end rs (0, s.1, 0, s.3) c rest (grind (d)) refl refl h3 (grind (he, o)) hc in
+          grind (u, so.0, so.1, so.2, ih, ls, o)
+      | inr e ↦
+          let le = length-append r.2 (errs rs) in
+          let se = step-err s r x e (grind (d)) (grind (d)) (grind (d)) h0 h3 (grind (he, e, le)) in
+          let ih = ends-at-end rs (0, s.1 + length r.2, s.2, 0) c rest (grind (d)) refl h2 refl (grind (he, e, le)) hc in
+          grind (u, se.0, se.1, se.2, ih, ls, e) ] in
+    subst (λ y. run (suc (length (r ∷ rs))) s y
+        ≡ (outs (r ∷ rs), errs (r ∷ rs), (3, app_status c, protocol_status c), length (render_all (r ∷ rs)) + length (render (END_REQUEST, RID, c))))
+      (sym m) (grind (goal))
