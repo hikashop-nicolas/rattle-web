@@ -92,11 +92,11 @@ What this branch adds is listed under the phases below.
 
 ## Open items
 
-- **B-1 (owner):** streaming and backpressure for real. When FastCGI lands: HTTP/1.1 reads into the
+- **B-1 (owner), done** (streaming plan below, S1 to S4): streaming and backpressure for real. When FastCGI lands: HTTP/1.1 reads into the
   decoder only as far as the handler's credit (the slot stops reading, its deadline still runs);
   HTTP/2 sends the stream's WINDOW_UPDATE when the handler consumed, not when DATA arrived (engine
   `on_data`, `window-replenished` restated on consumption). Then `body_max` can grow.
-- **B-2:** HTTP/2 has no per-stream body deadline: a stream trickling DATA holds one of 100 stream
+- **B-2, done** (D15, S2): HTTP/2 had no per-stream body deadline: a stream trickling DATA holds one of 100 stream
   slots for as long as the connection makes progress every 10 s. Needs the request time in the serve
   layer's `Rq`.
 - **B-3:** HTTP Garden differential run of the new cases (duplicate Content-Length, Expect) through
@@ -120,7 +120,7 @@ What this branch adds is listed under the phases below.
   `tests/tlsweb_h2.sh` (52 checks, h2spec 146 of 146); 27 of 27 new controls refused
   (`logs/controls-bodies`), every older anchor still matches once (one re-aimed: the Content-Length
   digit check moved into `cl_step`). Matrix: 8 rows Proved, 4 stay Excluded; counts recomputed.
-- **Still open:** B-1, B-2, B-3 (Garden's reference servers are not built here; `out/garden`
+- **Still open:** B-3 (B-1 and B-2 closed by the streaming plan below; Garden's reference servers are not built here; `out/garden`
   builds with the new framing).
 
 # Streaming bodies and backpressure · plan of 21 December 2026 (branch http/body-streaming)
@@ -149,7 +149,8 @@ is too slow is ended (B-2).
   already has), so a paused handler stops the socket. The slot then asks epoll for no events
   (EPOLL_CTL_MOD with an empty mask) so a full kernel buffer does not spin the loop; each pass of the loop
   (at most a second, the epoll_wait timeout) offers the handler the bytes again. An event on a paused slot
-  can only be a hang-up or an error, and ends it.
+  can only be a hang-up or an error, and ends it (close_notify). A client's FIN alone raises no event
+  there: the sink takes what was sent before it, then reads the end as usual.
 - **D13. The streaming decoder.** Content-Length counts down; chunked runs `cstep` (the proved scanner)
   with `dstep`'s output rule. A size line (with its extensions) or a trailer line longer than `line_max`
   (8192 bytes, the head limit) is malformed: the decoder's held state stays bounded whatever the cap.
@@ -170,13 +171,26 @@ is too slow is ended (B-2).
   serve step and every wake; past it, RST_STREAM CANCEL (RFC 9113 7: "the stream is no longer needed";
   no reply has been sent, as HTTP/1.1 sends none past D8), and its queued DATA is dropped and credited
   to the connection. The idle rule (10 s without progress) and the slow-reader rules are unchanged.
-  Time spent paused by our own handler is not excused: the test sink takes 256 KiB/s, far above the floor;
+  Time spent paused by our own handler is not excused: the test sink takes 1 MiB/s, far above the floor;
   a handler slower than 16 KiB/s would need the floor lowered.
 - **D16. The test sink, owner.** POST or PUT to `/.rattle/sink` on a server with no rattle.conf (the
-  built-in page; any configured site never has it). It takes at most 256 KiB per second of the loop's
-  clock, discards it, and answers 204 No Content once the content ended (End); on Abort the HTTP/1.1
-  connection closes and the HTTP/2 stream is reset. It exists so the socket tests can watch backpressure;
-  once the URL-mapping config lands, it should move behind an explicit test directive.
+  built-in page; any configured site never has it). It takes at most 1 MiB per second of the loop's
+  clock per connection (`SINK_RATE`; on HTTP/2 one sink stream a second takes that share), discards it,
+  and answers 204 No Content once the content ended (End); a malformed body is 400, one past the cap
+  413. Over HTTP/1.1 its reply carries `Connection: close` and the connection then closes (D18); on
+  Abort the HTTP/1.1 connection closes and the HTTP/2 stream is reset. Over HTTP/1.1 it holds at most
+  48 KiB of opened bytes (`SINK_HELD`: the head's leftover plus one record). It exists so the socket
+  tests can watch backpressure; once the URL-mapping config lands, it should move behind an explicit
+  test directive.
+- **D18. After a streamed HTTP/1.1 body, close (owner).** The sink's reply closes the connection
+  instead of keeping it: the trace model (`Ans`, `InOrder`) then has one streamed request per
+  connection at most, at its end, so the order proofs stay those of the buffered path. Keep-alive after
+  a streamed body is left for the FastCGI handler, which will need it.
+- **D19. Between events, a paused slot may hold a whole record (owner).** `Calm` (the slot invariant
+  between events) no longer says the inbox holds no whole record: a paused sink keeps one there, which
+  is what stops the socket. Every path that reads (`more`, `again`, `hangup`) still requires no whole
+  record waiting, so the inbox stays one record and one read past it. `serve` takes a waiting record
+  first (and a paused sink's event closes, D12).
 - **D17. What the proofs say about memory.** HTTP/1.1, between events, a slot holds at most the inbox
   (one record and one read past it), `pend` (one record's plaintext), the head (24576) and the decoder
   line (`line_max`): a fixed amount, proved as a bound on the connection's state whatever the handler
@@ -187,16 +201,61 @@ is too slow is ended (B-2).
 
 | Phase | Content | Evidence |
 |---|---|---|
-| S1 | Streaming decoder in the http crate: `sframing` with the cap, `bstep`/`bfeed` (bytes in, at most the taken content out), events | `feed-split` (any partition and any takes give the same content and the same end), `feed-content` (= `content_bytes`), `feed-end` (ends where `kept-length` / `kept-chunked` say), `feed-take` (never more than taken), `feed-cap`, `feed-line` |
-| S2 | HTTP/2: engine stops granting on arrival; serve tracks receive windows, queues a streaming handler's DATA, credits on `consume`; FLOW_CONTROL_ERROR on overrun; per-stream deadline | `credit-consumed`, `window-nonneg`, `queue-bounded`, `deadline-cancel`; cases; h2spec |
-| S3 | tlsweb HTTP/1.1: the `body` stage and its moves, pause and wake, the sink's 204 | `Move` restated; `paused-bounded`; `InOrder` with streamed requests |
-| S4 | tlsweb HTTP/2: the sink's `consume` move, wake | `H2Order` with consume acts |
-| S5 | Tests: `tests/tlsweb_stream.py` (HTTP/1.1 and HTTP/2) | release.sh |
+| S1 | Streaming decoder in the http crate: `sframing` with the cap, `bstep`/`bfeed` (bytes in, at most the taken content out); the sink's head check and reply (`sink_head`, `sstart`, `sink_out`) | `feed-split` (any partition and any takes give the same content and the same end), `ball-content`, `ball-ends`, `ball-first` (where the content ends), `feed-take` (never more than taken), `feed-used`, `feed-held` (`bheld`: the line and the total stay within `line_max` and the cap), `sframing-cap`, `feed-dead` |
+| S2 | HTTP/2: engine stops granting on arrival; serve tracks receive windows, queues a streaming handler's DATA, credits on `consume`; FLOW_CONTROL_ERROR on overrun; per-stream deadline | `window-padding`, `window-refused`, `stream-held-quiet`, `consume-credit`, `once-credit`, `step-held` (with `expire-held`, `consume-held`: at most 65535 held per connection), `late-reset`, `deadline-cancel`; cases `case-sink-*`, `case-data-padded`; h2spec |
+| S3 | tlsweb HTTP/1.1: the `sink` stage and its moves (`sunk`, `sinkfed`, `sinkopen`, `sinkdone`, `sinknotify`), pause and wake, the sink's reply | every function's `Turn`/`Seg` contract with the new moves; `sink-held` (`Sink.antt`: a sink holds at most 48 KiB, whatever the client sends); `InOrder` with a sink at the end (`Inv` of `sink`, `Ans`); `Swept` through the wake turn (`swept-set-at`) |
+| S4 | tlsweb HTTP/2: the `h2took` move (a share through `consume`), `h2_wake` from the sweep | `H2Order` with `taken` acts (`gots-taken`, `clocks-taken`) |
+| S5 | Tests: `tests/tlsweb_stream.py` (HTTP/1.1 and HTTP/2) | release.sh (required) |
 | S6 | Controls at the end of `controls.txt` | `logs/controls-streaming` |
 | S7 | Docs, matrix rows, counts, HTTP-PLAN.md progress | |
+
+## Status
+
+2026-12-21: phases S1 to S7 done on branch http/body-streaming; B-1 and B-2 are closed.
+
+- **Proved:**
+  - The streaming decoder gives the same content and the same end however the bytes are split and
+    however much the handler takes each time (`feed-split`, `ball-content`, `ball-ends`), never more
+    than it takes (`feed-take`), and it keeps its line and running total within `line_max` and the cap
+    (`feed-held`, `sframing-cap`).
+  - HTTP/2:
+    - DATA reaching a streaming handler is credited only as the handler takes it, and padding at once
+      (`window-padding`, `stream-held-quiet`, `consume-credit`); other DATA is credited at once
+      (`window-refused`, `once-credit`).
+    - A connection holds at most 65535 bytes of DATA for its handlers, whatever the client sends
+      (`step-held`, `consume-held`, `expire-held`).
+    - An overdue body is reset with CANCEL and its bytes are credited (`late-reset`,
+      `deadline-cancel`).
+  - tlsweb, HTTP/1.1:
+    - Every step of a sink is a move of the trace model (`sunk`, `sinkfed`, `sinkopen`, `sinkdone`,
+      `sinknotify`), so the claim (`Legal`, `InOrder`, the deadline sweep) holds with streamed bodies.
+    - A sink holds at most 48 KiB of opened bytes whatever the client sends (`sink-held`).
+    - While a record waits the slot reads nothing (the `more` premises).
+  - tlsweb, HTTP/2: the sweep's share goes through `consume` (`h2took`, `H2Order` with `taken` acts).
+- **Tested only:**
+  - The pace (1 MiB/s per connection), that the kernel's receive queue fills while the sink is paused,
+    and that a paused slot does not spin.
+  - Aborts, the 413 replies on the wire, and the 30 s HTTP/2 deadline in real time.
+
+  These are all in `tests/tlsweb_stream.py`, 25 checks.
+- **Checks:**
+  - Trials: `./dev.sh`, `./h2dev.sh`, `./tlswebdev.sh`.
+  - Verdicts: `./verdict.sh`, `./h2verdict.sh`, `./tlswebverdict.sh`.
+  - `./check.sh` (301 of 301).
+  - `./release.sh` on the final commit: every suite, `tlsweb_stream` included; h2spec 146 of 146.
+  - Controls: the 17 new ones (end of `controls.txt`) and the 5 older anchors this change moved (re-aimed)
+    are all refused by a proof, none by compile errors alone (`logs/controls-streaming`, then
+    `logs/controls-streaming-reaim` and `-reaim2` for two re-aimed new ones, whose first form was caught
+    only by a renamed proof field).
+  - Merged with main (URL mappings) and checked again: the trials, the three verdicts, `./check.sh`, and
+    `./release.sh` on the merge.
+- **Still open:** B-3; the owner questions below.
 
 ## Open questions for the owner
 
 - D15: the 16 KiB/s floor and the 30 s grace (Apache's mod_reqtimeout uses 20 s and 500 B/s).
-- D16: the sink on servers without rattle.conf; or only behind a config directive later.
+- D16: the sink on servers without rattle.conf; or only behind a config directive later; its rate.
+- D18: closing after a streamed HTTP/1.1 body until the FastCGI handler needs keep-alive.
+- D19: `Calm` without the no-whole-record conjunct (the price of stopping the socket).
+- D16 detail: the sink answers PUT with 204 as well, which reads as "updated" though nothing is kept.
 - `stream_max` 64 MiB, a constant until the config sets it per mapping.
