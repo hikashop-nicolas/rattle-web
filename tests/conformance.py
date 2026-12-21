@@ -350,3 +350,16 @@ case("no-store on 505", request.replace(b"HTTP/1.1", b"HTTP/2.0"), 505, cc(b"no-
 case("request cache directives ignored", field(b"Cache-Control", b"no-cache, max-age=0")[:-2] + b"Pragma: no-cache\r\n\r\n", 200,
      lambda r: cc(b"no-cache")(r) and whole(r))
 case("request only-if-cached ignored", field(b"Cache-Control", b"only-if-cached"), 200, whole)
+# HSTS (RFC 6797 7.2): over plain HTTP the server never sends Strict-Transport-Security.
+def no_sts(reply):
+    head = head_of(reply)[0]
+    return not any(l.split(b":", 1)[0].strip().lower() == b"strict-transport-security" for l in head[:-4].split(b"\r\n")[1:])
+
+
+case("no HSTS over plain HTTP on 200", request, 200, lambda r: no_sts(r) and whole(r))
+case("no HSTS on HEAD 200", request.replace(b"GET", b"HEAD"), 200, no_sts)
+case("no HSTS on 304", field(b"If-None-Match", etag), 304, no_sts)
+case("no HSTS on 206", ranged(b"bytes=0-4"), 206, no_sts)
+case("no HSTS on 400", b"GET / HTTP/1.1\r\n\r\n", 400, no_sts)
+case("no HSTS on 404", request.replace(b"/ ", b"/x ", 1), 404, no_sts)
+held("no HSTS on an unparsed head", b"GET / HTTP/1.1\r\nHost whatever\r\n", 400, no_sts)

@@ -70,6 +70,8 @@ def check(label, chunks, expected):
                     reply = reader.read(1024)
             if undate(reply) != expected or proc.wait(timeout=5) != 0:
                 raise AssertionError((label, reply, proc.returncode))
+            if b"strict-transport-security" in reply.lower():
+                raise AssertionError((label, "HSTS over plain HTTP (RFC 6797 7.2)", reply))
             print("PASS", label)
         finally:
             if proc.poll() is None:

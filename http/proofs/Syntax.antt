@@ -10,7 +10,8 @@ from Rattle.http.specs use
     DIGIT, digits, token, ltrim, rtrim, find, prefix, eq_bytes, etagc, day_name, day_name_at, month_name, two, four,
     w_GMT, date_part, tod_part, imf_parts, imf, civil, stamp, f_date, f_lm, f_type, f_len15, f_etag, f_allow, f_accept,
     f_close, f_crange, part_resp, resp_for, base_resp, range_first, range_last, sent, bare, dated, Resp, status_code,
-    reason_chars, fields_wf, resp_wf, content_len, field_value, out, render, status_line, r100, f_cc, cached, page_reply
+    reason_chars, fields_wf, resp_wf, content_len, field_value, out, out_resp, render, status_line, r100, f_cc, cached, page_reply,
+    f_sts, secured
 from Rattle.http.crate.proofs.Ranges use upto, upto-at
 from Rattle.http.crate.proofs.Render use imf-value, cc-wf
 from Rattle.http.crate.proofs.Response use resp-wf
@@ -118,6 +119,11 @@ crange_gram v = prefix v [ 98, 121, 116, 101, 115, 32 ]
 -- Cache-Control = #cache-directive, cache-directive = token [ "=" ( token / quoted-string ) ]
 -- (RFC 9111 5.2); here directives without an argument, so no quoted-string form (5.2.2.*).
 
+-- Strict-Transport-Security = [ directive ] *( ";" [ directive ] ) (RFC 6797 6.1), here the one
+-- directive max-age = "max-age" "=" delta-seconds (6.1.1), delta-seconds = 1*DIGIT.
+abbrev pub sts_gram : List ℕ → Bool
+sts_gram v = prefix v [ 109, 97, 120, 45, 97, 103, 101, 61 ] && digits1 (drop 8 v)
+
 -- The grammar of each field the server sends, by name; any other name fails.
 abbrev pub field_gram : List ℕ × List ℕ → Bool
 field_gram f = cond (eq_bytes f.0 (f_date []).0) (imf_gram f.1)
@@ -129,7 +135,8 @@ field_gram f = cond (eq_bytes f.0 (f_date []).0) (imf_gram f.1)
     (cond (eq_bytes f.0 f_accept.0) (tlist f.1)
     (cond (eq_bytes f.0 f_close.0) (tlist f.1)
     (cond (eq_bytes f.0 (f_crange []).0) (crange_gram f.1)
-    (cond (eq_bytes f.0 (f_cc 0).0) (tlist f.1) false)))))))))
+    (cond (eq_bytes f.0 (f_cc 0).0) (tlist f.1)
+    (cond (eq_bytes f.0 f_sts.0) (sts_gram f.1) false))))))))))
 
 abbrev pub fields_gram : List (List ℕ × List ℕ) → Bool
 fields_gram [] = true
@@ -181,14 +188,19 @@ cc-gram k = go (page_reply k) refl
 abbrev pub resp_gram : Resp → Bool
 resp_gram r = status_code r.0 && reason_chars r.1 && fields_wf r.2 && fields_gram r.2
 
--- Every final response the servers send is out now k close hd (answer_on, served): its status
+pub sts-gram : field_gram f_sts ≡ true
+sts-gram = refl
+
+-- Every final response the servers send is out tls now k close hd (answer_on, served): its status
 -- line, its fields and each field value match their ABNF, and render-ok parses it whole.
-pub out-gram : (now k : ℕ) (c hd : Bool) → resp_gram (dated (imf (stamp now)) (cached k (sent k c hd))) ≡ true
-out-gram now k c hd = go hd
+pub out-gram : (tls : Bool) (now k : ℕ) (c hd : Bool) → resp_gram (out_resp tls now k c hd) ≡ true
+out-gram tls now k c hd = go tls hd
   where
-    go : (h : Bool) → resp_gram (dated (imf (stamp now)) (cached k (sent k c h))) ≡ true
-    go true = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k)
-    go false = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k)
+    go : (t h : Bool) → resp_gram (out_resp t now k c h) ≡ true
+    go true true = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k, sts-gram)
+    go true false = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k, sts-gram)
+    go false true = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k)
+    go false false = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k)
 
 -- The interim 100 (Continue) is a status-line and an empty line, no field.
 pub r100-gram : (status_line (take 21 r100) && eq_bytes (drop 21 r100) [ 13, 10, 13, 10 ]) ≡ true

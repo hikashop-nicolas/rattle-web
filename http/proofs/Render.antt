@@ -14,7 +14,7 @@ from Rattle.http.specs use
     digits, prefix, lastb, chop
 from Rattle.http.specs use
     field_char, field_vchar, starts_vchar, ends_vchar, two, four, day_name, month_name, w_GMT, date_part, tod_part,
-    imf_parts, imf, civil, f_date, dated, f_cc, cached, page_reply, w_no_cache, w_no_store, count_named, first_named, last_named, ieq, w_transfer_encoding, w_content_length
+    imf_parts, imf, civil, f_date, dated, f_cc, cached, f_sts, secured, page_reply, w_no_cache, w_no_store, count_named, first_named, last_named, ieq, w_transfer_encoding, w_content_length
 from Rattle.http.crate.proofs.Head use fields-complete, wire-avoid, find-append-none, find-cons-none
 from Rattle.http.crate.proofs.Grammar use find-after-at, take-at, drop-at
 from Rattle.http.crate.proofs.Reader use snoc-view
@@ -358,4 +358,32 @@ cached-ok k r hd cn sc rc fw h =
     let a = render-ok (cached k r) hd cn sc rc fw2 in
     let b = render-ok r hd cn sc rc fw in
     let f = frame-cc k hd cn r.0 r.2 in
+    (fw2, grind (a, b, f, h))
+
+-- RFC 6797: Strict-Transport-Security is not a framing field either.
+pub frame-sts : (hd cn : Bool) (code : List ℕ) (fs : List (List ℕ × List ℕ))
+    → resp_frame hd cn code (f_sts ∷ fs) ≡ resp_frame hd cn code fs
+frame-sts hd cn code fs =
+    let it : ieq f_sts.0 w_transfer_encoding ≡ false = refl in
+    let ic : ieq f_sts.0 w_content_length ≡ false = refl in
+    let ct : count_named (f_sts ∷ fs) w_transfer_encoding ≡ count_named fs w_transfer_encoding = grind (it) in
+    let cc : count_named (f_sts ∷ fs) w_content_length ≡ count_named fs w_content_length = grind (ic) in
+    let fc : first_named (f_sts ∷ fs) w_content_length ≡ first_named fs w_content_length = grind (ic) in
+    let lt : last_named (f_sts ∷ fs) w_transfer_encoding ≡ last_named fs w_transfer_encoding =
+      ln-skip f_sts fs w_transfer_encoding _ it refl in
+    grind (ct, cc, fc, lt)
+
+pub sts-wf : (token f_sts.0 && field_value f_sts.1) ≡ true
+sts-wf = refl
+
+-- Adding Strict-Transport-Security (on TLS) in front keeps a well-formed response well formed and complete.
+pub secured-ok : (tls : Bool) (r : Resp) (hd cn : Bool) → status_code r.0 ≡ true
+    → reason_chars r.1 ≡ true → fields_wf r.2 ≡ true → resp_okb hd cn (render r) ≡ true
+    → (fields_wf (secured tls r).2 ≡ true) × (resp_okb hd cn (render (secured tls r)) ≡ true)
+secured-ok false r hd cn sc rc fw h = (grind (fw), grind (h))
+secured-ok true r hd cn sc rc fw h =
+    let fw2 : fields_wf (f_sts ∷ r.2) ≡ true = grind (sts-wf, fw) in
+    let a = render-ok (secured true r) hd cn sc rc fw2 in
+    let b = render-ok r hd cn sc rc fw in
+    let f = frame-sts hd cn r.0 r.2 in
     (fw2, grind (a, b, f, h))
