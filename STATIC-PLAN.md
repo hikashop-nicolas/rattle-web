@@ -1,0 +1,66 @@
+# Static files plan · draft of 21 December 2026
+
+tlsweb serves the files of one configured folder, over HTTP/1.1 and HTTP/2, held to the same standard as the rest: a readable spec, code proved equal to it, theorems about the spec, and every system call in the order `tlsweb/specs/Lib.antt` allows. The plain `web` binary keeps its one page. Later steps (several `location` mappings, redirects, access rules, extra headers, then FastCGI or the native CMS) are out of scope, but the config format and the code leave room for them.
+
+## What changes, in short
+
+Today the reply to a request is a number `k` (`reply_req`), and the content of every reply is a constant: the 15-byte page, or a short explanation. Ranges are numbered too (206 numbers 16 and up, all within 15 bytes). A file has a size and a modification time that are only known after system calls, and its content can be large. So:
+
+1. A **config file** read once at start says whether there is a site, and where.
+2. A **path filter** turns the request target into a relative path made of safe segments, or refuses it (404).
+3. tlsweb **opens** that path beneath the site's root directory (one `openat2` with `RESOLVE_BENEATH`), reads its size and times (`fstat`), and closes it.
+4. A pure **file reply** (in the http crate) decides status and fields from the request and the file's metadata: 200, 206, 304, 412, 416, 301 to the slash form, 403, 404, with ETag and Last-Modified built from the metadata.
+5. tlsweb **sends the content in pieces** of at most 2^14 bytes, one per TLS record, read with `pread64` as the socket takes them, so a file is never whole in memory.
+
+## Decisions
+
+Taken on 2026-12-21 by this branch; the ones marked *(owner)* are also listed under Open decisions.
+
+- **D1. Pure parts in the http crate, system calls in tlsweb.** The config parser, the path filter, the content type table, the validators and the file reply are a new module `http/src/site.rt` (spec `http/specs/Site.antt`, proofs `http/proofs/Site*.antt`), pure like the rest of the crate. Only tlsweb makes system calls. No new crate, so no script changes.
+- **D2. Config format: one directive per line.** `/config/rattle.conf`, read once at start with the same `slurp` as the certificates (at most 64 KiB). A line is `name value`, separated by spaces or tabs; `#` starts a comment line; blank lines and a CR before LF are allowed. Today's directives:
+  - `root PATH`: the site's folder, an absolute path of safe segments (rule of D3), at most 1024 bytes. Required, once.
+  - `index NAME`: the file served for a directory, one safe segment. At most once; default `index.html`.
+
+  Names reserved for later steps, refused today with "not supported yet": `location`, `redirect`, `allow`, `deny`, `header`. Any other name, a missing or extra value, a second `root` or `index`, or a bad value refuses to start: the server writes `rattle.conf:LINE: REASON` to stderr and exits with code 27. No config file (ENOENT): today's built-in page, so the live site keeps working unchanged. Any other open or read error: exit 27 too. The parser is proved to terminate, to stay within the file, and to accept exactly the configs the spec `conf` describes (`conf-code`, `conf-sound`). Later directives fit without breaking anything: `location /prefix /folder` and `redirect /from CODE /to` take more values on one line, `header NAME VALUE` the rest of the line.
+- **D3. Path filter (the headline proof).** The target's path (origin form, or the path of an absolute-form target; the query is dropped) is split on `/`. Each segment is percent-decoded. The request is refused with 404 if any decoded segment:
+  - is empty, except the last one (a trailing slash: the directory form), so `//` is refused;
+  - starts with `.`, which covers `.`, `..` and every dotfile (`.git`, `.env`, `.htaccess`);
+  - contains a byte below 0x20, 0x7f, `/` (from `%2f`) or `\` (from `%5c` or a raw backslash), so NUL (`%00`) is refused too;
+  - is longer than 255 bytes, or the path has more than 32 segments;
+  - or a `%` is not followed by two hex digits.
+
+  A raw backslash cannot reach this point (the request-target parser refuses it), so the rule only matters after decoding. The result is a list of segments and whether the path ended with `/`. Theorems: the code equals the spec (`site-path`); every segment it gives is safe (`path-safe`: non-empty, no `/`, no NUL, no `\`, no control byte, does not start with `.`); and the relative path built from them (segments joined with `/`) therefore never contains a `..` or `.` component, never starts with `/`, and contains no NUL (`rel-beneath`). Uniform 404 for every refused path: no difference between "refused" and "missing".
+- **D4. Opening beneath the root with openat2.** At start, the root is opened once with `openat(AT_FDCWD, root, O_RDONLY | O_DIRECTORY | O_NOCTTY | O_CLOEXEC)`; the descriptor lives as long as the process. Each file is then opened with one `openat2(rootfd, rel, {O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS})`. Why openat2 rather than `O_NOFOLLOW` per component: one call per open instead of one per segment, and the kernel checks the whole walk atomically against concurrent renames; the Rattle library already models it, and its `may_start` accepts these flags. `RESOLVE_NO_SYMLINKS` refuses every symbolic link on the way (inside the root too): a link answers 404. `O_NONBLOCK` keeps a FIFO from blocking the loop; anything that is not a regular file or a directory answers 403. Two guards, each enough alone: our segments cannot climb (D3), and the kernel refuses to leave the root (D4). Assumed, not proved: the kernel implements `RESOLVE_BENEATH` as documented (Linux 5.6 and later). The I/O spec states, for every `openat2` in a trace: its directory is the root descriptor opened at start, its path is `rel` of a list of safe segments, its resolve flags include BENEATH and NO_SYMLINKS, and the descriptor it gave is closed before the move ends (`opened-beneath`, `opened-closed`).
+- **D5. Open, use, close within one step; reopen for each piece.** A file descriptor never outlives the function that opened it. The reply step opens, `fstat`s, closes. Each later piece of content opens again, checks with `fstat` that size and modification time are unchanged (else the connection is closed: the length promised in the head can no longer be kept), reads at most 16384 bytes with `pread64` at its offset, and closes. Cost: three extra calls per 16 KiB record. Gain: no descriptor in the connection table, so nothing to close on the many ways a connection ends (timeouts, EOF, errors), no descriptor exhaustion from slow readers, and a proof of "every file opened is closed" that is local to one function. *(owner: if the benchmark shows the reopen matters, keep the descriptor in the slot instead; the proof then moves to every end of a connection.)*
+- **D6. Replies.**
+  - Content-Type from the last extension, compared without case: `html` text/html; charset=utf-8, `css` text/css; charset=utf-8, `js` text/javascript; charset=utf-8, `json` application/json, `svg` image/svg+xml, `png` image/png, `jpg` image/jpeg, `gif` image/gif, `webp` image/webp, `ico` image/x-icon, `txt` text/plain; charset=utf-8, `pdf` application/pdf, `woff2` font/woff2; anything else application/octet-stream. Every file reply carries `X-Content-Type-Options: nosniff`. *(owner: add `htm`, `jpeg`, `mjs`, `wasm`?)*
+  - ETag: strong, `"SIZE-SEC-NSEC"` in lowercase hex of the size and the modification time (seconds and nanoseconds, so two writes in one second of the same size still differ). Last-Modified: the modification time, but never later than Date (RFC 9110 8.8.2.1).
+  - Conditional requests, If-Range and one byte range as today (RFC 9110 13.2.2 order; 206, 416 with `bytes */SIZE`, several ranges answered whole), with the file's validators and size instead of the page's.
+  - Cache-Control `no-cache` on 200, 206 and 304, as the page; HSTS on every reply, as today.
+  - A directory without a trailing slash: 301 with `Location: PATH/` (the request's own path, still encoded, and its query). With a trailing slash: the index file in it, else 404 (no listings).
+  - Errors: ENOENT, ENOTDIR, ELOOP, EXDEV, ENAMETOOLONG: 404; EACCES, EPERM, or not a regular file: 403; anything else (EMFILE, EIO): 500, and the connection closes. The 404 text no longer says the server has one page when a site is configured.
+  - GET and HEAD read files; OPTIONS 204, the other methods 405 or 501 as today.
+- **D7. HTTP/2 serves the same files.** The serve layer stays pure: a complete GET or HEAD request on a site becomes a "file wanted" entry that tlsweb answers after its system calls; DATA frames are filled with pieces as the stream and connection windows allow, the serve layer asking for `(stream, offset, length)` and tlsweb supplying the bytes (phase S5). *(owner: until S5 lands, tlsweb with a site configured could offer only http/1.1 in ALPN, so browsers get the files over HTTP/1.1; without a site, h2 as today.)*
+
+## Phases
+
+| Phase | What | Proofs and tests |
+|---|---|---|
+| S1 | Config parser (`http/src/site.rt`), docs in `docs/config.md` | termination, bounds, code equals spec, accepted config satisfies the spec |
+| S2 | Path filter, content types, validators, the pure file reply | `site-path`, `path-safe`, `rel-beneath`, reply grammar as `render-ok` |
+| S3 | tlsweb startup: config file, root directory, the error message; I/O spec for opening beneath the root | `Legal` extended; `opened-beneath`, `opened-closed` |
+| S4 | HTTP/1.1 file replies in tlsweb: stat at reply time, pieces per record with backpressure | `in-order` restated with file replies; slow-reader tests |
+| S5 | HTTP/2 file replies: serve layer asks for pieces within the windows | `H2Order` restated; h2spec, nghttp, curl |
+| S6 | Socket tests (H1 and H2) in a throwaway folder, negative controls, matrix rows, release | `tests/tlsweb_static.py`, `controls.txt`, `release.sh` |
+
+## Open decisions (for the owner)
+
+1. **D5 reopen per piece** or keep the descriptor in the slot (performance against a simpler proof).
+2. **D7 interim**: offer only http/1.1 over ALPN while a site is configured and S5 is not done.
+3. **D6 extensions**: the fixed table as asked, or a few more (`htm`, `jpeg`, `mjs`, `wasm`).
+4. **D3 double slashes**: refused (404, the strict side) rather than merged as nginx does.
+5. **Errors other than "missing" or "forbidden"**: 500 and close, or 503.
+
+## Progress
+
+- 2026-12-21: plan drafted (branch web/static-files).
