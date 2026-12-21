@@ -12,7 +12,8 @@ from Rattle.fcgi.crate.proofs.Records use nv-roundtrip, nv-item-rt, nv_list-fuel
 from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
 from Rattle.fcgi.specs.Cgi use put_field, merge, uniq, lookup, gather, jn, sep
 from Rattle.fcgi.specs.Cgi use Pair, enc, metas, hdrs, pairs, params, keep, cgi_name, ups, up, has_us, dropped, eq_bytes, named, scan, blank_at, split, lim, MAX_HEAD, head_of,
-    HSt, hstep, hrun, hinit, fields_of, tchar, vbyte, kind_of, emit, hmode, hname, hvalue, ws
+    HSt, hstep, hrun, hinit, fields_of, tchar, vbyte, kind_of, emit, hmode, hname, hvalue, ws,
+    kept_name, pass_field, passed, status_of, reason_of, clen_of, clen_val, drun, dstep, digit, CL_CAP, count, first
 
 pub enc-append : (ps qs : List Pair) → enc (ps ++ qs) ≡ enc ps ++ enc qs
 enc-append [] qs = refl
@@ -161,6 +162,37 @@ nv-list-enc (p ∷ ps) ok =
 pub params-read : (d : List (List ℕ)) (h : Bool) (fs : List Pair) → pairs_ok (pairs d h fs) ≡ true
     → nv_list (length (params d h fs)) (params d h fs) ≡ Some (pairs d h fs)
 params-read d h fs ok = nv-list-enc (pairs d h fs) ok
+
+-- Which names the fields give: exactly the conversions of the kept field names.
+pub hdrs-names : (x : List ℕ) (fs : List Pair) → named x (hdrs fs) ≡ kept_name x fs
+hdrs-names x [] = refl
+hdrs-names x (f ∷ fs) = grind (hdrs-names x fs)
+
+-- params-exact (PHP-PLAN.md D11, restated for 18 values): PHP-FPM, decoding our params, reads
+-- exactly the meta-variables of the description (metas: the 18 values under their names, the
+-- constants, HTTPS over TLS), then the HTTP_* params; a name is among those exactly when some kept
+-- field converts to it (§4.1.18), and no two of them share a name.
+pub params-exact : (d : List (List ℕ)) (h : Bool) (fs : List Pair) → pairs_ok (pairs d h fs) ≡ true
+    → (nv_list (length (params d h fs)) (params d h fs) ≡ Some (metas d h ++ merge [] (hdrs fs)))
+    × ((x : List ℕ) → named x (merge [] (hdrs fs)) ≡ kept_name x fs)
+    × (uniq (merge [] (hdrs fs)) ≡ true)
+params-exact d h fs ok =
+    (params-read d h fs ok, λ x. grind (named-merge x [] (hdrs fs), hdrs-names x fs), merged-uniq fs)
+
+-- The description's 18 values, in order, under their names (the three optional ones given).
+pub metas-18 : (v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 v16 v17 : List ℕ)
+    → 0 < length v3 → 0 < length v12 → 0 < length v13
+    → metas (v0 ∷ v1 ∷ v2 ∷ v3 ∷ v4 ∷ v5 ∷ v6 ∷ v7 ∷ v8 ∷ v9 ∷ v10 ∷ v11 ∷ v12 ∷ v13 ∷ v14 ∷ v15 ∷ v16 ∷ v17 ∷ []) true
+      ≡ (bytes "GATEWAY_INTERFACE", bytes "CGI/1.1") ∷ (bytes "SERVER_SOFTWARE", bytes "rattle-web")
+        ∷ (bytes "REQUEST_METHOD", v0) ∷ (bytes "SCRIPT_FILENAME", v1) ∷ (bytes "SCRIPT_NAME", v2)
+        ∷ (bytes "PATH_INFO", v3) ∷ (bytes "QUERY_STRING", v4) ∷ (bytes "REQUEST_URI", v5)
+        ∷ (bytes "DOCUMENT_ROOT", v6) ∷ (bytes "SERVER_NAME", v7) ∷ (bytes "SERVER_PORT", v8)
+        ∷ (bytes "SERVER_PROTOCOL", v9) ∷ (bytes "REMOTE_ADDR", v10) ∷ (bytes "REMOTE_PORT", v11)
+        ∷ (bytes "CONTENT_TYPE", v12) ∷ (bytes "CONTENT_LENGTH", v13) ∷ (bytes "REQUEST_SCHEME", v14)
+        ∷ (bytes "SERVER_ADDR", v15) ∷ (bytes "DOCUMENT_URI", v16) ∷ (bytes "REDIRECT_STATUS", v17)
+        ∷ (bytes "HTTPS", bytes "on") ∷ []
+metas-18 v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 v16 v17 h3 h12 h13 = grind (h3, h12, h13)
+
 
 -- GET_VALUES_RESULT read back: a result record holding encoded pairs gives exactly those pairs.
 pub values-rt : (ps : List Pair) (rest : List ℕ) → pairs_ok ps ≡ true → length (enc ps) < 65536
@@ -431,3 +463,104 @@ vec-kind-redirect-status = refl
 pub vec-kind-bad-status : (kind_of ((bytes "Status", bytes "4040") ∷ []) ≡ (0, 0)) × (kind_of ((bytes "Status", bytes "099 x") ∷ []) ≡ (0, 0))
     × (kind_of ((bytes "Status", bytes "200 OK") ∷ (bytes "Status", bytes "500 Oops") ∷ []) ≡ (0, 0))
 vec-kind-bad-status = (refl, refl, refl)
+
+-- ---- What the server passes on (PHP-PLAN.md D19, D20, D32) ----
+
+abbrev pub all_pass : List Pair → Bool
+all_pass [] = true
+all_pass (f ∷ fs) = pass_field f.0 && all_pass fs
+
+pub passed-append : (fs gs : List Pair) → passed (fs ++ gs) ≡ passed fs ++ passed gs
+passed-append [] gs = refl
+passed-append (f ∷ fs) gs = grind (passed-append fs gs)
+
+pub passed-all : (fs : List Pair) → all_pass (passed fs) ≡ true
+passed-all [] = refl
+passed-all (f ∷ fs) = grind (passed-all fs)
+
+pub passed-keep : (fs : List Pair) → all_pass fs ≡ true → passed fs ≡ fs
+passed-keep [] _ = refl
+passed-keep (f ∷ fs) h = grind (h, passed-keep fs (grind (h)))
+
+-- pass-fields: the fields passed on are PHP's, in order, one by one (each Set-Cookie its own),
+-- each kept exactly when its name, in any case, is not in D20's set; so none of D20's set is
+-- passed, and nothing else is left out.
+pub pass-fields : (fs gs : List Pair) (f : Pair)
+    → (all_pass (passed fs) ≡ true) × (passed (fs ++ gs) ≡ passed fs ++ passed gs)
+    × (passed (f ∷ []) ≡ cond (pass_field f.0) (f ∷ []) []) × (all_pass fs ≡ true → passed fs ≡ fs)
+pass-fields fs gs f = (passed-all fs, passed-append fs gs, grind, passed-keep fs)
+
+-- status-range: the status from PHP's reply is 200 to 599, never 1xx; a malformed reply gives 502,
+-- a valid Status its own code.
+pub status-range : (fs : List Pair) → (200 ≤ status_of fs) × (status_of fs ≤ 599)
+    × ((kind_of fs).0 ≡ 0 → status_of fs ≡ 502) × ((kind_of fs).0 ≡ 1 → status_of fs ≡ (kind_of fs).1)
+status-range fs = (grind, grind, λ h. grind (h), λ h. grind (h))
+
+-- D32: an accepted Content-Length is one field whose value is one or more digits.
+abbrev pub digits : List ℕ → Bool
+digits [] = true
+digits (c ∷ cs) = digit c && digits cs
+
+pub drun-false : (cs : List ℕ) → drun (false, 0) cs ≡ (false, 0)
+drun-false [] = refl
+drun-false (c ∷ cs) = grind (drun-false cs)
+
+pub drun-digits : (cs : List ℕ) (s : Bool × ℕ) → (drun s cs).0 ≡ true → digits cs ≡ true
+drun-digits [] s h = refl
+drun-digits (c ∷ cs) s h = elim (bool-cases (s.0 && digit c && leb s.1 CL_CAP)) [
+    inl t ↦ grind (t, drun-digits cs (dstep s c) h)
+  | inr t ↦ absurd (grind (h, t, drun-false cs)) ]
+
+pub clen-one : (fs : List Pair) (n : ℕ) → clen_of fs ≡ (1, n)
+    → (count (bytes "content-length") fs ≡ 1) × (digits (first (bytes "content-length") fs) ≡ true)
+    × (0 < length (first (bytes "content-length") fs))
+clen-one fs n e =
+    let v = first (bytes "content-length") fs in
+    let c1 : count (bytes "content-length") fs ≡ 1 = grind (e) in
+    let ok : (drun (true, 0) v).0 ≡ true = grind (e, c1) in
+    (c1, drun-digits v (true, 0) ok, grind (e, c1))
+
+-- Evaluated cases: D20's names in any case, what stays, three cookies kept apart.
+pub vec-not-passed : (pass_field (bytes "Status") ≡ false) × (pass_field (bytes "Connection") ≡ false)
+    × (pass_field (bytes "keep-alive") ≡ false) × (pass_field (bytes "Proxy-Connection") ≡ false)
+    × (pass_field (bytes "TRANSFER-ENCODING") ≡ false) × (pass_field (bytes "TE") ≡ false)
+    × (pass_field (bytes "Trailer") ≡ false) × (pass_field (bytes "Upgrade") ≡ false) × (pass_field (bytes "Date") ≡ false)
+    × (pass_field (bytes "Server") ≡ false) × (pass_field (bytes "Strict-Transport-Security") ≡ false)
+    × (pass_field (bytes "X-Accel-Redirect") ≡ false) × (pass_field (bytes "x-accel-buffering") ≡ false)
+vec-not-passed = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub vec-passed : (pass_field (bytes "Content-Length") ≡ true) × (pass_field (bytes "Set-Cookie") ≡ true)
+    × (pass_field (bytes "Location") ≡ true) × (pass_field (bytes "X-Accel") ≡ true) × (pass_field (bytes "X-Powered-By") ≡ true)
+    × (pass_field (bytes "Tea") ≡ true) × (pass_field (bytes "Dates") ≡ true)
+vec-passed = (refl, refl, refl, refl, refl, refl, refl)
+
+pub vec-cookies : passed ((bytes "Status", bytes "200 OK") ∷ (bytes "Set-Cookie", bytes "a=1") ∷ (bytes "Transfer-Encoding", bytes "chunked")
+        ∷ (bytes "Set-Cookie", bytes "b=2") ∷ (bytes "Set-Cookie", bytes "c=3") ∷ [])
+    ≡ (bytes "Set-Cookie", bytes "a=1") ∷ (bytes "Set-Cookie", bytes "b=2") ∷ (bytes "Set-Cookie", bytes "c=3") ∷ []
+vec-cookies = refl
+
+-- D19: the status sent and PHP's reason phrase.
+pub vec-status : (status_of ((bytes "Status", bytes "404 Not Found") ∷ []) ≡ 404)
+    × (status_of ((bytes "Location", bytes "/x") ∷ []) ≡ 302) × (status_of ((bytes "Status", bytes "101 Switching") ∷ []) ≡ 502)
+    × (status_of ((bytes "Status", bytes "600") ∷ []) ≡ 502) × (status_of [] ≡ 200)
+vec-status = (refl, refl, refl, refl, refl)
+
+pub vec-reason : (reason_of ((bytes "Status", bytes "404 Not Found") ∷ []) ≡ Some (bytes "Not Found"))
+    × (reason_of ((bytes "Status", bytes "299 Custom thing") ∷ []) ≡ Some (bytes "Custom thing"))
+    × (reason_of ((bytes "Status", bytes "200") ∷ []) ≡ None)
+    × (reason_of ((bytes "Status", bytes "404 a") ∷ (bytes "Status", bytes "404 b") ∷ []) ≡ None)
+    × (reason_of ((bytes "Status", bytes "404 a" ++ (127 ∷ [])) ∷ []) ≡ None)
+    × (reason_of ((bytes "Status", bytes "404 " ++ (233 ∷ [])) ∷ []) ≡ Some (233 ∷ []))
+    × (reason_of ((bytes "Location", bytes "/x") ∷ []) ≡ None)
+vec-reason = (refl, refl, refl, refl, refl, refl, refl)
+
+-- D32: PHP's Content-Length.
+pub vec-clen : (clen_of ((bytes "Content-Length", bytes "1234") ∷ []) ≡ (1, 1234))
+    × (clen_of ((bytes "content-length", bytes "0") ∷ []) ≡ (1, 0)) × (clen_of [] ≡ (0, 0))
+    × (clen_of ((bytes "Content-Length", []) ∷ []) ≡ (2, 0))
+    × (clen_of ((bytes "Content-Length", bytes "12, 12") ∷ []) ≡ (2, 0))
+    × (clen_of ((bytes "Content-Length", bytes "+5") ∷ []) ≡ (2, 0))
+    × (clen_of ((bytes "Content-Length", bytes "5") ∷ (bytes "content-length", bytes "5") ∷ []) ≡ (2, 0))
+    × (clen_of ((bytes "Content-Length", bytes "9223372036854775799") ∷ []) ≡ (1, 9223372036854775799))
+    × (clen_of ((bytes "Content-Length", bytes "99999999999999999999") ∷ []) ≡ (2, 0))
+vec-clen = (refl, refl, refl, refl, refl, refl, refl, refl, refl)

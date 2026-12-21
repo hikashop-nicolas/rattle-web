@@ -1,0 +1,428 @@
+# PHP through FastCGI plan · draft of 21 December 2026 (branch plan/php-fastcgi)
+
+tlsweb hands the requests of a site to PHP-FPM through the proved FastCGI library (`fcgi/`,
+FCGI-PLAN.md), over HTTP/1.1 and HTTP/2, so WordPress and Joomla run behind the proved server.
+This is FCGI-PLAN.md phase F7. It is held to the standard of STATIC-PLAN.md and MAPPINGS-PLAN.md: a
+spec, code proved equal to it, theorems about the spec, every system call in the order
+`tlsweb/specs/Lib.antt` allows, negative controls, and a test against a real PHP-FPM. The acceptance
+test is the PHP rig (`rigs/php/README.md`): `./compare.py --proto both nginx-a slot` with tlsweb in
+the slot.
+
+It builds on two branches that are not merged yet, and starts once both are:
+
+- `site/hosts` (HOSTS-PLAN.md): `host NAME...` blocks with their own `root`, `index`, `location`;
+  `pick` chooses the site of a request; the 421 check knows the configured names.
+- `http/body-streaming` (BODIES-PLAN.md D11 to D17): streaming handlers chosen from the head, content
+  handed over as Data/End/Abort only as fast as the handler takes it (HTTP/1.1 stops reading,
+  HTTP/2 credits on consumption), the 64 MiB `stream_max`, the body deadline of D15. The FastCGI
+  handler is the second streaming handler, after the test sink.
+
+Every decision was settled with the owner on 2026-12-21.
+
+## What a request to PHP looks like, in short
+
+1. The head is complete. The site is picked by host (HOSTS-PLAN.md H2); the path goes through the D3
+   filter of STATIC-PLAN.md (decoded, safe segments, else 404).
+2. A pure **dispatch** (http crate) says what serves it: a file (today's reply), a PHP script with its
+   `SCRIPT_NAME` and `PATH_INFO`, the site's front controller, a redirect, or an error. It needs one
+   or two facts from the filesystem, which tlsweb gets with today's `openat2` beneath the site's
+   root, then closes.
+3. For PHP, tlsweb opens a non-blocking Unix socket to the site's PHP-FPM, sends BEGIN_REQUEST and
+   PARAMS (`fcgi::cgi::params`), then the content as STDIN records as the producer hands it over,
+   then the empty STDIN record at End.
+4. Reply records are read by `fcgi::client::step` as the client can take them; the CGI header block is
+   split and checked (`split`, `fields_of`, `kind_of`), turned into an HTTP head, and the body streams
+   out: chunked or close-delimited over HTTP/1.1, DATA frames within the windows over HTTP/2.
+5. The reply ends normally only after END_REQUEST with REQUEST_COMPLETE; anything else is a 502, a
+   504, or an aborted reply that cannot be mistaken for a complete one.
+
+## Decisions
+
+### Configuration
+
+- **D1. `php SOCKET` in a site block.** One line per site block (the default site, before the first
+  `host` line, or a `host` block), at most once each. `SOCKET` is the absolute path of PHP-FPM's Unix
+  socket, safe segments (STATIC-PLAN.md D3), at most 107 bytes (`sun_path` holds 108 with the NUL).
+  A site without `php` behaves and is proved exactly as today (`conf-nophp`, `dispatch-plain`).
+  Unix sockets only (decided 2026-12-21): no TCP, so the server never opens a network connection of its own,
+  and a non-blocking `connect` on a Unix socket finishes at once (no EINPROGRESS state to model).
+  Refused at start with `rattle.conf:LINE: REASON`, exit code 27: a second `php` in a block, a bad
+  path. The socket is not checked at start (FPM may start after tlsweb): a missing socket is a 502
+  per request.
+- **D2. Same paths in both filesystems** (decided 2026-12-21). `SCRIPT_FILENAME` is a path in FPM's filesystem;
+  tlsweb sends `root ++ "/" ++ script`. The site's root must therefore be mounted at the same path in
+  tlsweb and in FPM, as the rig does (`/srv/wordpress`, `/srv/joomla`). A translation
+  (`php SOCKET FPM_ROOT`) is a later option.
+- **D3. PHP runs beneath the site's root only.** A request that a `location` routes (MAPPINGS-PLAN.md
+  M2) is always served as files, never by PHP, even in a PHP site (decided 2026-12-21). Locations are where a site
+  puts folders it did not write; keeping them static is the safe default. Per-location `php` fits
+  later as a location option (MAPPINGS-PLAN.md M5).
+- **D4. `front PREFIX SCRIPT`: the front controller.** In a PHP site, at most 16 per block. `PREFIX`
+  is `/` or a prefix as `location`'s (M1); `SCRIPT` an absolute path of safe segments whose last
+  ends in `.php`. When the request's path, under the root, names nothing (D8), the request goes to the
+  `SCRIPT` of the `front` line with the longest whole-segment prefix of the path (M2's rule; `/`
+  matches every path). This is nginx's `try_files $uri $uri/ /index.php?$args`. The rig's sites:
+  WordPress `front / /index.php`; Joomla `front / /index.php` and `front /api /api/index.php`.
+  Without a `front` line, a missing path is a 404 as today. `front` outside a PHP site refuses the start.
+- **D5. `static PREFIX`: folders where PHP never runs.** In a PHP site, at most 16 per block, a prefix
+  as `location`'s. A request whose path lies under a `static` prefix is served as files only: a `.php`
+  there is a 404, never PHP and never its source (D7). For the rig: WordPress
+  `static /wp-content/uploads`, Joomla `static /images`. The default is "no static prefix", since
+  the server cannot know where a CMS lets users upload; `docs/config.md` says to list every upload
+  folder, and that FPM should also set `security.limit_extensions = .php` (it is PHP-FPM's default).
+  Under a `static` prefix every file is served as usual (images, PDFs, archives: no list of allowed
+  extensions), except script-like ones (D7), which are 404. Decided 2026-12-21.
+- **D6. `index` takes 1 to 4 names**, tried in order (nginx `index index.php index.html`). In a PHP
+  site the default is `index.php index.html`, else `index.html` as today. An index name ending in `.php`
+  sends the directory request to PHP. HOSTS-PLAN.md H1's "at most once" stays.
+
+  WordPress in the rig, whole:
+
+  ```
+  host wp.localhost
+  root /srv/wordpress
+  php /run/fpm/php-fpm.sock
+  front / /index.php
+  static /wp-content/uploads
+  ```
+
+### Which requests go to PHP
+
+- **D7. Source never leaves the server.** In a PHP site a segment that *contains* `.php`, or ends in
+  `.phtml`, `.phar` or `.inc`, compared without case, is a *script-like* segment (decided
+  2026-12-21: this list, in PHP sites only, so nothing changes for the live site). A path with a script-like segment is never opened as a file to send: it goes to
+  PHP if D8 says so, else 404. That covers `wp-config.php` and also `wp-config.php.bak`,
+  `wp-config.php~`, `x.php5`, `x.PHP` (which FPM would refuse anyway, and an unwary front would send
+  as `application/octet-stream`).
+- **D8. Dispatch** (pure, `dispatch` in `http/src/site.rt`), on the site picked by host and the D3
+  segments `s`, in this order:
+  1. a `location` matches: files from its folder, as today (D3), with D7's rule;
+  2. the first segment of `s` that ends in `.php`, exactly (case-sensitive, as FPM's
+     `security.limit_extensions` compares): the script is `s[0..=k]`, `PATH_INFO` is `/` and the rest
+     joined (with the trailing `/` when the request had one), empty when nothing follows. If the
+     script lies under a `static` prefix: 404. Else tlsweb opens the script beneath the root
+     (today's `openat2`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`), `fstat`s and closes it: a regular
+     file goes to PHP; ENOENT or ENOTDIR: 404 *without* the front controller (as nginx's
+     `try_files $fastcgi_script_name =404`, and the rig expects a front 404 for a missing `.php`);
+     any other kind or error: as files today (403, 500). Note: when the first `.php` segment is not
+     the one that ends the path, every later one is PATH_INFO, never a script;
+  3. else a script-like segment anywhere (D7): 404;
+  4. else files as today: a regular file is sent; a directory without `/` is 301; a directory with
+     `/` tries the index names in order (D6), the first that exists wins, a `.php` one goes to PHP with
+     `SCRIPT_NAME` the directory plus the name and empty `PATH_INFO`; a directory without an index is
+     404 as today (nginx says 403; the rig lists it as "to decide");
+  5. if step 4 found nothing (ENOENT, ENOTDIR on the path, not on an index name) and the path is not
+     under a `static` prefix, the longest matching `front` line: PHP with `SCRIPT_NAME` its script and
+     empty `PATH_INFO`. The front script is itself opened and stat'ed as in step 2 (missing: 404).
+     403 and 500 never fall back.
+
+  Methods: a request that dispatch sends to PHP goes there with every method except TRACE and CONNECT
+  (405 as BODIES-PLAN.md D7) and `OPTIONS *` (the server's own 204); OPTIONS on a path goes to PHP (the
+  WordPress REST cases send it). Files keep today's method rules (GET and HEAD, else 405).
+  Dot segments stay 404 (D3), as do encoded slashes; the rig lists `/wp-includes/../readme.html` as
+  "to decide" (nginx removes them).
+- **D9. The upload trap is closed three times.** `/wp-content/uploads/x.jpg/y.php`: the first `.php`
+  segment is `y.php`, the script would be `.../x.jpg/y.php`, which does not open (ENOTDIR): 404. If it
+  existed, it would lie under `static`: 404. And `x.jpg` itself can never be the script, since the
+  script's last segment always ends in `.php` and is a regular file we just opened; PHP's own
+  `cgi.fix_pathinfo` has nothing to fix, because `SCRIPT_FILENAME` names an existing file and
+  `PATH_INFO` is sent separately. `x.jpg%00.php`: NUL is refused by D3. `.php` alone starts with a dot:
+  refused by D3.
+- **D10. What is assumed, not proved.** FPM opens `SCRIPT_FILENAME` itself, by path, later than our
+  check: someone who can write the docroot can swap the file in between, or put a symbolic link that
+  FPM follows and we refused. The plan assumes the docroot is writable only by the CMS (through PHP,
+  under its upload folders, which D5 covers). Same as nginx.
+
+### The CGI variables
+
+- **D11. The description grows from 14 to 18 values.** `fcgi::cgi::params` takes a fixed description
+  (FCGI-PLAN.md, C-001 to C-017). Phase P1 adds `REQUEST_SCHEME`, `SERVER_ADDR`, `DOCUMENT_URI`
+  and `REDIRECT_STATUS` (nginx's `fastcgi_params`; `REDIRECT_STATUS=200` keeps `cgi.force_redirect`
+  happy) and restates `params-exact`. What tlsweb passes, for `GET /news?x=1` on Joomla:
+
+  | Param | Value | From |
+  |---|---|---|
+  | `REQUEST_METHOD` | `GET` | the request |
+  | `SCRIPT_FILENAME` | `/srv/joomla/index.php` | root ++ `SCRIPT_NAME` (D2) |
+  | `SCRIPT_NAME`, `DOCUMENT_URI` | `/index.php` | dispatch, decoded segments joined |
+  | `PATH_INFO` | empty (omitted); `/news` for `/index.php/news` | dispatch, decoded |
+  | `QUERY_STRING` | `x=1`, raw (not decoded); empty when none | the target |
+  | `REQUEST_URI` | `/news?x=1`, raw | origin-form target, the path and query of an absolute-form one, `:path` over HTTP/2 |
+  | `DOCUMENT_ROOT` | `/srv/joomla` | the site's root |
+  | `SERVER_NAME` | `joomla.localhost` | the request's host name as matched (lowercase, no port; HOSTS-PLAN.md H2); `localhost` when the request has none |
+  | `SERVER_PORT` | `443` | `server_port PORT` (D30), default 443: tlsweb listens on 8443 but is reached on the public port |
+  | `SERVER_PROTOCOL` | `HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0` | the connection |
+  | `REMOTE_ADDR`, `REMOTE_PORT` | the client's IPv4 address and port | `accept4` with an address (new, P4) |
+  | `SERVER_ADDR` | the local address | `getsockname` once at accept (new, P4) |
+  | `HTTPS`, `REQUEST_SCHEME` | `on`, `https` | always (TLS only) |
+  | `CONTENT_TYPE`, `CONTENT_LENGTH` | from the request, only with content | the request; the length is the decoded content's (D14) |
+  | `GATEWAY_INTERFACE`, `SERVER_SOFTWARE`, `REDIRECT_STATUS` | `CGI/1.1`, `rattle-web`, `200` | constants |
+  | `HTTP_*` | every field as received (library D8, D9: `Proxy` and `_` names dropped, duplicates merged, cookies with `; `) | the request; over HTTP/2, `:authority` is passed as `Host` when no `host` field came, other pseudo-fields never |
+
+- **D12. `HTTP_HOST` is always a name the config knows.** A request reaches dispatch only past the 421
+  check, so `HTTP_HOST` (what both CMSs build their links from, password-reset mails included) is a
+  configured or built-in name, with an optional port. Proved (`host-known`).
+
+### Request bodies
+
+- **D13. PHP is a streaming handler** (BODIES-PLAN.md D11). Dispatch runs on the head, before any
+  content, so the handler is known in time. A declared length over the cap is 413 before content,
+  without connecting to FPM. Cap (decided 2026-12-21): none by default, as Caddy: php.ini's
+  `post_max_size` and `upload_max_filesize` decide, and memory does not depend on the size since the
+  body is streamed (lengths up to 2^63 - 1; the rate floor of BODIES-PLAN.md D15 still ends a stalled
+  upload). D31's optional `body_max SIZE` line in a site block sets one, so a site can refuse a
+  too-large upload with 413 before any byte is sent or an FPM worker is taken.
+- **D31. `body_max SIZE`.** In a PHP site block, at most once: a decimal number of bytes with an
+  optional `k`, `m` or `g` suffix (powers of 1024), at least 1. Applies to requests dispatch sends
+  to PHP; files keep `body_max` 16384 of BODIES-PLAN.md D1.
+- **D14. Unknown lengths get 411** (decided 2026-12-21). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
+  ignores a body without it, so a chunked HTTP/1.1 body, or HTTP/2 DATA without `content-length` and
+  without END_STREAM on HEADERS, cannot be streamed. Default: 411 Length Required before content, on
+  both protocols (HTTP/2: the stream gets a 411 reply and the rest of its DATA is counted, credited and
+  dropped, as at the cap today). Browsers and curl send a length for forms, `fetch` and uploads; nginx
+  instead buffers the whole body to a file. The alternative is buffering in memory up to a small cap
+  (for example 1 MiB) to learn the length.
+- **D15. STDIN in step with the client.** `fcgi::client::request(p, b)` renders the whole request at
+  once; P1 splits it into `opening(p)` (BEGIN_REQUEST and the PARAMS stream), `stdin(c)` (one
+  STDIN record, `0 < |c| ≤ 16384`) and `stdin_end` (the empty one), and restates `request-order` over
+  any cut of the body into nonempty records (`request-order-streamed`). The handler's credit is the
+  room in the connection's upstream buffer: it takes content only when that buffer is empty, at most
+  16384 bytes, wraps them as one STDIN record and writes as much as the socket takes. While FPM does
+  not read, the buffer stays full, the handler takes nothing, and the producer pauses (HTTP/1.1 stops
+  reading the socket, HTTP/2 stops crediting; BODIES-PLAN.md D12, D14). Memory: one record.
+- **D16. End and Abort.** End sends `stdin_end`. Abort (the client's body cut short, malformed, over
+  the cap, an HTTP/2 RST_STREAM, the body deadline of BODIES-PLAN.md D15) closes the FPM connection
+  without the empty STDIN record, so PHP never runs a script on a truncated body as if it were whole
+  (`no-truncated-body`). PHP then sees an error reading STDIN; FPM ends the request.
+- **D17. Expect: 100-continue.** The 100 is sent once the FPM connection is open and the opening
+  written, not on the head: a down FPM gets its 502 before the client uploads.
+- **D18. A reply before the body ends.** FPM may answer before reading all of STDIN (a script that
+  ignores its body). STDOUT is read while STDIN is still written. When END_REQUEST arrives first:
+  HTTP/1.1 sends the reply with `Connection: close` and closes after it (the rest of the body is never
+  read, so nothing is mistaken for a next request); HTTP/2 ends the stream, then RST_STREAM NO_ERROR
+  (RFC 9113 8.1) and the stream's queued DATA is credited back.
+
+### Responses
+
+- **D19. Status.** From `kind_of` (library D10): `Status: NNN` gives NNN; no Status and an absolute
+  `Location` give 302; a local redirect (`Location: /path`, no Status) is sent as a 302 with that
+  Location; no Status, no Location: 200. A status outside 200 to 599 (1xx included, so no `101` and no
+  interim replies) or a malformed block is 502. The code is always PHP's (a 404 from the CMS is a 404). The
+  reason phrase (HTTP/1.1 only; HTTP/2 has none) is PHP's when its `Status` line gives one that is
+  `*( HTAB / SP / VCHAR / obs-text )` (RFC 9112 4), else the server's table, empty for codes it does
+  not know (decided 2026-12-21).
+- **D20. Fields.** PHP's fields are passed in order, names as received over HTTP/1.1 and lowercased
+  over HTTP/2, with these dropped: `Status` (consumed), `Connection`, `Keep-Alive`, `Proxy-Connection`,
+  `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Date` and `Server`
+  (the server's own), `Strict-Transport-Security` (the server sends its own once,
+  `tlsweb-sts-once`), and `X-Accel-*` (nginx's internal fields, which nginx hides too). Then the
+  server adds `Date` and HSTS, nothing else: no `Cache-Control` or `nosniff`, which PHP decides. Each
+  `Set-Cookie` stays its own field (never merged). The library already refuses CR, LF and NUL in a
+  value and non-token names (C-019, C-024), so no response splitting.
+- **D21. Header block limits.** PHP's block is at most 16384 bytes (library D6); past it, 502. Over
+  HTTP/2 the encoded block can still exceed the peer's 16384-byte frame: the h2 crate gains sending
+  CONTINUATION frames (P5; it already receives them), rather than a second, lower limit for HTTP/2.
+- **D22. Framing.** The body is STDOUT after the header block, as it comes:
+  - With PHP's `Content-Length` (D32): that length, on both versions, and no chunking.
+  - Else, HTTP/1.1 client: `Transfer-Encoding: chunked`, one chunk per TLS record (at most 16384 bytes of
+    plaintext a record, chunk size and CRLFs included), the last chunk only after D24's normal end;
+    keep-alive as today.
+  - Else, HTTP/1.0 client: no framing field, `Connection: close`, the body ends at close_notify.
+  - HTTP/2: DATA frames within the stream's and the connection's send windows, END_STREAM only after
+    D24's normal end.
+  - HEAD, 204 and 304: the head only; the body bytes are read and dropped. PHP sees
+    `REQUEST_METHOD=HEAD` and decides its own fields.
+
+- **D32. PHP's `Content-Length` is kept and enforced** (decided 2026-12-21, as nginx and Caddy), so
+  downloads served by PHP show their size. One field, one value of 1*DIGIT (RFC 9110 8.6), else 502.
+  The reply then frames with it: no chunking over HTTP/1.1 (keep-alive as today), the field passed
+  over HTTP/2. If STDOUT gives more bytes than it says, or END_REQUEST comes with fewer, the reply is
+  cut (D24), never padded or trimmed into looking complete. HEAD, 204 and 304 pass it unchecked
+  (it describes the GET's body; RFC 9110 8.6).
+- **D23. Backpressure on output.** FPM's socket is read only when what was read before has gone to
+  the client: HTTP/1.1 when no record waits in the write buffer, HTTP/2 when the serve layer `want`s
+  bytes for that stream (as file pieces, STATIC-PLAN.md D7). A slow client stops FPM (whose output
+  then waits in the kernel and in FPM's own buffer), not the server's memory.
+- **D24. How a reply ends.** Normal end: END_REQUEST with REQUEST_COMPLETE after the STDOUT stream
+  ended (its empty record) or at least after the header block; the application status is ignored.
+  Before any head was sent: EOF, a reset, an engine failure (reasons 1 to 7), a block over 16384, a
+  malformed block, protocol status CANT_MPX_CONN or UNKNOWN_ROLE are 502; OVERLOADED is 503; a timeout
+  (D27) is 504. After the head was sent the status is gone, so the reply is cut so that no client can
+  take it as complete: HTTP/1.1 closes without the last chunk and without close_notify (RFC 8446
+  6.1: a truncation the client can detect), HTTP/1.0 the same (a close-delimited body has no other
+  way to say it was cut), HTTP/2 sends RST_STREAM INTERNAL_ERROR.
+  The 502, 503 and 504 replies are the server's own short `text/plain` pages with `no-store`.
+- **D25. STDERR** is read and dropped (at most 64 KiB a request, library D6), decided 2026-12-21:
+  PHP's log belongs to PHP. FPM sends log lines on FCGI_STDERR only while `error_log` is unset and
+  `fastcgi.logging` is on (its default); `docs/config.md` says to set `error_log` in php.ini.
+- **D30. `server_port PORT`.** One line, before the first `host` line, at most once: the port the
+  clients use (1 to 65535), sent as `SERVER_PORT`; default 443. Decided 2026-12-21.
+
+### The event loop
+
+- **D26. One FPM connection per request** (FCGI-PLAN.md D3), a non-blocking `socket(AF_UNIX,
+  SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC)` and `connect` to the site's path, registered in the same
+  epoll as the clients. An event's descriptor is looked up among clients, then among upstreams, which
+  belong to a client slot (one for HTTP/1.1, up to 4 per HTTP/2 connection). The upstream state
+  lives in the slot: descriptor, phase, the out buffer (opening or one STDIN record), the in buffer
+  (at most one FastCGI record: 65535 + 255 + 8 bytes), the engine state `St`, the header block until
+  it is split, the deadline. `connect` results: 0 goes on; ENOENT, ECONNREFUSED, EACCES: 502;
+  EAGAIN (FPM's backlog is full): 502 at once, as nginx; anything else: 502. No retry.
+  Closing the connection is the abort (no FCGI_KEEP_CONN, so no ABORT_REQUEST record is needed); when
+  the client goes away mid-request, the upstream is closed with it.
+- **D27. Timeouts.** As FCGI-PLAN.md D7: 60 s without progress on the FPM socket (a read that gives
+  bytes, a write that takes some) ends the upstream: 504 before the head, D24's cut after it. No
+  total. While an upstream works, the client's 10 s no-progress rule does not apply to the waiting
+  (the slot's deadline is the upstream's); once PHP's output flows, today's slow-reader rules apply to
+  the client again. HTTP/2's idle GOAWAY ignores a connection with a stream at PHP. The body deadline
+  (BODIES-PLAN.md D15) still runs while FPM is slow to read STDIN; PHP reads POST bodies before it
+  runs the script, so this binds only a stalled FPM.
+- **D28. Limits on concurrency** (decided 2026-12-21). At most 64 upstreams per process (tlsweb runs several
+  copies on the port, so per copy) and 4 per HTTP/2 connection. A request over a limit waits: an
+  HTTP/1.1 slot keeps its head with nothing read past it, an HTTP/2 stream stays parked, in arrival
+  order; after 5 s of waiting it gets 503. Descriptors: 256 clients + 64 upstreams + the listening
+  socket and epoll stay far under the default 1024.
+- **D29. Memory per connection.** BODIES-PLAN.md D17's bound, plus, per upstream: the PARAMS
+  (at most 32768 bytes: they come from a head of at most 8192 bytes, each field costing at most 13
+  bytes more, plus the fixed values and paths), the in buffer (65798), the header block (16384), one
+  STDIN record (16392). About 131 KiB per upstream, 8.2 MiB for 64; HTTP/2 four per connection.
+  Proved as a bound on the slot's state (`php-bounded`), whatever FPM and the client do.
+
+## What gets proved
+
+Pure (http and fcgi crates):
+
+| Theorem | Statement |
+|---|---|
+| `conf-code`, `conf-ok` (extended) | the parser equals the spec with `php`, `front`, `static`, several index names; an accepted config has safe socket paths of at most 107 bytes, `front` and `static` only in PHP sites, front scripts ending in `.php` |
+| `conf-nophp`, `dispatch-plain` | a block without `php` gives no PHP option, and dispatch on it is today's `sway`/`route`: the server without PHP is unchanged |
+| `only-php` | headline 1: when dispatch says PHP, the script's segments are safe (`path-safe`), its last ends in `.php`, it lies under no `static` prefix and no `location`, and the site has `php` |
+| `split-sound` | the script and `PATH_INFO` joined are the decoded path (script cases), the script holds exactly one segment ending in `.php`, its last; for the front controller, the script is the `front` line's and `PATH_INFO` is empty |
+| `front-only-missing` | the front controller is chosen only when the path's lookup said ENOENT or ENOTDIR, never for a file that exists, a 403, a `.php` path, or under `static` |
+| `no-source` | headline 2: in a PHP site, a path with a script-like segment (D7) is never a file reply |
+| `host-known` | `HTTP_HOST` and `SERVER_NAME` are known names (HOSTS-PLAN.md H3) |
+| `params-exact` (restated) | the 18 values and the converted fields, as FCGI-PLAN.md |
+| `request-order-streamed` | opening, any number of nonempty STDIN records, the empty one: the order of FCGI-PLAN.md `request-order`, STDIN contents joined being the content |
+| `pass-fields` | the reply's fields are PHP's minus D20's set, plus `Date` and HSTS once; none hop-by-hop |
+| `status-range` | the status sent is 200 to 599, or 502/503/504 of the server's |
+
+I/O (`tlsweb/specs/Lib.antt`, `tlsweb/proofs/`):
+
+| Theorem | Statement |
+|---|---|
+| `connect-configured` | every `connect` is to the `php` path of the site the request was picked for |
+| `script-checked` | headline 3: the `SCRIPT_FILENAME` of every request sent is root ++ `/` ++ the path of an `openat2` beneath that site's root, with today's `how`, whose `fstat` said regular file, earlier in the same move (D10 says what this leaves to trust) |
+| `stdin-exact`, `no-truncated-body` | the STDIN records written to an upstream, joined, are a prefix of the request's content (`feed-content`); the empty STDIN record is written once, only after End, so never after Abort |
+| `reply-length` | with PHP's `Content-Length`, the reply ends normally only when the body sent has exactly that length |
+| `reply-exact`, `no-truncated-reply` | the body sent (chunks joined, DATA joined) is STDOUT after the header block; the last chunk, END_STREAM and (for a close-delimited HTTP/1.0 body) close_notify come only after END_REQUEST with REQUEST_COMPLETE; HEAD, 204 and 304 send none |
+| `upstream-closed` | every upstream descriptor is closed exactly once, on every way the request or the client connection ends (timeouts, EOF, errors, RST_STREAM, GOAWAY): unlike files (STATIC-PLAN.md D5) an upstream outlives a move, so this proof is at every end |
+| `php-bounded` | D29's bound on the slot, and at most 64 upstreams |
+| `upstream-deadline` | an upstream without progress for 60 s is ended (`Deadline.antt`) |
+| `InOrder`, `H2Order` (restated) | the PHP moves in the allowed order; reads and writes on an upstream descriptor only within them |
+
+Assumed: the kernel's `RESOLVE_BENEATH` (as today), that FPM speaks FastCGI 1.0 as tested in
+FCGI-PLAN.md, and D10.
+
+## What is tested
+
+- `tests/tlsweb_php.py` (HTTP/1.1) and `tests/h2_php.py` (HTTP/2: curl, nghttp with small windows and
+  several streams), one throwaway container each with tlsweb and `php:8.4-fpm` by digest sharing a
+  socket in a tmpfs, no network, a fixture docroot. Cases:
+  - dispatch: an existing `.php`; a missing `.php` (404 from the server); `/index.php/a/b`
+    (`PATH_INFO`); pretty URLs to the front controller, `/api/...` to the second one; directory
+    index `index.php`; `/x.PHP`, `/wp-config.php.bak`, `/x.phtml`: 404 with no source in the body; a
+    symlinked `.php`: 404; a `.php` under `static`: 404; an image under `static` whose bytes are
+    `<?php echo "ran"; ?>` asked as `/up/x.jpg/y.php` and `/up/x.jpg`: never "ran"; POST to a
+    static file: 405; OPTIONS on a path: PHP's reply;
+  - params: a script that prints `$_SERVER` as JSON, each value of D11 checked, `HTTP_PROXY` absent,
+    duplicate fields merged, HTTP/2 cookie crumbs joined, `:authority` as `HTTP_HOST`;
+  - bodies: 0, 1, 16383, 16384, 16385 bytes, 1 MiB, 8 MiB (SHA-256 echoed by PHP); chunked: 411;
+    over a site's `body_max`: 413 without FPM seeing a request; a 100 MiB body with no `body_max` reaches PHP; `Expect: 100-continue` with FPM down: 502 and no
+    100; a client cut mid-body: PHP never logs a complete request; a script that answers without
+    reading a 4 MiB body;
+  - backpressure: PHP reading STDIN slowly (the client's sends stall, the server's memory stays flat),
+    a client reading a 32 MiB PHP output slowly (FPM's writes stall);
+  - replies: Status, absolute and local Location, three `Set-Cookie`, every D20 field set by PHP and
+    dropped, PHP's `Content-Length` (exact: kept-alive; too short or too long: cut; two values: 502), a 16384-byte block (ok) and 16385 (502), a long block over HTTP/2 (CONTINUATION), 204,
+    304, HEAD;
+  - failures: no socket (502), FPM stopped (502), a script killed by `request_terminate_timeout`
+    before and after output (502; cut reply: no last chunk, RST_STREAM), a script sleeping 61 s (504),
+    `pm.max_children` exhausted with a small backlog, five PHP streams on one HTTP/2 connection (the
+    fifth waits);
+  - a stub FastCGI responder (`tests/fcgi_stub.py`) for replies PHP cannot produce: bad records,
+    a bare CR, a 1xx Status, a record of 65535 bytes, STDERR past 64 KiB, END_REQUEST OVERLOADED.
+- `release.sh`: both suites join the release (FCGI-PLAN.md O-4), the FPM image pinned by digest.
+- The rig, the acceptance test: `rigs/php/slot/php.conf` with both sites (WordPress and Joomla blocks
+  as D4 to D6), `./rig.sh slot tlsweb slot/php.conf`, `./compare.py --proto both nginx-a slot`
+  without `--host-as`. Goal: 0 differences on all 158 requests over both protocols, except the
+  differences already listed as by design (Cache-Control, `nosniff` and `charset` on files, the
+  server's own pages, no Last-Modified on 304) and the two the owner chose (dot segments and a directory
+  without index, both 404); `slot@h1` against `slot@h2`: 0. A new legitimate difference gets a rule in
+  `compare.py` and a line in its README, as the README asks.
+- Benchmarks: the owner runs them on the demos box, one round per build: a WordPress home page and a
+  REST GET through tlsweb and through nginx, HTTP/1.1 and HTTP/2, and a 64 MiB upload. Never on the Mac.
+
+## Negative controls
+
+At the end of `controls.txt`, each refused by proof: dispatch takes the *last* `.php` segment instead
+of the first; the `.php` comparison without case for execution; no `static` check; the front
+controller on 403; the front controller for a missing `.php`; a location routed to PHP; D7's
+script-like rule dropped for `.php~`; `SCRIPT_FILENAME` from the raw (encoded) path; `HTTP_HOST`
+before the 421 check; `HTTPS` off; the empty STDIN record written on Abort; a STDIN record of 16385
+bytes; credit given before the upstream buffer is empty; `Transfer-Encoding` or `Strict-Transport-Security`
+from PHP passed; a reply ended normally one byte short of PHP's `Content-Length`; a 1xx status accepted; the last chunk without END_REQUEST; an upstream not closed on
+RST_STREAM; `connect` to a path other than the site's; the 60 s timeout raised; the per-process cap
+raised past the descriptor bound.
+
+## Phases
+
+All start once `site/hosts` and `http/body-streaming` are merged. P1 and P2 to P3 are independent and
+can run in parallel; P4 needs P1 to P3; P5 needs P4; P6 and P7 follow.
+
+| Phase | What | Done when |
+|---|---|---|
+| P1 | fcgi crate: `opening`, `stdin`, `stdin_end`; the 18-value description; `pass_field` and the status range | `request-order-streamed`, `params-exact`, `pass-fields`, `status-range`; `tests/fcgi_fpm.py` passes with the streamed request |
+| P2 | http crate config: `php`, `front`, `static`, several index names, in site blocks; `docs/config.md` | `conf-code`, `conf-ok`, `conf-nophp` |
+| P3 | http crate dispatch: `php_split`, `dispatch` over the filesystem facts as inputs | `only-php`, `split-sound`, `front-only-missing`, `no-source`, `dispatch-plain`, `host-known` |
+| P4 | tlsweb HTTP/1.1: `accept4` with address and `getsockname`; the upstream in the slot; `socket`, `connect` and the upstream fd in `Allows.antt` and `Lib.antt`; dispatch on the head; STDIN as a streaming handler; reply head and chunked body; 502/503/504; deadlines; caps | `connect-configured`, `script-checked`, `stdin-exact`, `no-truncated-body`, `reply-exact`, `no-truncated-reply`, `upstream-closed`, `php-bounded`, `upstream-deadline`, `InOrder`; `tests/tlsweb_php.py` |
+| P5 | h2 crate and tlsweb HTTP/2: parked PHP streams, 4 upstreams per connection, CONTINUATION on send, DATA from STDOUT within the windows, RST_STREAM paths, idle rule | `H2Order` with the PHP moves; `tests/h2_php.py`, h2spec with a PHP site |
+| P6 | Controls, matrix rows (FCGI-PLAN.md C-004, C-006, C-008, C-009, C-017 from "passed through" to proved end to end; RFC 3875 server rows), `release.sh` | every control refused, `./release.sh` passes |
+| P7 | Rig: `slot/php.conf`, the acceptance run, the README's slot section; the owner's benchmark round | the comparison above; HTTP-PLAN.md progress line |
+
+## Decisions settled with the owner (2026-12-21)
+
+Unix socket only (D1); same paths in tlsweb and FPM (D2); the script-like segment list in PHP sites
+only (D7); 411 for bodies of unknown length (D14); `server_port` line, default 443 (D11, D30);
+PHP's reason phrase when it gives a valid one, else the table (D19); STDERR dropped, PHP logs through
+php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 503 (D28).
+
+## Decisions settled with the owner, second round (2026-12-21)
+
+- PHP never runs in `location` folders (D3).
+- `static PREFIX` for upload folders (D5).
+- No server cap on PHP bodies by default, optional `body_max` (D13, D31).
+- PHP's `Content-Length` kept and enforced (D32).
+- A directory without an index stays 404, as Caddy (RFC 9110 15.5.4 allows 404 to hide what exists).
+- Dot segments stay 404. Relative references such as `url(../../img/x.jpg)` in a stylesheet are
+  resolved by the browser against the stylesheet's URL (RFC 3986 5.2) before it sends the request, so
+  the server receives `/img/x.jpg`: that use is not affected. Only hand-made requests carry `..`.
+
+## Open decisions (for the owner)
+
+None.
+
+## Progress
+
+- 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
+  and `http/body-streaming` (phases done, not merged).
+- 2026-12-21: owner's answers: D1, D2, D7, D14, D28 as drafted; `server_port` line (D30); PHP's
+  reason phrase when valid (D19); STDERR dropped (D25). Still open: PHP in locations, upload folders,
+  body cap, PHP's Content-Length, dot segments and directories without an index.
+- 2026-12-21: second round: all settled (D3, D5, D13 with D31, D32, both 404s); no open decision left.
+- 2026-12-21: P1 done in the fcgi crate. `opening`, `stdin` (0 < length ≤ 16384, a precondition) and
+  `stdin_end` (`request-order-streamed`, `streamed-ok`; `request` is now the opening, then the body
+  stream: `request-split`); the description has 18 values, the four new ones slots 14 to 17, always
+  sent, the caller giving `https` and `200` (`params-exact` restated, `metas-18`); `pass_field` and
+  `passed` (`pass-fields`), `status_of` (`status-range`), `reason_of` (PHP's phrase only when Status
+  has a nonempty valid one, D19), `clen_of` (D32, `clen-one`). `./fcgiverdict.sh` passes, 72 of 72
+  PHP-FPM checks with the streamed request, 21 new `fcgi*` controls refused.

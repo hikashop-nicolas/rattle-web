@@ -151,28 +151,55 @@ fn tls(out: &mut Vec<u8>, https: bool)
     }
 }
 
-// The params of a request: description d (14 values, see the spec), TLS or not, request fields fs.
+// The CGI/1.1 meta-variables of description d: values 0 to 5, then 6 to 13.
+#[total]
+fn script_metas(out: &mut Vec<u8>, d: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ G.enc (G.script_metas d.now) }
+{
+    always(out, b"GATEWAY_INTERFACE", b"CGI/1.1");
+    always(out, b"SERVER_SOFTWARE", b"rattle-web");
+    meta(out, b"REQUEST_METHOD", d, 0, false);
+    meta(out, b"SCRIPT_FILENAME", d, 1, false);
+    meta(out, b"SCRIPT_NAME", d, 2, false);
+    meta(out, b"PATH_INFO", d, 3, true);
+    meta(out, b"QUERY_STRING", d, 4, false);
+    meta(out, b"REQUEST_URI", d, 5, false);
+}
+
+#[total]
+fn server_metas(out: &mut Vec<u8>, d: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ G.enc (G.server_metas d.now) }
+{
+    meta(out, b"DOCUMENT_ROOT", d, 6, false);
+    meta(out, b"SERVER_NAME", d, 7, false);
+    meta(out, b"SERVER_PORT", d, 8, false);
+    meta(out, b"SERVER_PROTOCOL", d, 9, false);
+    meta(out, b"REMOTE_ADDR", d, 10, false);
+    meta(out, b"REMOTE_PORT", d, 11, false);
+    meta(out, b"CONTENT_TYPE", d, 12, true);
+    meta(out, b"CONTENT_LENGTH", d, 13, true);
+}
+
+// Values 14 to 17 of the description (PHP-PLAN.md D11).
+#[total]
+fn more_metas(out: &mut Vec<u8>, d: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ G.enc (G.more_metas d.now) }
+{
+    meta(out, b"REQUEST_SCHEME", d, 14, false);
+    meta(out, b"SERVER_ADDR", d, 15, false);
+    meta(out, b"DOCUMENT_URI", d, 16, false);
+    meta(out, b"REDIRECT_STATUS", d, 17, false);
+}
+
+// The params of a request: description d (18 values, see the spec), TLS or not, request fields fs.
 #[total]
 pub fn params(d: &[Vec<u8>], https: bool, fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
     ensures { result ≡ G.params d.now https fs.now }
 {
     let mut out: Vec<u8> = Vec::new();
-    always(&mut out, b"GATEWAY_INTERFACE", b"CGI/1.1");
-    always(&mut out, b"SERVER_SOFTWARE", b"rattle-web");
-    meta(&mut out, b"REQUEST_METHOD", d, 0, false);
-    meta(&mut out, b"SCRIPT_FILENAME", d, 1, false);
-    meta(&mut out, b"SCRIPT_NAME", d, 2, false);
-    meta(&mut out, b"PATH_INFO", d, 3, true);
-    meta(&mut out, b"QUERY_STRING", d, 4, false);
-    meta(&mut out, b"REQUEST_URI", d, 5, false);
-    meta(&mut out, b"DOCUMENT_ROOT", d, 6, false);
-    meta(&mut out, b"SERVER_NAME", d, 7, false);
-    meta(&mut out, b"SERVER_PORT", d, 8, false);
-    meta(&mut out, b"SERVER_PROTOCOL", d, 9, false);
-    meta(&mut out, b"REMOTE_ADDR", d, 10, false);
-    meta(&mut out, b"REMOTE_PORT", d, 11, false);
-    meta(&mut out, b"CONTENT_TYPE", d, 12, true);
-    meta(&mut out, b"CONTENT_LENGTH", d, 13, true);
+    script_metas(&mut out, d);
+    server_metas(&mut out, d);
+    more_metas(&mut out, d);
     tls(&mut out, https);
     fields(&mut out, fs);
     out
@@ -387,4 +414,126 @@ pub fn kind_of(fs: &[(Vec<u8>, Vec<u8>)]) -> (usize, usize)
         return (3, 302);
     }
     (1, 200)
+}
+
+// ---- What the server passes on (PHP-PLAN.md D19, D20, D32) ----
+
+#[total]
+fn accel(x: &[u8]) -> bool
+    ensures { result ≡ G.accel x.now }
+{
+    x.len() >= 8 && x.split_at(8).0 == b"x-accel-"
+}
+
+// D20: whether a field from PHP is passed to the client.
+#[total]
+pub fn pass_field(n: &[u8]) -> bool
+    ensures { result ≡ G.pass_field n.now }
+{
+    let l = lowers(n);
+    let x = l.as_slice();
+    !(x == b"status" || x == b"connection" || x == b"keep-alive" || x == b"proxy-connection"
+        || x == b"transfer-encoding" || x == b"te" || x == b"trailer" || x == b"upgrade" || x == b"date"
+        || x == b"server" || x == b"strict-transport-security" || accel(x))
+}
+
+// PHP's fields that are passed on, in order.
+#[total]
+pub fn passed(fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ G.passed fs.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for f in fs {
+        if pass_field(f.0.as_slice()) {
+            out.push((crate::copy(f.0.as_slice(), 0, f.0.len()), crate::copy(f.1.as_slice(), 0, f.1.len())));
+        }
+    }
+    out
+}
+
+// D19: the status sent, 200 to 599; 502 for a malformed reply.
+#[total]
+pub fn status_of(fs: &[(Vec<u8>, Vec<u8>)]) -> usize
+    ensures { result ≡ G.status_of fs.now }
+{
+    let k = kind_of(fs);
+    if k.0 == 1 { k.1 } else if k.0 == 0 { 502 } else { 302 }
+}
+
+#[total]
+fn rchar(c: u8) -> bool
+    ensures { result ≡ G.rchar c }
+{
+    c == 9 || (c >= 32 && c <= 126) || c >= 128
+}
+
+#[total]
+fn rchars(v: &[u8]) -> bool
+    ensures { result ≡ G.rchars v.now }
+{
+    for &c in v {
+        if !rchar(c) {
+            return false;
+        }
+    }
+    true
+}
+
+// D19: PHP's reason phrase when its Status gives a valid one, else None (the server's table).
+#[total]
+pub fn reason_of(fs: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
+    ensures { result ≡ G.reason_of fs.now }
+{
+    let k = kind_of(fs);
+    if !(k.0 == 1 && count(b"status", fs) == 1) {
+        return None;
+    }
+    let v = first(b"status", fs);
+    let s = v.as_slice();
+    if !(status_ok(s) && s.len() > 4) {
+        return None;
+    }
+    let r = s.split_at(4).1;
+    if !rchars(r) {
+        return None;
+    }
+    Some(crate::copy(r, 0, r.len()))
+}
+
+#[total]
+fn dstep(s: (bool, usize), c: u8) -> (bool, usize)
+    ensures { result ≡ G.dstep s c }
+{
+    if s.0 && c >= 48 && c <= 57 && s.1 <= 922337203685477579 {
+        (true, s.1 * 10 + (c as usize - 48))
+    } else {
+        (false, 0)
+    }
+}
+
+#[total]
+fn clen_val(v: &[u8]) -> (usize, usize)
+    ensures { result ≡ G.clen_val v.now }
+{
+    let mut s: (bool, usize) = (true, 0);
+    for &c in v {
+        s = dstep(s, c);
+    }
+    if s.0 && v.len() > 0 { (1, s.1) } else { (2, 0) }
+}
+
+// D32: PHP's Content-Length: (0, 0) none, (1, n) one 1*DIGIT value n, (2, 0) anything else (502).
+#[total]
+pub fn clen_of(fs: &[(Vec<u8>, Vec<u8>)]) -> (usize, usize)
+    ensures { result ≡ G.clen_of fs.now }
+{
+    let n = count(b"content-length", fs);
+    if n == 0 {
+        return (0, 0);
+    }
+    if n > 1 {
+        return (2, 0);
+    }
+    let v = first(b"content-length", fs);
+    clen_val(v.as_slice())
 }

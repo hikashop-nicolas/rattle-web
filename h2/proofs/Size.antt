@@ -1,0 +1,41 @@
+-- RFC 9110 4.1 (S-007) over HTTP/2: a request whose field list, as RFC 9113 6.5.2 counts it (name,
+-- value and 32 octets per field), is at most MAX_LIST (8192, what we advertise) is never the 431
+-- of big_list: open_rq stores it with its fields, so reply-is-http gives it the reply its request
+-- earns. An 8000-octet :path fits when the other fields count at most 155 (:method GET and :scheme
+-- https count 86). HPACK sets no limit on a string; the engine's only other size gate is the encoded
+-- block, MAX_BLOCK (8192 octets: an 8000-octet :path literal with an indexed name takes 8004).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, Bool, [], true, false, length, ltb, cond, ℕ, ◌+◌, ◌≡◌, ◌++◌, ◌∷◌, ◌||◌, ◌≤◌, refl
+from Rattle.h2.specs use MAX_LIST
+from Rattle.h2.specs.Serve use Fld, big_from, big_list, w_path
+
+-- The field list's size, RFC 9113 6.5.2.
+abbrev pub lsize : List Fld → ℕ
+lsize [] = 0
+lsize (f ∷ fs) = length f.0 + length f.1 + 32 + lsize fs
+
+pub lsize-append : (a b : List Fld) → lsize (a ++ b) ≡ lsize a + lsize b
+lsize-append [] b = grind
+lsize-append (f ∷ a) b = grind (lsize-append a b)
+
+pub big-from-fits : (acc : ℕ) (fs : List Fld) → acc + lsize fs ≤ MAX_LIST → big_from acc fs ≡ false
+big-from-fits acc [] h = grind (h)
+big-from-fits acc (f ∷ fs) h =
+    let rec = big-from-fits (acc + length f.0 + length f.1 + 32) fs (grind (h)) in
+    grind (h, rec)
+
+pub list-fits : (fs : List Fld) → lsize fs ≤ MAX_LIST → big_list fs ≡ false
+list-fits fs h = big-from-fits 0 fs (grind (h))
+
+-- The request entry open_rq makes, (s, big_list fs, cond (big_list fs) [] fs, 0): not over the
+-- size, with all its fields.
+pub entry-fits : (fs : List Fld) → lsize fs ≤ MAX_LIST
+    → (big_list fs ≡ false) × (cond (big_list fs) [] fs ≡ fs)
+entry-fits fs h = (list-fits fs h, grind (list-fits fs h))
+
+-- An :path of up to 8000 octets among fields that count at most 155 more.
+pub path-8000 : (a b : List Fld) (p : List ℕ) → length p ≤ 8000 → lsize a + lsize b ≤ 155
+    → big_list (a ++ ((w_path, p) ∷ b)) ≡ false
+path-8000 a b p hp hr =
+    list-fits (a ++ ((w_path, p) ∷ b)) (grind (lsize-append a ((w_path, p) ∷ b), hp, hr))

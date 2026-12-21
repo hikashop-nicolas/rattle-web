@@ -3,7 +3,7 @@ from RattleGenerated.Prelude use
     ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
     ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from Rattle.fcgi.specs use
-    Rec, render_all, rec_parse, r_size, content, begin_body, app_status, protocol_status, RID,
+    Rec, render, render_all, rec_parse, r_size, content, begin_body, app_status, protocol_status, RID,
     BEGIN_REQUEST, ABORT_REQUEST, END_REQUEST, PARAMS, STDIN, STDOUT, STDERR
 
 -- A Responder request and its reply (§5, §6.2, Appendix B), one request per connection (D2), as
@@ -30,6 +30,47 @@ request_recs p b = (BEGIN_REQUEST, RID, begin_body) ∷ (stream PARAMS p ++ stre
 
 abbrev pub request : List ℕ → List ℕ → List ℕ
 request p b = render_all (request_recs p b)
+
+-- ---- Sending the body as it comes (PHP-PLAN.md D15) ----
+
+-- The opening: BEGIN_REQUEST and the whole PARAMS stream, sent before any of the body.
+abbrev pub opening_recs : List ℕ → List Rec
+opening_recs p = (BEGIN_REQUEST, RID, begin_body) ∷ stream PARAMS p
+
+abbrev pub opening : List ℕ → List ℕ
+opening p = render_all (opening_recs p)
+
+-- D15: one STDIN record holds at most one TLS record's worth of content.
+abbrev pub STDIN_MAX : ℕ
+STDIN_MAX = 16384
+
+-- One nonempty STDIN record; the empty one ends the stream (§5.3).
+abbrev pub stdin : List ℕ → List ℕ
+stdin c = render (STDIN, RID, c)
+
+abbrev pub stdin_end : List ℕ
+stdin_end = render (STDIN, RID, [])
+
+-- The pieces a caller sends, each 0 < length ≤ STDIN_MAX, their records and their bytes.
+abbrev pub pieces_ok : List (List ℕ) → Bool
+pieces_ok [] = true
+pieces_ok (c ∷ cs) = ltb 0 (length c) && leb (length c) STDIN_MAX && pieces_ok cs
+
+abbrev pub stdin_recs : List (List ℕ) → List Rec
+stdin_recs [] = []
+stdin_recs (c ∷ cs) = (STDIN, RID, c) ∷ stdin_recs cs
+
+abbrev pub stdins : List (List ℕ) → List ℕ
+stdins [] = []
+stdins (c ∷ cs) = stdin c ++ stdins cs
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (c ∷ cs) = c ++ joined cs
+
+-- A streamed request: the opening, the pieces one STDIN record each, the empty STDIN record.
+abbrev pub streamed : List ℕ → List (List ℕ) → List ℕ
+streamed p cs = opening p ++ stdins cs ++ stdin_end
 
 -- §5.4: "The Web server sends a FCGI_ABORT_REQUEST record to abort a request" (D7: on a timeout).
 abbrev pub abort : List ℕ
