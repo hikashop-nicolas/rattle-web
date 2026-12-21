@@ -12,8 +12,11 @@ part of `release.sh` yet.
 
 ## Needs
 
-Docker with Compose v2, Python 3.9 or later (standard library only), curl. Nothing is installed
-on the host. Host ports 18451 to 18454 on 127.0.0.1.
+Docker with Compose v2, Python 3.9 or later, curl. Host ports 18451 to 18454 on 127.0.0.1.
+Nothing is installed on the host outside this folder: `./rig.sh up` makes `.venv/` (git-ignored)
+with the HTTP/2 client `compare.py` uses, the pure-Python `h2` 4.3.0, `hpack` 4.1.0 and
+`hyperframe` 6.1.0, pinned by SHA-256 in `requirements.txt`. HTTP/1.1 needs only the standard
+library; `compare.py` reruns itself under `.venv` when it exists.
 
 ## Commands
 
@@ -22,14 +25,23 @@ Run them from `rigs/php/`.
 | Command | What it does |
 |---|---|
 | `./rig.sh up` | From nothing: writes `.env`, builds the FPM image, starts everything, installs and seeds both sites, checks the seed, takes a snapshot. A few minutes the first time (image build and downloads). Run again, it only restarts what is missing. |
-| `./compare.py FRONT_A FRONT_B` | The differential test. FRONT is `nginx-a`, `nginx-b`, `nginx-broken`, `slot` or `HOST:PORT`. |
-| `./rig.sh selftest` | `nginx-a` against `nginx-b` must give no difference; `nginx-a` against `nginx-broken` must give some. |
+| `./compare.py FRONT_A FRONT_B` | The differential test. FRONT is `nginx-a`, `nginx-b`, `nginx-broken`, `slot` or `HOST:PORT`, optionally with `@h1` or `@h2`. |
+| `./rig.sh selftest` | `nginx-a` against `nginx-b` over HTTP/1.1 and HTTP/2, and each against itself h1 against h2, must give no difference; `nginx-a` against `nginx-broken` must give some over each protocol. |
+| `./rig.sh slot nginx` / `slot tlsweb [CONF]` / `slot stop` | (Re)starts the slot front: the reference nginx, or `../../out/tlsweb` (or `TLSWEB=path`) with `slot/static.conf` or CONF. See "The slot". |
 | `./rig.sh reset` | Back to the seeded snapshot (both databases and every folder PHP writes to). `compare.py` does it before each front. |
 | `./rig.sh status` | The containers. |
 | `./rig.sh down` | Removes containers and volumes. `down --all` also deletes `.env`. |
 
-`compare.py` options: `--only 'wp/*'` (an fnmatch pattern on case names), `--no-reset`,
-`--out DIR`, `--max-diff-lines N`.
+`compare.py` options:
+
+- `--proto h1|h2|both` (default `h1`). `both` runs each front over each protocol and makes four
+  comparisons: A against B over HTTP/1.1, the same over HTTP/2, and A's and B's own HTTP/1.1
+  against their HTTP/2. `nginx-a@h1 nginx-a@h2` compares one front across protocols only.
+- `--set all|static` (default `all`): the full list, or the static-only subset (see "The slot").
+- `--host-as FRONT=NAME`: send NAME as `Host` (HTTP/1.1) or `:authority` (HTTP/2) to that front,
+  SNI unchanged. Only for today's tlsweb, which answers 421 to `wp.localhost` (see "The slot").
+- `--only 'wp/*'` (an fnmatch pattern on case names), `--no-reset`, `--out DIR`,
+  `--max-diff-lines N`.
 
 ## What is in the rig
 
@@ -47,7 +59,8 @@ the database only: no update checks, no outbound mail (`sendmail_path = /bin/tru
 off. The fronts need no network to PHP: they reach FPM through the socket in the shared
 `fpmsock` volume and read the code from the `sites` volume, mounted read-only.
 
-Every front serves HTTPS (TLS 1.3, a self-signed certificate made at `up`) for two names,
+Every front serves HTTPS (TLS 1.3, HTTP/1.1 and HTTP/2 by ALPN, a self-signed certificate made
+at `up`) for two names,
 `wp.localhost` and `joomla.localhost`. The sites' own URLs are `https://wp.localhost/` and
 `https://joomla.localhost/`, without a port, so a reply does not depend on which host port it
 came through: `compare.py` connects to 127.0.0.1 and the front's port and sends the site's
@@ -81,8 +94,9 @@ exist only for these local throwaway sites. Nothing prints them, and `compare.py
 
 ## The requests (cases.py)
 
-156 requests, run in order on each front, each on a new TLS connection, HTTP/1.1, with a cookie
-jar per site (cookies sent to every path of the site):
+158 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
+(one stream per connection, ALPN `h2` required), with a cookie jar per site (cookies sent to
+every path of the site):
 
 - anonymous GET and HEAD of home, posts, pages, child pages, categories, tags, archives,
   authors, search, page 2, RSS and Atom feeds, sitemaps, robots.txt, percent-encoded paths,
@@ -92,7 +106,7 @@ jar per site (cookies sent to every path of the site):
 - 404s through the CMS (unknown pages, a missing upload) and from the front (a missing `.php`);
 - what must stay hidden: draft, scheduled and protected posts by URL, by id and by REST;
   the password form, then the form POST and the unlocked post;
-- static files the front serves itself: GET, HEAD, `If-None-Match` and `If-Modified-Since`
+- static files the front serves itself: GET, HEAD, a percent-encoded file name, `If-None-Match` and `If-Modified-Since`
   (304, with that front's own ETag and Last-Modified), ranges (first bytes, suffix, `If-Range`,
   unsatisfiable 416), an uploaded image and a range of it;
 - WordPress REST: index, lists, `?rest_route=`, OPTIONS, anonymous POST (401), then with the
@@ -115,8 +129,12 @@ expectation failure, so a case that is broken the same way on both fronts is sti
 Before comparing, each front's replies are normalised for what differs from run to run:
 
 - headers not compared: `Date`, `Server`, `Connection`, `Keep-Alive`, `Transfer-Encoding`,
-  `Content-Length` (framing: the body itself is compared), `Strict-Transport-Security` (tlsweb
-  always sends it), `Alt-Svc`. `ETag` is compared for presence only (its format is the front's).
+  `Content-Length` (framing: the body itself is compared), `Strict-Transport-Security`, `Alt-Svc`.
+  `ETag` is compared for presence only (its format is the front's). `Content-Type` is not
+  compared on a 204 (no content: nginx sends one over HTTP/1.1, not over HTTP/2). `Location` is
+  resolved against the request URL first, so `/wp-admin/` equals `https://wp.localhost/wp-admin/`
+  (tlsweb writes the relative form). `Max-Age` in `Set-Cookie` is rounded to the minute
+  (WordPress derives it from an expiry time, one second off when the clock ticks between).
   Every other header is compared, value by value, per name;
 - random values learned from the run, then replaced everywhere in it by numbered placeholders
   in order of appearance (`<cookie3>`, `<wpnonce12>`): cookie values of 12 characters or more,
@@ -127,6 +145,8 @@ Before comparing, each front's replies are normalised for what differs from run 
   date formats, Unix seconds, "5 mins ago") become `<NOW>`. Seeded content is dated 2024 and
   2099, so its dates are still compared;
 - character references (`&#109;`) are decoded: WordPress encodes e-mail addresses at random;
+- Joomla's schema.org `userInteractionCount` becomes `<hits>`: from the same snapshot, the same
+  request shows 1 or 2 on either protocol and either front. Visible hit counts stay compared;
 - bodies the front server writes itself (its 304, 416, directory redirect and missing-file
   pages) are not compared, only status and headers; binary bodies are compared by length and
   SHA-256.
@@ -135,47 +155,117 @@ Both fronts start from the same snapshot, so ids, counters and hits match.
 
 ## Output
 
-`out/compare-<time>-<A>-vs-<B>/` (git-ignored):
+`out/compare-<time>-<A>-vs-<B>[-<proto>][-<set>]/` (git-ignored):
 
-- `summary.txt`: counts, then one line per differing case (`DIFF name: status 200 vs 404;
-  headers link, x-powered-by; body`) and per expectation failure;
+- `summary.txt`: per comparison, counts, then two INFO lines that are reported and never
+  counted as differences (`strict-transport-security`: present, absent or on some, with the
+  count of replies; `etag format`: the first static file's ETag with its hex runs masked, such as
+  `"<8 hex>-<4 hex>"` for nginx and `"<4 hex>-<8 hex>-<8 hex>"` for tlsweb), a FIELDS line (each
+  header that differs and in how many cases), then one line per differing case (`DIFF name:
+  status 200 vs 404; headers link, x-powered-by; body`) and per expectation failure;
 - `diff.txt`: a unified diff of the normalised status, headers and body for each differing case;
-- `<A>/` and `<B>/`: every normalised reply, one file per case, numbered in order.
+- `<front>@<proto>/`: every normalised reply of that run, one file per case, numbered in order.
 
-The exit status is 0 only when nothing differs and every expectation holds.
+The exit status is 0 only when no comparison differs and every expectation holds.
+
+## HTTP/1.1 against HTTP/2
+
+What legitimately differs between the protocols, and how the comparison treats it:
+
+- HTTP/2 has no reason phrase and no `Connection`, `Keep-Alive` or `Transfer-Encoding` (RFC 9113
+  8.2.2): reason phrases are never compared, those fields are ignored;
+- field names are lowercase in HTTP/2: names are compared without case, as in HTTP/1.1;
+- the request carries `:authority` instead of `Host`; PHP sees `HTTP_HOST` either way, and
+  `SERVER_PROTOCOL` is `HTTP/2.0` (no page of either CMS prints it);
+- nginx sends `Content-Type` on Joomla's 204 (API DELETE) over HTTP/1.1 and not over HTTP/2:
+  ignored on every 204.
+
+Nothing else differs on nginx: with these rules each nginx front gives the same replies, case by
+case, over both protocols. For rattle-web, `--proto both nginx-a slot` therefore also checks
+its own h1/h2 consistency: the `slot@h1 vs slot@h2` comparison must give 0.
 
 ## Self-test (2026-12-21)
 
-From `./rig.sh down` then `./rig.sh up` and `./rig.sh selftest`:
+From `./rig.sh down` then `./rig.sh up` (6 minutes, image cached) and `./rig.sh selftest`:
 
-- `nginx-a` against `nginx-b`: 156 requests, 0 differ, 0 expectation failures. The same
-  for `nginx-b` against `nginx-a` and `nginx-a` against the slot with its default nginx.
-- `nginx-a` against `nginx-broken`: 89 differ, 64 expectation failures: every pretty
+- `nginx-a` against `nginx-b`, `--proto both`: 158 requests, 0 differ, 0 expectation failures
+  over HTTP/1.1, the same over HTTP/2, and 0 for `nginx-a@h1` against `nginx-a@h2` and
+  `nginx-b@h1` against `nginx-b@h2`.
+- `nginx-a` against `nginx-broken`: 89 differ, 64 expectation failures over HTTP/1.1, and the
+  same 89 and 64 over HTTP/2: every pretty
   permalink, feed, sitemap and `/wp-json/` route is a 404 from nginx, the REST and API writes
   fail, and the comment, login, admin and upload flows break where they follow such a URL.
 
-## Plugging in rattle-web
+## The slot and rattle-web
 
-Put tlsweb in the `front` service with a `compose.override.yaml` next to `compose.yaml`
-(git-ignored here, as it holds a local setup):
-
-```yaml
-services:
-  front:
-    image: rattle-tlsweb:fcgi          # or SLOT_IMAGE=... in the environment
-    command: ["/tlsweb"]               # plus its config, once the URL-mapping step defines one
-    volumes:
-      - ./rattle/site.conf:/etc/rattle/site.conf:ro
-```
-
-then `SLOT_PORT=8443 docker compose --profile slot up -d front` and
-`./compare.py nginx-a slot`. The slot already mounts what rattle-web needs:
+`./rig.sh slot tlsweb [CONF]` puts tlsweb built from this repository in the `front` service:
+`slot/tlsweb.yaml` is a compose file layered on `compose.yaml` that runs `../../out/tlsweb`
+(made by `../../tlswebverdict.sh`, or any binary given as `TLSWEB=path`) from a pinned
+`debian:bookworm-slim` as user 65534, read-only, without capabilities, with CONF (default
+`slot/static.conf`) as `/config/rattle.conf`, listening on 8443 (`SLOT_PORT=8443`, mapped to
+18454). `./rig.sh slot nginx` puts the reference nginx back, `./rig.sh slot stop` removes it,
+`./rig.sh down` removes it too. A local variant can still go in a git-ignored
+`compose.override.yaml`. The slot mounts what rattle-web needs:
 
 - the docroots at the same paths as in PHP-FPM: `/srv/wordpress`, `/srv/joomla` (read-only).
   `SCRIPT_FILENAME` is a path in FPM's filesystem, so the paths must be equal;
 - the FPM socket at `/run/fpm/php-fpm.sock` (one connection per request, FCGI-PLAN.md D3);
-- `/certs` with `fullchain.pem` and `privkey.pem` for `wp.localhost` and `joomla.localhost`
-  (no ticket key file, which tlsweb accepts). tlsweb's host check must accept both names.
+- `/certs` with `fullchain.pem` and `privkey.pem` (a P-256 key) for `wp.localhost` and
+  `joomla.localhost` (no ticket key file, which tlsweb accepts).
+
+### What tlsweb needs for the site names
+
+tlsweb answers 421 to any `Host` or `:authority` other than `localhost` and its example name
+(`site_host` in `http/src/lib.rt`), so today every request for `wp.localhost` is a 421.
+Until it accepts configured names, `--host-as slot=localhost` sends it `localhost` (SNI stays the
+site's; tlsweb does not check SNI). That is enough for files, but not for PHP: WordPress and
+Joomla build their URLs from `HTTP_HOST`, so the FastCGI step needs tlsweb to accept
+`wp.localhost` and `joomla.localhost` themselves, for example a `host NAME` line in
+`rattle.conf` (one per site once `location` exists), and to pick the site's root by host.
+Drop `--host-as` then.
+
+### Static only: the first real-site check of folder serving
+
+Until FastCGI lands, tlsweb serves one folder and no PHP, so `slot/static.conf` is
+`root /srv/wordpress` and nothing else, and `--set static` sends only what a front answers from
+that folder: 19 WordPress requests (the static-file cases above, `readme.html`, dot segments,
+the `/wp-admin` directory redirect, a missing upload and a missing stylesheet, and a directory
+without an index file). On nginx the two 404s still go through WordPress's `index.php`.
+
+```sh
+./rig.sh slot tlsweb
+./compare.py --proto both --set static --host-as slot=localhost nginx-a slot
+```
+
+Never send the full list to a static-only tlsweb: it would serve `.php` files as source
+(`wp-config.php` included). The FastCGI step must route `.php` before files.
+
+Result on 2026-12-21 (tlsweb from this branch's sources, the static-files merge), the same over
+HTTP/1.1 and HTTP/2:
+
+- **Matches.** Status on 17 of 19 requests, and every body tlsweb sends from a file: the GET,
+  HEAD, a query string, a percent-encoded name, both ranges and `If-Range`, the image and a range
+  of it are byte-identical to nginx's. 304 for both `If-None-Match` and `If-Modified-Since`
+  (with tlsweb's own validators), 200 for a non-matching ETag, 416 past the end, the `/wp-admin`
+  301 to the same target (tlsweb writes it relative), 404 for missing files. `slot@h1 vs slot@h2`:
+  0 differences, so tlsweb answers the same over both protocols.
+- **Differs, by design or harmless.** `Cache-Control: no-cache` on every reply (nginx sends
+  none on files; `no-store` on tlsweb's own 3xx/4xx), `X-Content-Type-Options: nosniff`,
+  `charset=utf-8` on text types (nginx: `text/css`, `text/html`), `text/plain` for tlsweb's own
+  301/404/416 (nginx: `text/html`), no `Last-Modified` on 304 (RFC 9110 15.4.5 does not require
+  it), HSTS on every reply (INFO line), ETag `"size-sec-nsec"` (INFO line). Bodies of the 404s
+  differ because nginx hands them to WordPress (theme page) and tlsweb answers itself: that goes
+  away with the `index.php` fallback.
+- **Differs, to decide.** `/wp-includes/../readme.html` is 200 on nginx (it removes dot segments,
+  RFC 3986 5.2.4) and 404 on tlsweb (STATIC-PLAN.md D3 refuses `.` and `..` segments). Browsers
+  never send dot segments, so this only matters for hand-made requests. A directory without an
+  index file (`/wp-content/uploads/2024/03/`) is 403 on nginx, 404 on tlsweb (D6: no listings,
+  404).
+
+The slot back on nginx (`./rig.sh slot nginx`), the same command gives 0 differences on all four
+comparisons.
+
+## Plugging in FastCGI
 
 What the config must express, per site (the nginx files in `nginx/conf.d/` are the reference):
 
@@ -211,7 +301,8 @@ Request bodies up to 8 MB must reach PHP (nginx `client_max_body_size 8m`, PHP
 
 ## Limits
 
-- HTTP/1.1 only; an HTTP/2 run of the same cases is a later addition.
+- HTTP/2 runs one stream per connection, like HTTP/1.1 runs one request per connection:
+  multiplexing, server push (unused) and HTTP/2 flow control under load are not exercised.
 - Cookies go to every path of a site (no path scoping), which both CMSs accept.
 - The `nginx-broken` front shows one kind of breakage; it is a check of the tool, not a list
   of what a front can get wrong.
