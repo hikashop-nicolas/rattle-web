@@ -35,7 +35,9 @@ targets=("|          http/src/lib.rt       ./dev.sh"
          "h2serve|   h2/src/serve.rt       ./h2dev.sh"
          "fcgi|      fcgi/src/lib.rt       ./fcgidev.sh"
          "fcgiclient| fcgi/src/client.rt   ./fcgidev.sh"
-         "fcgicgi|   fcgi/src/cgi.rt       ./fcgidev.sh")
+         "fcgicgi|   fcgi/src/cgi.rt       ./fcgidev.sh"
+         "target|    http/proofs/Target.antt ./dev.sh"
+         "h2size|    h2/proofs/Size.antt   ./h2dev.sh")
 
 die() { echo "controls: setup failed: $*" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"

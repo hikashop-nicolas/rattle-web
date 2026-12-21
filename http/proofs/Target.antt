@@ -1,0 +1,125 @@
+-- RFC 9112 3 and RFC 9110 4.1 (M-014, S-007), RECOMMENDED: support request lines, and URIs in
+-- them, of at least 8000 octets. Any well-formed head of at most head_max (8192) bytes is read
+-- whole: the reader never stops inside it (no 414, 431 or early 400), the head ends exactly at
+-- its empty line, it parses to its request line and fields, and the reply is the one decided for
+-- that request (reply_on), never a limit reply. A request line of 8000 octets fits when its
+-- fields take at most 190 bytes with the final CRLF; a target of 8000 octets when the method and
+-- the fields take at most 180.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, true, ℕ,
+    ◌&&◌, ◌||◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, ⊤
+from std.Path use ap, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append
+from Rattle.http.specs use
+    split_from, split_head, stop, lscan, head_max, parse_head, request_line, token, request_target,
+    http_version, Wire, wire, wire_ok, wires_ok, fields_wire, named, crlf_byte, chop, lastb, find,
+    answer_resp, served_resp, out_resp, reply_on, year_now, head_m, keep_with
+from Rattle.http.crate.proofs.Head use head-complete, request_line-avoid, wire-avoid
+from Rattle.http.crate.proofs.Grammar use request_line-complete
+from Rattle.http.crate.proofs.Reader use split-some-snoc, split-append, line-dead
+from Rattle.http.crate.proofs.Render use Line, Lines, line-last, split-line, split-fields
+
+-- The head: request-line CRLF *( field-line CRLF ) CRLF.
+abbrev pub req_head : List ℕ → List Wire → List ℕ
+req_head rl ws = rl ++ (13 ∷ (10 ∷ fields_wire ws))
+
+pub wires-lines : (ws : List Wire) → wires_ok ws ≡ true → Lines ws
+wires-lines [] _ = tt
+wires-lines (w ∷ ws) h =
+    let ok : wire_ok w ≡ true = grind (h) in
+    let ne : 1 ≤ length (wire w) = grind (length-append) in
+    ((ne, wire-avoid 13 refl refl refl w ok, wire-avoid 10 refl refl refl w ok), wires-lines ws (grind (h)))
+
+pub request-line-line : (rl : List ℕ) → request_line rl ≡ true → Line rl
+request-line-line rl ok =
+    let ne : eqb (length rl) 0 ≡ false = grind (ok) in
+    (grind (ne),
+     request_line-avoid 13 refl refl refl refl refl refl refl refl refl refl refl refl refl rl ok,
+     request_line-avoid 10 refl refl refl refl refl refl refl refl refl refl refl refl refl rl ok)
+
+-- Whatever follows it, a well-formed head ends at its own empty line.
+pub split-request : (rl : List ℕ) (ws : List Wire) (ys : List ℕ) → request_line rl ≡ true → wires_ok ws ≡ true
+    → split_head (req_head rl ws ++ ys) ≡ Some (req_head rl ws, ys)
+split-request rl ws ys ok hs =
+    let ln = request-line-line rl ok in
+    let ll = line-last rl ln in
+    let shape : req_head rl ws ++ ys ≡ rl ++ (13 ∷ (10 ∷ (fields_wire ws ++ ys))) = append_assoc rl _ ys in
+    let st = split-line [] rl (fields_wire ws ++ ys) ln in
+    let fs = split-fields ws ([] ++ chop rl) (lastb rl) ys ll.1 (wires-lines ws hs) in
+    let back : (([] ++ chop rl) ++ (lastb rl ∷ (13 ∷ (10 ∷ [])))) ++ fields_wire ws ≡ req_head rl ws =
+      grind (ll.0, append_assoc) in
+    ap (λ z. split_from [] z) shape ∙ st ∙ fs ∙ ap (λ z. Some (z, ys)) back
+
+-- A split, once found, stays where it is as more bytes come.
+pub split-extend : (p z h r : List ℕ) → split_head p ≡ Some (h, r) → split_head (p ++ z) ≡ Some (h, r ++ z)
+split-extend p [] h r e = rw (append-nil p, append-nil r) e
+split-extend p (a ∷ z) h r e =
+    let one : split_head (p ++ [ a ]) ≡ Some (h, r ++ [ a ]) = split-some-snoc [] p h r a e in
+    let rec = split-extend (p ++ [ a ]) z h (r ++ [ a ]) one in
+    rw (← append_assoc p [ a ] z, ← append_assoc r [ a ] z) rec
+
+-- So no proper prefix of a head that ends where it should has ended yet.
+pub prefix-open : (p z ys : List ℕ) → split_head ((p ++ z) ++ ys) ≡ Some (p ++ z, ys) → 1 ≤ length z
+    → split_head p ≡ None
+prefix-open p z ys whole nz = go (split_head p) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → split_head p ≡ o → split_head p ≡ None
+    go None e = e
+    go (Some hr) e =
+      let ext : split_head (p ++ (z ++ ys)) ≡ Some (hr.0, hr.1 ++ (z ++ ys)) = split-extend p (z ++ ys) hr.0 hr.1 e in
+      let same : ◌≡◌ {A = Option (List ℕ × List ℕ)} (Some (p ++ z, ys)) (Some (hr.0, hr.1 ++ (z ++ ys))) =
+        sym whole ∙ ap split_head (append_assoc p z ys) ∙ ext in
+      let hz : p ++ z ≡ hr.0 = cc (same) in
+      let pe : p ≡ hr.0 ++ hr.1 = split-append [] p hr.0 hr.1 e in
+      absurd (grind (hz, pe, nz, length-append))
+
+-- The reader reads a well-formed head of at most head_max bytes to its end: on every proper
+-- prefix, stop is false (neither the limit, 414 or 431, nor a dead line, the early 400).
+pub head-read : (rl : List ℕ) (ws : List Wire) → request_line rl ≡ true → wires_ok ws ≡ true
+    → length (req_head rl ws) ≤ head_max
+    → (p z : List ℕ) → p ++ z ≡ req_head rl ws → 1 ≤ length z → stop p ≡ false
+head-read rl ws ok hs hl p z e nz =
+    let whole : split_head ((p ++ z) ++ []) ≡ Some (p ++ z, []) =
+      rw (e) (split-request rl ws [] ok hs) in
+    let unsplit : split_head p ≡ None = prefix-open p z [] whole nz in
+    let short : leb head_max (length p) ≡ false = grind (e, hl, nz, length-append) in
+    let parsed : parse_head (p ++ z) ≡ Some (rl, named ws) = rw (e) (head-complete 0 rl ws ok hs) in
+    live (eqb (lscan (0, []) p).0 2) refl unsplit short parsed
+  where
+    live : (b : Bool) → eqb (lscan (0, []) p).0 2 ≡ b → split_head p ≡ None → leb head_max (length p) ≡ false
+        → parse_head (p ++ z) ≡ Some (rl, named ws) → stop p ≡ false
+    live false q o s _ = grind (o, s, q)
+    live true q o s pz =
+      let dead : parse_head (p ++ z) ≡ None = line-dead p z (grind (q)) in
+      absurd (grind (dead, pz))
+
+-- And the reply to what was read is the request's own: never a limit reply.
+pub head-answer : (rl : List ℕ) (ws : List Wire) (ys : List ℕ) (tls : Bool) (now : ℕ)
+    → request_line rl ≡ true → wires_ok ws ≡ true
+    → answer_resp tls now (req_head rl ws ++ ys) ≡ out_resp tls now (reply_on tls (year_now now) rl (named ws) ys) true (head_m rl)
+head-answer rl ws ys tls now ok hs =
+    grind (split-request rl ws ys ok hs, head-complete 0 rl ws ok hs)
+
+pub head-served : (rl : List ℕ) (ws : List Wire) (ys : List ℕ) (now : ℕ)
+    → request_line rl ≡ true → wires_ok ws ≡ true → keep_with rl (named ws) ys ≡ true
+    → served_resp now (req_head rl ws ++ ys) ≡ out_resp true now (reply_on true (year_now now) rl (named ws) ys) false (head_m rl)
+head-served rl ws ys now ok hs k =
+    grind (split-request rl ws ys ok hs, head-complete 0 rl ws ok hs, k)
+
+-- M-014: a request line of up to 8000 octets, its fields (with the final CRLF) in 190 bytes.
+pub line-8000 : (rl : List ℕ) (ws : List Wire) → length rl ≤ 8000 → length (fields_wire ws) ≤ 190
+    → length (req_head rl ws) ≤ head_max
+line-8000 rl ws a b = grind (a, b, length-append)
+
+-- S-007: a request target (any of the four forms) of up to 8000 octets, the method and the
+-- fields (with the final CRLF) in 180 bytes: method SP target SP HTTP/x.y CRLF fields.
+pub target-8000 : (m t v : List ℕ) (ws : List Wire)
+    → token m ≡ true → request_target t ≡ true → http_version v ≡ true
+    → length t ≤ 8000 → length m + length (fields_wire ws) ≤ 180
+    → (request_line (m ++ (32 ∷ (t ++ (32 ∷ v)))) ≡ true)
+      × (length (req_head (m ++ (32 ∷ (t ++ (32 ∷ v)))) ws) ≤ head_max)
+target-8000 m t v ws hm ht hv a b =
+    let v8 : eqb (length v) 8 ≡ true = grind (hv) in
+    (request_line-complete m t v hm ht hv, grind (a, b, v8, length-append))
