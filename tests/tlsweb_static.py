@@ -1,6 +1,6 @@
 """tlsweb serving a folder (STATIC-PLAN.md): files, the index, 301, 304, 206, 404, 403, path attacks, dotfiles,
 symlinks out of the root, large files in pieces to a slow reader, a file changed mid-reply, and a bad config.
-HTTP/1.1 only: HTTP/2 file replies are phase S5. Not run by check.sh.
+HTTP/1.1; tests/h2_static.py has the HTTP/2 side. Not run by check.sh.
 
 Writes /config/rattle.conf and a site under /srv, so run it only in a throwaway Linux container, as release.sh does:
   docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-web-check:3237c14 python3 /t/tests/tlsweb_static.py /t/out/tlsweb
@@ -25,6 +25,7 @@ write(ROOT + "/app.js", b"1;\n")
 write(ROOT + "/data.json", b"{}\n")
 write(ROOT + "/pic.PNG", b"\x89PNG....")
 write(ROOT + "/blob.bin", b"\x00\x01\x02")
+for e in ("htm", "mjs", "JPEG", "wasm"): write(ROOT + "/t." + e, b"t")
 write(ROOT + "/docs/index.html", b"<p>docs</p>\n")
 write(ROOT + "/empty/keep.txt", b"k")
 write(ROOT + "/.env", b"SECRET=1\n")
@@ -88,7 +89,8 @@ try:
     check("validators", et is not None and re.fullmatch(rb'"[0-9a-f]+-[0-9a-f]+-[0-9a-f]+"', et) is not None and lm is not None, head_of(r))
     for p, ct in [(b"/style.css", b"text/css; charset=utf-8"), (b"/app.js", b"text/javascript; charset=utf-8"),
                   (b"/data.json", b"application/json"), (b"/pic.PNG", b"image/png"), (b"/blob.bin", b"application/octet-stream"),
-                  (b"/a%20b.txt", b"text/plain; charset=utf-8")]:
+                  (b"/a%20b.txt", b"text/plain; charset=utf-8"), (b"/t.htm", b"text/html; charset=utf-8"),
+                  (b"/t.mjs", b"text/javascript; charset=utf-8"), (b"/t.JPEG", b"image/jpeg"), (b"/t.wasm", b"application/wasm")]:
         r = ask(get(p))
         check("type " + p.decode(), code(r) == b"200" and field(r, b"Content-Type") == ct, head_of(r))
     r = ask(get(b"/docs/"))
@@ -116,6 +118,7 @@ try:
     check("kept connection: two files", re.findall(rb"HTTP/1\.1 ([0-9]{3}) ", r) == [b"200", b"200"] and r.endswith(b"1;\n"), r[-40:])
     r = ask(get(b"/missing.html"))
     check("404", code(r) == b"404" and sts in r, head_of(r))
+    check("404 text does not speak of one page", b"only the page" not in r, r)
     r = ask(get(b"/fifo"))
     check("not a regular file: 403", code(r) == b"403", head_of(r))
     attacks = [b"/..", b"/../outside.txt", b"/docs/../index.html", b"/%2e%2e/outside.txt", b"/%2E%2E/outside.txt",

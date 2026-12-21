@@ -137,6 +137,8 @@ if [[ "$h2s" =~ ^([0-9]+)\ tests,\ ([0-9]+)\ passed,\ ([0-9]+)\ skipped,\ ([0-9]
 else
     bad "h2spec: '${h2s:-no summary line}', want all of at least $h2spec_min passed"
 fi
+# A site's files over HTTP/2 (STATIC-PLAN.md S5), in the h2tools image for curl, nghttp and h2spec.
+[[ -f "$work/snap/tests/h2_static.py" ]] && suite h2_static tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_static.py /rel/tlsweb
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Latest negative-control run, if any: logs/controls-*/summary.txt of this checkout (./controls.sh).
