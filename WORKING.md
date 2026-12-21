@@ -10,6 +10,12 @@ HTTP-PLAN.md is the plan and the progress log; README.md describes the project.
 - In a new git worktree, run `./setup-worktree.sh` once: it links `upstream/` (the compiler checkout,
   953 MB, not in git) from the main checkout and makes `logs/` and `out/`.
 
+## Serving a folder
+
+tlsweb serves the files of one folder when `/config/rattle.conf` exists; its format is in
+`docs/config.md`, the design and proofs in `STATIC-PLAN.md`. `tests/tlsweb_static.py` writes a config
+and a site under `/srv`, so it runs only in a throwaway container (release.sh does that).
+
 ## The build queue
 
 All scripts that use Docker source `lock.sh` and take turns on one lock (`.git/build.lock`, shared by
@@ -48,7 +54,7 @@ from a `git archive` snapshot, never from the working tree. Under the build queu
   `tlsweb` and `web` are byte-identical to `tlsweb.verdict` and `web.verdict` (same `rattle_binary` rule);
 - exports both through a temp file and a rename to `out/release/<rev>/` after checking the copy's SHA-256;
 - runs `smoke.py` and `tests/conformance.py` on that `web`, and every `tests/tlsweb_*.py` of the revision
-  (the five known ones must exist) on that `tlsweb`: one container each, no network, the binary mounted
+  (the six known ones must exist) on that `tlsweb`: one container each, no network, the binary mounted
   read-only, a fresh throwaway P-256 certificate in /certs (an empty writable /certs for
   `tlsweb_ticketkey`). Real certificates are never mounted;
 - runs the HTTP/2 checks (`tests/tlsweb_h2_run.sh`: curl, idle GOAWAY, `tests/tlsweb_h2cases.py`,
