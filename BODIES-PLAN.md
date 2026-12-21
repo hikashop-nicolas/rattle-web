@@ -249,6 +249,10 @@ is too slow is ended (B-2).
     only by a renamed proof field).
   - Merged with main (URL mappings) and checked again: the trials, the three verdicts, `./check.sh`, and
     `./release.sh` on the merge.
+  - Merged with main again (the last Tested rows, PHP P1, T-038 with its `h2_step` order): `sink_step`
+    now also says it never ends waiting in the HTTP/2 state (result 3, tag 8), which `stage` needs for T-038;
+    the trials, the three verdicts, `./check.sh` (301) and the 39 controls whose anchors the merge moved
+    (`logs/controls-merge2`: all refused, two older ones only by a renamed proof field) pass again.
 - **Still open:** B-3; D19 below.
 - **Decided by the owner (2026-12-21):** D15, D16 (204 for PUT included), D18, and `stream_max` fixed at 64 MiB.
 
