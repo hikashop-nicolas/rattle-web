@@ -1,0 +1,83 @@
+-- RFC 9111 (caching), the origin server's side: every response carries exactly one
+-- Cache-Control, no-cache for the page (200, 206, 304) and no-store for the rest.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, true, not, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from Rattle.http.specs use
+    f_cc, cached, page_reply, w_no_cache, w_no_store, count_named, eq_bytes, ieq,
+    resp_for, part_resp, f_close, sent, bare, dated, imf, stamp, f_date, range_first, range_last
+from std.Path use ap, ◌∙◌
+from Rattle.http.crate.proofs.Ranges use upto, upto-at
+
+-- The field name as count_named matches it: lower case (ieq lowers its first argument only).
+abbrev pub w_cc_l : List ℕ
+w_cc_l = [ 99, 97, 99, 104, 101, 45, 99, 111, 110, 116, 114, 111, 108 ]
+
+-- The 304 (12), the HEAD 200 (1) and every 206 (16 and up) carry the Cache-Control of the
+-- 200 to GET (0): RFC 9110 15.4.5 (S-281) and 15.3.7 (S-260).
+pub cc-304 : f_cc 12 ≡ f_cc 0
+cc-304 = refl
+
+pub cc-head : f_cc 1 ≡ f_cc 0
+cc-head = refl
+
+pub cc-206 : (k : ℕ) → leb 16 k ≡ true → f_cc k ≡ f_cc 0
+cc-206 k h = grind (h)
+
+-- Every other reply is no-store.
+pub cc-other : (k : ℕ) → page_reply k ≡ false → (f_cc k).1 ≡ w_no_store
+cc-other k h = grind (h)
+
+-- The only values sent: no-cache or no-store, directives without arguments.
+pub cc-values : (k : ℕ) → (eq_bytes (f_cc k).1 w_no_cache || eq_bytes (f_cc k).1 w_no_store) ≡ true
+cc-values k = go (page_reply k) refl
+  where
+    go : (b : Bool) → page_reply k ≡ b → (eq_bytes (f_cc k).1 w_no_cache || eq_bytes (f_cc k).1 w_no_store) ≡ true
+    go true e = grind (e)
+    go false e = grind (e)
+
+-- No reply's own fields hold a Cache-Control: replies 0 to 15 by computation, the 206s
+-- by their field names.
+pub low-cc : upto (λ k. eqb (count_named (resp_for k true).2 w_cc_l) 0
+    && eqb (count_named (resp_for k false).2 w_cc_l) 0) 15 ≡ true
+low-cc = refl
+
+pub part-cc : (f l : ℕ) (c : Bool) → count_named ((part_resp f l).2 ++ cond c [ f_close ] []) w_cc_l ≡ 0
+part-cc f l true = refl
+part-cc f l false = refl
+
+pub resp-cc : (k : ℕ) (c : Bool) → count_named (resp_for k c).2 w_cc_l ≡ 0
+resp-cc k c = go (leb 16 k) c refl
+  where
+    lo : leb 16 k ≡ false → (eqb (count_named (resp_for k true).2 w_cc_l) 0
+        && eqb (count_named (resp_for k false).2 w_cc_l) 0) ≡ true
+    lo e = upto-at (λ j. eqb (count_named (resp_for j true).2 w_cc_l) 0
+        && eqb (count_named (resp_for j false).2 w_cc_l) 0) 15 k low-cc (grind (e))
+    go : (b c2 : Bool) → leb 16 k ≡ b → count_named (resp_for k c2).2 w_cc_l ≡ 0
+    go true true e = grind (e, part-cc (range_first k) (range_last k) true)
+    go true false e = grind (e, part-cc (range_first k) (range_last k) false)
+    go false true e = grind (lo e)
+    go false false e = grind (lo e)
+
+-- Date and Cache-Control in front: one more Cache-Control than the reply's own fields.
+pub front-cc : (d : List ℕ) (k : ℕ) (fs : List (List ℕ × List ℕ))
+    → count_named (f_date d ∷ (f_cc k ∷ fs)) w_cc_l ≡ suc (count_named fs w_cc_l)
+front-cc d k fs =
+    let i1 : ieq (f_date d).0 w_cc_l ≡ false = refl in
+    let i2 : ieq (f_cc k).0 w_cc_l ≡ true = refl in
+    grind (i1, i2)
+
+pub sent-fields : (k : ℕ) (c h : Bool) → (sent k c h).2 ≡ (resp_for k c).2
+sent-fields k c true = refl
+sent-fields k c false = refl
+
+-- Every response sent (out now k c hd renders this) has exactly one Cache-Control.
+pub cc-once : (now k : ℕ) (c hd : Bool) → count_named (dated (imf (stamp now)) (cached k (sent k c hd))).2 w_cc_l ≡ 1
+cc-once now k c hd =
+    let d = imf (stamp now) in
+    let a : count_named (dated d (cached k (sent k c hd))).2 w_cc_l ≡ suc (count_named (sent k c hd).2 w_cc_l) =
+      front-cc d k (sent k c hd).2 in
+    let b : count_named (sent k c hd).2 w_cc_l ≡ count_named (resp_for k c).2 w_cc_l =
+      ap (λ x. count_named x w_cc_l) (sent-fields k c hd) in
+    a ∙ ap suc (b ∙ resp-cc k c)

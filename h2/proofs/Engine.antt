@@ -1,0 +1,419 @@
+-- Connection engine: lemmas the code proofs use, and the theorems of the H5 row (part 1).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from native.List use length-append
+from std.Path use ap, sym, ◌∙◌
+from Rattle.h2.specs use Fr, render, render_all, b2, b4, frame_parse, f_len, payload, flag, be4, MAX_FRAME, END_STREAM, MAX_STREAMS, body_of, HEADERS, CONTINUATION, DATA, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE, ACK, STREAM_CLOSED
+from Rattle.h2.specs.Engine use
+    init_of, settle, settle_b, hbytes, obytes, Hr, St, Out, recv, on_parsed, dispatch, on_data, on_headers, on_cont,
+    on_rst, on_settings, on_ping, on_window, f_goaway, f_settings, none, Strm, put, grant, grant_n, avail, look, cwu, swu, f_wu, BIAS, MAX_WINDOW,
+    shifted, shift_ok, wins_ok, ids_le, bounded, calm, calm_fr, MAX_BLOCK, block, hdr_new, hdr_trail,
+    settle, with_ph, drop_strm, f_rst, with_tl, new_window, ended, endf, empty_block, start, Ev, err_of, bad, ret, P_INBLOCK, P_FIRST, P_IDLE, P_EVEN,
+    f_pong, f_ack, clamp, MAX_PINGS, MAX_SETTINGS
+
+-- ---- Lemmas for the code proofs ----
+
+pub render_all-append : (fs gs : List Fr) → render_all (fs ++ gs) ≡ render_all fs ++ render_all gs
+render_all-append [] gs = refl
+render_all-append (f ∷ fs) gs = grind (append_assoc, render_all-append fs gs)
+
+pub settle-bytes : (n s : ℕ) (h : Hr) → obytes (settle n s h) ≡ settle_b n s (hbytes h)
+settle-bytes n s h = grind (render_all-append, append-nil)
+
+pub init_of-pos : (k : ℕ) (p : List ℕ) (i cur : ℕ) → 0 < k → init_of k p i cur
+    ≡ init_of (k - 1) p (i + 6) (cond (eqb (b2 p i) 4) (b4 p (i + 2)) cur)
+unfolding init_of
+init_of-pos zero p i cur h = absurd (grind (h))
+init_of-pos (suc k) p i cur _ = grind
+
+pub init_of-zero : (p : List ℕ) (i cur : ℕ) → init_of 0 p i cur ≡ cur
+unfolding init_of
+init_of-zero p i cur = refl
+
+-- What frame_parse gives as the length is the frame's length field.
+pub parse-len : (m : List ℕ) (v : ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → frame_parse m ≡ Some v → v.5 ≡ f_len m
+parse-len m v h = grind (h)
+
+-- ---- goaway-last (§6.8, §5.4.1) ----
+
+-- A connection error leaves the state as it was (only the phase changes, in settle).
+pub data-err : (st : St) (fl s : ℕ) (p : List ℕ) → (on_data st fl s p).0 ≡ 3 → (on_data st fl s p).4 ≡ st
+data-err st fl s p h = grind (h)
+
+pub headers-err : (st : St) (fl s : ℕ) (p : List ℕ) → (on_headers st fl s p).0 ≡ 3 → (on_headers st fl s p).4 ≡ st
+headers-err st fl s p h = grind (h)
+
+pub cont-err : (st : St) (fl : ℕ) (p : List ℕ) → (on_cont st fl p).0 ≡ 3 → (on_cont st fl p).4 ≡ st
+cont-err st fl p h = grind (h)
+
+pub rst-err : (st : St) (s : ℕ) → (on_rst st s).0 ≡ 3 → (on_rst st s).4 ≡ st
+rst-err st s h = grind (h)
+
+pub settings-err : (st : St) (fl : ℕ) (p : List ℕ) → (on_settings st fl p).0 ≡ 3 → (on_settings st fl p).4 ≡ st
+settings-err st fl p h = grind (h)
+
+pub ping-err : (st : St) (fl : ℕ) (p : List ℕ) → (on_ping st fl p).0 ≡ 3 → (on_ping st fl p).4 ≡ st
+ping-err st fl p h = grind (h)
+
+pub window-err : (st : St) (s : ℕ) (p : List ℕ) → (on_window st s p).0 ≡ 3 → (on_window st s p).4 ≡ st
+window-err st s p h = grind (h)
+
+pub dispatch-err : (st : St) (k c t fl s : ℕ) (p : List ℕ) → (dispatch st k c t fl s p).0 ≡ 3
+    → (dispatch st k c t fl s p).4 ≡ st
+dispatch-err st k c t fl s p h = grind (h, data-err st fl s p, headers-err st fl s p, cont-err st fl p, rst-err st s,
+    settings-err st fl p, ping-err st fl p, window-err st s p)
+
+-- What a step that closes the connection sends: GOAWAY last, with the highest stream id seen before the
+-- step (after our SETTINGS, when the preface was wrong); the highest id does not change.
+abbrev pub Closing : St → Out → Type 0
+Closing st o = (pre : List Fr) × (c : ℕ) × (o.1 ≡ pre ++ (f_goaway st.4 c ∷ [])) × (o.3.4 ≡ st.4)
+
+pub settle-ph : (n s : ℕ) (h : Hr) → eqb h.0 3 ≡ false → (settle n s h).3.0 ≡ 2
+settle-ph n s h e = grind (e)
+
+pub parsed-closing : (st : St) (m : List ℕ) (o : Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)) → st.0 ≢ 3
+    → (on_parsed st m o).3.0 ≡ 3 → Closing st (on_parsed st m o)
+parsed-closing st m None n3 h = absurd (n3 h)
+parsed-closing st m (Some v) n3 h =
+    let cases : (v.0 ≡ 3) ⊎ ((v.0 < 3) ⊎ (3 < v.0)) = omega in
+    elim cases [
+        inl e ↦ ([], v.1, grind (e), grind (e))
+      | inr ne ↦
+          let d : Hr = dispatch st v.0 v.1 v.2 v.3 v.4 (payload m) in
+          let dcases : (d.0 ≡ 3) ⊎ ((d.0 < 3) ⊎ (3 < d.0)) = omega in
+          elim dcases [
+              inl de ↦ let same : d.4 ≡ st = dispatch-err st v.0 v.1 v.2 v.3 v.4 (payload m) de in
+                  ([], d.1, grind (ne, de, same), grind (ne, de, same))
+            | inr dn ↦
+                let r : on_parsed st m (Some v) ≡ settle (9 + v.5) v.4 d = grind only (ne) in
+                let p2 : (settle (9 + v.5) v.4 d).3.0 ≡ 2 = settle-ph (9 + v.5) v.4 d (grind only (dn)) in
+                absurd (grind_qf only (h, r, p2)) ] ]
+
+-- goaway-last: once closed, nothing more is read (so no new stream is processed); a step that closes
+-- sends GOAWAY last, carrying the highest stream id seen.
+pub closed-final : (st : St) (m : List ℕ) → st.0 ≡ 3 → recv st m ≡ (0, [], none, st)
+closed-final st m h = grind (h)
+
+pub goaway-last : (st : St) (m : List ℕ) → st.0 ≢ 3 → (recv st m).3.0 ≡ 3 → Closing st (recv st m)
+goaway-last st m n3 h =
+    let cases : (st.0 ≡ 0) ⊎ ((st.0 < 0) ⊎ (0 < st.0)) = omega in
+    elim cases [
+        inl z ↦ (f_settings ∷ [], 1, grind (z, h, n3), grind (z, h, n3))
+      | inr nz ↦ let r : recv st m ≡ on_parsed st m (frame_parse m) = grind (nz, n3) in
+          rw r (parsed-closing st m (frame_parse m) n3 (rw (← r) h)) ]
+
+-- ---- Flow control (§5.2, §6.9) ----
+
+pub look-put : (s a w : ℕ) (t : List Strm) → (look s t).0 ≢ 0 → a ≢ 0 → look s (put s a w t) ≡ (a, w)
+look-put s a w [] h _ = absurd (h refl)
+look-put s a w (x ∷ r) h ha =
+    let cases : (x.0 ≡ s) ⊎ ((x.0 < s) ⊎ (s < x.0)) = omega in
+    elim cases [
+        inl e ↦ grind (e, ha)
+      | inr ne ↦ grind (ne, look-put s a w r (grind (ne, h)) ha) ]
+
+-- window-respected: the DATA we may send on s fits the connection window, the stream's window (a window
+-- at or below zero gives nothing, §6.9.2), a frame and what is asked; both windows lose exactly that much.
+pub window-respected : (st : St) (s want : ℕ)
+    → (grant_n st s want ≤ avail st.5) × (grant_n st s want ≤ avail (look s st.9).1)
+    × (grant_n st s want ≤ MAX_FRAME) × (grant_n st s want ≤ want)
+    × (avail (grant st s want).1.5 + grant_n st s want ≡ avail st.5)
+window-respected st s want = (grind, grind, grind, grind, grind)
+
+pub window-debited : (st : St) (s want : ℕ) → 0 < grant_n st s want
+    → (look s (grant st s want).1.9 ≡ ((look s st.9).0, (look s st.9).1 - grant_n st s want))
+    × (avail (look s (grant st s want).1.9).1 + grant_n st s want ≡ avail (look s st.9).1)
+window-debited st s want h =
+    let live : (look s st.9).0 ≢ 0 = λ z. absurd (grind (h, z)) in
+    let l : look s (grant st s want).1.9 ≡ ((look s st.9).0, (look s st.9).1 - grant_n st s want) =
+      look-put s (look s st.9).0 ((look s st.9).1 - grant_n st s want) st.9 live live in
+    (l, grind (l, h))
+
+-- window-replenished: every DATA frame that does not end the connection is given back to the
+-- connection window at once, read or refused; an accepted one that does not end its stream, to the
+-- stream's window too. (Our receive windows never shrink, so no client is left waiting on us.)
+pub window-replenished : (st : St) (fl s : ℕ) (p : List ℕ) → 0 < length p → (on_data st fl s p).0 ≢ 3
+    → (rest : List Fr) × ((on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ rest)
+window-replenished st fl s p hn h3 =
+    (cond (eqb (look s st.9).0 0 || eqb (look s st.9).0 2) [] (swu fl s p), grind (hn, h3))
+
+pub window-replenished-stream : (st : St) (fl s : ℕ) (p : List ℕ) → 0 < length p → (on_data st fl s p).0 ≡ 0
+    → flag fl END_STREAM ≡ false → (on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ f_wu s (length p) ∷ []
+window-replenished-stream st fl s p hn h0 he = grind (hn, h0, he)
+
+-- And DATA reaches on_data once the connection runs and no field block is open.
+pub data-dispatched : (st : St) (fl s : ℕ) (p : List ℕ) → st.1 ≡ 0 → eqb st.0 1 ≡ false
+    → dispatch st 0 0 0 fl s p ≡ on_data st fl s p
+data-dispatched st fl s p h1 h0 = grind (h1, h0)
+
+-- ---- The stream table keeps its bounds ----
+
+pub length-put : (s a w : ℕ) (t : List Strm) → length (put s a w t) ≤ length t
+length-put s a w [] = grind
+length-put s a w (x ∷ r) = grind (length-put s a w r)
+
+pub wins-put : (s a w : ℕ) (t : List Strm) → wins_ok t ≡ true → w ≤ BIAS + MAX_WINDOW → wins_ok (put s a w t) ≡ true
+wins-put s a w [] h hw = refl
+wins-put s a w (x ∷ r) h hw = grind (h, hw, wins-put s a w r (grind (h)) hw)
+
+pub ids-put : (l s a w : ℕ) (t : List Strm) → ids_le l t ≡ true → ids_le l (put s a w t) ≡ true
+ids-put l s a w [] h = refl
+ids-put l s a w (x ∷ r) h = grind (h, ids-put l s a w r (grind (h)))
+
+pub ids-mono : (l l' : ℕ) (t : List Strm) → ids_le l t ≡ true → l ≤ l' → ids_le l' t ≡ true
+ids-mono l l' [] h hl = refl
+ids-mono l l' (x ∷ r) h hl = grind (h, hl, ids-mono l l' r (grind (h)) hl)
+
+pub wins-push : (t : List Strm) (x : Strm) → wins_ok t ≡ true → x.2 ≤ BIAS + MAX_WINDOW → wins_ok (t ++ (x ∷ [])) ≡ true
+wins-push [] x h hx = grind (hx)
+wins-push (y ∷ r) x h hx = grind (h, wins-push r x (grind (h)) hx)
+
+pub ids-push : (l : ℕ) (t : List Strm) (x : Strm) → ids_le l t ≡ true → x.0 ≤ l → ids_le l (t ++ (x ∷ [])) ≡ true
+ids-push l [] x h hx = grind (hx)
+ids-push l (y ∷ r) x h hx = grind (h, ids-push l r x (grind (h)) hx)
+
+pub look-win : (s : ℕ) (t : List Strm) → wins_ok t ≡ true → (look s t).1 ≤ BIAS + MAX_WINDOW
+look-win s [] h = grind
+look-win s (x ∷ r) h = grind (h, look-win s r (grind (h)))
+
+pub length-shifted : (nw ow : ℕ) (t : List Strm) → length (shifted nw ow t) ≡ length t
+length-shifted nw ow [] = refl
+length-shifted nw ow (x ∷ r) = grind (length-shifted nw ow r)
+
+pub wins-shifted : (nw ow : ℕ) (t : List Strm) → shift_ok nw ow t ≡ true → wins_ok (shifted nw ow t) ≡ true
+wins-shifted nw ow [] h = refl
+wins-shifted nw ow (x ∷ r) h = grind (h, wins-shifted nw ow r (grind (h)))
+
+pub ids-shifted : (l nw ow : ℕ) (t : List Strm) → ids_le l t ≡ true → ids_le l (shifted nw ow t) ≡ true
+ids-shifted l nw ow [] h = refl
+ids-shifted l nw ow (x ∷ r) h = grind (h, ids-shifted l nw ow r (grind (h)))
+
+pub calm-append : (l : ℕ) (fs gs : List Fr) → calm l (fs ++ gs) ≡ (calm l fs && calm l gs)
+calm-append l [] gs = grind
+calm-append l (f ∷ fs) gs = grind (calm-append l fs gs)
+
+pub ruleset table_facts = (length-put, wins-put, ids-put, ids-mono, wins-push, ids-push, look-win, length-shifted,
+    wins-shifted, ids-shifted, calm-append)
+
+-- ---- Each handler keeps the bounds and sends only calm frames ----
+
+-- After a handler: bounds kept, frames calm, a stream error names a stream at or below the highest id,
+-- and the highest id never goes down.
+abbrev pub Good : St → ℕ → Hr → Type 0
+Good st s h = (bounded h.4 ≡ true) × (calm h.4.4 h.2 ≡ true) × (eqb h.0 2 ≡ true → s ≤ h.4.4) × (st.4 ≤ h.4.4)
+
+pub data-good : (st : St) (fl s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st s (on_data st fl s p)
+data-good st fl s p h = (grind (h, table_facts), grind (h, table_facts), λ e. grind (h, e), grind (h))
+
+pub rst-good : (st : St) (s : ℕ) → bounded st ≡ true → Good st s (on_rst st s)
+rst-good st s h = (grind (h, table_facts), grind (h), λ e. grind (h, e), grind (h))
+
+pub ping-good : (st : St) (fl s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st s (on_ping st fl p)
+ping-good st fl s p h = (grind (h), grind (h), λ e. grind (h, e), grind (h))
+
+pub window-good : (st : St) (s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st s (on_window st s p)
+window-good st s p h = (grind (h, table_facts), grind (h), λ e. grind (h, e), grind (h))
+
+pub settings-good : (st : St) (fl s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st s (on_settings st fl p)
+settings-good st fl s p h = (grind (h, table_facts), grind (h), λ e. grind (h, e), grind (h))
+
+-- bounded without the block fields: what block needs from the state it is given.
+abbrev pub core : St → Bool
+core st = leb st.0 3 && leb (length st.9) MAX_STREAMS
+    && leb st.8.0 1000 && leb st.8.1 1000 && leb st.8.2 1000 && leb st.8.3 1000
+    && leb st.5 (BIAS + MAX_WINDOW) && wins_ok st.9 && ids_le st.4 st.9
+
+pub block-bounded : (st : St) (fl s e k : ℕ) (frag : List ℕ) (emp : Bool) → core st ≡ true → length frag ≤ 8192
+    → s ≤ st.4 → (emp ≡ true → st.8.3 < 1000) → bounded (block st fl s e k frag emp).4 ≡ true
+block-bounded st fl s e k frag emp hc hf hs he = grind (hc, hf, hs, he)
+
+pub core-of : (st : St) → bounded st ≡ true → core st ≡ true
+core-of st h = grind (h)
+
+pub new-core : (st : St) (fl s : ℕ) → bounded st ≡ true → st.4 < s
+    → core (with_tl st s (cond (leb MAX_STREAMS (length st.9)) st.9
+        (st.9 ++ ((s, cond (flag fl END_STREAM) 2 1, new_window st.6) ∷ [])))) ≡ true
+new-core st fl s h hl =
+    let x : Strm = (s, cond (flag fl END_STREAM) 2 1, new_window st.6) in
+    let wx : x.2 ≤ BIAS + MAX_WINDOW = grind in
+    let im : ids_le s st.9 ≡ true = ids-mono st.4 s st.9 (grind (h)) (omega (hl)) in
+    let cases : (leb MAX_STREAMS (length st.9) ≡ true) ⊎ (leb MAX_STREAMS (length st.9) ≡ false) = grind in
+    elim cases [
+        inl full ↦ grind (h, full, im)
+      | inr room ↦ grind (h, room, im, length-append st.9 (x ∷ []), wins-push st.9 x (grind (h)) wx,
+          ids-push s st.9 x im (grind)) ]
+
+pub trail-core : (st : St) (fl s : ℕ) → bounded st ≡ true
+    → core (with_tl st st.4 (put s (cond (flag fl END_STREAM) (ended (look s st.9).0) (look s st.9).0) (look s st.9).1 st.9)) ≡ true
+trail-core st fl s h = grind (h, table_facts)
+
+pub headers-bounded : (st : St) (fl s : ℕ) (p : List ℕ) → bounded st ≡ true → bounded (on_headers st fl s p).4 ≡ true
+headers-bounded st fl s p h =
+    let frag : List ℕ = body_of HEADERS fl p in
+    let cases : (st.4 < s) ⊎ (s ≤ st.4) = omega in
+    elim cases [
+        inl lt ↦
+          let t2 : List Strm = cond (leb MAX_STREAMS (length st.9)) st.9
+              (st.9 ++ ((s, cond (flag fl END_STREAM) 2 1, new_window st.6) ∷ [])) in
+          let nc : core (with_tl st s t2) ≡ true = new-core st fl s h lt in
+          grind (h, lt, nc, block-bounded (with_tl st s t2) fl s (endf fl) 3 frag (empty_block fl frag) nc,
+            block-bounded (with_tl st s t2) fl s (endf fl) 1 frag (empty_block fl frag) nc)
+      | inr le ↦
+          let t2 : List Strm = put s (cond (flag fl END_STREAM) (ended (look s st.9).0) (look s st.9).0) (look s st.9).1 st.9 in
+          let tc : core (with_tl st st.4 t2) ≡ true = trail-core st fl s h in
+          grind (h, le, tc, block-bounded (with_tl st st.4 t2) fl s (endf fl) 2 frag (empty_block fl frag) tc) ]
+
+pub cont-bounded : (st : St) (fl : ℕ) (p : List ℕ) → bounded st ≡ true → bounded (on_cont st fl p).4 ≡ true
+cont-bounded st fl p h = grind (h, length-append st.10 p, core-of st h, block-bounded st fl st.1 st.2 st.3 (st.10 ++ p) (empty_block fl p) (core-of st h))
+
+pub headers-good : (st : St) (fl s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st s (on_headers st fl s p)
+headers-good st fl s p h = (headers-bounded st fl s p h, grind (h), λ e. grind (h, e), grind (h))
+
+pub cont-good : (st : St) (fl s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st st.1 (on_cont st fl p)
+cont-good st fl s p h = (cont-bounded st fl p h, grind (h), λ e. grind (h, e), grind (h))
+
+pub condg : (st : St) (s : ℕ) (b : Bool) (x y : Hr) → (b ≡ true → Good st s x) → (b ≡ false → Good st s y)
+    → Good st s (cond b x y)
+condg st s true x y f g = f refl
+condg st s false x y f g = g refl
+
+pub badg : (st : St) (s q : ℕ) → bounded st ≡ true → (err_of q).0 ≡ 3 → Good st s (bad st q)
+badg st s q h e = (h, refl, λ x. absurd (grind (x, e)), grind)
+
+pub retg : (st : St) (s : ℕ) (ev : Ev) → bounded st ≡ true → Good st s (ret st [] ev)
+retg st s ev h = (h, refl, λ x. absurd (grind (x)), grind)
+
+pub contg : (st : St) (t fl s : ℕ) (p : List ℕ) → bounded st ≡ true
+    → (not (eqb st.1 0) && not (eqb t CONTINUATION && eqb s st.1)) ≡ false → eqb t CONTINUATION ≡ true
+    → Good st s (on_cont st fl p)
+contg st t fl s p h f1 ft =
+    let g = cont-good st fl s p h in
+    (g.0, g.1, λ e. grind (f1, ft, e, g.2 e), g.3)
+
+pub dispatch-good : (st : St) (k c t fl s : ℕ) (p : List ℕ) → bounded st ≡ true → Good st s (dispatch st k c t fl s p)
+dispatch-good st k c t fl s p h =
+    condg st s (not (eqb st.1 0) && not (eqb t CONTINUATION && eqb s st.1)) (bad st P_INBLOCK)
+      (cond (eqb st.0 1 && not (eqb t SETTINGS && not (flag fl ACK))) (bad st P_FIRST) (cond (eqb k 1) (ret st [] none) (cond (eqb k 2) (cond (ltb st.4 s) (3, c, [], none, st) (2, c, [], none, st)) (cond (eqb t DATA) (on_data st fl s p) (cond (eqb t HEADERS) (on_headers st fl s p) (cond (eqb t RST_STREAM) (on_rst st s) (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))))))))))))
+      (λ _. badg st s P_INBLOCK h refl) (λ f1.
+    condg st s (eqb st.0 1 && not (eqb t SETTINGS && not (flag fl ACK))) (bad st P_FIRST)
+      (cond (eqb k 1) (ret st [] none) (cond (eqb k 2) (cond (ltb st.4 s) (3, c, [], none, st) (2, c, [], none, st)) (cond (eqb t DATA) (on_data st fl s p) (cond (eqb t HEADERS) (on_headers st fl s p) (cond (eqb t RST_STREAM) (on_rst st s) (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none)))))))))))
+      (λ _. badg st s P_FIRST h refl) (λ _.
+    condg st s (eqb k 1) (ret st [] none)
+      (cond (eqb k 2) (cond (ltb st.4 s) (3, c, [], none, st) (2, c, [], none, st)) (cond (eqb t DATA) (on_data st fl s p) (cond (eqb t HEADERS) (on_headers st fl s p) (cond (eqb t RST_STREAM) (on_rst st s) (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))))))))))
+      (λ _. retg st s none h) (λ _.
+    condg st s (eqb k 2) (cond (ltb st.4 s) (3, c, [], none, st) (2, c, [], none, st))
+      (cond (eqb t DATA) (on_data st fl s p) (cond (eqb t HEADERS) (on_headers st fl s p) (cond (eqb t RST_STREAM) (on_rst st s) (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none)))))))))
+      (λ _. condg st s (ltb st.4 s) (3, c, [], none, st) (2, c, [], none, st)
+        (λ _. (h, refl, λ x. absurd (grind (x)), grind)) (λ n. (h, refl, λ _. grind (n), grind))) (λ _.
+    condg st s (eqb t DATA) (on_data st fl s p)
+      (cond (eqb t HEADERS) (on_headers st fl s p) (cond (eqb t RST_STREAM) (on_rst st s) (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))))))))
+      (λ _. data-good st fl s p h) (λ _.
+    condg st s (eqb t HEADERS) (on_headers st fl s p)
+      (cond (eqb t RST_STREAM) (on_rst st s) (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none)))))))
+      (λ _. headers-good st fl s p h) (λ _.
+    condg st s (eqb t RST_STREAM) (on_rst st s)
+      (cond (eqb t SETTINGS) (on_settings st fl p) (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))))))
+      (λ _. rst-good st s h) (λ _.
+    condg st s (eqb t SETTINGS) (on_settings st fl p)
+      (cond (eqb t PING) (on_ping st fl p) (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none)))))
+      (λ _. settings-good st fl s p h) (λ _.
+    condg st s (eqb t PING) (on_ping st fl p)
+      (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0)) (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))))
+      (λ _. ping-good st fl s p h) (λ _.
+    condg st s (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0))
+      (cond (eqb t WINDOW_UPDATE) (on_window st s p) (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none)))
+      (λ _. retg st s (6, 0, 0, 0, 0) h) (λ _.
+    condg st s (eqb t WINDOW_UPDATE) (on_window st s p)
+      (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))
+      (λ _. window-good st s p h) (λ _.
+    condg st s (eqb t CONTINUATION) (on_cont st fl p)
+      (ret st [] none)
+      (λ ft. contg st t fl s p h f1 ft) (λ _.
+    retg st s none h))))))))))))
+
+-- settle keeps the bounds and sends calm frames (GOAWAY on 0, RST_STREAM on a stream at or below last).
+pub settle-good : (st : St) (n s : ℕ) (h : Hr) → Good st s h
+    → (bounded (settle n s h).3 ≡ true) × (calm (settle n s h).3.4 (settle n s h).1 ≡ true)
+settle-good st n s h g = (grind (g.0, table_facts), grind (g.0, g.1, g.2, calm-append))
+
+pub parsed-good : (st : St) (m : List ℕ) (o : Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)) → bounded st ≡ true
+    → (bounded (on_parsed st m o).3 ≡ true) × (calm (on_parsed st m o).3.4 (on_parsed st m o).1 ≡ true)
+parsed-good st m None h = (h, refl)
+parsed-good st m (Some v) h =
+    let cases : (v.0 ≡ 3) ⊎ ((v.0 < 3) ⊎ (3 < v.0)) = omega in
+    elim cases [
+        inl e3 ↦
+          let a = settle-good st (9 + v.5) v.4 (v.0, v.1, [], none, st) (h, refl, λ e. absurd (grind (e, e3)), grind) in
+          (grind (e3, a.0), grind (e3, a.1))
+      | inr n3 ↦
+          let b = settle-good st (9 + v.5) v.4 (dispatch st v.0 v.1 v.2 v.3 v.4 (payload m))
+            (dispatch-good st v.0 v.1 v.2 v.3 v.4 (payload m) h) in
+          (grind (n3, b.0), grind (n3, b.1)) ]
+
+pub start-bounded : bounded start ≡ true
+start-bounded = refl
+
+-- bounded-state: from any bounded state (the start is one), every step leads to a bounded state.
+pub bounded-state : (st : St) (m : List ℕ) → bounded st ≡ true → bounded (recv st m).3 ≡ true
+bounded-state st m h = grind (h, (parsed-good st m (frame_parse m) h).0)
+
+-- no-idle-frames: every frame a step sends is on stream 0 or on a stream at or below the highest id the
+-- client used, and none is DATA, HEADERS or PUSH_PROMISE.
+pub no-idle-frames : (st : St) (m : List ℕ) → bounded st ≡ true → calm (recv st m).3.4 (recv st m).1 ≡ true
+no-idle-frames st m h = grind (h, (parsed-good st m (frame_parse m) h).1)
+
+-- ---- Stream states (§5.1), for every state and frame ----
+
+-- idle: anything but HEADERS and PRIORITY is a connection error PROTOCOL_ERROR.
+pub idle-data : (st : St) (fl s : ℕ) (p : List ℕ) → st.4 < s → on_data st fl s p ≡ bad st P_IDLE
+idle-data st fl s p h = grind (h)
+
+pub idle-rst : (st : St) (s : ℕ) → st.4 < s → on_rst st s ≡ bad st P_IDLE
+idle-rst st s h = grind (h)
+
+pub idle-window : (st : St) (s : ℕ) (p : List ℕ) → 0 < s → st.4 < s → on_window st s p ≡ bad st P_IDLE
+idle-window st s p h0 h = grind (h0, h)
+
+-- §5.1.1: even ids are refused.
+pub even-headers : (st : St) (fl s : ℕ) (p : List ℕ) → s % 2 ≡ 0 → on_headers st fl s p ≡ bad st P_EVEN
+even-headers st fl s p h = grind (h)
+
+-- half-closed (remote) and closed: DATA is a stream error STREAM_CLOSED.
+pub closed-data : (st : St) (fl s : ℕ) (p : List ℕ) → s ≤ st.4 → (eqb (look s st.9).0 0 || eqb (look s st.9).0 2) ≡ true
+    → ((on_data st fl s p).0 ≡ 2) × ((on_data st fl s p).1 ≡ STREAM_CLOSED)
+closed-data st fl s p h1 h2 = (grind (h1, h2), grind (h1, h2))
+
+-- open: END_STREAM on accepted DATA makes it half-closed (remote).
+pub data-ends-stream : (st : St) (fl s : ℕ) (p : List ℕ) → (on_data st fl s p).0 ≡ 0 → (look s st.9).0 ≡ 1
+    → flag fl END_STREAM ≡ true → (look s (on_data st fl s p).4.9).0 ≡ 2
+data-ends-stream st fl s p h0 h1 he =
+    let l = look-put s 2 (look s st.9).1 st.9 (λ z. omega (h1, z)) (λ z. omega (z)) in
+    grind (h0, h1, he, l)
+
+-- ---- Matrix rows (H7): what a frame handler sends, for the rows of conformance/requirements.md ----
+
+-- T-116: a PING with the ACK flag is never answered.
+pub ping-ack-quiet : (st : St) (fl : ℕ) (p : List ℕ) → flag fl ACK ≡ true → on_ping st fl p ≡ ret st [] none
+ping-ack-quiet st fl p h = grind (h)
+
+-- T-113: a PING without ACK, under the flood limit, gets one PING ACK with the same payload.
+pub ping-answered : (st : St) (fl : ℕ) (p : List ℕ) → flag fl ACK ≡ false → st.8.1 < MAX_PINGS
+    → (on_ping st fl p).2 ≡ f_pong p ∷ []
+ping-answered st fl p h hl = grind (h, hl)
+
+-- T-048: a received RST_STREAM sends no frame and is never a stream error, so never RST_STREAM back.
+pub rst-quiet : (st : St) (s : ℕ) → ((on_rst st s).2 ≡ []) × (eqb (on_rst st s).0 2 ≡ false)
+rst-quiet st s = (grind, grind)
+
+-- T-007, T-098: a SETTINGS frame without ACK that is applied is acknowledged in the same step.
+pub settings-acked-now : (st : St) (fl : ℕ) (p : List ℕ) → flag fl ACK ≡ false → st.8.2 < MAX_SETTINGS
+    → shift_ok (clamp (init_of (length p / 6) p 0 st.6)) st.6 st.9 ≡ true → (on_settings st fl p).2 ≡ f_ack ∷ []
+settings-acked-now st fl p h hl hs = grind (h, hl, hs)
+
+-- T-129: WINDOW_UPDATE on a closed stream is not an error and changes nothing.
+pub window-closed-quiet : (st : St) (s : ℕ) (p : List ℕ) → 0 < s → s ≤ st.4 → (look s st.9).0 ≡ 0
+    → on_window st s p ≡ ret st [] none
+window-closed-quiet st s p h0 hl ha = grind (h0, hl, ha)

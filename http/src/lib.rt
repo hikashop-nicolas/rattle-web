@@ -1,0 +1,2315 @@
+// HTTP/1.1 message syntax (RFC 9110, RFC 9112), proved against the ABNF in specs/.
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn is_tchar(c: u8) -> bool
+    ensures { result ≡ specs.tchar c }
+{
+    c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' || c == b'\'' || c == b'*'
+        || c == b'+' || c == b'-' || c == b'.' || c == b'^' || c == b'_' || c == b'`' || c == b'|'
+        || c == b'~' || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+}
+
+#[total]
+pub fn is_token(s: &[u8]) -> bool
+    ensures { result ≡ specs.token s.now }
+{
+    if s.len() == 0 { return false; }
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_tchar(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ specs.DIGIT c }
+{
+    c >= b'0' && c <= b'9'
+}
+
+#[total]
+fn is_hexdig(c: u8) -> bool
+    ensures { result ≡ specs.HEXDIG c }
+{
+    is_digit(c) || (c >= b'A' && c <= b'F') || (c >= b'a' && c <= b'f')
+}
+
+#[total]
+fn is_target_char(c: u8) -> bool
+    ensures { result ≡ specs.target_char c }
+{
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || is_digit(c)
+        || c == b'-' || c == b'.' || c == b'_' || c == b'~'
+        || c == b'!' || c == b'$' || c == b'&' || c == b'\'' || c == b'(' || c == b')'
+        || c == b'*' || c == b'+' || c == b',' || c == b';' || c == b'='
+        || c == b':' || c == b'@' || c == b'/' || c == b'?'
+}
+
+#[total]
+pub fn find_byte(s: &[u8], c: u8) -> Option<usize>
+    ensures value { result ≡ specs.find c s.now }
+    ensures fits { (i : ℕ) → result ≡ Some i → i < length s.now }
+{
+    let mut rest = s;
+    let mut i: usize = 0;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == c { return Some(i); }
+        rest = tail;
+        i += 1;
+    }
+    None
+}
+
+/// *( pchar / "/" / "?" ) with pct-encoding.
+#[total]
+fn target_chars_ok(t: &[u8]) -> bool
+    ensures { result ≡ specs.target_chars t.now 0 }
+{
+    let mut rest = t;
+    let mut owed: u8 = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if owed == 0 {
+            if c == b'%' { owed = 2; } else if !is_target_char(c) { return false; }
+        } else {
+            if !is_hexdig(c) { return false; }
+            owed -= 1;
+        }
+    }
+    owed == 0
+}
+
+#[total]
+pub fn is_origin_form(t: &[u8]) -> bool
+    ensures { result ≡ specs.origin_form t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((&first, rest)) => first == b'/' && target_chars_ok(rest),
+    }
+}
+
+#[total]
+fn vis_all(t: &[u8]) -> bool
+    ensures { result ≡ specs.vis_all t.now }
+{
+    let mut rest = t;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c < 33 || c > 126 { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+pub fn is_request_target(t: &[u8]) -> bool
+    ensures { result ≡ specs.request_target t.now }
+{
+    vis_all(t) && (is_origin_form(t) || is_absolute_form(t) || is_authority_form(t) || t == b"*")
+}
+
+#[total]
+pub fn is_http_version(v: &[u8]) -> bool
+    ensures { result ≡ specs.http_version v.now }
+{
+    v.len() == 8 && v.starts_with(b"HTTP/") && is_digit(v[5]) && v[6] == b'.' && is_digit(v[7])
+}
+
+#[total]
+fn is_after_method(r: &[u8]) -> bool
+    ensures { result ≡ specs.after_method r.now }
+{
+    match find_byte(r, b' ') {
+        None => false,
+        Some(j) => is_request_target(r.split_at(j).0) && is_http_version(r.split_at(j + 1).1),
+    }
+}
+
+#[total]
+pub fn is_request_line(s: &[u8]) -> bool
+    ensures { result ≡ specs.request_line s.now }
+{
+    match find_byte(s, b' ') {
+        None => false,
+        Some(i) => is_token(s.split_at(i).0) && is_after_method(s.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn is_field_char(c: u8) -> bool
+    ensures { result ≡ specs.field_char c }
+{
+    (c >= 33 && c <= 126) || c >= 128 || c == b' ' || c == b'\t'
+}
+
+#[total]
+fn all_field_chars(s: &[u8]) -> bool
+    ensures { result ≡ specs.field_chars s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_field_char(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn ltrim(mut v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.ltrim v.now }
+{
+    while let Some((&c, tail)) = v.split_first() {
+        if c != b' ' && c != b'\t' { break; }
+        v = tail;
+    }
+    v
+}
+
+#[total]
+fn rtrim(mut v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.rtrim v.now }
+{
+    while let Some((&c, init)) = v.split_last() {
+        if c != b' ' && c != b'\t' { break; }
+        v = init;
+    }
+    v
+}
+
+/// Splits a field line, without its CRLF, into name and value.
+#[total]
+pub fn field_line(l: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.field_line l.now ≡ None
+          | Some p ↦ specs.field_line l.now ≡ Some (p.0.now, p.1.now) ]
+    }
+{
+    let Some(i) = find_byte(l, b':') else { return None; };
+    let name = l.split_at(i).0;
+    let rest = l.split_at(i + 1).1;
+    if !is_token(name) || !all_field_chars(rest) { return None; }
+    Some((name, rtrim(ltrim(rest))))
+}
+
+#[total]
+fn copy(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some((&b, tail)) = rest.split_first() {
+        out.push(b);
+        rest = tail;
+    }
+    out
+}
+
+/// A parsed request head: the request line and the field lines as (name, value).
+pub type Head = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+/// Parses a whole request head, which must end with its empty line.
+#[total]
+pub fn parse_head(head: &[u8]) -> Option<Head>
+    ensures { result ≡ specs.parse_head head.now }
+{
+    let mut rest = head;
+    let mut line: Vec<u8> = Vec::new();
+    let mut cr = false;
+    let mut started = false;
+    let mut rl: Vec<u8> = Vec::new();
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if cr {
+            if b != 10 { return None; }
+            cr = false;
+            if started {
+                if line.len() == 0 {
+                    if rest.len() == 0 { return Some((rl, fs)); }
+                    return None;
+                }
+                match field_line(line.as_slice()) {
+                    None => return None,
+                    Some((n, v)) => fs.push((copy(n), copy(v))),
+                }
+            } else if line.len() != 0 {
+                if !is_request_line(line.as_slice()) { return None; }
+                rl = line;
+                started = true;
+            }
+            line = Vec::new();
+        } else if b == 13 {
+            cr = true;
+        } else if b == 10 {
+            return None;
+        } else {
+            line.push(b);
+        }
+    }
+    None
+}
+
+
+#[total]
+fn lower(c: u8) -> u8
+    ensures { result ≡ specs.lower c }
+{
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// Compares a field name with a lower-case name, ignoring ASCII case.
+#[total]
+pub fn ieq(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.ieq a.now b.now }
+{
+    let mut x = a;
+    let mut y = b;
+    loop {
+        match (x.split_first(), y.split_first()) {
+            (None, None) => return true,
+            (Some((&c, xs)), Some((&d, ys))) => {
+                if lower(c) != d { return false; }
+                x = xs;
+                y = ys;
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[total]
+pub fn count_named(fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> usize
+    ensures { result ≡ specs.count_named fields.now n.now }
+{
+    let mut rest = fields;
+    let mut k: usize = 0;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) { k += 1; }
+        rest = tail;
+    }
+    k
+}
+
+#[total]
+pub fn first_named<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], n: &[u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ specs.first_named fields.now n.now ≡ None
+          | Some v ↦ specs.first_named fields.now n.now ≡ Some v.now ]
+    }
+{
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) { return Some(f.1.as_slice()); }
+        rest = tail;
+    }
+    None
+}
+
+#[total]
+fn host_chars_ok(v: &[u8]) -> bool
+    ensures { result ≡ specs.host_chars v.now 0 false }
+{
+    let mut rest = v;
+    let mut owed: u8 = 0;
+    let mut port = false;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if port {
+            if !is_digit(c) { return false; }
+        } else if owed > 0 {
+            if !is_hexdig(c) { return false; }
+            owed -= 1;
+        } else if c == b'%' {
+            owed = 2;
+        } else if c == b':' {
+            port = true;
+        } else if !is_reg_name_char(c) {
+            return false;
+        }
+    }
+    owed == 0
+}
+
+#[total]
+fn is_reg_name_char(c: u8) -> bool
+    ensures { result ≡ (specs.unreserved c || specs.sub_delims c) }
+{
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || is_digit(c)
+        || c == b'-' || c == b'.' || c == b'_' || c == b'~'
+        || c == b'!' || c == b'$' || c == b'&' || c == b'\'' || c == b'(' || c == b')'
+        || c == b'*' || c == b'+' || c == b',' || c == b';' || c == b'='
+}
+
+#[total]
+fn by_method(m: &[u8], t: &[u8]) -> u8
+    ensures { result ≡ specs.by_method m.now t.now }
+{
+    if m == b"OPTIONS" {
+        if t == b"*" { return 2; }
+        return match route_path(t) { None => 3, Some(_) => 2 };
+    }
+    if m == b"CONNECT" { return if is_authority_form(t) { 5 } else { 3 }; }
+    match route_path(t) {
+        None => 3,
+        Some(p) => {
+            if m == b"GET" { return if is_root(p) { 0 } else { 4 }; }
+            if m == b"HEAD" { return if is_root(p) { 1 } else { 4 }; }
+            if m == b"POST" || m == b"PUT" || m == b"DELETE" || m == b"TRACE" || m == b"PATCH" {
+                return 5;
+            }
+            6
+        }
+    }
+}
+
+#[total]
+fn host_ok(fields: &[(Vec<u8>, Vec<u8>)], required: bool) -> bool
+    ensures { result ≡ specs.host_ok fields.now required }
+{
+    match first_named(fields, b"host") {
+        None => !required,
+        Some(v) => count_named(fields, b"host") == 1 && is_host_value(v),
+    }
+}
+
+/// Splits an accepted request line into method, target and version.
+#[total]
+fn parts(rl: &[u8]) -> (&[u8], &[u8], &[u8])
+    ensures {
+        (result.0.now ≡ specs.method_of rl.now) × (result.1.now ≡ specs.target_of rl.now)
+          × (result.2.now ≡ specs.version_of rl.now)
+    }
+{
+    let (m, after) = match find_byte(rl, b' ') {
+        None => (rl.split_at(0).0, rl.split_at(0).0),
+        Some(i) => (rl.split_at(i).0, rl.split_at(i + 1).1),
+    };
+    match find_byte(after, b' ') {
+        None => (m, after.split_at(0).0, after.split_at(0).0),
+        Some(j) => (m, after.split_at(j).0, after.split_at(j + 1).1),
+    }
+}
+
+ghost { from native.List use get_or };
+
+#[total]
+fn byte_at(v: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or v.now i 0 }
+{
+    if i < v.len() { v[i] } else { 0 }
+}
+
+#[total]
+fn decide(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    ensures { result ≡ specs.decide rl.now fields.now }
+{
+    let (m, t, v) = parts(rl);
+    if byte_at(v, 5) != b'1' { return 7; }
+    if !host_ok(fields, byte_at(v, 7) != b'0') { return 3; }
+    let (kind, n) = framing(rl, fields);
+    if kind == 3 { return n as u8; }
+    by_method(m, t)
+}
+
+#[total]
+fn early(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.early rl.now fields.now }
+{
+    let v = parts(rl).2;
+    byte_at(v, 5) != b'1' || !host_ok(fields, byte_at(v, 7) != b'0') || framing(rl, fields).0 == 3
+}
+
+// ---- The response serializer (RFC 9112 4, 5, 2.1) ----
+
+#[total]
+fn put(out: &mut Vec<u8>, s: &[u8])
+    ensures { out.new ≡ out.old ++ s.now }
+{
+    let mut rest = s;
+    while let Some((&b, tail)) = rest.split_first() {
+        out.push(b);
+        rest = tail;
+    }
+}
+
+/// status-line CRLF: "HTTP/1.1" SP status-code SP reason-phrase CRLF.
+#[total]
+fn put_status(out: &mut Vec<u8>, code: &[u8], reason: &[u8])
+    ensures { out.new ≡ out.old ++ specs.status_bytes code.now reason.now }
+{
+    put(out, b"HTTP/1.1 ");
+    put(out, code);
+    out.push(32);
+    put(out, reason);
+    out.push(13);
+    out.push(10);
+}
+
+/// field-line CRLF: field-name ":" SP field-value CRLF.
+#[total]
+fn put_field(out: &mut Vec<u8>, name: &[u8], value: &[u8])
+    ensures { out.new ≡ out.old ++ specs.field_bytes name.now value.now }
+{
+    put(out, name);
+    put(out, b": ");
+    put(out, value);
+    out.push(13);
+    out.push(10);
+}
+
+const BODY: &[u8] = b"<h1>Rattle</h1>";
+const T400: &[u8] = b"Malformed request: it breaks HTTP/1.1 syntax or framing. Do not repeat it unchanged.\n";
+const T404: &[u8] = b"Not found: this server has only the page at /.\n";
+const T405: &[u8] = b"Method not allowed: this resource takes GET, HEAD and OPTIONS.\n";
+const T501: &[u8] = b"Not implemented: this server does not know that method or transfer coding.\n";
+const T505: &[u8] = b"HTTP version not supported: this server speaks HTTP/1.1 and HTTP/1.0.\n";
+const T414: &[u8] = b"Request target too long: the request head may take 8192 bytes.\n";
+const T431: &[u8] = b"Header fields too large: the request head may take 8192 bytes.\n";
+const T413: &[u8] = b"Content too large: a request body may take 16384 bytes.\n";
+const T416: &[u8] = b"Range not satisfiable: the page has 15 bytes, numbered 0 to 14.\n";
+const T421: &[u8] = b"Misdirected request: this server does not answer for that host or scheme on this connection.\n";
+
+const T412: &[u8] = b"Precondition failed: the page does not match the request's conditions.\n";
+const ETAG: &[u8] = b"\"rattle-1\"";
+const LM: &[u8] = b"Sun, 20 Dec 2026 00:00:00 GMT";
+
+/// The status line of reply k.
+#[total]
+fn put_status_of(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.status_bytes (specs.base_resp k).0 (specs.base_resp k).1 }
+{
+    if k >= 16 { put_status(out, b"206", b"Partial Content"); }
+    else if k == 14 { put_status(out, b"416", b"Range Not Satisfiable"); }
+    else if k == 0 || k == 1 { put_status(out, b"200", b"OK"); }
+    else if k == 2 { put_status(out, b"204", b"No Content"); }
+    else if k == 4 { put_status(out, b"404", b"Not Found"); }
+    else if k == 5 { put_status(out, b"405", b"Method Not Allowed"); }
+    else if k == 6 { put_status(out, b"501", b"Not Implemented"); }
+    else if k == 7 { put_status(out, b"505", b"HTTP Version Not Supported"); }
+    else if k == 8 { put_status(out, b"414", b"URI Too Long"); }
+    else if k == 9 { put_status(out, b"431", b"Request Header Fields Too Large"); }
+    else if k == 10 { put_status(out, b"413", b"Content Too Large"); }
+    else if k == 11 { put_status(out, b"421", b"Misdirected Request"); }
+    else if k == 12 { put_status(out, b"304", b"Not Modified"); }
+    else if k == 13 { put_status(out, b"412", b"Precondition Failed"); }
+    else { put_status(out, b"400", b"Bad Request"); }
+}
+
+/// The fields of reply k, before any Date or Connection field.
+#[total]
+fn put_fields_of(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.field_lines (specs.base_resp k).2 }
+{
+    if k >= 16 {
+        put_field(out, b"Content-Type", b"text/html");
+        put_field(out, b"Content-Range", crange(k).as_slice());
+        put_field(out, b"Content-Length", dec2(range_last(k) + 1 - range_first(k)).as_slice());
+        put_field(out, b"ETag", ETAG);
+        put_field(out, b"Last-Modified", LM);
+    } else if k == 14 {
+        put_field(out, b"Content-Range", b"bytes */15");
+        put_field(out, b"Content-Type", b"text/plain");
+        put_field(out, b"Content-Length", b"64");
+    } else if k == 0 || k == 1 {
+        put_field(out, b"Content-Type", b"text/html");
+        put_field(out, b"Content-Length", b"15");
+        put_field(out, b"ETag", ETAG);
+        put_field(out, b"Last-Modified", LM);
+        put_field(out, b"Accept-Ranges", b"bytes");
+    } else if k == 2 {
+        put_field(out, b"Allow", b"GET, HEAD, OPTIONS");
+    } else if k == 5 {
+        put_field(out, b"Allow", b"GET, HEAD, OPTIONS");
+        put_field(out, b"Content-Type", b"text/plain");
+        put_field(out, b"Content-Length", b"63");
+    } else if k == 12 {
+        put_field(out, b"ETag", ETAG);
+    } else {
+        put_field(out, b"Content-Type", b"text/plain");
+        if k == 4 { put_field(out, b"Content-Length", b"47"); }
+        else if k == 6 { put_field(out, b"Content-Length", b"75"); }
+        else if k == 7 { put_field(out, b"Content-Length", b"70"); }
+        else if k == 8 { put_field(out, b"Content-Length", b"63"); }
+        else if k == 9 { put_field(out, b"Content-Length", b"63"); }
+        else if k == 10 { put_field(out, b"Content-Length", b"56"); }
+        else if k == 11 { put_field(out, b"Content-Length", b"93"); }
+        else if k == 13 { put_field(out, b"Content-Length", b"71"); }
+        else { put_field(out, b"Content-Length", b"85"); }
+    }
+}
+
+/// Status line and fields of reply k, before any Connection field.
+#[total]
+fn put_base(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.base_head k }
+{
+    put_status_of(out, k);
+    put_fields_of(out, k);
+}
+
+/// The content of reply k.
+#[total]
+pub fn put_content(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ (specs.base_resp k).3 }
+{
+    if k >= 16 { put(out, BODY.split_at(range_first(k) as usize).1.split_at((range_last(k) + 1 - range_first(k)) as usize).0); }
+    else if k == 14 { put(out, T416); }
+    else if k == 0 { put(out, BODY); }
+    else if k == 1 || k == 2 { }
+    else if k == 4 { put(out, T404); }
+    else if k == 5 { put(out, T405); }
+    else if k == 6 { put(out, T501); }
+    else if k == 7 { put(out, T505); }
+    else if k == 8 { put(out, T414); }
+    else if k == 9 { put(out, T431); }
+    else if k == 10 { put(out, T413); }
+    else if k == 11 { put(out, T421); }
+    else if k == 12 { }
+    else if k == 13 { put(out, T412); }
+    else { put(out, T400); }
+}
+
+/// Reply k, closing the connection or not, with its content or (HEAD) without.
+#[total]
+fn render_reply(k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.render (specs.sent k close hd) }
+{
+    let mut out = Vec::new();
+    put_base(&mut out, k);
+    if close { put_field(&mut out, b"Connection", b"close"); }
+    out.push(13);
+    out.push(10);
+    if !hd { put_content(&mut out, k); }
+    out
+}
+
+#[total]
+fn reply_bytes(k: u8) -> Vec<u8>
+    ensures { result ≡ specs.reply_bytes k }
+{
+    render_reply(k, true, false)
+}
+
+#[total]
+fn reply_for(hd: bool, k: u8) -> Vec<u8>
+    ensures { result ≡ specs.reply_for hd k }
+{
+    render_reply(k, true, hd)
+}
+
+/// The whole response to a request head.
+#[total]
+pub fn response(head: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.response head.now }
+{
+    match parse_head(head) {
+        None => reply_bytes(3),
+        Some((rl, fields)) => reply_bytes(decide(rl.as_slice(), fields.as_slice())),
+    }
+}
+
+#[total]
+pub fn rfind_byte(s: &[u8], c: u8) -> Option<usize>
+    ensures value { result ≡ specs.rfind c s.now }
+    ensures fits { (i : ℕ) → result ≡ Some i → i < length s.now }
+{
+    let mut rest = s;
+    while let Some((&b, init)) = rest.split_last() {
+        if b == c { return Some(init.len()); }
+        rest = init;
+    }
+    None
+}
+
+/// First "::".
+#[total]
+fn find2(s: &[u8]) -> Option<usize>
+    ensures value { result ≡ specs.find2 s.now }
+    ensures fits { (i : ℕ) → result ≡ Some i → i + 2 ≤ length s.now }
+{
+    let mut rest = s;
+    let mut i: usize = 0;
+    while let Some((&x, tail)) = rest.split_first() {
+        if x == b':' && tail.starts_with(b":") { return Some(i); }
+        rest = tail;
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn all_digits(s: &[u8]) -> bool
+    ensures { result ≡ specs.digits s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_digit(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn octet_ok(v: u32, l: u8, z: bool) -> bool
+    ensures { result ≡ specs.octet_ok v l z }
+{
+    l >= 1 && v <= 255 && (!z || l == 1)
+}
+
+#[total]
+pub fn is_ipv4(s: &[u8]) -> bool
+    ensures { result ≡ specs.ipv4 s.now }
+{
+    let mut rest = s;
+    let mut d: u8 = 0;
+    let mut v: u32 = 0;
+    let mut l: u8 = 0;
+    let mut z = false;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b'.' {
+            if !octet_ok(v, l, z) || d >= 3 { return false; }
+            d += 1;
+            v = 0;
+            l = 0;
+            z = false;
+        } else {
+            if !is_digit(c) || l >= 3 { return false; }
+            if l == 0 { z = c == b'0'; }
+            v = v * 10 + (c - b'0') as u32;
+            l += 1;
+        }
+    }
+    d == 3 && octet_ok(v, l, z)
+}
+
+/// Groups of h16 separated by ":", or nothing.
+#[total]
+fn h16s(s: &[u8]) -> Option<usize>
+    ensures value { result ≡ specs.h16s s.now 0 0 }
+    ensures fits { (n : ℕ) → result ≡ Some n → n ≤ length s.now }
+{
+    let mut rest = s;
+    let mut g: usize = 0;
+    let mut k: u8 = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b':' {
+            if k == 0 { return None; }
+            g += 1;
+            k = 0;
+        } else {
+            if !is_hexdig(c) || k >= 4 { return None; }
+            k += 1;
+        }
+    }
+    if g == 0 && k == 0 { return Some(0); }
+    if k == 0 { return None; }
+    Some(g + 1)
+}
+
+#[total]
+fn h16s_v4(s: &[u8]) -> Option<usize>
+    ensures value { result ≡ specs.h16s_v4 s.now }
+    ensures fits { (n : ℕ) → result ≡ Some n → n ≤ length s.now + 2 }
+{
+    match find_byte(s, b'.') {
+        None => h16s(s),
+        Some(_) => match rfind_byte(s, b':') {
+            None => if is_ipv4(s) { Some(2) } else { None },
+            Some(i) => {
+                if !is_ipv4(s.split_at(i + 1).1) { return None; }
+                match h16s(s.split_at(i).0) {
+                    None => None,
+                    Some(n) => if n == 0 { None } else { Some(n + 2) },
+                }
+            }
+        },
+    }
+}
+
+#[total]
+pub fn is_ipv6(s: &[u8]) -> bool
+    ensures { result ≡ specs.ipv6 s.now }
+{
+    match find2(s) {
+        None => match h16s_v4(s) { None => false, Some(n) => n == 8 },
+        Some(i) => match h16s(s.split_at(i).0) {
+            None => false,
+            Some(a) => match h16s_v4(s.split_at(i + 2).1) { None => false, Some(b) => a + b <= 7 },
+        },
+    }
+}
+
+#[total]
+fn is_ipvfuture(s: &[u8]) -> bool
+    ensures { result ≡ specs.ipvfuture s.now }
+{
+    let Some((&c, mut rest)) = s.split_first() else { return false; };
+    if c != b'v' && c != b'V' { return false; }
+    let mut after = false;
+    let mut seen = false;
+    while let Some((&d, tail)) = rest.split_first() {
+        rest = tail;
+        if after {
+            if !(is_reg_name_char(d) || d == b':') { return false; }
+            seen = true;
+        } else if d == b'.' {
+            if !seen { return false; }
+            after = true;
+            seen = false;
+        } else {
+            if !is_hexdig(d) { return false; }
+            seen = true;
+        }
+    }
+    after && seen
+}
+
+#[total]
+fn port_rest(s: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.port_rest s.now }
+{
+    match s.split_first() {
+        None => Some(false),
+        Some((&c, r)) => if c == b':' && all_digits(r) { Some(true) } else { None },
+    }
+}
+
+/// uri-host [ ":" port ]; whether a port is present.
+#[total]
+pub fn host_parts(v: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.host_parts v.now }
+{
+    if v.starts_with(b"[") {
+        match find_byte(v, b']') {
+            None => None,
+            Some(i) => {
+                let front = v.split_at(i).0;
+                if front.len() == 0 { return None; }
+                let inner = front.split_at(1).1;
+                if !(is_ipv6(inner) || is_ipvfuture(inner)) { return None; }
+                port_rest(v.split_at(i + 1).1)
+            }
+        }
+    } else {
+        if !host_chars_ok(v) { return None; }
+        match find_byte(v, b':') { None => Some(false), Some(_) => Some(true) }
+    }
+}
+
+#[total]
+pub fn is_host_value(v: &[u8]) -> bool
+    ensures { result ≡ specs.host_value v.now }
+{
+    match host_parts(v) { None => false, Some(_) => true }
+}
+
+#[total]
+fn is_authority_form(t: &[u8]) -> bool
+    ensures { result ≡ specs.authority_form t.now }
+{
+    match host_parts(t) { None => false, Some(p) => p }
+}
+
+#[total]
+fn is_scheme(s: &[u8]) -> bool
+    ensures { result ≡ specs.scheme s.now }
+{
+    let Some((&c, mut rest)) = s.split_first() else { return false; };
+    if !((c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')) { return false; }
+    while let Some((&d, tail)) = rest.split_first() {
+        if !((d >= b'A' && d <= b'Z') || (d >= b'a' && d <= b'z') || is_digit(d)
+            || d == b'+' || d == b'-' || d == b'.') { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn auth_end(s: &[u8]) -> usize
+    ensures value { result ≡ specs.auth_end s.now }
+    ensures fits { result ≤ length s.now }
+{
+    let mut rest = s;
+    let mut n: usize = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b'/' || c == b'?' { break; }
+        n += 1;
+        rest = tail;
+    }
+    n
+}
+
+#[total]
+fn hier(r: &[u8]) -> bool
+    ensures { result ≡ specs.hier r.now }
+{
+    if r.starts_with(b"//") {
+        let a = r.split_at(2).1;
+        let k = auth_end(a);
+        is_host_value(a.split_at(k).0) && target_chars_ok(a.split_at(k).1)
+    } else {
+        target_chars_ok(r)
+    }
+}
+
+#[total]
+fn is_absolute_form(t: &[u8]) -> bool
+    ensures { result ≡ specs.absolute_form t.now }
+{
+    match find_byte(t, b':') {
+        None => false,
+        Some(i) => is_scheme(t.split_at(i).0) && hier(t.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn before_query(p: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.before_query p.now }
+{
+    match find_byte(p, b'?') { None => p, Some(i) => p.split_at(i).0 }
+}
+
+#[total]
+fn has_host(a: &[u8]) -> bool
+    ensures { result ≡ specs.has_host a.now }
+{
+    match a.split_first() { None => false, Some((&c, _)) => c != b':' }
+}
+
+#[total]
+fn abs_path<'a>(s: &[u8], r: &'a [u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ specs.abs_path s.now r.now ≡ None
+          | Some p ↦ specs.abs_path s.now r.now ≡ Some p.now ]
+    }
+{
+    if !((ieq(s, b"http") || ieq(s, b"https")) && r.starts_with(b"//")) { return None; }
+    let a = r.split_at(2).1;
+    let k = auth_end(a);
+    if !has_host(a.split_at(k).0) { return None; }
+    Some(before_query(a.split_at(k).1))
+}
+
+#[total]
+fn route_path(t: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [ None ↦ specs.route_path t.now ≡ None
+          | Some p ↦ specs.route_path t.now ≡ Some p.now ]
+    }
+{
+    if is_origin_form(t) { return Some(before_query(t)); }
+    if !is_absolute_form(t) { return None; }
+    match find_byte(t, b':') {
+        None => None,
+        Some(i) => abs_path(t.split_at(i).0, t.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn is_root(p: &[u8]) -> bool
+    ensures { result ≡ specs.is_root p.now }
+{
+    p == b"/" || p.len() == 0
+}
+
+
+#[total]
+fn limit_code(h: &[u8]) -> u8
+    ensures { result ≡ specs.limit_code h.now }
+{
+    match find_byte(h, b'\r') {
+        None => {
+            let no_lf = match find_byte(h, b'\n') { None => true, Some(_) => false };
+            let method = match find_byte(h, b' ') {
+                None => false,
+                Some(i) => is_token(h.split_at(i).0) && vis_all(h.split_at(i + 1).1),
+            };
+            if no_lf && method { 8 } else { 3 }
+        }
+        Some(i) => if is_request_line(h.split_at(i).0) { 9 } else { 3 },
+    }
+}
+
+#[total]
+fn limit_reply(h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.limit_reply h.now }
+{
+    reply_bytes(limit_code(h))
+}
+
+/// The response to what a reader limited to `limit` bytes received.
+#[total]
+pub fn response_at(head: &[u8], limit: usize) -> Vec<u8>
+    ensures { result ≡ specs.response_at limit head.now }
+{
+    if head.len() == limit && !head.ends_with(b"\r\n\r\n") { return limit_reply(head); }
+    response(head)
+}
+
+/// Decimal value, saturated past 99999.
+#[total]
+fn dec_value(v: &[u8]) -> usize
+    ensures { result ≡ specs.dec_from 0 v.now }
+{
+    let mut rest = v;
+    let mut acc: usize = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if acc < 100000 { acc = acc * 10 + if c >= 48 { (c - 48) as usize } else { 0 }; }
+    }
+    acc
+}
+
+#[total]
+fn is_sep(c: u8) -> bool
+    ensures { result ≡ specs.sep_char c }
+{
+    c == b' ' || c == b'\t' || c == b','
+}
+
+#[total]
+fn all_seps(s: &[u8]) -> bool
+    ensures { result ≡ specs.seps_all s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_sep(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+/// The value without trailing empty list elements.
+#[total]
+fn ctrim(mut v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.ctrim v.now }
+{
+    while let Some((&c, init)) = v.split_last() {
+        if !is_sep(c) { break; }
+        v = init;
+    }
+    v
+}
+
+#[total]
+fn last_elem(v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.last_elem v.now }
+{
+    let w = ctrim(v);
+    match rfind_byte(w, b',') {
+        None => ltrim(w),
+        Some(i) => ltrim(w.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn more_elems(v: &[u8]) -> bool
+    ensures { result ≡ specs.more_elems v.now }
+{
+    let w = ctrim(v);
+    match rfind_byte(w, b',') {
+        None => false,
+        Some(i) => !all_seps(w.split_at(i).0),
+    }
+}
+
+#[total]
+fn ends_chunked(v: &[u8]) -> bool
+    ensures { result ≡ specs.ends_chunked v.now }
+{
+    ieq(last_elem(v), b"chunked")
+}
+
+/// RFC 9112 6.3 for a request: (0, _) none, (1, n) length, (2, _) chunked, (3, k) reply k.
+#[total]
+pub fn framing(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> (u8, usize)
+    ensures { result ≡ specs.framing rl.now fields.now }
+{
+    let te = count_named(fields, b"transfer-encoding");
+    let cl = count_named(fields, b"content-length");
+    if te != 0 {
+        if byte_at(parts(rl).2, 7) == b'0' || cl != 0 || te != 1 { return (3, 3); }
+        return match first_named(fields, b"transfer-encoding") {
+            None => (3, 3),
+            Some(v) => if !ends_chunked(v) { (3, 3) } else if more_elems(v) { (3, 6) } else { (2, 0) },
+        };
+    }
+    if cl == 0 { return (0, 0); }
+    if cl != 1 { return (3, 3); }
+    match first_named(fields, b"content-length") {
+        None => (3, 3),
+        Some(v) => {
+            if !(all_digits(v) && v.len() >= 1) { return (3, 3); }
+            let n = dec_value(v);
+            if n <= 16384 { (1, n) } else { (3, 10) }
+        }
+    }
+}
+
+#[total]
+fn ext_step(st: u8, c: u8) -> Option<u8>
+    ensures { result ≡ specs.ext_step st c }
+{
+    let ows = c == b' ' || c == b'\t';
+    if st == 0 || st == 7 { return if ows { Some(7) } else if c == b';' { Some(1) } else { None }; }
+    if st == 1 { return if ows { Some(1) } else if is_tchar(c) { Some(2) } else { None }; }
+    if st == 2 {
+        return if is_tchar(c) { Some(2) } else if c == b';' { Some(1) } else if c == b'=' { Some(4) }
+            else if ows { Some(3) } else { None };
+    }
+    if st == 3 { return if ows { Some(3) } else if c == b';' { Some(1) } else if c == b'=' { Some(4) } else { None }; }
+    if st == 4 { return if ows { Some(4) } else if is_tchar(c) { Some(5) } else if c == b'"' { Some(6) } else { None }; }
+    if st == 5 { return if is_tchar(c) { Some(5) } else if c == b';' { Some(1) } else if ows { Some(7) } else { None }; }
+    if st == 6 {
+        return if c == b'"' { Some(0) } else if c == b'\\' { Some(9) }
+            else if c == 9 || c == 32 || c == 33 || (c >= 35 && c <= 91) || (c >= 93 && c <= 126) || c >= 128 { Some(6) }
+            else { None };
+    }
+    if st == 9 { return if c == 9 || c == 32 || (c >= 33 && c <= 126) || c >= 128 { Some(6) } else { None }; }
+    None
+}
+
+#[total]
+fn exts_ok(s: &[u8]) -> bool
+    ensures { result ≡ specs.exts 0 s.now }
+{
+    let mut rest = s;
+    let mut st: u8 = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        match ext_step(st, c) {
+            None => return false,
+            Some(n) => st = n,
+        }
+    }
+    st == 0 || st == 2 || st == 5
+}
+
+#[total]
+fn hex_len(s: &[u8]) -> usize
+    ensures value { result ≡ specs.hex_len s.now }
+    ensures fits { result ≤ length s.now }
+{
+    let mut rest = s;
+    let mut n: usize = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_hexdig(c) { break; }
+        n += 1;
+        rest = tail;
+    }
+    n
+}
+
+#[total]
+fn hexval(c: u8) -> usize
+    ensures { result ≡ specs.hexval c }
+{
+    if is_digit(c) { return (c - 48) as usize; }
+    if c >= 65 && c <= 70 { return (c - 55) as usize; }
+    if c >= 87 { (c - 87) as usize } else { 0 }
+}
+
+#[total]
+fn hex_value(s: &[u8]) -> usize
+    ensures { result ≡ specs.hex_from 0 s.now }
+{
+    let mut rest = s;
+    let mut acc: usize = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if acc < 65536 { acc = acc * 16 + hexval(c); }
+    }
+    acc
+}
+
+/// chunk-size [ chunk-ext ]: the size.
+#[total]
+fn chunk_line(l: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.chunk_line l.now }
+{
+    let k = hex_len(l);
+    if k >= 1 && exts_ok(l.split_at(k).1) { Some(hex_value(l.split_at(k).0)) } else { None }
+}
+
+/// The chunked scanner's state: phase, current line, bytes left in the chunk.
+pub type CState = (u8, Vec<u8>, usize);
+
+#[total]
+pub fn cstep(s: &mut CState, b: u8)
+    ensures { s.new ≡ specs.cstep s.old b }
+{
+    let phase = s.0;
+    let left = s.2;
+    if phase == 0 || phase == 4 {
+        if b != b'\n' {
+            s.1.push(b);
+            s.2 = 0;
+            return;
+        }
+        if !s.1.as_slice().ends_with(b"\r") { *s = (6, Vec::new(), 0); return; }
+        let line = s.1.as_slice().split_at(s.1.len() - 1).0;
+        if phase == 0 {
+            *s = match chunk_line(line) {
+                None => (6, Vec::new(), 0),
+                Some(n) => if n == 0 { (4, Vec::new(), 0) } else { (1, Vec::new(), n) },
+            };
+            return;
+        }
+        if s.1.len() == 1 { *s = (5, Vec::new(), 0); return; }
+        *s = match field_line(line) { None => (6, Vec::new(), 0), Some(_) => (4, Vec::new(), 0) };
+        return;
+    }
+    if phase == 1 {
+        *s = if left == 1 { (2, Vec::new(), 0) } else if left == 0 { (1, Vec::new(), 0) } else { (1, Vec::new(), left - 1) };
+        return;
+    }
+    if phase == 2 { *s = if b == b'\r' { (3, Vec::new(), 0) } else { (6, Vec::new(), 0) }; return; }
+    if phase == 3 { *s = if b == b'\n' { (0, Vec::new(), 0) } else { (6, Vec::new(), 0) }; return; }
+}
+
+#[total]
+fn cinit() -> CState
+    ensures { result ≡ specs.cinit }
+{
+    (0, Vec::new(), 0)
+}
+
+/// The reader's state: phase, declared length, head length, chunked state.
+pub type RState = (u8, usize, usize, CState);
+
+#[total]
+pub fn reader() -> RState
+    ensures { result ≡ specs.rstate [] }
+{
+    (0, 0, 0, cinit())
+}
+
+#[total]
+fn enter(buf: &[u8]) -> RState
+    ensures { result ≡ specs.enter buf.now }
+{
+    match parse_head(buf) {
+        None => (3, 0, 0, cinit()),
+        Some(h) => {
+            let (kind, n) = framing(h.0.as_slice(), h.1.as_slice());
+            if early(h.0.as_slice(), h.1.as_slice()) || kind == 0 { (3, 0, 0, cinit()) }
+            else if kind == 1 { (1, n, buf.len(), cinit()) }
+            else { (2, 0, buf.len(), cinit()) }
+        }
+    }
+}
+
+#[total]
+fn rstop(s: &RState, len: usize) -> bool
+    ensures { result ≡ specs.rstop s.now len }
+{
+    if s.0 == 0 { return len >= 8192 || s.2 == 2; }
+    let body = if len >= s.2 { len - s.2 } else { 0 };
+    if s.0 == 1 { return s.1 <= body; }
+    if s.0 == 2 { return s.3.0 == 5 || s.3.0 == 6 || body >= 16384; }
+    true
+}
+
+/// A line just ended by CRLF: 0 skipped, 3 accepted, 2 refused (no valid head has it there).
+#[total]
+fn line_end(started: bool, l: &[u8]) -> usize
+    ensures { result ≡ specs.lend started l.now }
+{
+    if l.len() == 0 { return if started { 3 } else { 0 }; }
+    if started { return match field_line(l) { None => 2, Some(_) => 3 }; }
+    if is_request_line(l) { 3 } else { 2 }
+}
+
+/// Line state of a head being read, with its current line (specs.lstep).
+#[total]
+fn lstep(code: usize, line: &mut Vec<u8>, c: u8) -> usize
+    ensures { (result ≡ (specs.lstep (code, line.old) c).0) × (line.new ≡ (specs.lstep (code, line.old) c).1) }
+{
+    if code == 2 { *line = Vec::new(); return 2; }
+    if code == 1 || code == 4 {
+        if c != 10 { *line = Vec::new(); return 2; }
+        let k = line_end(code == 4, line.as_slice());
+        *line = Vec::new();
+        return k;
+    }
+    if c == 13 { return if code >= 3 { 4 } else { 1 }; }
+    let ctl = (c <= 31 && c != 9 && c != 10 && c != 13) || c == 127;
+    if c == 10 || ctl { *line = Vec::new(); return 2; }
+    line.push(c);
+    code
+}
+
+/// One byte more: buf is everything read so far, the new byte last. Whether to stop.
+#[total]
+pub fn advance(st: &mut RState, buf: &[u8]) -> bool
+    ensures { (st.new ≡ specs.rnext st.old buf.now) × (result ≡ specs.rstop st.new (length buf.now)) }
+{
+    if st.0 == 0 {
+        let last = match buf.split_last() { None => 0, Some((&b, _)) => b };
+        let text = st.1 == 1 || !(last == 13 || last == 10);
+        if text && buf.ends_with(b"\r\n\r\n") { *st = enter(buf); }
+        else {
+            st.1 = if text { 1 } else { 0 };
+            let code = lstep(st.2, &mut st.3.1, last);
+            st.2 = code;
+        }
+    } else if st.0 == 2 {
+        let b = match buf.split_last() { None => 0, Some((&b, _)) => b };
+        cstep(&mut st.3, b);
+    }
+    rstop(st, buf.len())
+}
+
+/// The reader's step, stated against the spec: the state of everything read, and whether to stop.
+#[total]
+pub fn step(st: &mut RState, buf: &[u8]) -> bool
+    requires { (1 ≤ length buf.now) × (st.old ≡ specs.rstate (specs.chop buf.now)) }
+    ensures { (st.new ≡ specs.rstate buf.now) × (result ≡ specs.stop buf.now) }
+{
+    advance(st, buf)
+}
+
+/// The head, up to its first CRLFCRLF, and what follows.
+#[total]
+pub fn split_head(xs: &[u8]) -> Option<(Vec<u8>, &[u8])>
+    ensures {
+        elim result [ None ↦ specs.split_head xs.now ≡ None
+          | Some p ↦ specs.split_head xs.now ≡ Some (p.0, p.1.now) ]
+    }
+{
+    let mut seen: Vec<u8> = Vec::new();
+    let mut text = false;
+    let mut rest = xs;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        seen.push(c);
+        if c != 13 && c != 10 { text = true; }
+        if text && seen.as_slice().ends_with(b"\r\n\r\n") { return Some((seen, rest)); }
+    }
+    None
+}
+
+#[total]
+fn cscan_all(b: &[u8]) -> CState
+    ensures { result ≡ specs.cscan specs.cinit b.now }
+{
+    let mut s = cinit();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        cstep(&mut s, c);
+    }
+    s
+}
+
+/// What only HTTP/1.1 decides once the content is read: Some(k) for reply k, None when it passes.
+#[total]
+fn h1_gate(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Option<u8>
+    ensures {
+        elim result [ None ↦ specs.h1_gate rl.now fields.now b.now ≡ None
+          | Some k ↦ specs.h1_gate rl.now fields.now b.now ≡ Some k ]
+    }
+{
+    if early(rl, fields) { return Some(decide(rl, fields)); }
+    let (kind, n) = framing(rl, fields);
+    if kind == 1 { return if b.len() < n { Some(3) } else { None }; }
+    if kind == 2 {
+        let s = cscan_all(b);
+        if s.0 == 5 { return None; }
+        if s.0 == 6 { return Some(3); }
+        return Some(if b.len() >= 16384 { 10 } else { 3 });
+    }
+    None
+}
+
+// ---- Hosts and schemes (RFC 9110 7.4, 421) ----
+
+/// The example site and localhost for tests.
+const SITE: &[u8] = b"rattle-web.example.com";
+
+#[total]
+fn site_host(h: &[u8]) -> bool
+    ensures { result ≡ specs.site_host h.now }
+{
+    h.len() == 0 || ieq(h, SITE) || ieq(h, b"localhost")
+}
+
+#[total]
+fn authority_of(t: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [ None ↦ specs.authority_of t.now ≡ None
+          | Some a ↦ specs.authority_of t.now ≡ Some a.now ]
+    }
+{
+    let Some(i) = find_byte(t, b':') else { return None; };
+    let r = t.split_at(i + 1).1;
+    if !r.starts_with(b"//") { return None; }
+    let a = r.split_at(2).1;
+    Some(a.split_at(auth_end(a)).0)
+}
+
+#[total]
+fn named_host<'a>(rl: &'a [u8], fields: &'a [(Vec<u8>, Vec<u8>)]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ specs.named_host rl.now fields.now ≡ None
+          | Some a ↦ specs.named_host rl.now fields.now ≡ Some a.now ]
+    }
+{
+    let t = parts(rl).1;
+    if is_absolute_form(t) { authority_of(t) } else { first_named(fields, b"host") }
+}
+
+#[total]
+fn host_name(a: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.host_name a.now }
+{
+    match find_byte(a, b':') { None => a, Some(i) => a.split_at(i).0 }
+}
+
+// ---- The version-neutral request (HTTP2-PLAN.md, D2): method m, target t, authority a, fields ----
+
+/// TLS: a host the certificate does not name. Plain: an "https" target.
+#[total]
+fn misdirected_req(tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.misdirected_req tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    if tls {
+        return match a { None => false, Some(x) => !site_host(host_name(x)) };
+    }
+    is_absolute_form(t) && match find_byte(t, b':') { None => false, Some(i) => ieq(t.split_at(i).0, b"https") }
+}
+
+#[total]
+fn routed(k: u8) -> bool
+    ensures { result ≡ specs.routed k }
+{
+    k == 0 || k == 1 || k == 2 || k == 4 || k == 5 || k == 6
+}
+
+/// 421 instead of a routed reply k to a misdirected request.
+#[total]
+fn misdirect(tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    ensures { result ≡ specs.misdirect tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) k }
+{
+    if routed(k) && misdirected_req(tls, m, t, a, fields) { 11 } else { k }
+}
+
+/// The route, then 421.
+#[total]
+fn after_req(tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    ensures { result ≡ specs.after_req tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    misdirect(tls, m, t, a, fields, by_method(m, t))
+}
+
+/// The reply decided once the request is read whole, before the preconditions (keep uses it).
+#[total]
+fn after_on(tls: bool, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
+    ensures { result ≡ specs.after_on tls rl.now fields.now b.now }
+{
+    let (m, t, _) = parts(rl);
+    let a = named_host(rl, fields);
+    match h1_gate(rl, fields, b) {
+        None => after_req(tls, m, t, a, fields),
+        Some(k) => misdirect(tls, m, t, a, fields, k),
+    }
+}
+
+/// Whether the bytes begin with "HEAD ", after any CR and LF.
+#[total]
+fn head_like(xs: &[u8]) -> bool
+    ensures { result ≡ specs.head_like xs.now }
+{
+    let mut rest = xs;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c != 13 && c != 10 { break; }
+        rest = tail;
+    }
+    rest.starts_with(b"HEAD ")
+}
+
+#[total]
+fn head_m(rl: &[u8]) -> bool
+    ensures { result ≡ specs.head_m rl.now }
+{
+    parts(rl).0 == b"HEAD"
+}
+
+/// Cache-Control of reply k (RFC 9111 5.2.2): no-cache for the page, no-store for the rest.
+#[total]
+fn put_cc(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.field_bytes (specs.f_cc k).0 (specs.f_cc k).1 }
+{
+    if k == 0 || k == 1 || k == 12 || k >= 16 { put_field(out, b"Cache-Control", b"no-cache"); }
+    else { put_field(out, b"Cache-Control", b"no-store"); }
+}
+
+/// Reply k with the Date d and its Cache-Control, closing or not, with its content or (HEAD) without.
+#[total]
+fn render_dated(d: &[u8], k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.render (specs.dated d.now (specs.cached k (specs.sent k close hd))) }
+{
+    let mut out = Vec::new();
+    put_status_of(&mut out, k);
+    put_field(&mut out, b"Date", d);
+    put_cc(&mut out, k);
+    put_fields_of(&mut out, k);
+    if close { put_field(&mut out, b"Connection", b"close"); }
+    out.push(13);
+    out.push(10);
+    if !hd { put_content(&mut out, k); }
+    out
+}
+
+/// Reply k at time now.
+#[total]
+fn out(now: u64, k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.out now k close hd }
+{
+    render_dated(imf(stamp(now)).as_slice(), k, close, hd)
+}
+
+/// The current year.
+#[total]
+pub fn year_now(now: u64) -> u64
+    ensures value { result ≡ specs.year_now now }
+    ensures fits { result ≤ 10070 }
+{
+    year_walk(stamp(now) / 86400).0
+}
+
+/// The reply to everything the reader read at time now, on a TLS connection or not.
+#[total]
+fn answer_on(tls: bool, now: u64, xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.answer_on tls now xs.now }
+{
+    match split_head(xs) {
+        None => out(now, if xs.len() >= 8192 { limit_code(xs) } else { 3 }, true, head_like(xs)),
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => out(now, 3, true, head_like(xs)),
+            Some(p) => out(now, reply_on(tls, year_now(now), p.0.as_slice(), p.1.as_slice(), b), true, head_m(p.0.as_slice())),
+        },
+    }
+}
+
+/// What the plain web server sends at time now.
+#[total]
+pub fn answer(now: u64, xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.answer now xs.now }
+{
+    answer_on(false, now, xs)
+}
+
+/// Reply k on a connection that stays open (RFC 9112 9.3): no Connection field.
+#[total]
+fn open_for(hd: bool, k: u8) -> Vec<u8>
+    requires { specs.keeps_code k ≡ true }
+    ensures { result ≡ specs.open_for hd k }
+{
+    render_reply(k, false, hd)
+}
+
+#[total]
+fn keeps_code(k: u8) -> bool
+    ensures { result ≡ specs.keeps_code k }
+{
+    k == 0 || k == 1 || k == 2 || k == 4 || k == 5
+}
+
+#[total]
+fn conn_ok(fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.conn_ok fields.now }
+{
+    let n = count_named(fields, b"connection");
+    if n == 0 { return true; }
+    if n != 1 { return false; }
+    match first_named(fields, b"connection") {
+        None => false,
+        Some(v) => ieq(v, b"keep-alive"),
+    }
+}
+
+/// The TLS server's response at time now to everything the reader read, and whether the connection stays open.
+#[total]
+pub fn reply(now: u64, xs: &[u8]) -> (Vec<u8>, bool)
+    ensures { (result.0 ≡ specs.served now xs.now) × (result.1 ≡ specs.keep xs.now) }
+{
+    match split_head(xs) {
+        None => (answer_on(true, now, xs), false),
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => (answer_on(true, now, xs), false),
+            Some(p) => {
+                let k = after_on(true, p.0.as_slice(), p.1.as_slice(), b);
+                if keeps_code(k) && byte_at(parts(p.0.as_slice()).2, 7) == b'1' && conn_ok(p.1.as_slice()) {
+                    let f = reply_on(true, year_now(now), p.0.as_slice(), p.1.as_slice(), b);
+                    (out(now, f, false, head_m(p.0.as_slice())), true)
+                } else {
+                    (answer_on(true, now, xs), false)
+                }
+            }
+        },
+    }
+}
+
+// ---- Expect: 100-continue (RFC 9110 10.1.1) ----
+
+#[total]
+fn expects(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.expects rl.now fields.now }
+{
+    if byte_at(parts(rl).2, 7) != b'1' { return false; }
+    if count_named(fields, b"expect") != 1 { return false; }
+    match first_named(fields, b"expect") {
+        None => false,
+        Some(v) => ieq(v, b"100-continue"),
+    }
+}
+
+/// Whether the head has just ended with no content read, and the client waits for 100 (Continue).
+#[total]
+pub fn cont(xs: &[u8]) -> bool
+    ensures { result ≡ specs.cont xs.now }
+{
+    match split_head(xs) {
+        None => false,
+        Some((h, b)) => {
+            if b.len() != 0 { return false; }
+            match parse_head(h.as_slice()) {
+                None => false,
+                Some(p) => expects(p.0.as_slice(), p.1.as_slice()),
+            }
+        }
+    }
+}
+
+/// The interim response, b"HTTP/1.1 100 Continue\r\n\r\n".
+#[total]
+pub fn continue_bytes() -> [u8; 25]
+    ensures { result ≡ specs.r100 }
+{
+    [72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 48, 32, 67, 111, 110, 116, 105, 110, 117, 101, 13, 10, 13, 10]
+}
+
+// ---- Dates (RFC 9110 5.6.7) ----
+
+#[total]
+fn leap(y: u64) -> bool
+    ensures { result ≡ specs.leap y }
+{
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+#[total]
+fn ydays(y: u64) -> u64
+    ensures { result ≡ specs.ydays y }
+{
+    if leap(y) { 366 } else { 365 }
+}
+
+#[total]
+fn mlen(y: u64, m: u64) -> u64
+    ensures { result ≡ specs.mlen y m }
+{
+    if m == 2 { return if leap(y) { 29 } else { 28 }; }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// Whole years from 1970: the year and the day in it.
+#[total]
+fn year_walk(d0: u64) -> (u64, u64)
+    ensures value { result ≡ specs.year_walk specs.year_fuel 1970 d0 }
+    ensures fits { (result.0 ≤ 10070) × (result.1 ≤ d0) }
+{
+    let mut f: u64 = 8100;
+    let mut y: u64 = 1970;
+    let mut d = d0;
+    while f > 0 {
+        if d < ydays(y) { return (y, d); }
+        d -= ydays(y);
+        y += 1;
+        f -= 1;
+    }
+    (y, d)
+}
+
+/// Whole months from January of year y: the month and the day in it.
+#[total]
+fn month_walk(y: u64, d0: u64) -> (u64, u64)
+    ensures value { result ≡ specs.month_walk 11 y 1 d0 }
+    ensures fits { (result.0 ≤ 12) × (result.1 ≤ d0) }
+{
+    let mut f: u64 = 11;
+    let mut m: u64 = 1;
+    let mut d = d0;
+    while f > 0 {
+        if d < mlen(y, m) { return (m, d); }
+        d -= mlen(y, m);
+        m += 1;
+        f -= 1;
+    }
+    (m, d)
+}
+
+#[total]
+fn day_name(w: u64) -> &'static [u8]
+    ensures { result.now ≡ specs.day_name w }
+{
+    if w == 0 { b"Sun" } else if w == 1 { b"Mon" } else if w == 2 { b"Tue" } else if w == 3 { b"Wed" }
+    else if w == 4 { b"Thu" } else if w == 5 { b"Fri" } else { b"Sat" }
+}
+
+#[total]
+fn month_name(m: u64) -> &'static [u8]
+    ensures { result.now ≡ specs.month_name m }
+{
+    if m == 1 { b"Jan" } else if m == 2 { b"Feb" } else if m == 3 { b"Mar" } else if m == 4 { b"Apr" }
+    else if m == 5 { b"May" } else if m == 6 { b"Jun" } else if m == 7 { b"Jul" } else if m == 8 { b"Aug" }
+    else if m == 9 { b"Sep" } else if m == 10 { b"Oct" } else if m == 11 { b"Nov" } else { b"Dec" }
+}
+
+#[total]
+fn put_two(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ specs.two n }
+{
+    out.push(48 + (n / 10 % 10) as u8);
+    out.push(48 + (n % 10) as u8);
+}
+
+#[total]
+fn put_four(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ specs.four n }
+{
+    out.push(48 + (n / 1000 % 10) as u8);
+    out.push(48 + (n / 100 % 10) as u8);
+    put_two(out, n);
+}
+
+/// IMF-fixdate of time t: "Sun, 06 Nov 1994 08:49:37 GMT".
+#[total]
+pub fn imf(t: u64) -> Vec<u8>
+    ensures { result ≡ specs.imf t }
+{
+    let (y, r) = year_walk(t / 86400);
+    let (m, d) = month_walk(y, r);
+    let mut out = Vec::new();
+    put(&mut out, day_name((t / 86400 + 4) % 7));
+    out.push(44);
+    out.push(32);
+    put_two(&mut out, d + 1);
+    out.push(32);
+    put(&mut out, month_name(m));
+    out.push(32);
+    put_four(&mut out, y);
+    out.push(32);
+    put_two(&mut out, t % 86400 / 3600);
+    out.push(58);
+    put_two(&mut out, t % 3600 / 60);
+    out.push(58);
+    put_two(&mut out, t % 60);
+    out.push(32);
+    put(&mut out, b"GMT");
+    out
+}
+
+/// The time the server states: the clock, at least the page's Last-Modified, at most 9999.
+#[total]
+pub fn stamp(now: u64) -> u64
+    ensures { result ≡ specs.stamp now }
+{
+    let t = if now < 253402300799 { now } else { 253402300799 };
+    if t < 1797724800 { 1797724800 } else { t }
+}
+
+/// tv_sec of a clock_gettime answer; a time before 1970 counts as 0.
+#[total]
+pub fn secs_of(b: &[u8; 16]) -> u64
+    ensures { result ≡ specs.secs_of b.now }
+{
+    if b[7] >= 128 { return 0; }
+    b[0] as u64 + 256 * (b[1] as u64 + 256 * (b[2] as u64 + 256 * (b[3] as u64
+        + 256 * (b[4] as u64 + 256 * (b[5] as u64 + 256 * (b[6] as u64 + 256 * b[7] as u64))))))
+}
+
+// ---- Parsing an HTTP-date: IMF-fixdate / rfc850-date / asctime-date ----
+
+#[total]
+fn dig(v: &[u8], i: usize) -> u64
+    ensures value { result ≡ specs.dig v.now i }
+    ensures fits { result ≤ 207 }
+{
+    let b = byte_at(v, i);
+    if b >= 48 { (b - 48) as u64 } else { 0 }
+}
+
+#[total]
+fn digs2(v: &[u8], i: usize) -> bool
+    requires { i < 2 ^ 63 }
+    ensures { result ≡ specs.digs v.now i 2 }
+{
+    is_digit(byte_at(v, i)) && is_digit(byte_at(v, i + 1))
+}
+
+#[total]
+fn digs4(v: &[u8], i: usize) -> bool
+    requires { i + 8 < 2 ^ 63 }
+    ensures { result ≡ specs.digs v.now i 4 }
+{
+    digs2(v, i) && digs2(v, i + 2)
+}
+
+#[total]
+fn num2(v: &[u8], i: usize) -> u64
+    requires { i < 2 ^ 63 }
+    ensures value { result ≡ specs.num2 v.now i }
+    ensures fits { result ≤ 2277 }
+{
+    dig(v, i) * 10 + dig(v, i + 1)
+}
+
+#[total]
+fn num4(v: &[u8], i: usize) -> u64
+    requires { i + 8 < 2 ^ 63 }
+    ensures value { result ≡ specs.num4 v.now i }
+    ensures fits { result ≤ 230000 }
+{
+    num2(v, i) * 100 + num2(v, i + 2)
+}
+
+#[total]
+fn at3(v: &[u8], i: usize) -> &[u8]
+    ensures { result.now ≡ specs.at3 v.now i }
+{
+    if i > v.len() { return &[]; }
+    let r = v.split_at(i).1;
+    if r.len() < 3 { r } else { r.split_at(3).0 }
+}
+
+#[total]
+fn month_at(v: &[u8], i: usize) -> Option<u64>
+    ensures { result ≡ specs.month_at v.now i }
+{
+    let a = at3(v, i);
+    let mut j: u64 = 12;
+    while j > 0 {
+        if a == month_name(13 - j) { return Some(13 - j); }
+        j -= 1;
+    }
+    None
+}
+
+#[total]
+fn day_name_at(v: &[u8], i: usize) -> bool
+    ensures { result ≡ specs.day_name_at v.now i }
+{
+    let a = at3(v, i);
+    a == day_name(0) || a == day_name(1) || a == day_name(2) || a == day_name(3) || a == day_name(4)
+        || a == day_name(5) || a == day_name(6)
+}
+
+#[total]
+fn long_day(n: &[u8]) -> bool
+    ensures { result ≡ specs.long_day n.now }
+{
+    n == b"Monday" || n == b"Tuesday" || n == b"Wednesday" || n == b"Thursday" || n == b"Friday"
+        || n == b"Saturday" || n == b"Sunday"
+}
+
+#[total]
+fn tod_at(v: &[u8], i: usize) -> bool
+    requires { i + 8 < 2 ^ 63 }
+    ensures { result ≡ specs.tod_at v.now i }
+{
+    digs2(v, i) && byte_at(v, i + 2) == 58 && digs2(v, i + 3) && byte_at(v, i + 5) == 58 && digs2(v, i + 6)
+}
+
+/// Days from 1970 to the start of year y (1970 to 9999).
+#[total]
+fn years_days(y: u64) -> u64
+    requires { (1970 ≤ y) × (y < 10000) }
+    ensures value { result ≡ specs.years_days (y - 1970) 1970 }
+    ensures fits { result ≤ 366 * 8030 }
+{
+    let mut n: u64 = y - 1970;
+    let mut z: u64 = 1970;
+    let mut acc: u64 = 0;
+    while n > 0 {
+        acc += ydays(z);
+        z += 1;
+        n -= 1;
+    }
+    acc
+}
+
+/// Days in the months of year y before month m.
+#[total]
+fn months_days(y: u64, m: u64) -> u64
+    requires { m ≤ 12 }
+    ensures value { result ≡ specs.months_days (m - 1) y 1 }
+    ensures fits { result ≤ 31 * 12 }
+{
+    let mut k: u64 = if m > 0 { m - 1 } else { 0 };
+    let mut j: u64 = 1;
+    let mut acc: u64 = 0;
+    while k > 0 {
+        acc += mlen(y, j);
+        j += 1;
+        k -= 1;
+    }
+    acc
+}
+
+#[total]
+fn time_of(y: u64, m: u64, d: u64, h: u64, mi: u64, s: u64) -> Option<u64>
+    requires { m ≤ 12 }
+    ensures { result ≡ specs.time_of y m d h mi s }
+{
+    if y < 1970 || y >= 10000 || d == 0 || mlen(y, m) < d || h >= 24 || mi >= 60 || s > 60 { return None; }
+    Some((years_days(y) + months_days(y, m) + (d - 1)) * 86400 + h * 3600 + mi * 60 + s)
+}
+
+#[total]
+fn time_at(v: &[u8], i: usize, y: u64, m: u64, d: u64) -> Option<u64>
+    requires { (i + 8 < 2 ^ 63) × (m ≤ 12) }
+    ensures { result ≡ specs.time_at v.now i y m d }
+{
+    time_of(y, m, d, num2(v, i), num2(v, i + 3), num2(v, i + 6))
+}
+
+#[total]
+fn imf_date(v: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.imf_date v.now }
+{
+    let ok = v.len() == 29 && day_name_at(v, 0) && byte_at(v, 3) == 44 && byte_at(v, 4) == 32
+        && digs2(v, 5) && byte_at(v, 7) == 32 && byte_at(v, 11) == 32 && digs4(v, 12) && byte_at(v, 16) == 32
+        && tod_at(v, 17) && byte_at(v, 25) == 32 && v.split_at(26).1 == b"GMT";
+    if !ok { return None; }
+    match month_at(v, 8) {
+        None => None,
+        Some(m) => time_at(v, 17, num4(v, 12), m, num2(v, 5)),
+    }
+}
+
+#[total]
+fn year2(cur: u64, yy: u64) -> u64
+    requires { (cur ≤ 100000) × (yy ≤ 2277) }
+    ensures { result ≡ specs.year2 cur yy }
+{
+    let c = cur / 100 * 100 + yy;
+    if cur + 50 < c { if c >= 100 { c - 100 } else { 0 } } else { c }
+}
+
+#[total]
+fn rfc850_at(cur: u64, v: &[u8], i: usize) -> Option<u64>
+    requires { (cur ≤ 100000) × (i < length v.now) }
+    ensures { result ≡ specs.rfc850_at cur v.now i }
+{
+    if v.len() != i + 24 { return None; }
+    let ok = long_day(v.split_at(i).0) && byte_at(v, i + 1) == 32
+        && digs2(v, i + 2) && byte_at(v, i + 4) == 45 && byte_at(v, i + 8) == 45 && digs2(v, i + 9)
+        && byte_at(v, i + 11) == 32 && tod_at(v, i + 12) && byte_at(v, i + 20) == 32 && v.split_at(i + 21).1 == b"GMT";
+    if !ok { return None; }
+    match month_at(v, i + 5) {
+        None => None,
+        Some(m) => time_at(v, i + 12, year2(cur, num2(v, i + 9)), m, num2(v, i + 2)),
+    }
+}
+
+#[total]
+fn asc_day(v: &[u8]) -> Option<u64>
+    ensures value { result ≡ specs.asc_day v.now }
+    ensures fits { (d : ℕ) → result ≡ Some d → d ≤ 2277 }
+{
+    if byte_at(v, 8) == 32 {
+        if is_digit(byte_at(v, 9)) { return Some(dig(v, 9)); }
+        return None;
+    }
+    if digs2(v, 8) { Some(num2(v, 8)) } else { None }
+}
+
+#[total]
+fn asctime_date(v: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.asctime_date v.now }
+{
+    let ok = v.len() == 24 && day_name_at(v, 0) && byte_at(v, 3) == 32 && byte_at(v, 7) == 32
+        && byte_at(v, 10) == 32 && tod_at(v, 11) && byte_at(v, 19) == 32 && digs4(v, 20);
+    if !ok { return None; }
+    match month_at(v, 4) {
+        None => None,
+        Some(m) => match asc_day(v) { None => None, Some(d) => time_at(v, 11, num4(v, 20), m, d) },
+    }
+}
+
+/// An HTTP-date in any of its three forms, as seconds; cur is the current year.
+#[total]
+pub fn http_date(cur: u64, v: &[u8]) -> Option<u64>
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.http_date cur v.now }
+{
+    if let Some(t) = imf_date(v) { return Some(t); }
+    let r = match find_byte(v, b',') { None => None, Some(i) => rfc850_at(cur, v, i) };
+    if let Some(t) = r { return Some(t); }
+    asctime_date(v)
+}
+
+// ---- Conditional requests (RFC 9110 13) ----
+
+#[total]
+fn etagc(c: u8) -> bool
+    ensures { result ≡ specs.etagc c }
+{
+    c == 33 || (c >= 35 && c <= 126) || c >= 128
+}
+
+const ETAG_IN: &[u8] = b"rattle-1";
+
+#[total]
+fn tag_eq(strong: bool, weak: bool, o: &[u8]) -> bool
+    ensures { result ≡ specs.tag_eq strong weak o.now }
+{
+    o == ETAG_IN && (!strong || !weak)
+}
+
+/// One step of the #entity-tag scanner.
+#[total]
+fn tstep(strong: bool, st: u8, weak: bool, cur: Vec<u8>, hit: bool, c: u8) -> (u8, bool, Vec<u8>, bool)
+    ensures { result ≡ specs.tstep strong (st, weak, cur, hit) c }
+{
+    if st == 0 {
+        if c == 32 || c == 9 || c == 44 { return (st, weak, cur, hit); }
+        if c == 87 { return (1, true, Vec::new(), hit); }
+        if c == 34 { return (3, false, Vec::new(), hit); }
+        return (9, false, Vec::new(), false);
+    }
+    if st == 1 { return if c == 47 { (2, true, Vec::new(), hit) } else { (9, false, Vec::new(), false) }; }
+    if st == 2 { return if c == 34 { (3, true, Vec::new(), hit) } else { (9, false, Vec::new(), false) }; }
+    if st == 3 {
+        if c == 34 { let h = hit || tag_eq(strong, weak, cur.as_slice()); return (4, false, Vec::new(), h); }
+        if etagc(c) { let mut n = cur; n.push(c); return (3, weak, n, hit); }
+        return (9, false, Vec::new(), false);
+    }
+    if st == 4 {
+        if c == 32 || c == 9 { return (st, weak, cur, hit); }
+        if c == 44 { return (0, false, Vec::new(), hit); }
+    }
+    (9, false, Vec::new(), false)
+}
+
+/// A well-formed #entity-tag list that names our tag.
+#[total]
+fn tags_hit(strong: bool, v: &[u8]) -> bool
+    ensures { result ≡ specs.tags_hit strong v.now }
+{
+    let mut st: u8 = 0;
+    let mut weak = false;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut hit = false;
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        let (a, b, d, e) = tstep(strong, st, weak, cur, hit, c);
+        st = a;
+        weak = b;
+        cur = d;
+        hit = e;
+        rest = tail;
+    }
+    (st == 0 || st == 4) && hit
+}
+
+#[total]
+fn any_tag(strong: bool, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
+    ensures { result ≡ specs.any_tag strong fields.now n.now }
+{
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) && (f.1.as_slice() == b"*" || tags_hit(strong, f.1.as_slice())) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn has(fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
+    ensures { result ≡ specs.has fields.now n.now }
+{
+    count_named(fields, n) != 0
+}
+
+#[total]
+fn date_field(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> Option<u64>
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.date_field cur fields.now n.now }
+{
+    if count_named(fields, n) != 1 { return None; }
+    match first_named(fields, n) { None => None, Some(v) => http_date(cur, v) }
+}
+
+#[total]
+fn ius_false(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.ius_false cur fields.now }
+{
+    match date_field(cur, fields, b"if-unmodified-since") { None => false, Some(t) => t < 1797724800 }
+}
+
+#[total]
+fn ims_false(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.ims_false cur fields.now }
+{
+    match date_field(cur, fields, b"if-modified-since") { None => false, Some(t) => 1797724800 <= t }
+}
+
+#[total]
+fn inm_step(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.inm_step cur fields.now k }
+{
+    if has(fields, b"if-none-match") { return if any_tag(false, fields, b"if-none-match") { 12 } else { k }; }
+    if ims_false(cur, fields) { 12 } else { k }
+}
+
+/// RFC 9110 13.2.2, for a GET or HEAD of the page.
+#[total]
+fn precond(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.precond cur fields.now k }
+{
+    if has(fields, b"if-match") { return if any_tag(true, fields, b"if-match") { inm_step(cur, fields, k) } else { 13 }; }
+    if ius_false(cur, fields) { 13 } else { inm_step(cur, fields, k) }
+}
+
+#[total]
+fn final_req(tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.final_req tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let k = after_req(tls, m, t, a, fields);
+    if k == 0 || k == 1 { precond(cur, fields, k) } else { k }
+}
+
+// ---- Range requests (RFC 9110 14) ----
+
+/// A number below 100 in decimal.
+#[total]
+pub fn dec2(n: u8) -> Vec<u8>
+    requires { n < 100 }
+    ensures { result ≡ specs.dec2 n }
+{
+    let mut out = Vec::new();
+    if n < 10 { out.push(48 + n); } else { out.push(48 + n / 10); out.push(48 + n % 10); }
+    out
+}
+
+/// The last position of the 206 numbered k.
+#[total]
+pub fn range_last(k: u8) -> u8
+    requires { 16 ≤ k }
+    ensures value { result ≡ specs.range_last k }
+    ensures fits { result ≤ 14 }
+{
+    let r = (k - 16) % 16;
+    if r < 14 { r } else { 14 }
+}
+
+/// The first position of the 206 numbered k.
+#[total]
+pub fn range_first(k: u8) -> u8
+    requires { 16 ≤ k }
+    ensures value { result ≡ specs.range_first k }
+    ensures fits { result ≤ specs.range_last k }
+{
+    let a = (k - 16) / 16;
+    let l = range_last(k);
+    if a < l { a } else { l }
+}
+
+/// Content-Range: bytes first-last/15.
+#[total]
+pub fn crange(k: u8) -> Vec<u8>
+    requires { 16 ≤ k }
+    ensures { result ≡ specs.crange (specs.range_first k) (specs.range_last k) }
+{
+    let mut out = Vec::new();
+    put(&mut out, b"bytes ");
+    put(&mut out, dec2(range_first(k)).as_slice());
+    out.push(b'-');
+    put(&mut out, dec2(range_last(k)).as_slice());
+    out.push(b'/');
+    put(&mut out, b"15");
+    out
+}
+
+#[total]
+fn part_code(f: usize, l: usize) -> u8
+    requires { f ≤ 14 }
+    requires { l ≤ 14 }
+    ensures { result ≡ specs.part_code f l }
+{
+    (16 + 16 * f + l) as u8
+}
+
+#[total]
+fn is_int_range(e: &[u8]) -> bool
+    ensures { result ≡ specs.int_range e.now }
+{
+    match find_byte(e, b'-') {
+        None => false,
+        Some(i) => i >= 1 && all_digits(e.split_at(i).0) && all_digits(e.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn is_suffix_range(e: &[u8]) -> bool
+    ensures { result ≡ specs.suffix_range e.now }
+{
+    e.starts_with(b"-") && e.len() >= 2 && all_digits(e.split_at(1).1)
+}
+
+#[total]
+fn is_other_char(c: u8) -> bool
+    ensures { result ≡ specs.other_char c }
+{
+    (c >= 33 && c <= 43) || (c >= 45 && c <= 126)
+}
+
+#[total]
+fn all_other_chars(s: &[u8]) -> bool
+    ensures { result ≡ specs.other_chars s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_other_char(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn is_range_spec(e: &[u8]) -> bool
+    ensures { result ≡ specs.range_spec e.now }
+{
+    is_int_range(e) || is_suffix_range(e) || (e.len() >= 1 && all_other_chars(e))
+}
+
+/// The range-set so far: non-empty elements counted up to 2, the first one, all range-specs.
+pub type RSet = (usize, Vec<u8>, bool);
+
+#[total]
+fn rs_add(s: &mut RSet, cur: &[u8])
+    ensures { s.new ≡ specs.rs_add s.old cur.now }
+{
+    let e = rtrim(ltrim(cur));
+    if e.len() == 0 { return; }
+    if s.0 == 0 { s.1 = copy(e); }
+    s.2 = s.2 && is_range_spec(e);
+    s.0 = if s.0 >= 2 { 2 } else { s.0 + 1 };
+}
+
+#[total]
+fn range_set(v: &[u8]) -> RSet
+    ensures { result ≡ specs.range_set v.now }
+{
+    let mut rest = v;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut s: RSet = (0, Vec::new(), true);
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b',' {
+            rs_add(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    rs_add(&mut s, cur.as_slice());
+    s
+}
+
+/// What one byte range asks of the page: 0 nothing, 14 (416), else a 206.
+#[total]
+fn byte_pick(e: &[u8]) -> u8
+    ensures { result ≡ specs.byte_pick e.now }
+{
+    if is_int_range(e) {
+        let Some(i) = find_byte(e, b'-') else { return 0; };
+        let a = dec_value(e.split_at(i).0);
+        if a >= 15 { return 14; }
+        let last = e.split_at(i + 1).1;
+        if last.len() == 0 { return part_code(a, 14); }
+        let b = dec_value(last);
+        if b < a { return 0; }
+        return part_code(a, if b < 14 { b } else { 14 });
+    }
+    if is_suffix_range(e) {
+        let n = dec_value(e.split_at(1).1);
+        if n == 0 { return 14; }
+        return part_code(15 - if n < 15 { n } else { 15 }, 14);
+    }
+    0
+}
+
+/// ranges-specifier: "bytes" "=" one range.
+#[total]
+fn ranges_pick(v: &[u8]) -> u8
+    ensures { result ≡ specs.ranges_pick v.now }
+{
+    let Some(i) = find_byte(v, b'=') else { return 0; };
+    let unit = v.split_at(i).0;
+    let set = range_set(v.split_at(i + 1).1);
+    if is_token(unit) && ieq(unit, b"bytes") && set.2 && set.0 == 1 { byte_pick(set.1.as_slice()) } else { 0 }
+}
+
+/// If-Range (13.1.5): none, or one field holding our strong tag or Last-Modified exactly.
+#[total]
+fn if_range_ok(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.if_range_ok cur fields.now }
+{
+    if !has(fields, b"if-range") { return true; }
+    if count_named(fields, b"if-range") != 1 { return false; }
+    let tag = match first_named(fields, b"if-range") { None => false, Some(v) => v == ETAG };
+    if tag { return true; }
+    match date_field(cur, fields, b"if-range") { None => false, Some(t) => t == 1797724800 }
+}
+
+#[total]
+fn range_pick(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.range_pick cur fields.now }
+{
+    if count_named(fields, b"range") != 1 || !if_range_ok(cur, fields) { return 0; }
+    match first_named(fields, b"range") {
+        None => 0,
+        Some(v) => ranges_pick(v),
+    }
+}
+
+/// The reply number for a request of any HTTP version: route and 421, preconditions, then a Range on the page.
+#[total]
+pub fn reply_req(tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.reply_req tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let k = final_req(tls, cur, m, t, a, fields);
+    if k == 0 { range_pick(cur, fields) } else { k }
+}
+
+/// The reply number for an HTTP/1.1 request read whole: its own rules, then reply_req.
+#[total]
+fn reply_on(tls: bool, cur: u64, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.reply_on tls cur rl.now fields.now b.now }
+{
+    let (m, t, _) = parts(rl);
+    let a = named_host(rl, fields);
+    match h1_gate(rl, fields, b) {
+        None => reply_req(tls, cur, m, t, a, fields),
+        Some(k) => misdirect(tls, m, t, a, fields, k),
+    }
+}

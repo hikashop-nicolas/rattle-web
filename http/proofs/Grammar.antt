@@ -1,0 +1,149 @@
+-- The request-line recognizer accepts exactly the ABNF decompositions
+-- method SP request-target SP HTTP-version, and each accepted line has only one.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from std.Path use ap, sym, ◌∙◌
+from native.List use length-append
+from Rattle.http.specs use
+    tchar, tchars, token, find, shift, target_chars, target_char, HEXDIG, origin_form,
+    asterisk_form, request_target, http_version, after_method, request_line, rtrim, ows_char, rfind, vis_all, ctrim, sep_char
+
+-- No byte of a token is SP.
+pub tchars-avoid : (c : ℕ) (m : List ℕ) → tchar c ≡ false → tchars m ≡ true → find c m ≡ None
+tchars-avoid c [] _ _ = refl
+tchars-avoid c (x ∷ r) hc h =
+    let hr : tchars r ≡ true = grind in
+    grind (tchars-avoid c r hc hr)
+
+pub tchars-no-sp : (m : List ℕ) → tchars m ≡ true → find 32 m ≡ None
+tchars-no-sp m h = tchars-avoid 32 m refl h
+
+-- No byte of an accepted request-target is SP. Stated as an equation so that
+-- the three possible next states can be given to grind as plain facts.
+pub target_chars-no-sp' : (t : List ℕ) (h : ℕ) → cond (target_chars t h) (find 32 t) None ≡ None
+target_chars-no-sp' [] _ = grind
+target_chars-no-sp' (x ∷ r) h =
+    grind (target_chars-no-sp' r 0, target_chars-no-sp' r 2, target_chars-no-sp' r (h - 1))
+
+pub vis-avoid : (c : ℕ) (t : List ℕ) → (leb 33 c && leb c 126) ≡ false → vis_all t ≡ true → find c t ≡ None
+vis-avoid c [] _ _ = refl
+vis-avoid c (x ∷ r) hc h = let hr : vis_all r ≡ true = grind in grind (vis-avoid c r hc hr)
+
+pub target-no-sp : (t : List ℕ) → request_target t ≡ true → find 32 t ≡ None
+target-no-sp t ok = vis-avoid 32 t refl (grind)
+
+-- Splitting at a first SP.
+pub find-after-at : (c : ℕ) (m r : List ℕ) → find c m ≡ None → find c (m ++ (c ∷ r)) ≡ Some (length m)
+find-after-at c [] r _ = grind
+find-after-at c (x ∷ m) r h =
+    let hm : find c m ≡ None = grind in
+    grind (find-after-at c m r hm)
+
+pub find-after : (m r : List ℕ) → find 32 m ≡ None → find 32 (m ++ (32 ∷ r)) ≡ Some (length m)
+find-after m r h = find-after-at 32 m r h
+
+pub take-at : (m r : List ℕ) (c : ℕ) → take (length m) (m ++ (c ∷ r)) ≡ m
+take-at [] r c = refl
+take-at (x ∷ m) r c = grind (take-at m r c)
+
+pub drop-at : (m r : List ℕ) (c : ℕ) → drop (suc (length m)) (m ++ (c ∷ r)) ≡ r
+drop-at [] r c = refl
+drop-at (x ∷ m) r c = grind (drop-at m r c)
+
+pub find-split-at : (c : ℕ) (xs : List ℕ) (i : ℕ) → find c xs ≡ Some i → xs ≡ take i xs ++ (c ∷ drop (suc i) xs)
+find-split-at c [] i h = absurd (grind)
+find-split-at c (x ∷ r) zero h = grind
+find-split-at c (x ∷ r) (suc i) h =
+    let hr : find c r ≡ Some i = grind in
+    grind (find-split-at c r i hr)
+
+pub find-split : (xs : List ℕ) (i : ℕ) → find 32 xs ≡ Some i → xs ≡ take i xs ++ (32 ∷ drop (suc i) xs)
+find-split xs i h = find-split-at 32 xs i h
+
+pub split-unique : (a b a' b' : List ℕ) → find 32 a ≡ None → find 32 a' ≡ None
+    → a ++ (32 ∷ b) ≡ a' ++ (32 ∷ b') → (a ≡ a') × (b ≡ b')
+split-unique [] b [] b' _ _ e = (refl, cc (e))
+split-unique [] b (y ∷ a') b' _ h' e = absurd (grind)
+split-unique (x ∷ a) b [] b' h _ e = absurd (grind)
+split-unique (x ∷ a) b (y ∷ a') b' h h' e =
+    let ha : find 32 a ≡ None = grind in
+    let ha' : find 32 a' ≡ None = grind in
+    let tails : a ++ (32 ∷ b) ≡ a' ++ (32 ∷ b') = cc (e) in
+    let heads : x ≡ y = cc (e) in
+    let rec = split-unique a b a' b' ha ha' tails in
+    (grind (heads, rec.0), rec.1)
+
+-- Completeness: every ABNF decomposition is accepted.
+pub request_line-complete : (m t v : List ℕ)
+    → token m ≡ true → request_target t ≡ true → http_version v ≡ true
+    → request_line (m ++ (32 ∷ (t ++ (32 ∷ v)))) ≡ true
+request_line-complete m t v hm ht hv =
+    let nm : find 32 m ≡ None = tchars-no-sp m (grind) in
+    let nt : find 32 t ≡ None = target-no-sp t ht in
+    let rest : after_method (t ++ (32 ∷ v)) ≡ true =
+      rw (find-after t v nt, take-at t v 32, drop-at t v 32) (grind) in
+    rw (find-after m _ nm, take-at m _ 32, drop-at m _ 32) (grind (rest))
+
+-- Soundness: an accepted line is such a decomposition.
+pub request_line-sound : (xs : List ℕ) → request_line xs ≡ true
+    → (m : List ℕ) × (t : List ℕ) × (v : List ℕ) × (xs ≡ m ++ (32 ∷ (t ++ (32 ∷ v))))
+      × (token m ≡ true) × (request_target t ≡ true) × (http_version v ≡ true)
+request_line-sound xs ok = outer (find 32 xs) refl ok
+  where
+    inner : (r : List ℕ) (o : Option ℕ) → find 32 r ≡ o → after_method r ≡ true
+        → (t : List ℕ) × (v : List ℕ) × (r ≡ t ++ (32 ∷ v))
+          × (request_target t ≡ true) × (http_version v ≡ true)
+    inner r None e h = absurd (grind)
+    inner r (Some j) e h =
+      (take j r, drop (suc j) r, find-split r j e, grind, grind)
+    outer : (o : Option ℕ) → find 32 xs ≡ o → request_line xs ≡ true
+        → (m : List ℕ) × (t : List ℕ) × (v : List ℕ) × (xs ≡ m ++ (32 ∷ (t ++ (32 ∷ v))))
+          × (token m ≡ true) × (request_target t ≡ true) × (http_version v ≡ true)
+    outer None e h = absurd (grind)
+    outer (Some i) e h =
+      let r = drop (suc i) xs in
+      let after : after_method r ≡ true = grind in
+      let got = inner r (find 32 r) refl after in
+      (take i xs, got.0, got.1,
+       find-split xs i e ∙ ap (λ z. take i xs ++ (32 ∷ z)) got.2,
+       grind, got.3, got.4)
+
+-- Unambiguity: an accepted line has exactly one decomposition.
+pub request_line-unique : (m t v m' t' v' : List ℕ)
+    → token m ≡ true → request_target t ≡ true → token m' ≡ true → request_target t' ≡ true
+    → m ++ (32 ∷ (t ++ (32 ∷ v))) ≡ m' ++ (32 ∷ (t' ++ (32 ∷ v')))
+    → (m ≡ m') × (t ≡ t') × (v ≡ v')
+request_line-unique m t v m' t' v' hm ht hm' ht' e =
+    let first = split-unique m _ m' _ (tchars-no-sp m (grind)) (tchars-no-sp m' (grind)) e in
+    let second = split-unique t v t' v' (target-no-sp t ht) (target-no-sp t' ht') first.1 in
+    (first.0, second.0, second.1)
+
+-- Trailing OWS.
+pub rtrim-snoc-ows : (xs : List ℕ) (c : ℕ) → ows_char c ≡ true → rtrim (xs ++ [ c ]) ≡ rtrim xs
+rtrim-snoc-ows [] c h = grind
+rtrim-snoc-ows (x ∷ r) c h = grind (rtrim-snoc-ows r c h)
+
+pub rtrim-snoc-keep : (xs : List ℕ) (c : ℕ) → ows_char c ≡ false → rtrim (xs ++ [ c ]) ≡ xs ++ [ c ]
+rtrim-snoc-keep [] c h = grind
+rtrim-snoc-keep (x ∷ r) c h = grind (rtrim-snoc-keep r c h, length-append)
+
+-- Trailing separators (OWS and ",").
+pub ctrim-snoc-sep : (xs : List ℕ) (c : ℕ) → sep_char c ≡ true → ctrim (xs ++ [ c ]) ≡ ctrim xs
+ctrim-snoc-sep [] c h = grind
+ctrim-snoc-sep (x ∷ r) c h = grind (ctrim-snoc-sep r c h)
+
+pub ctrim-snoc-keep : (xs : List ℕ) (c : ℕ) → sep_char c ≡ false → ctrim (xs ++ [ c ]) ≡ xs ++ [ c ]
+ctrim-snoc-keep [] c h = grind
+ctrim-snoc-keep (x ∷ r) c h = grind (ctrim-snoc-keep r c h, length-append)
+
+
+-- The last c of a list with one more byte.
+pub rfind-snoc-hit : (c : ℕ) (xs : List ℕ) → rfind c (xs ++ [ c ]) ≡ Some (length xs)
+rfind-snoc-hit c [] = grind
+rfind-snoc-hit c (x ∷ r) = grind (rfind-snoc-hit c r)
+
+pub rfind-snoc-miss : (c b : ℕ) (xs : List ℕ) → eqb b c ≡ false → rfind c (xs ++ [ b ]) ≡ rfind c xs
+rfind-snoc-miss c b [] h = grind
+rfind-snoc-miss c b (x ∷ r) h = grind (rfind-snoc-miss c b r h)

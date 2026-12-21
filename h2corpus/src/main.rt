@@ -1,0 +1,76 @@
+// HPACK corpus driver: decodes header blocks from stdin with h2's proved decoder (h2::hpack::decode).
+// Each input line is "r hex": r = 1 starts a new connection's table, hex is one header block. Each
+// output line is "E" (a COMPRESSION_ERROR) or "O", then " name:value" per field, both in hex.
+// Test tool only, never deployed.
+#![targets("x86_64-linux")]
+
+use std::io;
+
+#[total]
+fn nib(c: u8) -> u8
+    ensures { result < 16 }
+{
+    if c >= 97 { (c - 87) % 16 } else if c >= 65 { (c - 55) % 16 } else if c >= 48 { (c - 48) % 16 } else { 0 }
+}
+
+#[total]
+fn digit(v: u8) -> u8 {
+    let w = v % 16;
+    if w < 10 { w + 48 } else { w + 87 }
+}
+
+#[unconfined]
+fn put_hex(out: &mut Vec<u8>, s: &[u8]) {
+    let mut rest = s;
+    while let Some((&b, tail)) = rest.split_first() {
+        out.push(digit(b / 16));
+        out.push(digit(b));
+        rest = tail;
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut input: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match io::read(0, &mut buf) {
+            Err(_) => return 1,
+            Ok(n) => {
+                if n == 0 { break; }
+                input.extend_from_copies(buf.split_at(n).0);
+            }
+        }
+    }
+    let mut t = h2::hpack::new_table();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i + 1 < input.len() {
+        if input[i] == 49 { t = h2::hpack::new_table(); }
+        i += 2;
+        let mut block: Vec<u8> = Vec::new();
+        while i + 1 < input.len() && input[i] != 10 {
+            block.push(nib(input[i]) * 16 + nib(input[i + 1]));
+            i += 2;
+        }
+        i += 1;
+        if block.len() >= 4294967296 { return 2; }
+        match h2::hpack::decode(&mut t, block.as_slice()) {
+            None => out.push(69),
+            Some(fs) => {
+                out.push(79);
+                let mut rest = fs.as_slice();
+                while let Some((f, tail)) = rest.split_first() {
+                    out.push(32);
+                    put_hex(&mut out, f.0.as_slice());
+                    out.push(58);
+                    put_hex(&mut out, f.1.as_slice());
+                    rest = tail;
+                }
+            }
+        }
+        out.push(10);
+    }
+    if io::write_all(1, out.as_slice()).is_err() { return 3; }
+    0
+}

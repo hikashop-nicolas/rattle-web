@@ -1,0 +1,302 @@
+-- Theorems of requests and replies (H5 part 2): fields-clean, reply-is-http, one-reply, the table
+-- size update (§4.3.1) and unexpected stream ids (§5.1.1).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.h2.specs.Serve use Fld, Ps, walk, pseudo, is_pseudo, regulars, regular_ok, name_ok, name_bytes, name_byte,
+    value_ok, value_bytes, value_byte, edge_ok, conn_name, w_te, w_trailers, build, req_h2
+from Rattle.http.specs use Req, Resp, eq_bytes, tchar, out, render, year_now
+from Rattle.h2.specs use Fr, HEADERS, DATA, RST_STREAM, END_HEADERS, END_STREAM, PROTOCOL_ERROR, MAX_FRAME, frame_parse
+from Rattle.h2.specs.Engine use St, Ev, f_goaway, f_rst, with_ph, grant, grant_n, sendable, look, recv
+from Rattle.h2.specs.Serve use C, Rq, Pd, R, answer, malformed, cut, complete, reply_q, pick, with_rqs, with_eng, h2_resp,
+    h2_answer, h2_fields, reply_h2, cl_ok, w_HEAD, block_of, size_update, henc, open_rq, on_block, on_trailers, on_refused,
+    on_body, on_event, add_len, live_q, pump, flush, ids_at_most, step, stale, note, tail, enc_after_of, lower_to, cstart,
+    HPACK_TABLE, big_list, decode, dec_c, expire, note, enc_after, live_p, idle
+from Rattle.h2.specs use SETTINGS, ACK, flag, payload
+
+-- ---- Cases ----
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+pub opt-ps : (o : Option Ps) → (o ≡ None) ⊎ ((q : Ps) × (o ≡ Some q))
+opt-ps None = inl refl
+opt-ps (Some q) = inr (q, refl)
+
+pub opt-w : (o : Option (Ps × ℕ)) → (o ≡ None) ⊎ ((w : Ps × ℕ) × (o ≡ Some w))
+opt-w None = inl refl
+opt-w (Some w) = inr (w, refl)
+
+-- ---- fields-clean (§8.2.1, §8.2.2) ----
+
+
+-- What walk accepts: the fields after the pseudo-header fields all follow the field rules.
+pub walk-regulars : (ps : Ps) (i : ℕ) (fs : List Fld) (w : Ps × ℕ) → walk ps i fs ≡ Some w
+    → (i ≤ w.1) × (regulars (drop (w.1 - i) fs) ≡ true)
+walk-regulars ps i [] w h = (grind (h), grind (h))
+walk-regulars ps i (f ∷ fs) w h =
+    let cases : (is_pseudo f.0 ≡ true) ⊎ (is_pseudo f.0 ≡ false) = bool-cases (is_pseudo f.0) in
+    elim cases [
+        inl p ↦
+          let pc : (pseudo ps i f ≡ None) ⊎ ((q : Ps) × (pseudo ps i f ≡ Some q)) = opt-ps (pseudo ps i f) in
+          elim pc [
+              inl n ↦ absurd (grind (h, p, n))
+            | inr qq ↦
+                let h2 : walk qq.0 (i + 1) fs ≡ Some w = grind (h, p, qq.1) in
+                let ih : (i + 1 ≤ w.1) × (regulars (drop (w.1 - (i + 1)) fs) ≡ true) = walk-regulars qq.0 (i + 1) fs w h2 in
+                let d : drop (w.1 - i) (f ∷ fs) ≡ drop (w.1 - (i + 1)) fs = grind (ih.0) in
+                (grind (ih.0), grind (d, ih.1)) ]
+      | inr np ↦ (grind (h, np), grind (h, np)) ]
+
+pub build-fields : (fs : List Fld) (ps : Ps) (n : ℕ) (r : Req) → build fs ps n ≡ Some r → r.3 ≡ drop n fs
+build-fields fs ps n r h = grind (h)
+
+-- fields-clean: the regular fields of an accepted request (what reply_req reads) all follow §8.2:
+-- lowercase token names (so no colon, no pseudo-header field), values without NUL, CR, LF or other
+-- control bytes and without SP or HTAB at either end, no connection-specific field, TE only "trailers".
+pub fields-clean : (fs : List Fld) (r : Req) → req_h2 fs ≡ Some r → regulars r.3 ≡ true
+fields-clean fs r h =
+    let wc : (walk (0, 0, 0, 0) 0 fs ≡ None) ⊎ ((w : Ps × ℕ) × (walk (0, 0, 0, 0) 0 fs ≡ Some w)) = opt-w (walk (0, 0, 0, 0) 0 fs) in
+    elim wc [
+        inl n ↦ absurd (grind (h, n))
+      | inr ww ↦
+          let reg : (0 ≤ ww.0.1) × (regulars (drop (ww.0.1 - 0) fs) ≡ true) = walk-regulars (0, 0, 0, 0) 0 fs ww.0 ww.1 in
+          let b : build fs ww.0.0 ww.0.1 ≡ Some r = grind (h, ww.1) in
+          grind (build-fields fs ww.0.0 ww.0.1 r b, reg.1) ]
+
+-- What regular_ok means, byte by byte (T-157 to T-160, T-165, T-166).
+pub name-byte-range : (c : ℕ) → name_byte c ≡ true → (32 < c) × (c < 127) × (c ≢ 58) × ((c < 65) ⊎ (90 < c))
+name-byte-range c h = (grind (h), grind (h), grind (h), let cs : (c < 65) ⊎ (90 < c) = grind (h) in cs)
+
+pub value-byte-safe : (c : ℕ) → value_byte c ≡ true → (c ≢ 0) × (c ≢ 10) × (c ≢ 13)
+value-byte-safe c h = (grind (h), grind (h), grind (h))
+
+pub regular-clean : (f : Fld) → regular_ok f ≡ true → (name_ok f.0 ≡ true) × (value_ok f.1 ≡ true)
+    × (conn_name f.0 ≡ false) × ((eq_bytes f.0 w_te ≡ false) ⊎ (eq_bytes f.1 w_trailers ≡ true))
+regular-clean f h = (grind (h), grind (h), grind (h), grind (h))
+
+-- ---- reply-is-http ----
+
+-- The Resp we send over HTTP/2 is the one HTTP/1.1 sends on a connection that stays open: out renders it.
+pub same-resp : (now k : ℕ) (hd : Bool) → out now k false hd ≡ render (h2_resp now k hd)
+same-resp now k hd = refl
+
+-- reply-is-http: when stream s ends, the reply on s is h2_render (answer) of the Resp for the request
+-- assembled from s's field block and DATA (req_of_h2, then reply_req after the HTTP/2 gate), dated by
+-- the clock reading of the step. HEADERS carries :status and the fields; the content follows in order.
+pub reply-is-http : (c : C) (s now : ℕ) (q : Rq) (r : Req) → (pick s c.1).0 ≡ Some q → q.1 ≡ false
+    → req_h2 q.2 ≡ Some r → cl_ok r.3 q.3 ≡ true
+    → complete c s now ≡ answer (with_rqs c (pick s c.1).1) s (h2_resp now (reply_h2 true (year_now now) r q.3) (eq_bytes r.0 w_HEAD))
+reply-is-http c s now q r hq hb hr hl = grind (hq, hb, hr, hl)
+
+-- A request over the list size gets 431, whatever its fields.
+pub reply-big : (c : C) (s now : ℕ) (q : Rq) → (pick s c.1).0 ≡ Some q → q.1 ≡ true
+    → complete c s now ≡ answer (with_rqs c (pick s c.1).1) s (h2_resp now 9 false)
+reply-big c s now q hq hb = grind (hq, hb)
+
+-- h2_render: one HEADERS frame on s with the whole block (END_STREAM when there is no content); the
+-- content waits in order for the windows.
+pub answer-head : (c : C) (s : ℕ) (r : Resp) → length (block_of c (h2_fields r)) ≤ MAX_FRAME
+    → ((answer c s r).0 ≡ (HEADERS, END_HEADERS + cond (eqb (length r.3) 0) END_STREAM 0, s, block_of c (h2_fields r)) ∷ [])
+    × ((answer c s r).1.2 ≡ cond (eqb (length r.3) 0) c.2 (c.2 ++ ((s, r.3) ∷ [])))
+answer-head c s r h = (grind (h), grind (h))
+
+-- ---- one-reply ----
+
+-- Each outcome is one frame on s: one HEADERS (the reply), or one RST_STREAM.
+pub answer-one : (c : C) (s : ℕ) (r : Resp) → (f : Fr) × ((answer c s r).0 ≡ f ∷ []) × (f.2 ≡ s)
+answer-one c s r =
+    let cs : (length (block_of c (h2_fields r)) ≤ MAX_FRAME) ⊎ (MAX_FRAME < length (block_of c (h2_fields r))) = grind in
+    elim cs [
+        inl h ↦ ((HEADERS, END_HEADERS + cond (eqb (length r.3) 0) END_STREAM 0, s, block_of c (h2_fields r)), grind (h), refl)
+      | inr h ↦ (f_rst s 2, grind (h), refl) ]
+
+-- What the handlers leave alone: the request entries and the highest stream that had one.
+pub answer-keeps : (c : C) (s : ℕ) (r : Resp) → ((answer c s r).1.1 ≡ c.1) × ((answer c s r).1.7 ≡ c.7)
+answer-keeps c s r = (grind, grind)
+
+pub reply_q-keeps : (c : C) (s now : ℕ) (q : Rq) → ((reply_q c s now q).1.1 ≡ c.1) × ((reply_q c s now q).1.7 ≡ c.7)
+reply_q-keeps c s now q = (grind (answer-keeps), grind (answer-keeps))
+
+-- one-reply, the request side: completing s takes s's entry out (its reply or RST goes once).
+pub complete-takes : (c : C) (s now : ℕ) → ((complete c s now).1.1 ≡ (pick s c.1).1) × ((complete c s now).1.7 ≡ c.7)
+complete-takes c s now = (grind (reply_q-keeps), grind (reply_q-keeps))
+
+pub ids-mono : (t u : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → t ≤ u → ids_at_most u qs ≡ true
+ids-mono t u [] h l = refl
+ids-mono t u (q ∷ qs) h l = grind (h, l, ids-mono t u qs (grind (h)) l)
+
+pub ids-pick : (t s : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (pick s qs).1 ≡ true
+ids-pick t s [] h = refl
+ids-pick t s (q ∷ qs) h = grind (h, ids-pick t s qs (grind (h)))
+
+pub ids-add : (t s n : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (add_len s n qs) ≡ true
+ids-add t s n [] h = refl
+ids-add t s n (q ∷ qs) h = grind (h, ids-add t s n qs (grind (h)))
+
+pub ids-live : (t : ℕ) (st : St) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (live_q st qs) ≡ true
+ids-live t st [] h = refl
+ids-live t st (q ∷ qs) h = grind (h, ids-live t st qs (grind (h)))
+
+pub ids-snoc : (t : ℕ) (qs : List Rq) (x : Rq) → ids_at_most t qs ≡ true → x.0 ≤ t → ids_at_most t (qs ++ (x ∷ [])) ≡ true
+ids-snoc t [] x h l = grind (l)
+ids-snoc t (q ∷ qs) x h l = grind (h, ids-snoc t qs x (grind (h)) l)
+
+-- The invariant of one-reply: every request entry is at or below the top, and the top only grows.
+abbrev pub Kept : C → C → Type 0
+Kept c d = (ids_at_most d.7 d.1 ≡ true) × (c.7 ≤ d.7)
+
+pub complete-kept : (c : C) (s now : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (complete c s now).1
+complete-kept c s now h =
+    let k = complete-takes c s now in
+    (grind (k.0, k.1, ids-pick c.7 s c.1 h), grind (k.1))
+
+pub open-kept : (c : C) (now s e : ℕ) (fs : List Fld) → ids_at_most c.7 c.1 ≡ true → c.7 < s → Kept c (open_rq c now s e fs).1
+open-kept c now s e fs h l =
+    let i2 : ids_at_most s (c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ [])) ≡ true =
+      ids-snoc s c.1 (s, big_list fs, cond (big_list fs) [] fs, 0) (ids-mono c.7 s c.1 h (grind (l))) (grind) in
+    let k : Kept (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8)
+        (complete (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8) s now).1 =
+      complete-kept (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8) s now i2 in
+    elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ (grind (e1, k.0), grind (e1, k.1, l))
+      | inr e0 ↦ (grind (e0, i2), grind (e0, l)) ]
+
+pub opt-fs : (o : Option (List Fld)) → (o ≡ None) ⊎ ((fs : List Fld) × (o ≡ Some fs))
+opt-fs None = inl refl
+opt-fs (Some fs) = inr (fs, refl)
+
+pub cut-keeps : (c : C) (code : ℕ) → ((cut c code).1.1 ≡ c.1) × ((cut c code).1.7 ≡ c.7)
+cut-keeps c code = (refl, refl)
+
+pub malformed-keeps : (c : C) (s : ℕ) → ((malformed c s).1.1 ≡ c.1) × ((malformed c s).1.7 ≡ c.7)
+malformed-keeps c s = (refl, refl)
+
+pub block-kept : (c : C) (now s e : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_block c now s e).1
+block-kept c now s e h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ (grind (n, h), grind (n))
+  | inr d ↦ elim (bool-cases (ltb c.7 s)) [
+        inl lt ↦ let k = open-kept (dec_c c).1 now s e d.0 h (grind (lt)) in (grind (d.1, lt, k.0), grind (d.1, lt, k.1))
+      | inr ge ↦ (grind (d.1, ge, h), grind (d.1, ge)) ] ]
+
+pub trailers-kept : (c : C) (now s e : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_trailers c now s e).1
+trailers-kept c now s e h =
+    let k = complete-kept (dec_c c).1 s now h in
+    elim (opt-fs (dec_c c).0) [
+        inl n ↦ (grind (n, h), grind (n))
+      | inr d ↦ elim (bool-cases (eqb e 1 && regulars d.0)) [
+            inl ok ↦ (grind (d.1, ok, k.0), grind (d.1, ok, k.1))
+          | inr bad ↦ (grind (d.1, bad, h), grind (d.1, bad)) ] ]
+
+pub refused-kept : (c : C) → ids_at_most c.7 c.1 ≡ true → Kept c (on_refused c).1
+refused-kept c h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ (grind (n, h), grind (n))
+  | inr d ↦ (grind (d.1, h), grind (d.1)) ]
+
+pub body-kept : (c : C) (now s e n : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_body c now s e n).1
+body-kept c now s e n h =
+    let i2 : ids_at_most c.7 (add_len s n c.1) ≡ true = ids-add c.7 s n c.1 h in
+    let k = complete-kept (with_rqs c (add_len s n c.1)) s now i2 in
+    elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ (grind (e1, k.0), grind (e1, k.1))
+      | inr e0 ↦ (grind (e0, i2), grind (e0)) ]
+
+-- one-reply, the trace side: an event keeps every entry at or below a top that only grows, and a new
+-- entry goes only to a stream above the top (on_block). So a stream gets an entry at most once in a
+-- connection, hence one reply or one RST_STREAM from complete at most once.
+pub event-kept : (c : C) (now : ℕ) (ev : Ev) → ids_at_most c.7 c.1 ≡ true → Kept c (on_event c now ev).1
+event-kept c now ev h =
+    let b = block-kept c now ev.1 ev.2 h in
+    let t = trailers-kept c now ev.1 ev.2 h in
+    let r = refused-kept c h in
+    let d = body-kept c now ev.1 ev.2 ev.4 h in
+    (grind only (b.0, t.0, r.0, d.0, h), grind only (b.1, t.1, r.1, d.1))
+
+pub pump-kept : (c : C) → ids_at_most c.7 c.1 ≡ true → Kept c (pump c).1
+pump-kept c h = (grind (ids-live c.7 c.0 c.1 h), grind)
+
+pub note-kept : (c : C) (now : ℕ) (m : List ℕ) (st : St) → ids_at_most c.7 c.1 ≡ true
+    → ((note c now m st).1 ≡ c.1) × ((note c now m st).7 ≡ c.7)
+note-kept c now m st h = (refl, refl)
+
+pub tail-kept : (c : C) (fs : List Fr) (r : R) → ids_at_most r.1.7 r.1.1 ≡ true → Kept c r.1 → Kept c (tail fs r).1
+tail-kept c fs r h k = elim (bool-cases (eqb r.1.0.0 3)) [
+    inl z ↦ (grind (z, k.0), grind (z, k.1))
+  | inr nz ↦ let p = pump-kept r.1 h in (grind (nz, p.0), grind (nz, p.1, k.1)) ]
+
+-- one-reply over a connection: each step keeps every request entry at or below the top, and the top
+-- never goes down, so no stream gets a second entry (a second reply) after its first one is gone.
+pub one-reply : (c : C) (now : ℕ) (m : List ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (step c now m).2
+one-reply c now m h =
+    let n = note-kept c now m (recv c.0 m).3 h in
+    let e : Kept (note c now m (recv c.0 m).3) (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2).1 =
+      event-kept (note c now m (recv c.0 m).3) now (recv c.0 m).2 (grind (n.0, n.1, h)) in
+    let t : Kept (note c now m (recv c.0 m).3) (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2)).1 =
+      tail-kept (note c now m (recv c.0 m).3) (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2) e.0 e in
+    elim (bool-cases (stale c m)) [
+        inl st ↦ (grind (st, h), grind (st))
+      | inr ok ↦ elim (bool-cases (eqb (recv c.0 m).0 0)) [
+            inl u0 ↦ (grind (ok, u0, h), grind (ok, u0))
+          | inr u ↦ elim (bool-cases (eqb (recv c.0 m).3.0 3)) [
+                inl cl ↦ (grind (ok, u, cl, h), grind (ok, u, cl))
+              | inr op ↦ (grind (ok, u, op, t.0), grind (ok, u, op, t.1, n.1)) ] ] ]
+
+pub start-kept : ids_at_most cstart.7 cstart.1 ≡ true
+start-kept = refl
+
+pub expire-kept : (c : C) (now : ℕ) → ((expire c now).1.1 ≡ c.1) × ((expire c now).1.7 ≡ c.7)
+expire-kept c now = elim (bool-cases (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb 5 (now - c.6))) [
+    inl y ↦ (grind (y), grind (y))
+  | inr n ↦ (grind (n), grind (n)) ]
+
+-- ---- SETTINGS_HEADER_TABLE_SIZE (§4.3.1, RFC 7541 §4.2) ----
+
+-- After a SETTINGS frame asks for a smaller table, our encoder size drops to it and a size update is
+-- due; the next header block we send starts with that size update.
+pub table-lower : (enc v : ℕ) (due : Bool) → v < enc → lower_to v enc due ≡ (v, true)
+table-lower enc v due h = grind (h)
+
+pub table-never-grows : (enc v : ℕ) (due : Bool) → (lower_to v enc due).0 ≤ enc
+table-never-grows enc v due = grind
+
+pub block-starts : (c : C) (fs : List Fld) → c.4 ≡ true → block_of c fs ≡ size_update c.3 ++ henc fs
+block-starts c fs h = grind (h)
+
+pub block-plain : (c : C) (fs : List Fld) → c.4 ≡ false → block_of c fs ≡ henc fs
+block-plain c fs h = grind (h)
+
+-- Sending a header block clears the due update: it is sent once.
+pub answer-clears : (c : C) (s : ℕ) (r : Resp) → length (block_of c (h2_fields r)) ≤ MAX_FRAME
+    → ((answer c s r).1.4 ≡ false) × ((answer c s r).1.3 ≡ c.3)
+answer-clears c s r h = (grind (h), grind (h))
+
+-- ---- Unexpected stream ids (§5.1.1, h2spec 5.1.1) ----
+
+-- HEADERS on an odd id at or below the last one opened, never opened and not recently used, ends the
+-- connection with PROTOCOL_ERROR (GOAWAY), not STREAM_CLOSED.
+pub stale-goaway : (c : C) (now : ℕ) (m : List ℕ) → stale c m ≡ true
+    → ((step c now m).1 ≡ f_goaway c.0.4 PROTOCOL_ERROR ∷ []) × ((step c now m).2.0.0 ≡ 3)
+stale-goaway c now m h = (grind (h), grind (h))
+
+-- ---- SETTINGS acknowledgement timeout (§6.5.3) ----
+
+pub settings-timeout : (c : C) (now : ℕ) → c.0.7 ≡ 0 → c.0.0 ≡ 2 → c.6 ≤ now → 5 ≤ now - c.6
+    → ((expire c now).0 ≡ f_goaway c.0.4 4 ∷ []) × ((expire c now).1.0.0 ≡ 3)
+settings-timeout c now a p l w = (grind (a, p, l, w), grind (a, p, l, w))
+
+pub settings-acked : (c : C) (now : ℕ) → c.0.7 ≢ 0 → expire c now ≡ ([], c)
+settings-acked c now a = grind (a)
+
+-- ---- The idle deadline (H6) ----
+
+-- A running connection gets one GOAWAY NO_ERROR naming the highest stream id seen, and is closed.
+pub idle-goaway : (c : C) → (c.0.0 ≡ 1) ⊎ (c.0.0 ≡ 2) → ((idle c).0 ≡ f_goaway c.0.4 0 ∷ []) × ((idle c).1.0.0 ≡ 3)
+idle-goaway c h = elim h [ inl a ↦ (grind (a), grind (a)) | inr a ↦ (grind (a), grind (a)) ]
+
+-- Before the preface or once closed, nothing is sent and nothing changes.
+pub idle-quiet : (c : C) → c.0.0 ≢ 1 → c.0.0 ≢ 2 → idle c ≡ ([], c)
+idle-quiet c a b = grind (a, b)

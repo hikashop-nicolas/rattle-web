@@ -1,0 +1,2558 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Order
+pub mod Overload
+mod Guarantee
+pub mod Deadline
+use Rattle.tlsweb.crate.needs as needs
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, None, pos
+from native.List use take, drop, length-append, get_or, get_elem?
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, leb, Bool, ◌⊎◌, cond
+from Rattle.tls.specs use keys_of, tk_out_t as tk_out, ap_in_t as ap_in, ap_out_t as ap_out, ap_alert_t as ap_alert, pem_der, p256_key
+from Rattle.tlsweb.specs use key_path, chain_path, tk_path, Slurped, Ticketed, Boot, Legal, Sock, Opted, Reused, Bound, Accepted, addr
+from Rattle.tlsweb.specs use Listening, Created, Polling, Run, Partway, Live, Step, empty, again, quiet, free, live, slot_of, map, stage_of
+from Rattle.tlsweb.specs use Keyed, s4, Sound, Calm, Stepped, Every, Turn, TurnPart, Within, Ended, Ending, model
+from Rattle.tlsweb.specs use origin, onward, waited, clocked, tried, joined, ejected, moved, dropped
+from Rattle.tlsweb.contracts use Conn-Value
+from Rattle.tlsweb.crate.proofs.Deadline use swept-start, swept-step, swept-every
+from std.Path use sym, ◌∙◌, ap, subst
+from RattleStatements.Proofs.OwnCalls use own_steps
+from RattleIntegers.Integer use negsuc, positive_part, ℤ, ◌≤ℤ◌
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Ok, Err, Result
+from native.List use replicate, length-replicate, length-map, length-set, map-set, set-set, set-get_or, get_or-set_same, set
+from Rattle.std.specs.System.Io use StartsWith, bytes_read, decode
+from Rattle.tlsweb.specs use Slurp, begun, got, Opened, rec_of, rest_of, hello, flight, fin, req, rep, bye, vals
+from Rattle.tls.specs use hello_of
+from Rattle.std.specs.System.Linux use Appends, Gave, request as syscall
+from Rattle.http.specs use rstate, chop, secs_of
+from Rattle.tlsweb.specs use zeros16, clock_bytes
+from Rattle.std.specs.Lemmas.Io use take-drop
+from Rattle.std.specs.System.Io use Exchange, WritesOn, GivesUp, Writes, Reads, count_of, no_write_yet, one_more_write
+from Rattle.tlsweb.specs use ready, fits, absorb, left, full, Seg, stay, step, Move, Phase, Stage, Stopped, Next, Fill, Filling, idle, grow
+from Rattle.tlsweb.specs use served, keep, seq_cap, fed, kept, answer, fresh, reading, writing, more, sent, random, replied, refused, alpn_alert, alpn_refused, alpn_rec, flown, skipped, keyed, opened, answered, chunk, closing
+from Rattle.tlsweb.specs use Drained, Waits, Sound3, phase_of, wcap, rep, h2bye, Watching, watched
+from Rattle.tlsweb.specs use hangup, gone, notify, continued, resumed, due, cont, r100, Shut, closable, bare, keyless, wquiet
+from Rattle.tlsweb.specs use h2s, h2bye, keyed2, h2open, h2fed, h2sent, h2back, h2idle, h2notify, fed2, idle2
+from Rattle.h2.specs.Serve use C, sb, rb, step as sstep, expire as sexpire, idle as sidle
+
+-- ---- Chaining steps ----
+
+pub seg-trans : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p1 : Phase} {i1 : List ℕ} {c : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Seg ch d fd a p i b p1 i1 → Seg ch d fd b p1 i1 c p2 i2 → Seg ch d fd a p i c p2 i2
+seg-trans s stay = s
+seg-trans s (step b2 c2 q1 q2 j1 j2 t m) = step b2 c2 q1 q2 j1 j2 (seg-trans s t) m
+
+pub stopped-trans : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a b now : List Exchange} {p p1 : Phase} {i i1 : List ℕ}
+    → Seg ch d fd a p i b p1 i1 → Stopped ch d fd b p1 i1 now → Stopped ch d fd a p i now
+stopped-trans s t = elim t [
+    inl x ↦ inl (x.0, x.1, seg-trans s x.2)
+  | inr x ↦ inr (x.0, x.1, x.2, seg-trans s x.3, x.4)
+  ]
+
+pub at-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a b : List Exchange} {p p1 : Phase} {i i1 : List ℕ}
+    → Seg ch d fd a p i b p1 i1 → Stopped ch d fd a p i b
+at-seg s = inl (_, _, s)
+
+pub one : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a b : List Exchange} {p p1 : Phase} {i i1 : List ℕ}
+    → Seg ch d fd a p i a p i → Move ch d fd a p i b p1 i1 → Seg ch d fd a p i b p1 i1
+one s m = step _ _ _ _ _ _ s m
+
+pub then : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a b : List Exchange} {p0 p p1 : Phase} {i0 i i1 : List ℕ}
+    → Seg ch d fd x p0 i0 a p i → Move ch d fd a p i b p1 i1 → Seg ch d fd x p0 i0 b p1 i1
+then s m = step _ _ _ _ _ _ s m
+
+-- Reading records.
+pub fill-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {a : List Exchange} {ib0 : List ℕ} {b : List Exchange} {ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading st) ib0 → Fill fd a ib0 b ib → Seg ch d fd x p0 i0 b (reading st) ib
+fill-seg s idle = s
+fill-seg {st = st} s (grow prev next ib f nr ok r c) = step prev next (reading st) (reading st) ib _ (fill-seg s f) (more prev next st ib nr ok r c)
+fill-seg {st = st} s (quiet prev next ib f nr ok r c) = step prev next (reading st) (reading st) ib _ (fill-seg s f) (again prev next st ib nr ok r c)
+fill-seg {st = st} s (gone prev next ib f nr ok r c) = step prev next (reading st) (reading st) ib _ (fill-seg s f) (hangup prev next st ib nr ok r c)
+
+pub fill-stopped : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 ib0 : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading st) ib0 → Filling fd a ib0 now → Stopped ch d fd x p0 i0 now
+fill-stopped s f = elim f [
+    inl y ↦ inl (_, y.0, fill-seg s y.1)
+  | inr y ↦ inr (y.0, _, y.1, fill-seg s y.2, (y.3, y.4, y.5))
+  ]
+
+-- Writing.
+pub writes-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {ib : List ℕ} {a : List Exchange} {bytes : List ℕ} {b : List Exchange} {left : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → WritesOn fd bytes a b left → Seg ch d fd x p0 i0 b (writing st left) ib
+writes-seg s no_write_yet = s
+writes-seg {st = st} {ib = ib} s (one_more_write mid after left w it) =
+    step mid after (writing st left) _ ib ib (writes-seg s w) (sent mid after st left ib it)
+
+pub writes-stopped : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → (left : List ℕ) × WritesOn fd bytes a now left → Stopped ch d fd x p0 i0 now
+writes-stopped s w = inl (_, _, writes-seg s w.1)
+
+pub gives-up : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes ib : List ℕ} {e : ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → GivesUp fd bytes a now e → Stopped ch d fd x p0 i0 now
+gives-up {st = st} {ib = ib} s g = inl (_, _, step _ _ _ _ ib ib (writes-seg s g.2) (sent _ _ st g.1 ib g.3))
+
+-- ---- Where a connection may end (Shut) ----
+
+pub shut-trans : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 p : Phase} {i0 i : List ℕ}
+    → Seg ch d fd x p0 i0 a p i → Shut ch d fd a p i now → Shut ch d fd x p0 i0 now
+shut-trans s t = elim t [
+    inl y ↦ inl (y.0, y.1, seg-trans s y.2, y.3)
+  | inr y ↦ elim y [
+        inl z ↦ inr (inl (z.0, z.1, z.2, seg-trans s z.3, z.4, z.5))
+      | inr z ↦ inr (inr (z.0, z.1, z.2, z.3, seg-trans s z.4, z.5, z.6))
+      ]
+  ]
+
+pub shut-stopped : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a now : List Exchange} {p : Phase} {i : List ℕ}
+    → Shut ch d fd a p i now → Stopped ch d fd a p i now
+shut-stopped t = elim t [
+    inl y ↦ inl (y.0, y.1, y.2)
+  | inr y ↦ elim y [
+        inl z ↦ inr (z.0, z.1, z.2, z.3, z.4)
+      | inr z ↦ inr (z.0, writing z.1 z.2, z.3, z.4, z.5)
+      ]
+  ]
+
+-- A write that took nothing ends a connection.
+pub gives-up-shut : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes ib : List ℕ} {e : ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → GivesUp fd bytes a now e → Shut ch d fd x p0 i0 now
+gives-up-shut s g = inr (inr (g.0, _, g.1, _, writes-seg s g.2, g.3, g.4))
+
+pub gives-up-shut-eq : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes bytes2 ib : List ℕ} {e : ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → GivesUp fd bytes2 a now e → Shut ch d fd x p0 i0 now
+gives-up-shut-eq s q g = gives-up-shut s (rw q at g)
+
+pub bye-closable : (left : List ℕ) → left ≡ [] → closable (writing bye left) ≡ true
+unfolding closable wquiet
+bye-closable left e = rw (e) refl
+
+pub hello-closable : (rr : List ℕ) → closable (reading (hello rr)) ≡ true
+unfolding closable keyless
+hello-closable rr = refl
+
+pub fin-closable : (rr rec t4 : List ℕ) (x : Bool) → closable (reading (fin rr rec t4 x)) ≡ true
+unfolding closable keyless
+fin-closable rr rec t4 x = refl
+
+pub cap-closable : (c s : List ℕ) (cs ss : ℕ) (rest : List ℕ) (k : Bool) (pend : List ℕ) → seq_cap ≤ ss
+    → closable (writing (rep c s cs ss rest k pend) []) ≡ true
+unfolding closable wquiet
+cap-closable c s cs ss rest k pend h = grind (h)
+
+pub fresh-bare : bare fresh ≡ true
+unfolding bare
+fresh-bare = refl
+
+-- The handshake stages may end anywhere.
+pub low-closable : (t : ℕ) (x : Bool) (rr rec t4 c s : List ℕ) (cs ss : ℕ) (head pend : List ℕ) (g : C)
+    → 1 ≤ t → t ≤ 4 → ¬ (t ≡ 3) → ¬ (t ≡ 4) → closable (reading (stage_of t x rr rec t4 c s cs ss head pend g)) ≡ true
+unfolding closable keyless
+low-closable zero x rr rec t4 c s cs ss head pend g h1 h2 h3 h4 = absurd (grind (h1))
+low-closable (suc zero) x rr rec t4 c s cs ss head pend g h1 h2 h3 h4 = refl
+low-closable (suc (suc zero)) x rr rec t4 c s cs ss head pend g h1 h2 h3 h4 = refl
+low-closable (suc (suc (suc zero))) x rr rec t4 c s cs ss head pend g h1 h2 h3 h4 = absurd (h3 refl)
+low-closable (suc (suc (suc (suc zero)))) x rr rec t4 c s cs ss head pend g h1 h2 h3 h4 = absurd (h4 refl)
+low-closable (suc (suc (suc (suc (suc t))))) x rr rec t4 c s cs ss head pend g h1 h2 h3 h4 = absurd (grind (h2))
+
+-- close_notify from a request state.
+pub notify-stopped : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {c s : List ℕ} {cs ss : ℕ} {head pend ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading (req c s cs ss head pend)) ib → Stopped ch d fd a (writing bye (ap_alert s ss)) [] now → Stopped ch d fd x p0 i0 now
+notify-stopped g t = stopped-trans (then g (notify _ _ _ _ _ _ _ _ _)) t
+
+pub notify-shut : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {c s : List ℕ} {cs ss : ℕ} {head pend ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading (req c s cs ss head pend)) ib → Shut ch d fd a (writing bye (ap_alert s ss)) [] now → Shut ch d fd x p0 i0 now
+notify-shut g t = shut-trans (then g (notify _ _ _ _ _ _ _ _ _)) t
+
+-- ---- The request head ----
+
+pub take-len : (l r : List ℕ) → take (length l) (l ++ r) ≡ l
+take-len [] r = grind
+take-len (x ∷ l) r = grind (take-len l r)
+
+pub chop-snoc : (l : List ℕ) (x : ℕ) → chop (l ++ [ x ]) ≡ l
+chop-snoc l x = grind (length-append, take-len l [ x ])
+
+pub feed-step-requires {𝓁} : needs.feed-step-requires-goal {𝓁}
+feed-step-requires k =
+    let buf : k.as_slice.result.now ≡ k.args.head.old ++ [ k.args.byte ] = k.as_slice.ensures.value ∙ k.push.ensures.value in
+    (rw (buf) (grind (length-append)), k.requires.1 ∙ ap rstate (sym (chop-snoc k.args.head.old k.args.byte) ∙ ap chop (sym buf)))
+
+-- ---- Small helpers ----
+
+item-or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ Some v → get_or xs i 0 ≡ v
+item-or [] i v h = absurd (grind (h))
+item-or (x ∷ r) zero v h = grind (h)
+item-or (x ∷ r) (suc i) v h = grind (item-or r i v (grind (h)))
+
+past-or : (xs : List ℕ) (i : ℕ) → length xs ≤ i → get_or xs i 0 ≡ 0
+past-or [] i h = refl
+past-or (x ∷ r) zero h = absurd (grind (h))
+past-or (x ∷ r) (suc i) h = grind (past-or r i (grind (h)))
+
+pub at-returns {𝓁} : needs.at-returns-goal {𝓁}
+at-returns k = elim k.if-i-len.branch [
+    inl b ↦ grind (b.value-is, item-or k.args.v.now k.args.i b.element-v.value b.element-v.is)
+  | inr b ↦ grind (b.value-is, past-or k.args.v.now k.args.i (grind (b.if-i-len.is, k.len.ensures.value)))
+  ]
+
+-- ---- absorb ----
+
+absorb-cons : (h : List ℕ) (x : ℕ) (xs : List ℕ) → full h ≡ false → absorb h (x ∷ xs) ≡ absorb (h ++ [ x ]) xs
+unfolding absorb
+absorb-cons h x xs f = grind (f)
+
+absorb-full : (h xs : List ℕ) → full h ≡ true → absorb h xs ≡ h
+unfolding absorb
+absorb-full h [] f = refl
+absorb-full h (x ∷ xs) f = grind (f)
+
+absorb-nil : (h : List ℕ) → absorb h [] ≡ h
+unfolding absorb
+absorb-nil h = refl
+
+left-cons : (h : List ℕ) (x : ℕ) (xs : List ℕ) → full h ≡ false → left h (x ∷ xs) ≡ left (h ++ [ x ]) xs
+unfolding left
+left-cons h x xs f = grind (f)
+
+left-full : (h xs : List ℕ) → full h ≡ true → left h xs ≡ xs
+unfolding left
+left-full h [] f = refl
+left-full h (x ∷ xs) f = grind (f)
+
+left-nil : (h : List ℕ) → left h [] ≡ []
+unfolding left
+left-nil h = refl
+
+nil-of-len : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+nil-of-len [] h = refl
+nil-of-len (x ∷ r) h = absurd (grind (h))
+
+pub absorb-loop-rest-preserved {𝓁} : needs.absorb-loop-rest-preserved-goal {𝓁}
+absorb-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let FE = k.feed-stop.ensures.value in
+    let F0 : full k.loop-rest.head ≡ false = sym inv.2 ∙ k.if-full.is in
+    let A : absorb k.borrow-feed-in-Some.new T ≡ absorb k.args.head.old k.args.m.now =
+      rw (FE.0) (sym (absorb-cons k.loop-rest.head X T F0) ∙ rw (← REST) inv.0) in
+    let LL : left k.borrow-feed-in-Some.new T ≡ left k.args.head.old k.args.m.now =
+      rw (FE.0) (sym (left-cons k.loop-rest.head X T F0) ∙ rw (← REST) inv.3) in
+    let F : k.after-if-stop.value ≡ full k.borrow-feed-in-Some.new = elim k.after-if-stop.branch [
+        inl b ↦ elim b.after-if-stop-in-Some.branch [
+            inl c ↦ grind (b.value-is, c.if-stop.is, FE.3)
+          | inr c ↦ grind (b.value-is, c.if-len-ge24576.is, c.len.ensures.value)
+          ]
+      | inr b ↦ grind (b.value-is, b.if-stop.is, FE.3, b.if-len-ge24576.is, b.len.ensures.value)
+      ] in
+    (A, FE.2, F, LL)
+
+pub absorb-returns {𝓁} : needs.absorb-returns-goal {𝓁}
+absorb-returns k =
+    let inv = k.loop-rest.invariant in
+    let H : k.loop-rest.head ≡ absorb k.args.head.old k.args.m.now = elim k.after-loop-rest.branch [
+        inl b ↦ sym (absorb-full k.loop-rest.head k.loop-rest.rest.now (sym inv.2 ∙ b.if-full.is)) ∙ inv.0
+      | inr b ↦
+          let E : k.loop-rest.rest.now ≡ [] = nil-of-len _ (grind (k.split_first.ensures.value, b.in-None.is)) in
+          sym (absorb-nil k.loop-rest.head) ∙ rw (← E) inv.0
+      ] in
+    let L : k.loop-rest.rest.now ≡ left k.args.head.old k.args.m.now = elim k.after-loop-rest.branch [
+        inl b ↦ sym (left-full k.loop-rest.head k.loop-rest.rest.now (sym inv.2 ∙ b.if-full.is)) ∙ inv.3
+      | inr b ↦
+          let E : k.loop-rest.rest.now ≡ [] = nil-of-len _ (grind (k.split_first.ensures.value, b.in-None.is)) in
+          E ∙ sym (left-nil k.loop-rest.head) ∙ rw (← E) inv.3
+      ] in
+    (k.end-head ∙ H, rw (k.end-head, k.end-state) inv.1, rw (k.end-head) inv.2, k.copy.ensures.value ∙ L)
+
+-- ---- Reads ----
+
+abbrev failure : ℕ → Result ℕ io-Errno
+failure m = Err (record { field-0 = m })
+
+pub positive : (z : ℤ) (n : ℕ) → decode Ok failure z ≡ Ok n → z ≡ pos n
+positive (pos k) n h = grind
+positive (negsuc _) _ h = absurd (grind)
+
+pub nonneg : (z : ℤ) → pos 0 ≤ℤ z → z ≡ pos (positive_part z)
+nonneg (pos k) h = refl
+nonneg (negsuc n) h = absurd omega
+
+pub got-bytes : {f size : ℕ} {prev next : List Exchange} {buf : List ℕ} (r : Reads f size prev next) → StartsWith buf r.call
+    → (n : ℕ) → r.call.result ≡ pos n → (count_of r.call ≡ n) × (bytes_read r.call ≡ take n buf)
+got-bytes r start n is =
+    let count : count_of r.call ≡ n = ap (λ (z : ℤ). count_of (record r.call { result = z })) is in
+    (count, grind (start, count))
+
+-- The same read, its size named otherwise; the call is the same term.
+abbrev pub resize : {f m n : ℕ} {prev next : List Exchange} → (r : Reads f m prev next) → m ≡ n → Reads f n prev next
+resize {f} r e = record { call = r.call; is_next = r.is_next; name = r.name; arguments = r.arguments ∙ ap (λ x. f ∷ x ∷ []) e;
+    not_empty = rw (← e) r.not_empty; at_most = rw (← e) r.at_most; has_bytes = r.has_bytes }
+
+pub eagain : (z : ℤ) (e : io-Errno) → decode Ok failure z ≡ Err e → e.field-0 ≡ 11 → z ≡ negsuc 10
+eagain (pos k) e h q = absurd (grind (h))
+eagain (negsuc n) e h q = grind (h, q)
+
+-- ---- grow ----
+
+pub grow-read-always {𝓁} : needs.grow-read-always-goal {𝓁}
+grow-read-always k = own_steps λ _ e. inr (k.io.old, k.args.inbox.old, idle, k.requires.plain.0, k.requires.plain.1, resize e (length-replicate 4096 0))
+
+pub zcount : (z : ℤ) (e : io-Errno) → decode Ok failure z ≡ Err e → elim z [ pos count ↦ count | _ ↦ 0 ] ≡ 0
+zcount (pos k) e h = absurd (grind (h))
+zcount (negsuc n) e h = refl
+
+pub grow-returns-then-k-eq0 {𝓁} : needs.grow-returns-then-k-eq0-goal {𝓁}
+grow-returns-then-k-eq0 k =
+    let (r, start, answer) = k.read.ensures.io in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let gb = got-bytes r start _ is in
+    record { plain = k.end-inbox;
+      io = rw (k.end-inbox) (gone _ _ _ idle k.requires.plain.0 k.requires.plain.1 (resize r (length-replicate 4096 0)) (gb.0 ∙ k.if-k-eq0.is)) }
+
+pub grow-returns {𝓁} : needs.grow-returns-goal {𝓁}
+grow-returns k =
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.args.fd 4096 k.io.old k.read.io = resize r (length-replicate 4096 0) in
+    elim k.match-read.branch [
+        inl b ↦ elim b.if-e-eq11.branch [
+            inl c ↦ rw (b.value-is ∙ c.value-is) (record { plain = λ _. b.end-inbox; io = rw (b.end-inbox)
+                (quiet _ _ _ idle k.requires.plain.0 k.requires.plain.1 r4 (eagain _ _ (sym answer ∙ b.in-Err.is) c.if-e-eq11.is)) })
+          | inr c ↦ rw (b.value-is ∙ c.value-is) (record { plain = b.end-inbox; io = rw (b.end-inbox)
+                (gone _ _ _ idle k.requires.plain.0 k.requires.plain.1 r4 (zcount r.call.result _ (sym answer ∙ b.in-Err.is))) })
+          ]
+      | inr b ↦
+          let is = positive _ _ (sym answer ∙ b.in-Ok.is) in
+          let gb = got-bytes r start _ is in
+          let NEW : k.args.inbox.new ≡ k.args.inbox.old ++ bytes_read r.call =
+            grind (b.extend_from_copies.ensures.value, b.split_at.ensures.front, b.as_slice.ensures.value, gb.1) in
+          rw (b.value-is) (record { plain = λ h. absurd (grind (h)); io = rw (NEW) (grow _ _ _ idle k.requires.plain.0 k.requires.plain.1 r4 (grind (gb.0, b.if-k-eq0.is))) })
+      ]
+
+-- ---- slurp ----
+
+pub slurp-loop-out-init {𝓁} : needs.slurp-loop-out-init-goal {𝓁}
+slurp-loop-out-init k =
+    let (it, gave) = k.openat-raw.ensures.io in
+    let P : it.call.result ≡ pos k.f.result = sym gave.0 ∙ nonneg _ k.if-raw-lt0.is ∙ ap pos (sym k.f.is) in
+    (k.openat-raw.io, (it, P), rw (k.new-out.ensures.value) begun, length-replicate 4096 0)
+
+pub slurp-loop-out-preserved {𝓁} : needs.slurp-loop-out-preserved-goal {𝓁}
+slurp-loop-out-preserved k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let gb = got-bytes r start _ is in
+    let NEW : k.borrow-extend_from_copies.new ≡ k.loop-out.out ++ bytes_read r.call =
+      grind (k.extend_from_copies.ensures.value, k.split_at.ensures.front, k.as_slice.ensures.value, gb.1) in
+    (inv.0, inv.1,
+      rw (NEW) (got _ _ _ inv.2 (grind (k.len.ensures.value, k.loop-out-test.is)) r4 (grind (gb.0, k.if-n-eq0.is))),
+      grind (k.read.ensures.plain.same_length, inv.3))
+
+pub slurp-close-always {𝓁} : needs.slurp-close-always-goal {𝓁}
+slurp-close-always k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    own_steps λ _ e. inr (inr (k.f.result, inv.0, k.loop-out.io, k.read.io, k.loop-out.out, inv.1, inv.2, r4, is ∙ ap pos k.if-n-eq0.is, e))
+
+pub slurp-returns-then-n-eq0 {𝓁} : needs.slurp-returns-then-n-eq0-goal {𝓁}
+slurp-returns-then-n-eq0 k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let (c, gave) = k.close.ensures.io in
+    record { plain = tt; io = (k.f.result, inv.0, k.loop-out.io, k.read.io, inv.1, inv.2, r4, is ∙ ap pos k.if-n-eq0.is, c, sym gave.0 ∙ k.if-close-ne0.is) }
+
+-- ---- next_record ----
+
+pub slurp-openat-raw-requires {𝓁} : needs.slurp-openat-raw-requires-goal {𝓁}
+slurp-openat-raw-requires k = record { plain = record { string_2 = k.requires.plain; may_pass = refl }; io = tt }
+
+-- ---- first ----
+
+abbrev pub rand64 : {n : ℕ} {prev next : List Exchange} → (it : Appends (syscall "getrandom" [ n,0 ] []) prev next) → n ≡ 64
+    → Appends (syscall "getrandom" [ 64,0 ] []) prev next
+rand64 it e = record { call = it.call; is_call = (it.is_call.0 ∙ ap (λ m. syscall "getrandom" [ m,0 ] []) e, it.is_call.1); is_next = it.is_next }
+
+pub rand-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a b : List Exchange} {old new : List ℕ} {res : ℤ}
+    → (it : Appends (syscall "getrandom" [ length old,0 ] []) a b) → Gave it.call [ (old, new) ] res
+    → length old ≡ 64 → res ≡ pos 64 → Seg ch d fd a fresh [] b (reading (hello new)) []
+rand-seg {new = new} it gave L R = then stay (random _ _ new (rand64 it L) (sym gave.0 ∙ R) (gave.1.0.0 ∙ L) gave.1.0.1)
+
+pub rand-ib : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a b : List Exchange} {old new ib : List ℕ} {res : ℤ}
+    → (it : Appends (syscall "getrandom" [ length old,0 ] []) a b) → Gave it.call [ (old, new) ] res
+    → length old ≡ 64 → res ≡ pos 64 → ib ≡ [] → Seg ch d fd a fresh [] b (reading (hello new)) ib
+rand-ib it gave L R e = rw (e) (rand-seg it gave L R)
+
+pub writes-stopped-eq : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes bytes2 ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → (left : List ℕ) × WritesOn fd bytes2 a now left → Stopped ch d fd x p0 i0 now
+writes-stopped-eq s e w = writes-stopped s (rw e at w)
+
+pub writes-seg-eq : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {ib : List ℕ} {a : List Exchange} {bytes bytes2 : List ℕ} {b : List Exchange} {left : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → WritesOn fd bytes2 a b left → Seg ch d fd x p0 i0 b (writing st left) ib
+writes-seg-eq s e w = writes-seg s (rw e at w)
+
+pub gives-up-eq : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes bytes2 ib : List ℕ} {e : ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → GivesUp fd bytes2 a now e → Stopped ch d fd x p0 i0 now
+gives-up-eq s q g = gives-up s (rw q at g)
+
+pub hello-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a b0 b : List Exchange} {rr ib0 ib out t4 kp : List ℕ} {t : ℕ}
+    → Seg ch d fd a fresh [] b0 (reading (hello rr)) ib0 → Fill fd b0 ib0 b ib → ready ib ≡ true
+    → hello_of rr (rec_of ib) ch d t ≡ Some (out, t4, kp)
+    → Seg ch d fd a fresh [] b (writing (flight (rr ++ kp) (rec_of ib) t4) out) (rest_of ib)
+hello-seg R F r h = then (fill-seg R F) (replied _ _ _ _ _ _ _ r h)
+
+
+-- ---- finish ----
+
+abbrev pub Crec : List (List ℕ) → List ℕ → ℕ → List Exchange → List ℕ → List ℕ → List ℕ → List ℕ → List Exchange → List ℕ → List ℕ → Type 0
+Crec ch d fd a rr rec t4 ib0 now crec inew =
+    (x : Bool) × (ib : List ℕ) × Seg ch d fd a (reading (fin rr rec t4 false)) ib0 now (reading (fin rr rec t4 x)) ib
+    × (ready ib ≡ true) × (crec ≡ rec_of ib) × (inew ≡ rest_of ib) × ((x ≡ true) ⊎ (eqb (get_or (rec_of ib) 0 0) 20 ≡ false))
+
+-- ---- drain ----
+
+-- What drain did, as moves: all of the record went out; or it waits (the last write took nothing), or ends.
+pub drained-1 : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {bytes ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → WritesOn fd bytes a now [] → Seg ch d fd x p0 i0 now (writing st []) ib
+drained-1 s w = writes-seg s w
+
+pub drained-3 : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {bytes ib wb : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib → Drained fd bytes a now wb 3
+    → Seg ch d fd x p0 i0 now (writing st wb) ib × Shut ch d fd x p0 i0 now
+drained-3 {ch = ch} {d = d} {fd = fd} {x = x} {now = now} {p0 = p0} {i0 = i0} {st = st} {ib = ib} {wb = wb} s w =
+    let S = writes-seg s w.1 in
+    (subst (λ (n : ℕ). Seg ch d fd x p0 i0 now (writing st (drop n wb)) ib) w.3 (step _ _ _ _ ib ib S (sent _ _ st _ ib w.2)),
+     inr (inr (w.0, st, wb, ib, S, w.2, w.3)))
+
+pub drained-0 : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {bytes ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (writing st bytes) ib
+    → ((mid : List Exchange) × (l : List ℕ) × WritesOn fd bytes a mid l × (w : Writes fd l mid now) × (count_of w.call ≡ 0)) → Shut ch d fd x p0 i0 now
+drained-0 {st = st} {ib = ib} s w = inr (inr (w.0, st, w.1, ib, writes-seg s w.2, w.3, w.4))
+
+pub wcount : {f : ℕ} {bytes : List ℕ} {a b : List Exchange} (w : Writes f bytes a b) (n : ℕ) → w.call.result ≡ pos n → count_of w.call ≡ n
+wcount w n is = ap (λ (z : ℤ). count_of (record w.call { result = z })) is
+
+pub none-left : (l : List ℕ) → length l ≡ 0 → l ≡ []
+none-left [] e = refl
+none-left (y ∷ l) e = absurd (grind (e))
+
+-- The last write took nothing: what is left waits.
+pub halted : {f : ℕ} {bytes l l2 : List ℕ} {a mid now : List Exchange} → l ≡ l2 → WritesOn f bytes a mid l2
+    → (w : Writes f l mid now) → count_of w.call ≡ 0
+    → (mid2 : List Exchange) × WritesOn f bytes a mid2 l2 × (w2 : Writes f l2 mid2 now) × (count_of w2.call ≡ 0)
+halted {f = f} {bytes = bytes} {l2 = l2} {a = a} {mid = mid} {now = now} e W w c =
+    subst (λ (y : List ℕ). (w : Writes f y mid now) → count_of w.call ≡ 0
+        → (mid2 : List Exchange) × WritesOn f bytes a mid2 l2 × (w2 : Writes f l2 mid2 now) × (count_of w2.call ≡ 0))
+      (sym e) (λ w c. (mid, W, w, c)) w c
+
+pub drain-loop-wb-init {𝓁} : needs.drain-loop-wb-init-goal {𝓁}
+drain-loop-wb-init k = no_write_yet
+
+pub drain-write-always {𝓁} : needs.drain-write-always-goal {𝓁}
+drain-write-always k = own_steps λ _ it. (_, one_more_write _ _ _ (rw (sym k.as_slice.ensures.value) at k.loop-wb.invariant) it)
+
+pub drain-loop-wb-preserved {𝓁} : needs.drain-loop-wb-preserved-goal {𝓁}
+drain-loop-wb-preserved k =
+    let (it, answer) = k.write.ensures.io in
+    let C = wcount it _ (positive _ _ (sym answer ∙ k.in-Ok.is)) in
+    let W = one_more_write _ _ _ (rw (sym k.as_slice.ensures.value) at k.loop-wb.invariant) it in
+    rw (k.after-rest.ensures.value, k.as_slice-in-Ok.ensures.value) (rw (C, k.as_slice.ensures.value) at W)
+
+pub drain-returns-then-len-le16640 {𝓁} : needs.drain-returns-then-len-le16640-goal {𝓁}
+drain-returns-then-len-le16640 k =
+    let (it, answer) = k.write.ensures.io in
+    let Z = zcount it.call.result _ (sym answer ∙ k.in-Err.is) in
+    rw (k.end-wb) (record {
+      plain = (inr (inr refl), λ _. (grind (k.len.ensures.value, k.loop-wb-test.is), grind (k.len-then-e-eq11.ensures.value, k.if-len-le16640.is)), λ h. absurd (grind (h)));
+      io = halted k.as_slice.ensures.value k.loop-wb.invariant it Z })
+
+pub drain-returns-in-Err {𝓁} : needs.drain-returns-in-Err-goal {𝓁}
+drain-returns-in-Err k =
+    let (it, answer) = k.write.ensures.io in
+    record { plain = (inl refl, λ h. absurd (grind (h)), λ h. absurd (grind (h)));
+      io = (_, _, rw (sym k.as_slice.ensures.value) at k.loop-wb.invariant, it, zcount it.call.result _ (sym answer ∙ k.in-Err.is)) }
+
+pub drain-returns-then-n-eq0 {𝓁} : needs.drain-returns-then-n-eq0-goal {𝓁}
+drain-returns-then-n-eq0 k =
+    let (it, answer) = k.write.ensures.io in
+    record { plain = (inl refl, λ h. absurd (grind (h)), λ h. absurd (grind (h)));
+      io = (_, _, rw (sym k.as_slice.ensures.value) at k.loop-wb.invariant, it, wcount it _ (positive _ _ (sym answer ∙ k.in-Ok.is)) ∙ k.if-n-eq0.is) }
+
+pub drain-returns {𝓁} : needs.drain-returns-goal {𝓁}
+drain-returns k =
+    let E : k.loop-wb.wb ≡ [] = none-left _ (grind (k.len.ensures.value, k.loop-wb-test.is)) in
+    rw (k.end-wb) (record { plain = (inr (inl refl), λ h. absurd (grind (h)), λ _. E); io = rw (E) at k.loop-wb.invariant })
+
+pub drain-write-requires {𝓁} : needs.drain-write-requires-goal {𝓁}
+drain-write-requires k = record { plain = tt; io = grind (k.as_slice.ensures.value, k.len.ensures.value, k.loop-wb-test.is) }
+
+pub eqb-suc : (r : ℕ) → eqb (suc r) 0 ≡ false
+eqb-suc r = grind
+
+-- A step after a stretch of moves.
+pub eqb4 : (r : ℕ) → eqb (suc (suc (suc (suc r)))) 3 ≡ false
+eqb4 r = grind
+
+pub eqb-false : (a b : ℕ) → ¬ (a ≡ b) → eqb a b ≡ false
+eqb-false a b h = grind (h)
+
+pub stepped-then : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 p : Phase} {i0 i ib2 wb : List ℕ} {st : Stage} (r : ℕ)
+    → Seg ch d fd x p0 i0 a p i → Stepped ch d fd a p i r now st wb ib2 → Stepped ch d fd x p0 i0 r now st wb ib2
+stepped-then zero s t = shut-trans s t
+stepped-then (suc zero) s t = seg-trans s t
+stepped-then (suc (suc zero)) s t = seg-trans s t
+stepped-then (suc (suc (suc zero))) s t = (seg-trans s t.0, shut-trans s t.1)
+stepped-then (suc (suc (suc (suc r)))) s t = rw (eqb-suc (suc (suc (suc r))), eqb4 r) (seg-trans s (rw (eqb-suc (suc (suc (suc r))), eqb4 r) at t))
+
+-- Stepped facts by the step's result.
+pub s3-sound : {tag : ℕ} {c s : List ℕ} {cs : ℕ} {head wb : List ℕ} {K : Type 0} (r : ℕ) → ¬ (r ≡ 3)
+    → Sound3 r tag c s cs head wb K → Sound tag c s cs head K
+s3-sound r h q = rw (eqb-false r 3 h) at q
+
+pub no-2 : {A : Type 0} (r : ℕ) → ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 3)) → r ≡ 2 → A
+no-2 r q h = elim q [ inl z ↦ absurd (grind (h, z)) | inr z ↦ elim z [ inl y ↦ absurd (grind (h, y)) | inr y ↦ absurd (grind (h, y)) ] ]
+
+pub one-of : (r : ℕ) → ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 3)) → ¬ (r ≡ 0) → ¬ (r ≡ 3) → r ≡ 1
+one-of r q h0 h3 = elim q [ inl z ↦ absurd (h0 z) | inr z ↦ elim z [ inl y ↦ y | inr y ↦ absurd (h3 y) ] ]
+
+pub d3-d4 : {r : ℕ} → ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 3)) → ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 2) ⊎ (r ≡ 3))
+d3-d4 q = elim q [ inl z ↦ inl z | inr z ↦ elim z [ inl y ↦ inr (inl y) | inr y ↦ inr (inr (inr y)) ] ]
+
+pub stepped-shut : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 p : Phase} {i0 i ib2 wb : List ℕ} {st : Stage} (r : ℕ)
+    → ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 3)) → ¬ (r ≡ 1) → Seg ch d fd x p0 i0 a p i → Stepped ch d fd a p i r now st wb ib2 → Shut ch d fd x p0 i0 now
+stepped-shut r q h s t = elim q [
+    inl z ↦ shut-trans s (rw (z) at t)
+  | inr z ↦ elim z [ inl y ↦ absurd (h y) | inr y ↦ shut-trans s (rw (y) at t).1 ] ]
+
+-- ---- request ----
+
+-- ---- reply ----
+
+take-all : (xs : List ℕ) (n : ℕ) → length xs ≤ n → take n xs ≡ xs
+take-all [] n h = grind
+take-all (x ∷ r) zero h = absurd (grind (h))
+take-all (x ∷ r) (suc n) h = grind (take-all r n (grind (h)))
+
+drop-past : (xs : List ℕ) (n : ℕ) → length xs ≤ n → drop n xs ≡ []
+drop-past [] n h = grind
+drop-past (x ∷ r) zero h = absurd (grind (h))
+drop-past (x ∷ r) (suc n) h = grind (drop-past r n (grind (h)))
+
+abbrev pub Cut : List ℕ → ℕ → Type 0
+Cut rest n = (take n rest ≡ take 16384 rest) × (drop n rest ≡ drop 16384 rest)
+
+pub cut-big : (rest : List ℕ) (n : ℕ) → n ≡ 16384 → Cut rest n
+cut-big rest n e = (ap (λ m. take m rest) e, ap (λ m. drop m rest) e)
+
+pub cut-small : (rest : List ℕ) (n : ℕ) → n ≡ length rest → length rest ≤ 16384 → Cut rest n
+cut-small rest n e h = rw (e) (take-all rest (length rest) grind ∙ sym (take-all rest 16384 h),
+    drop-past rest (length rest) grind ∙ sym (drop-past rest 16384 h))
+
+-- ---- connection ----
+
+-- ---- main ----
+
+one-elem : (xs : List (List ℕ)) (v : List ℕ) → length xs ≡ 1 → get_elem? xs 0 ≡ Some v → xs ≡ v ∷ []
+one-elem [] v l e = absurd (grind (l))
+one-elem (x ∷ []) v l e = grind (e)
+one-elem (x ∷ y ∷ r) v l e = absurd (grind (l))
+
+pub boot-of : {t1 t2 now : List Exchange} {kb cb k dk d : List ℕ} {keys chain : List (List ℕ)}
+    → Slurped key_path [] t1 kb → Slurped chain_path t1 t2 cb → pem_der kb ≡ Some keys → length keys ≡ 1
+    → get_elem? keys 0 ≡ Some k → pem_der cb ≡ Some chain → ¬ (length chain ≡ 0) → p256_key k ≡ Some dk
+    → Ticketed dk t2 now d → Boot chain d now
+boot-of {t1} {t2} {kb = kb} {cb = cb} {k = k} {dk = dk} {keys = keys} s1 s2 p1 l1 e p2 l2 kk tk =
+    (t1, t2, kb, cb, k, dk, s1, s2, p1 ∙ ap Some (one-elem keys k l1 e), p2, grind (l2), kk, tk)
+
+pub atleast3 : (z : ℤ) → pos 3 ≤ℤ z → (z ≡ pos (positive_part z)) × (3 ≤ positive_part z)
+atleast3 (pos k) h = (refl, omega)
+atleast3 (negsuc n) h = absurd omega
+
+pub bound-of : {s : ℕ} {b prev now : List Exchange} {a : List ℕ} → Reused s b prev
+    → (it : Appends (syscall "bind" [ s,1,16 ] [ a ]) prev now) → it.call.result ≡ pos 0 → a ≡ addr → Bound s b now
+bound-of R it r e = rw (← e) (_, R, it, r)
+
+pub lg-socket : {ch : List (List ℕ)} {d : List ℕ} {b now : List Exchange}
+    → Boot ch d b → Appends (syscall "socket" [ 2,1,0 ] []) b now → Legal now
+lg-socket {ch} {d} {b} B e = inr (inr (inl (ch, d, b, B, inl e)))
+
+pub lg-reuse : {ch : List (List ℕ)} {d : List ℕ} {s : ℕ} {b prev now : List Exchange}
+    → Boot ch d b → Sock s b prev → Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now → Legal now
+lg-reuse {ch} {d} {s} {b} {prev} B S e = inr (inr (inl (ch, d, b, B, inr (inl (s, prev, S, e)))))
+
+pub lg-port : {ch : List (List ℕ)} {d : List ℕ} {s : ℕ} {b prev now : List Exchange}
+    → Boot ch d b → Opted s b prev → Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now → Legal now
+lg-port {ch} {d} {s} {b} {prev} B O e = inr (inr (inl (ch, d, b, B, inr (inr (inl (s, prev, O, e))))))
+
+pub lg-bind : {ch : List (List ℕ)} {d : List ℕ} {s : ℕ} {b prev now : List Exchange} {a : List ℕ}
+    → Boot ch d b → Reused s b prev → Appends (syscall "bind" [ s,1,16 ] [ a ]) prev now → a ≡ addr → Legal now
+lg-bind {ch} {d} {s} {b} {prev} B R e q = inr (inr (inl (ch, d, b, B, inr (inr (inr (inl (s, prev, R, rw q at e)))))))
+
+pub lg-listen : {ch : List (List ℕ)} {d : List ℕ} {s : ℕ} {b prev now : List Exchange}
+    → Boot ch d b → Bound s b prev → Appends (syscall "listen" [ s,128 ] []) prev now → Legal now
+lg-listen {ch} {d} {s} {b} {prev} B R e = inr (inr (inl (ch, d, b, B, inr (inr (inr (inr (s, prev, R, e)))))))
+
+pub lg-create : {ch : List (List ℕ)} {d : List ℕ} {s : ℕ} {prev now : List Exchange}
+    → Listening ch d s prev → Appends (syscall "epoll_create1" [ 524288 ] []) prev now → Legal now
+lg-create {ch} {d} {s} {prev} L e = inr (inr (inr (inl (ch, d, s, prev, L, e))))
+
+pub lg-add : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {prev now : List Exchange} {ev : List ℕ}
+    → Created ch d s ep prev → Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now → Legal now
+lg-add {ch} {d} {s} {ep} {prev} {ev = ev} C e = inr (inr (inr (inr (inl (ch, d, s, ep, prev, ev, C, e)))))
+
+pub lg-loop : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {b0 : List Exchange} {w : List Live} {prev now : List Exchange}
+    → Polling ch d s ep b0 → Run ch d s ep empty b0 w prev → Partway ch d s ep w prev now → Legal now
+lg-loop {ch} {d} {s} {ep} {b0} {w} {prev} P R q = inr (inr (inr (inr (inr (ch, d, s, ep, b0, P, w, prev, R, q)))))
+
+-- ---- request ----
+
+
+-- ---- connection ----
+
+-- ---- The connection table ----
+
+pub lt-or-ge : (j i : ℕ) → (j < i) ⊎ (i ≤ j)
+lt-or-ge j zero = inr (grind)
+lt-or-ge zero (suc i) = inl (grind)
+lt-or-ge (suc j) (suc i) = elim (lt-or-ge j i) [ inl a ↦ inl (grind (a)) | inr a ↦ inr (grind (a)) ]
+
+pub below-succ : (j i : ℕ) → j < suc i → (j < i) ⊎ (j ≡ i)
+below-succ zero zero h = inr refl
+below-succ zero (suc i) h = inl (grind)
+below-succ (suc j) zero h = absurd (grind (h))
+below-succ (suc j) (suc i) h = elim (below-succ j i (grind (h))) [ inl a ↦ inl (grind (a)) | inr e ↦ inr (ap suc e) ]
+
+pub at-map : {A B : Type 0} (l : List A) (n : ℕ) (v : A) (f : A → B) (e : B) → get_elem? l n ≡ Some v → get_or (map f l) n e ≡ f v
+at-map [] n v f e h = absurd (grind (h))
+at-map (x ∷ r) zero v f e h = grind (h)
+at-map (x ∷ r) (suc n) v f e h = at-map r n v f e (grind (h))
+
+pub past-map : {A B : Type 0} (l : List A) (n : ℕ) (f : A → B) (e : B) → length l ≤ n → get_or (map f l) n e ≡ e
+past-map [] n f e h = refl
+past-map (x ∷ r) zero f e h = absurd (grind (h))
+past-map (x ∷ r) (suc n) f e h = past-map r n f e (grind (h))
+
+pub free-live : {fd : ℕ} {ph : Phase} {ib : List ℕ} → free ≡ live fd ph ib → ⊥
+free-live h = grind (h)
+
+pub slot-live : (t f : ℕ) (p : Phase) (ib : List ℕ) {fd : ℕ} {ph : Phase} {ib2 : List ℕ}
+    → cond (eqb t 0) free (live f p ib) ≡ live fd ph ib2 → (¬ (t ≡ 0)) × (f ≡ fd)
+slot-live zero f p ib h = absurd (free-live h)
+slot-live (suc t) f p ib h = (λ z. grind (z), grind (h))
+
+-- A slot of the code's table, as the spec sees it.
+abbrev pub cst : Conn-Value → Stage
+cst k = stage_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2
+
+abbrev pub cph : Conn-Value → Phase
+cph k = phase_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.wb
+
+abbrev pub cm : Conn-Value → Live
+cm k = cond (eqb k.tag 0) free (live k.fd (cph k) k.inbox)
+
+pub cph-low : (k : Conn-Value) → k.tag ≤ 4 → cph k ≡ reading (cst k)
+cph-low k h = let L : leb k.tag 4 ≡ true = grind (h) in rw (L) refl
+
+pub cph-high : (k : Conn-Value) → 5 ≤ k.tag → cph k ≡ writing (cst k) k.wb
+cph-high k h = let L : leb k.tag 4 ≡ false = grind (h) in rw (L) refl
+
+pub holds-loop-i-preserved {𝓁} : needs.holds-loop-i-preserved-goal {𝓁}
+holds-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     λ j ph ib lt e. elim (below-succ j k.loop-i.i (omega (lt, k.i.is))) [
+         inl a ↦ inv.1 j ph ib a e
+       | inr q ↦
+           let E = rw q at e in
+           let v = k.element-conns.value in
+           let F = slot-live v.tag v.fd (cph v) v.inbox (sym (at-map k.args.conns.now k.loop-i.i v cm free k.element-conns.is) ∙ E) in
+           elim k.not-then-tag-ne0.branch [ inl b ↦ F.0 b.if-tag-ne0.is | inr b ↦ b.if-fd-fd.is F.1 ]
+       ])
+
+pub holds-returns {𝓁} : needs.holds-returns-goal {𝓁}
+holds-returns k =
+    let inv = k.loop-i.invariant in
+    λ _ j ph ib e. elim (lt-or-ge j k.loop-i.i) [
+        inl a ↦ inv.1 j ph ib a e
+      | inr a ↦ free-live (sym (past-map k.args.conns.now j _ free (grind (a, k.loop-i-test.is, k.len.ensures.value))) ∙ e)
+      ]
+
+-- ---- start ----
+
+pub start-returns-then-getrandom-ne64 {𝓁} : needs.start-returns-then-getrandom-ne64-goal {𝓁}
+start-returns-then-getrandom-ne64 k =
+    record { plain = tt; io = inr (inl (k.io.old, fresh, [], stay, rand64 k.getrandom.ensures.io.0 (length-replicate 64 0), fresh-bare)) }
+
+pub start-returns {𝓁} : needs.start-returns-goal {𝓁}
+start-returns k =
+    let V = k.vacant-k.ensures.value in
+    let C : k.copy-rr.result ≡ k.borrow-getrandom.new = k.copy-rr.ensures.value ∙ k.as_slice.ensures.value in
+    record { plain = (refl, refl, V.1, refl);
+      io = rw (C) (rand-ib k.getrandom.ensures.io.0 k.getrandom.ensures.io.1 (length-replicate 64 0) k.if-getrandom-ne64.is V.1) }
+
+-- ---- One stage of a connection ----
+
+pub tag-1 : (k : Conn-Value) → k.tag ≡ 1
+    → stage_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 ≡ hello k.rr
+tag-1 k e = rw (e) refl
+
+pub tag-2 : (k : Conn-Value) → k.tag ≡ 2
+    → stage_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 ≡ fin k.rr k.rec k.t4 k.x
+tag-2 k e = rw (e) refl
+
+pub tag-3 : (k : Conn-Value) → k.tag ≡ 3
+    → stage_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2
+      ≡ req (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend
+tag-3 k e = rw (e) refl
+
+pub tag-4 : (k : Conn-Value) → k.tag ≡ 4
+    → stage_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2
+      ≡ h2s (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.h2 k.pend k.head
+tag-4 k e = rw (e) refl
+
+pub tag-8 : (k : Conn-Value) → k.tag ≡ 8
+    → stage_of k.tag k.x k.rr k.rec k.t4 (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2
+      ≡ h2s (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.h2 k.pend k.head
+tag-8 k e = rw (e) refl
+
+-- ---- notify ----
+
+pub notify-write_all-always {𝓁} : needs.notify-write_all-always-goal {𝓁}
+notify-write_all-always k = own_steps λ _ e. writes-stopped-eq stay (k.as_slice.ensures.value ∙ k.alert_seal_k.ensures.value) e
+
+pub notify-returns {𝓁} : needs.notify-returns-goal {𝓁}
+notify-returns k =
+    let B = k.as_slice.ensures.value ∙ k.alert_seal_k.ensures.value in
+    elim k.match-write_all.branch [
+        inl b ↦ record { plain = tt; io = gives-up-shut-eq stay B (rw b.in-Err.is at k.write_all.ensures).io }
+      | inr b ↦ record { plain = tt; io = inl (_, _, writes-seg-eq stay B (rw b.in-Ok.is at k.write_all.ensures).io, bye-closable [] refl) }
+      ]
+
+-- ---- notify2 (HTTP/2) ----
+
+pub h2bye-closable : (left : List ℕ) → left ≡ [] → closable (writing h2bye left) ≡ true
+unfolding closable wquiet
+h2bye-closable left e = rw (e) refl
+
+pub notify2-write_all-always {𝓁} : needs.notify2-write_all-always-goal {𝓁}
+notify2-write_all-always k = own_steps λ _ e. writes-stopped-eq stay (k.as_slice.ensures.value ∙ k.alert_seal_k.ensures.value) e
+
+pub notify2-returns {𝓁} : needs.notify2-returns-goal {𝓁}
+notify2-returns k =
+    let B = k.as_slice.ensures.value ∙ k.alert_seal_k.ensures.value in
+    elim k.match-write_all.branch [
+        inl b ↦ record { plain = tt; io = gives-up-shut-eq stay B (rw b.in-Err.is at k.write_all.ensures).io }
+      | inr b ↦ record { plain = tt; io = inl (_, _, writes-seg-eq stay B (rw b.in-Ok.is at k.write_all.ensures).io, h2bye-closable [] refl) }
+      ]
+
+-- close_notify from an HTTP/2 state.
+pub notify2-stopped : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {c s : List ℕ} {cs ss : ℕ} {g : C} {buf out ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading (h2s c s cs ss g buf out)) ib → Stopped ch d fd a (writing h2bye (ap_alert s ss)) [] now → Stopped ch d fd x p0 i0 now
+notify2-stopped g t = stopped-trans (then g (h2notify _ _ _ _ _ _ _ _ _ _)) t
+
+pub notify2-shut : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {c s : List ℕ} {cs ss : ℕ} {g : C} {buf out ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading (h2s c s cs ss g buf out)) ib → Shut ch d fd a (writing h2bye (ap_alert s ss)) [] now → Shut ch d fd x p0 i0 now
+notify2-shut g t = shut-trans (then g (h2notify _ _ _ _ _ _ _ _ _ _)) t
+
+-- ---- refuse ----
+
+pub refuse-write_all-always {𝓁} : needs.refuse-write_all-always-goal {𝓁}
+refuse-write_all-always k = own_steps λ _ e. writes-stopped-eq stay (k.as_slice.ensures.value ∙ k.alpn_alert.ensures.value) e
+
+pub refuse-returns {𝓁} : needs.refuse-returns-goal {𝓁}
+refuse-returns k =
+    let B = k.as_slice.ensures.value ∙ k.alpn_alert.ensures.value in
+    elim k.match-write_all.branch [
+        inl b ↦ record { plain = tt; io = gives-up-shut-eq stay B (rw b.in-Err.is at k.write_all.ensures).io }
+      | inr b ↦ record { plain = tt; io = inl (_, _, writes-seg-eq stay B (rw b.in-Ok.is at k.write_all.ensures).io, bye-closable [] refl) }
+      ]
+
+-- no_application_protocol from the hello state.
+pub refused-stopped : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 rr ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading (hello rr)) ib → ready ib ≡ true → alpn_refused rr (rec_of ib) ≡ true
+    → Stopped ch d fd a (writing bye alpn_alert) [] now → Stopped ch d fd x p0 i0 now
+refused-stopped g r h t = stopped-trans (then g (refused _ _ _ r h)) t
+
+pub refused-shut : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 : Phase} {i0 rr ib : List ℕ}
+    → Seg ch d fd x p0 i0 a (reading (hello rr)) ib → ready ib ≡ true → alpn_refused rr (rec_of ib) ≡ true
+    → Shut ch d fd a (writing bye alpn_alert) [] now → Shut ch d fd x p0 i0 now
+refused-shut g r h t = shut-trans (then g (refused _ _ _ r h)) t
+
+-- ---- hello_step ----
+
+pub hello_step-returns-in-None {𝓁} : needs.hello_step-returns-in-None-goal {𝓁}
+hello_step-returns-in-None k =
+    let T = (rw k.in-None.is at k.take_record.ensures).value in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((grind (k.requires.plain), grind (k.requires.plain), λ h. absurd (grind (h, k.requires.plain)), λ h. absurd (grind (h, k.requires.plain))), λ h. absurd (grind (h, k.requires.plain))), λ _. rw (T.1) T.0, λ h. absurd (grind (h)));
+      io = rw (T.1) stay })
+
+pub hello_step-returns-in-None-2 {𝓁} : needs.hello_step-returns-in-None-2-goal {𝓁}
+hello_step-returns-in-None-2 k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let R : alpn_refused k.args.k.old.rr (rec_of k.args.k.old.inbox) ≡ k.alpn_refused.result =
+      grind (k.alpn_refused.ensures.value, k.as_slice-in-None.ensures.value, k.as_slice-in-None-2.ensures.value, T.1) in
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)), λ h. absurd (grind (h)));
+      io = elim k.if-alpn_refused.branch [
+          inl b ↦ rw (b.io-is) (rw (tag-1 k.args.k.old k.requires.plain) (refused-shut stay T.0 (R ∙ b.if-alpn_refused.is) b.refuse.ensures.io))
+        | inr b ↦ rw (b.io-is) (rw (tag-1 k.args.k.old k.requires.plain) (inl (_, _, stay, hello-closable _)))
+        ] })
+
+pub hello_step-refuse-always {𝓁} : needs.hello_step-refuse-always-goal {𝓁}
+hello_step-refuse-always k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let R : alpn_refused k.args.k.old.rr (rec_of k.args.k.old.inbox) ≡ true =
+      grind (k.alpn_refused.ensures.value, k.if-alpn_refused.is, k.as_slice-in-None.ensures.value, k.as_slice-in-None-2.ensures.value, T.1) in
+    own_steps λ _ e. rw (tag-1 k.args.k.old k.requires.plain) (refused-stopped stay T.0 R e)
+
+pub replied-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a : List Exchange} {rr ib out t4 kp : List ℕ} {t : ℕ}
+    → ready ib ≡ true → hello_of rr (rec_of ib) ch d t ≡ Some (out, t4, kp)
+    → Seg ch d fd a (reading (hello rr)) ib a (writing (flight (rr ++ kp) (rec_of ib) t4) out) (rest_of ib)
+replied-seg r h = then stay (replied _ _ _ _ _ _ _ r h)
+
+pub hello_step-write_all-always {𝓁} : needs.hello_step-write_all-always-goal {𝓁}
+hello_step-write_all-always k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let F = k.in-Some-hello_reply.field-0 in
+    let H : hello_of k.args.k.old.rr (rec_of k.args.k.old.inbox) k.args.chain.now (vals (λ x. x.field-0) k.args.d.now) k.args.now ≡ Some (F.0, F.1, F.2) =
+      grind (k.hello_reply.ensures.value, k.in-Some-hello_reply.is, k.as_slice.ensures.value, k.as_slice-2.ensures.value, T.1) in
+    own_steps λ _ e. rw (tag-1 k.args.k.old k.requires.plain) (writes-stopped-eq (replied-seg T.0 H) k.as_slice-3.ensures.value e)
+
+pub hello_step-returns-in-Err {𝓁} : needs.hello_step-returns-in-Err-goal {𝓁}
+hello_step-returns-in-Err k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let F = k.in-Some-hello_reply.field-0 in
+    let H : hello_of k.args.k.old.rr (rec_of k.args.k.old.inbox) k.args.chain.now (vals (λ x. x.field-0) k.args.d.now) k.args.now ≡ Some (F.0, F.1, F.2) =
+      grind (k.hello_reply.ensures.value, k.in-Some-hello_reply.is, k.as_slice.ensures.value, k.as_slice-2.ensures.value, T.1) in
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)), λ h. absurd (grind (h)));
+      io = rw (tag-1 k.args.k.old k.requires.plain)
+        (gives-up-shut-eq (replied-seg T.0 H) k.as_slice-3.ensures.value (rw k.in-Err.is at k.write_all.ensures).io) })
+
+pub hello_step-returns {𝓁} : needs.hello_step-returns-goal {𝓁}
+hello_step-returns k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let F = k.in-Some-hello_reply.field-0 in
+    let H : hello_of k.args.k.old.rr (rec_of k.args.k.old.inbox) k.args.chain.now (vals (λ x. x.field-0) k.args.d.now) k.args.now ≡ Some (F.0, F.1, F.2) =
+      grind (k.hello_reply.ensures.value, k.in-Some-hello_reply.is, k.as_slice.ensures.value, k.as_slice-2.ensures.value, T.1) in
+    let W = writes-seg-eq (replied-seg T.0 H) k.as_slice-3.ensures.value (rw k.in-Ok.is at k.write_all.ensures).io in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((grind, grind, λ h. absurd (grind (h)), λ h. absurd (grind (h))), λ h. absurd (grind (h))), λ h. absurd (grind (h)), λ _. grind (k.alpn_rec-alpn.ensures.value, k.as_slice-5.ensures.value));
+      io = rw (tag-1 k.args.k.old k.requires.plain, T.1, T.2, k.extend_from_copies.ensures.value, k.as_slice-4.ensures.value) (then W (flown _ _ _ _ _)) })
+
+-- ---- fin_step ----
+
+pub length-vals : {A : Type 0} (f : A → ℕ) (xs : List A) → length (vals f xs) ≡ length xs
+length-vals f [] = refl
+length-vals f (x ∷ r) = grind (length-vals f r)
+
+pub fin_step-returns-in-None {𝓁} : needs.fin_step-returns-in-None-goal {𝓁}
+fin_step-returns-in-None k =
+    let T = (rw k.in-None.is at k.take_record.ensures).value in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((grind (k.requires.plain), grind (k.requires.plain), λ h. absurd (grind (h, k.requires.plain)), λ h. absurd (grind (h, k.requires.plain))), λ h. absurd (grind (h, k.requires.plain))), λ _. rw (T.1) T.0);
+      io = rw (T.1) stay })
+
+pub fin_step-returns-then-at-eq20 {𝓁} : needs.fin_step-returns-then-at-eq20-goal {𝓁}
+fin_step-returns-then-at-eq20 k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let g : get_or (rec_of k.args.k.old.inbox) 0 0 ≡ 20 = grind (k.if-at-eq20.is, k.at.ensures.value, k.as_slice.ensures.value, T.1) in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((grind (k.requires.plain), grind (k.requires.plain), λ h. absurd (grind (h, k.requires.plain)), λ h. absurd (grind (h, k.requires.plain))), λ h. absurd (grind (h, k.requires.plain))), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain, k.if-not-x.is, T.2) (then stay (skipped _ _ _ _ _ T.0 g)) })
+
+pub fin_step-returns-in-None-2 {𝓁} : needs.fin_step-returns-in-None-2-goal {𝓁}
+fin_step-returns-in-None-2 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (tag-2 k.args.k.old k.requires.plain) (inl (_, _, stay, fin-closable _ _ _ _)) })
+
+pub fin_step-returns-then-len-gt16384 {𝓁} : needs.fin_step-returns-then-len-gt16384-goal {𝓁}
+fin_step-returns-then-len-gt16384 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (tag-2 k.args.k.old k.requires.plain) (inl (_, _, stay, fin-closable _ _ _ _)) })
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+-- The keys move, to requests or to HTTP/2 as ALPN chose.
+pub keyed-any : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {now : List Exchange} {rr rec t4 : List ℕ} {x : Bool} {ib c s nst : List ℕ} {t : ℕ}
+    → ready ib ≡ true → (x ≡ true) ⊎ (eqb (get_or (rec_of ib) 0 0) 20 ≡ false)
+    → keys_of rr t4 (rec_of ib) d t ≡ Some (c, s, nst)
+    → (st : Stage) × Seg ch d fd now (reading (fin rr rec t4 x)) ib now (writing st (tk_out s nst)) (rest_of ib)
+keyed-any {rec = rec} r X K = elim (bool-cases (eqb (alpn_rec rec) 4)) [
+    inl a ↦ (_, then stay (keyed2 _ _ _ _ _ _ _ _ _ _ r X a K))
+  | inr a ↦ (_, then stay (keyed _ _ _ _ _ _ _ _ _ _ r X a K))
+  ]
+
+pub fin_step-write_all-always {𝓁} : needs.fin_step-write_all-always-goal {𝓁}
+fin_step-write_all-always k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let P = k.in-Some-finish_keys.field-0 in
+    let K : keys_of k.args.k.old.rr k.args.k.old.t4 (rec_of k.args.k.old.inbox) (vals (λ x. x.field-0) k.args.d.now) k.args.now
+        ≡ Some (vals (λ x. x.field-0) P.0, vals (λ x. x.field-0) P.1, P.2) =
+      grind (k.finish_keys.ensures.value, k.in-Some-finish_keys.is, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value,
+        k.as_slice-4.ensures.value, T.1) in
+    let X : (k.args.k.old.x ≡ true) ⊎ (eqb (get_or (rec_of k.args.k.old.inbox) 0 0) 20 ≡ false) = elim k.not-then-not-x.branch [
+        inl b ↦ inl b.if-not-x.is
+      | inr b ↦ inr (grind (b.if-at-eq20.is, b.at.ensures.value, b.as_slice.ensures.value, T.1))
+      ] in
+    let B : k.as_slice-8.result.now ≡ tk_out (vals (λ x. x.field-0) P.1) P.2 =
+      grind (k.as_slice-8.ensures.value, k.ticket_seal_k.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value, k.as_slice-7.ensures.value) in
+    own_steps λ _ e. rw (tag-2 k.args.k.old k.requires.plain) (writes-stopped-eq (keyed-any T.0 X K).1 B e)
+
+pub fin_step-returns-in-Err {𝓁} : needs.fin_step-returns-in-Err-goal {𝓁}
+fin_step-returns-in-Err k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let P = k.in-Some-finish_keys.field-0 in
+    let K : keys_of k.args.k.old.rr k.args.k.old.t4 (rec_of k.args.k.old.inbox) (vals (λ x. x.field-0) k.args.d.now) k.args.now
+        ≡ Some (vals (λ x. x.field-0) P.0, vals (λ x. x.field-0) P.1, P.2) =
+      grind (k.finish_keys.ensures.value, k.in-Some-finish_keys.is, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value,
+        k.as_slice-4.ensures.value, T.1) in
+    let X : (k.args.k.old.x ≡ true) ⊎ (eqb (get_or (rec_of k.args.k.old.inbox) 0 0) 20 ≡ false) = elim k.not-then-not-x.branch [
+        inl b ↦ inl b.if-not-x.is
+      | inr b ↦ inr (grind (b.if-at-eq20.is, b.at.ensures.value, b.as_slice.ensures.value, T.1))
+      ] in
+    let B : k.as_slice-8.result.now ≡ tk_out (vals (λ x. x.field-0) P.1) P.2 =
+      grind (k.as_slice-8.ensures.value, k.ticket_seal_k.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value, k.as_slice-7.ensures.value) in
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (tag-2 k.args.k.old k.requires.plain)
+        (gives-up-shut-eq (keyed-any T.0 X K).1 B (rw k.in-Err.is at k.write_all.ensures).io) })
+
+pub fin_step-returns {𝓁} : needs.fin_step-returns-goal {𝓁}
+fin_step-returns k =
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let P = k.in-Some-finish_keys.field-0 in
+    let K : keys_of k.args.k.old.rr k.args.k.old.t4 (rec_of k.args.k.old.inbox) (vals (λ x. x.field-0) k.args.d.now) k.args.now
+        ≡ Some (vals (λ x. x.field-0) P.0, vals (λ x. x.field-0) P.1, P.2) =
+      grind (k.finish_keys.ensures.value, k.in-Some-finish_keys.is, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value,
+        k.as_slice-4.ensures.value, T.1) in
+    let X : (k.args.k.old.x ≡ true) ⊎ (eqb (get_or (rec_of k.args.k.old.inbox) 0 0) 20 ≡ false) = elim k.not-then-not-x.branch [
+        inl b ↦ inl b.if-not-x.is
+      | inr b ↦ inr (grind (b.if-at-eq20.is, b.at.ensures.value, b.as_slice.ensures.value, T.1))
+      ] in
+    let B : k.as_slice-8.result.now ≡ tk_out (vals (λ x. x.field-0) P.1) P.2 =
+      grind (k.as_slice-8.ensures.value, k.ticket_seal_k.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value, k.as_slice-7.ensures.value) in
+    let LC : length (vals (λ y. y.field-0) P.0) ≡ 33 = length-vals _ P.0 ∙ grind (k.len.ensures.value, k.if-len-ne33.is) in
+    let LS : length (vals (λ y. y.field-0) P.1) ≡ 33 = length-vals _ P.1 ∙ grind (k.len-else-len-ne33.ensures.value, k.if-len-ne33-else-len-ne33.is) in
+    let KC = rw (k.as_slice-9.ensures.value) at k.traffic-kc.ensures.value in
+    let KS = rw (k.as_slice-5.ensures.value) at k.traffic-ks.ensures.value in
+    elim k.if-alpn_rec-eq4.branch [
+        inl b ↦
+          let A : eqb (alpn_rec k.args.k.old.rec) 4 ≡ true = grind (b.if-alpn_rec-eq4.is, k.alpn_rec.ensures.value, k.as_slice-10.ensures.value) in
+          let W = writes-seg-eq (then stay (keyed2 _ _ _ _ _ _ _ _ _ _ T.0 X A K)) B (rw k.in-Ok.is at k.write_all.ensures).io in
+          rw (k.end-k, b.k-tag-is) (record {
+            plain = (refl, λ _. ((grind, grind, λ h. absurd (grind (h)), λ _. (LC, LS, grind, (KC, KS))), λ h. absurd (grind (h))), λ h. absurd (grind (h)));
+            io = rw (k.requires.plain, T.2, k.new-head.ensures.value, k.new-pend.ensures.value, b.k-h2-is, b.start-h2.ensures.value) (then W (h2back _ _ _ _ _ _ _ _ _)) })
+      | inr b ↦
+          let A : eqb (alpn_rec k.args.k.old.rec) 4 ≡ false = grind (b.if-alpn_rec-eq4.is, k.alpn_rec.ensures.value, k.as_slice-10.ensures.value) in
+          let W = writes-seg-eq (then stay (keyed _ _ _ _ _ _ _ _ _ _ T.0 X A K)) B (rw k.in-Ok.is at k.write_all.ensures).io in
+          rw (k.end-k, b.k-tag-is) (record {
+            plain = (refl, λ _. ((grind, grind, λ _. (LC, LS, rw (k.new-head.ensures.value) refl, grind, (KC, KS)), λ h. absurd (grind (h))),
+                                 λ _. k.reader-state.ensures.value ∙ ap rstate (sym k.new-head.ensures.value)), λ h. absurd (grind (h)));
+            io = rw (k.requires.plain, T.2, k.new-head.ensures.value, k.new-pend.ensures.value) (then W (resumed _ _ _ _ _ _ _ _)) })
+      ]
+
+-- ---- answer ----
+
+-- respond: the response in records, each waiting for the socket if it must; then close_notify or the next request.
+pub respond-loop-k-init {𝓁} : needs.respond-loop-k-init-goal {𝓁}
+respond-loop-k-init k = let R = k.requires.plain in (rw (R.1) stay, refl, R.0, R.1, R.2, R.3, R.4, R.5)
+
+pub respond-returns-then-x {𝓁} : needs.respond-returns-then-x-goal {𝓁}
+respond-returns-then-x k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hk : k.loop-k.k-head ≡ [] = none-left _ (grind (k.len.ensures.value, k.if-len-eq0.is)) in
+    let PA = then (rw (R.0, Hk, k.if-x.is) at I.0) (kept _ _ _ _ _ _ _) in
+    rw (k.end-k, R.0, k.if-x.is) (record {
+      plain = (refl, inr (inl refl), λ _. ((grind, grind, λ _. (I.4, I.5, rw (Hk) refl, I.6, I.7), λ h. absurd (grind (h))),
+        λ _. k.reader-state.ensures.value ∙ ap rstate (sym Hk)));
+      io = rw (Hk) PA })
+
+pub respond-drain-r-always {𝓁} : needs.respond-drain-r-always-goal {𝓁}
+respond-drain-r-always k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hk : k.loop-k.k-head ≡ [] = none-left _ (grind (k.len.ensures.value, k.if-len-eq0.is)) in
+    let CL = then (rw (R.0, Hk, k.if-x.is) at I.0) (closing _ _ _ _ _ _ _) in
+    let B : k.alert_seal_k-wb.result ≡ ap_alert (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss =
+      k.alert_seal_k-wb.ensures.value ∙ ap (λ x. ap_alert (vals (λ y. y.field-0) x) k.loop-k.k-ss) k.as_slice.ensures.value in
+    own_steps λ _ e. rw (R.0, k.if-x.is) (writes-stopped-eq CL B e)
+
+pub respond-returns-then-r-eq3 {𝓁} : needs.respond-returns-then-r-eq3-goal {𝓁}
+respond-returns-then-r-eq3 k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hk : k.loop-k.k-head ≡ [] = none-left _ (grind (k.len.ensures.value, k.if-len-eq0.is)) in
+    let CL = then (rw (R.0, Hk, k.if-x.is) at I.0) (closing _ _ _ _ _ _ _) in
+    let B : k.alert_seal_k-wb.result ≡ ap_alert (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss =
+      k.alert_seal_k-wb.ensures.value ∙ ap (λ x. ap_alert (vals (λ y. y.field-0) x) k.loop-k.k-ss) k.as_slice.ensures.value in
+    let L = k.drain-r.ensures.plain.value.1 k.if-r-eq3.is in
+    rw (k.end-k, R.0, k.if-x.is) (record {
+      plain = (refl, inr (inr refl), λ _. ((L.0, L.1, grind, grind, λ h. elim h [ inl z ↦ absurd (grind (z)) | inr z ↦ absurd (grind (z)) ]), λ h. absurd (grind (h))));
+      io = drained-3 CL (rw (B, k.if-r-eq3.is) at k.drain-r.ensures.io) })
+
+pub respond-returns-then-len-eq0 {𝓁} : needs.respond-returns-then-len-eq0-goal {𝓁}
+respond-returns-then-len-eq0 k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hk : k.loop-k.k-head ≡ [] = none-left _ (grind (k.len.ensures.value, k.if-len-eq0.is)) in
+    let CL = then (rw (R.0, Hk, k.if-x.is) at I.0) (closing _ _ _ _ _ _ _) in
+    let B : k.alert_seal_k-wb.result ≡ ap_alert (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss =
+      k.alert_seal_k-wb.ensures.value ∙ ap (λ x. ap_alert (vals (λ y. y.field-0) x) k.loop-k.k-ss) k.as_slice.ensures.value in
+    let D = rw B at k.drain-r.ensures.io in
+    rw (k.end-k, R.0, k.if-x.is) (record { plain = (refl, inl refl, λ h. absurd (h refl));
+      io = elim k.drain-r.ensures.plain.value.0 [
+          inl z ↦ drained-0 CL (rw (z) at D)
+        | inr z ↦ elim z [ inl y ↦ inl (_, _, drained-1 CL (rw (y) at D), bye-closable [] refl) | inr y ↦ absurd (k.if-r-eq3.is y) ] ] })
+
+pub respond-returns-then-ss-ge1048576 {𝓁} : needs.respond-returns-then-ss-ge1048576-goal {𝓁}
+respond-returns-then-ss-ge1048576 k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    rw (k.end-k, R.0) (record { plain = (refl, inl refl, λ h. absurd (h refl));
+      io = inl (_, _, rw (R.0) at I.0, cap-closable _ _ _ _ _ _ _ (grind (k.if-ss-ge1048576.is))) })
+
+pub respond-drain-r-2-always {𝓁} : needs.respond-drain-r-2-always-goal {𝓁}
+respond-drain-r-2-always k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hn : 0 < length k.loop-k.k-head = grind (k.len.ensures.value, k.if-len-eq0.is) in
+    let H = k.loop-k.k-head in
+    let CUT : Cut H k.if-len-gt16384.n = elim k.if-len-gt16384.branch [
+        inl b ↦ cut-big H _ b.n-is
+      | inr b ↦ cut-small H _ (b.n-is ∙ b.len-n.ensures.value) (grind (b.if-len-gt16384.is, k.len-2.ensures.value))
+      ] in
+    let C = then (rw (R.0) at I.0) (chunk _ _ _ _ _ _ _ _ _ Hn k.if-ss-ge1048576.is) in
+    let B : k.app_seal_k-wb.result ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss (take 16384 H) =
+      k.app_seal_k-wb.ensures.value
+        ∙ rw (k.as_slice-2.ensures.value) (ap (ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss)
+            (k.split_at.ensures.front ∙ ap (take k.if-len-gt16384.n) k.as_slice-3.ensures.value ∙ CUT.0)) in
+    own_steps λ _ e. rw (R.0) (writes-stopped-eq C B e)
+
+pub respond-returns-then-r-ne1 {𝓁} : needs.respond-returns-then-r-ne1-goal {𝓁}
+respond-returns-then-r-ne1 k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hn : 0 < length k.loop-k.k-head = grind (k.len.ensures.value, k.if-len-eq0.is) in
+    let H = k.loop-k.k-head in
+    let CUT : Cut H k.if-len-gt16384.n = elim k.if-len-gt16384.branch [
+        inl b ↦ cut-big H _ b.n-is
+      | inr b ↦ cut-small H _ (b.n-is ∙ b.len-n.ensures.value) (grind (b.if-len-gt16384.is, k.len-2.ensures.value))
+      ] in
+    let C = then (rw (R.0) at I.0) (chunk _ _ _ _ _ _ _ _ _ Hn k.if-ss-ge1048576.is) in
+    let B : k.app_seal_k-wb.result ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss (take 16384 H) =
+      k.app_seal_k-wb.ensures.value
+        ∙ rw (k.as_slice-2.ensures.value) (ap (ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss)
+            (k.split_at.ensures.front ∙ ap (take k.if-len-gt16384.n) k.as_slice-3.ensures.value ∙ CUT.0)) in
+    let P = k.drain-r-2.ensures.plain.value in
+    let D = rw B at k.drain-r-2.ensures.io in
+    elim P.0 [
+        inl z ↦ rw (k.end-k, R.0, z) (record { plain = (refl, inl refl, λ h. absurd (h refl)); io = drained-0 C (rw (z) at D) })
+      | inr z ↦ elim z [
+            inl y ↦ absurd (k.if-r-ne1.is y)
+          | inr y ↦
+              let L = P.1 y in
+              rw (k.end-k, R.0, y, k.after-head.ensures.value, k.as_slice-4.ensures.value) (record {
+                plain = (refl, inr (inr refl), λ _. ((L.0, L.1, grind, grind, λ _. (I.4, I.5, I.6, I.7)), λ h. absurd (grind (h))));
+                io = drained-3 C (rw (y) at D) })
+          ]
+      ]
+
+pub respond-loop-k-preserved {𝓁} : needs.respond-loop-k-preserved-goal {𝓁}
+respond-loop-k-preserved k =
+    let R = k.requires.plain in
+    let I = k.loop-k.invariant in
+    let Hn : 0 < length k.loop-k.k-head = grind (k.len.ensures.value, k.if-len-eq0.is) in
+    let H = k.loop-k.k-head in
+    let CUT : Cut H k.if-len-gt16384.n = elim k.if-len-gt16384.branch [
+        inl b ↦ cut-big H _ b.n-is
+      | inr b ↦ cut-small H _ (b.n-is ∙ b.len-n.ensures.value) (grind (b.if-len-gt16384.is, k.len-2.ensures.value))
+      ] in
+    let C = then (rw (R.0) at I.0) (chunk _ _ _ _ _ _ _ _ _ Hn k.if-ss-ge1048576.is) in
+    let B : k.app_seal_k-wb.result ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss (take 16384 H) =
+      k.app_seal_k-wb.ensures.value
+        ∙ rw (k.as_slice-2.ensures.value) (ap (ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.loop-k.k-ss)
+            (k.split_at.ensures.front ∙ ap (take k.if-len-gt16384.n) k.as_slice-3.ensures.value ∙ CUT.0)) in
+    let P = k.drain-r-2.ensures.plain.value in
+    let D = rw B at k.drain-r-2.ensures.io in
+    rw (R.0, k.after-head.ensures.value, k.as_slice-4.ensures.value)
+      (drained-1 C (rw (k.if-r-ne1.is) at D), refl, refl, P.2 k.if-r-ne1.is, I.4, I.5, I.6, I.7)
+
+pub answer-respond-always {𝓁} : needs.answer-respond-always-goal {𝓁}
+answer-respond-always k =
+    let R = k.requires.plain in
+    let S0 = then stay (answered _ _ _ _ _ _ k.args.k.old.head _ _ _ R.5 k.tick-now.ensures.io) in
+    own_steps λ _ e. rw (R.0) (stopped-trans S0 (rw (k.new-wb.ensures.value, k.reply-out.ensures.value.0, k.reply-out.ensures.value.1, k.as_slice.ensures.value) at e))
+
+pub answer-returns {𝓁} : needs.answer-returns-goal {𝓁}
+answer-returns k =
+    let R = k.requires.plain in
+    let S0 = then stay (answered _ _ _ _ _ _ k.args.k.old.head _ _ _ R.5 k.tick-now.ensures.io) in
+    (record { plain = k.respond.ensures.plain.value;
+      io = rw (R.0) (stepped-then k.respond.result S0 (rw (k.new-wb.ensures.value, k.reply-out.ensures.value.0, k.reply-out.ensures.value.1, k.as_slice.ensures.value) at k.respond.ensures.io)) })
+
+-- Right after the clock read, the connection has made its answered move.
+pub answer-tick-now-always {𝓁} : needs.answer-tick-now-always-goal {𝓁}
+answer-tick-now-always k =
+    let R = k.requires.plain in
+    own_steps λ _ e. rw (R.0) (at-seg (then stay (answered _ _ _ _ _ _ k.args.k.old.head _ _ (secs_of (clock_bytes e.call)) R.5 (e, refl))))
+
+-- ---- req_step ----
+
+
+-- Out of client record numbers, a record too short, or one that does not open: close_notify.
+pub req_step-notify-always {𝓁} : needs.req_step-notify-always-goal {𝓁}
+req_step-notify-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify-stopped stay (rw (k.as_slice.ensures.value) at e))
+
+pub req_step-notify-requires {𝓁} : needs.req_step-notify-requires-goal {𝓁}
+req_step-notify-requires k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    record { plain = rw (k.as_slice.ensures.value) R3.4.1; io = tt }
+
+pub req_step-returns-then-cs-ge1048576 {𝓁} : needs.req_step-returns-then-cs-ge1048576-goal {𝓁}
+req_step-returns-then-cs-ge1048576 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify-shut stay (rw (k.as_slice.ensures.value) at k.notify.ensures.io)) })
+
+pub req_step-returns-in-None {𝓁} : needs.req_step-returns-in-None-goal {𝓁}
+req_step-returns-in-None k =
+    let R = k.requires.plain in
+    let T = (rw k.in-None.is at k.take_record.ensures).value in
+    rw (k.end-k) (record { plain = (refl, λ _. (R.1, λ _. R.2), λ _. rw (T.1) T.0); io = rw (T.1) stay })
+
+pub req_step-notify-then-len-lt5-always {𝓁} : needs.req_step-notify-then-len-lt5-always-goal {𝓁}
+req_step-notify-then-len-lt5-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify-stopped stay (rw (k.as_slice-then-len-lt5.ensures.value) at e))
+
+pub req_step-notify-then-len-lt5-requires {𝓁} : needs.req_step-notify-then-len-lt5-requires-goal {𝓁}
+req_step-notify-then-len-lt5-requires k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    record { plain = rw (k.as_slice-then-len-lt5.ensures.value) R3.4.1; io = tt }
+
+pub req_step-returns-then-len-lt5 {𝓁} : needs.req_step-returns-then-len-lt5-goal {𝓁}
+req_step-returns-then-len-lt5 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify-shut stay (rw (k.as_slice-then-len-lt5.ensures.value) at k.notify-then-len-lt5.ensures.io)) })
+
+pub req_step-app_open_k-requires-clause-keys {𝓁} : needs.req_step-app_open_k-requires-clause-keys-goal {𝓁}
+req_step-app_open_k-requires-clause-keys k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    rw (k.as_slice-then-len-eq0.ensures.value) R3.4.0
+
+pub req_step-notify-in-None-always {𝓁} : needs.req_step-notify-in-None-always-goal {𝓁}
+req_step-notify-in-None-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify-stopped stay (rw (k.as_slice-in-None.ensures.value) at e))
+
+pub req_step-notify-in-None-requires {𝓁} : needs.req_step-notify-in-None-requires-goal {𝓁}
+req_step-notify-in-None-requires k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    record { plain = rw (k.as_slice-in-None.ensures.value) R3.4.1; io = tt }
+
+pub req_step-returns-in-None-2 {𝓁} : needs.req_step-returns-in-None-2-goal {𝓁}
+req_step-returns-in-None-2 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify-shut stay (rw (k.as_slice-in-None.ensures.value) at k.notify-in-None.ensures.io)) })
+
+pub req_step-returns-then-len-eq0 {𝓁} : needs.req_step-returns-then-len-eq0-goal {𝓁}
+req_step-returns-then-len-eq0 k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let E : k.args.k.old.pend ≡ [] = nil-of-len _ (grind (k.if-len-eq0.is, k.len.ensures.value)) in
+    let A : ap_in (vals (λ y. y.field-0) k.args.k.old.c) k.args.k.old.cs (take 5 (rec_of k.args.k.old.inbox)) (drop 5 (rec_of k.args.k.old.inbox))
+        ≡ Some k.in-Some-app_open_k.field-0 =
+      grind (k.app_open_k.ensures.value, k.in-Some-app_open_k.is, k.split_at-h.ensures.front, k.split_at-h.ensures.rest,
+        k.deref.ensures.value, k.as_slice-then-len-eq0.ensures.value, T.1) in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((R.1.0, R.1.1, λ _. (R3.0, R3.1, R3.2, grind (k.if-cs-ge1048576.is), R3.4), λ h. absurd (grind (h, R.0))), λ _. R.2), λ h. absurd (grind (h)));
+      io = rw (R.0, E, T.2) (then stay (opened _ _ _ _ _ _ _ _ T.0 R3.2 k.if-cs-ge1048576.is A)) })
+
+-- After feeding the head: the response, nothing yet, or 100 (Continue).
+pub req_step-answer-requires {𝓁} : needs.req_step-answer-requires-goal {𝓁}
+req_step-answer-requires k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    record { plain = (R.0, R3.0, R3.1, R3.3, AB.1, sym AB.2 ∙ k.if-f.is, R3.4); io = tt }
+
+pub full-due : (h p : List ℕ) → full (absorb h p) ≡ true → due h p ≡ false
+full-due h p e = grind (e)
+
+pub req_step-answer-always {𝓁} : needs.req_step-answer-always-goal {𝓁}
+req_step-answer-always k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    let FT : full (absorb k.args.k.old.head k.args.k.old.pend) ≡ true = rw (AB.0, k.as_slice-3.ensures.value) at (sym AB.2 ∙ k.if-f.is) in
+    let SF = then stay (fed _ _ _ _ _ _ _ _ R3.2 (full-due _ _ FT)) in
+    own_steps λ _ e. rw (R.0) (stopped-trans SF (rw (R.0, AB.0, AB.3, k.as_slice-3.ensures.value) at e))
+
+pub req_step-returns-then-f {𝓁} : needs.req_step-returns-then-f-goal {𝓁}
+req_step-returns-then-f k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    let FT : full (absorb k.args.k.old.head k.args.k.old.pend) ≡ true = rw (AB.0, k.as_slice-3.ensures.value) at (sym AB.2 ∙ k.if-f.is) in
+    let SF = then stay (fed _ _ _ _ _ _ _ _ R3.2 (full-due _ _ FT)) in
+    let P = k.answer.ensures.plain.value in
+    record { plain = (P.0, P.2, λ h. no-2 _ P.1 h);
+      io = rw (R.0) (stepped-then k.answer.result SF (rw (R.0, AB.0, AB.3, k.as_slice-3.ensures.value) at k.answer.ensures.io)) }
+
+pub was-due : (h p : List ℕ) → cont h ≡ true → due h p ≡ false
+was-due h p e = grind (e)
+
+pub not-cont-due : (h p : List ℕ) → cont (absorb h p) ≡ false → due h p ≡ false
+not-cont-due h p e = grind (e)
+
+pub req_step-returns-then-not-cont {𝓁} : needs.req_step-returns-then-not-cont-goal {𝓁}
+req_step-returns-then-not-cont k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    let FN : full k.borrow-absorb.new ≡ false = sym AB.2 ∙ k.if-f.is in
+    let NEW : k.borrow-absorb.new ≡ absorb k.args.k.old.head k.args.k.old.pend = rw (k.as_slice-3.ensures.value) at AB.0 in
+    let DU : due k.args.k.old.head k.args.k.old.pend ≡ false = elim k.after-if-was-2.branch [
+        inl b ↦ was-due _ _ (rw (k.as_slice-2.ensures.value) at (sym k.cont-was.ensures.value ∙ b.if-was.is))
+      | inr b ↦ not-cont-due _ _ (rw (b.as_slice-else-was.ensures.value, NEW) at (sym b.cont.ensures.value ∙ b.if-not-cont.is))
+      ] in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((R.1.0, R.1.1, λ _. (R3.0, R3.1, FN, R3.3, R3.4), λ h. absurd (grind (h, R.0))), λ _. AB.1), λ h. absurd (grind (h)));
+      io = rw (R.0, AB.0, AB.3, k.as_slice-3.ensures.value) (then stay (fed _ _ _ _ _ _ _ _ R3.2 DU)) })
+
+pub req_step-notify-then-ss-ge1048576-always {𝓁} : needs.req_step-notify-then-ss-ge1048576-always-goal {𝓁}
+req_step-notify-then-ss-ge1048576-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify-stopped stay (rw (k.as_slice-then-ss-ge1048576.ensures.value) at e))
+
+pub req_step-notify-then-ss-ge1048576-requires {𝓁} : needs.req_step-notify-then-ss-ge1048576-requires-goal {𝓁}
+req_step-notify-then-ss-ge1048576-requires k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    record { plain = rw (k.as_slice-then-ss-ge1048576.ensures.value) R3.4.1; io = tt }
+
+pub req_step-returns-then-ss-ge1048576 {𝓁} : needs.req_step-returns-then-ss-ge1048576-goal {𝓁}
+req_step-returns-then-ss-ge1048576 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify-shut stay (rw (k.as_slice-then-ss-ge1048576.ensures.value) at k.notify-then-ss-ge1048576.ensures.io)) })
+
+pub now-due : (h p : List ℕ) → full (absorb h p) ≡ false → cont h ≡ false → cont (absorb h p) ≡ true → due h p ≡ true
+now-due h p a b c = grind (a, b, c)
+
+pub req_step-app_seal_k-requires-clause-keys {𝓁} : needs.req_step-app_seal_k-requires-clause-keys-goal {𝓁}
+req_step-app_seal_k-requires-clause-keys k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    rw (k.as_slice-4.ensures.value) R3.4.1
+
+pub req_step-write_all-always {𝓁} : needs.req_step-write_all-always-goal {𝓁}
+req_step-write_all-always k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    let NEW : k.borrow-absorb.new ≡ absorb k.args.k.old.head k.args.k.old.pend = rw (k.as_slice-3.ensures.value) at AB.0 in
+    let FN : full (absorb k.args.k.old.head k.args.k.old.pend) ≡ false = rw (NEW) at (sym AB.2 ∙ k.if-f.is) in
+    let W0 : cont k.args.k.old.head ≡ false = rw (k.as_slice-2.ensures.value) at (sym k.cont-was.ensures.value ∙ k.if-was.is) in
+    let C1 : cont (absorb k.args.k.old.head k.args.k.old.pend) ≡ true = rw (k.as_slice-else-was.ensures.value, NEW) at (sym k.cont.ensures.value ∙ k.if-not-cont.is) in
+    let CT = then stay (continued _ _ _ _ _ _ _ _ R3.2 (now-due _ _ FN W0 C1) k.if-ss-ge1048576.is) in
+    let B : k.as_slice-6.result.now ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss r100 =
+      k.as_slice-6.ensures.value ∙ k.app_seal_k.ensures.value
+        ∙ rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.continue_bytes-cb.ensures.value) refl in
+    own_steps λ _ e. rw (R.0) (writes-stopped-eq CT B e)
+
+pub req_step-returns-in-Err {𝓁} : needs.req_step-returns-in-Err-goal {𝓁}
+req_step-returns-in-Err k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    let NEW : k.borrow-absorb.new ≡ absorb k.args.k.old.head k.args.k.old.pend = rw (k.as_slice-3.ensures.value) at AB.0 in
+    let FN : full (absorb k.args.k.old.head k.args.k.old.pend) ≡ false = rw (NEW) at (sym AB.2 ∙ k.if-f.is) in
+    let W0 : cont k.args.k.old.head ≡ false = rw (k.as_slice-2.ensures.value) at (sym k.cont-was.ensures.value ∙ k.if-was.is) in
+    let C1 : cont (absorb k.args.k.old.head k.args.k.old.pend) ≡ true = rw (k.as_slice-else-was.ensures.value, NEW) at (sym k.cont.ensures.value ∙ k.if-not-cont.is) in
+    let CT = then stay (continued _ _ _ _ _ _ _ _ R3.2 (now-due _ _ FN W0 C1) k.if-ss-ge1048576.is) in
+    let B : k.as_slice-6.result.now ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss r100 =
+      k.as_slice-6.ensures.value ∙ k.app_seal_k.ensures.value
+        ∙ rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.continue_bytes-cb.ensures.value) refl in
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (R.0) (gives-up-shut-eq CT B (rw k.in-Err.is at k.write_all.ensures).io) })
+
+pub req_step-returns {𝓁} : needs.req_step-returns-goal {𝓁}
+req_step-returns k =
+    let R = k.requires.plain in
+    let R3 = R.1.2 (rw (R.0) refl) in
+    let AB = k.absorb-f.ensures.value in
+    let NEW : k.borrow-absorb.new ≡ absorb k.args.k.old.head k.args.k.old.pend = rw (k.as_slice-3.ensures.value) at AB.0 in
+    let FB : full k.borrow-absorb.new ≡ false = sym AB.2 ∙ k.if-f.is in
+    let FN : full (absorb k.args.k.old.head k.args.k.old.pend) ≡ false = rw (NEW) at FB in
+    let W0 : cont k.args.k.old.head ≡ false = rw (k.as_slice-2.ensures.value) at (sym k.cont-was.ensures.value ∙ k.if-was.is) in
+    let C1 : cont (absorb k.args.k.old.head k.args.k.old.pend) ≡ true = rw (k.as_slice-else-was.ensures.value, NEW) at (sym k.cont.ensures.value ∙ k.if-not-cont.is) in
+    let CT = then stay (continued _ _ _ _ _ _ _ _ R3.2 (now-due _ _ FN W0 C1) k.if-ss-ge1048576.is) in
+    let B : k.as_slice-6.result.now ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss r100 =
+      k.as_slice-6.ensures.value ∙ k.app_seal_k.ensures.value
+        ∙ rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.continue_bytes-cb.ensures.value) refl in
+    let RS = then (writes-seg-eq CT B (rw k.in-Ok.is at k.write_all.ensures).io) (resumed _ _ _ _ _ _ _ _) in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((R.1.0, R.1.1, λ _. (R3.0, R3.1, FB, R3.3, R3.4), λ h. absurd (grind (h, R.0))), λ _. AB.1), λ h. absurd (grind (h)));
+      io = rw (R.0, AB.0, AB.3, k.as_slice-3.ensures.value) RS })
+
+-- ---- HTTP/2 steps ----
+
+pub happ : {A : Type 0} (xs ys zs : List A) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+happ [] ys zs = refl
+happ (x ∷ xs) ys zs = ap (λ z. x ∷ z) (happ xs ys zs)
+
+-- h2_flush: one record of what waits.
+pub h2_flush-notify2-always {𝓁} : needs.h2_flush-notify2-always-goal {𝓁}
+h2_flush-notify2-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify2-stopped stay (rw (k.as_slice.ensures.value) at e))
+
+pub h2_flush-returns-then-ss-ge1048576 {𝓁} : needs.h2_flush-returns-then-ss-ge1048576-goal {𝓁}
+h2_flush-returns-then-ss-ge1048576 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify2-shut stay (rw (k.as_slice.ensures.value) at k.notify2.ensures.io)) })
+
+pub h2_flush-drain-r-always {𝓁} : needs.h2_flush-drain-r-always-goal {𝓁}
+h2_flush-drain-r-always k =
+    let R = k.requires.plain in
+    let H = k.args.k.old.head in
+    let CUT : Cut H k.if-len-gt16384.n = elim k.if-len-gt16384.branch [
+        inl b ↦ cut-big H _ b.n-is
+      | inr b ↦ cut-small H _ (b.n-is ∙ b.len-n.ensures.value) (grind (b.if-len-gt16384.is, k.len.ensures.value))
+      ] in
+    let C = then stay (h2sent _ _ _ _ _ _ _ _ _ R.2 k.if-ss-ge1048576.is) in
+    let B : k.app_seal_k-wb.result ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss (take 16384 H) =
+      k.app_seal_k-wb.ensures.value
+        ∙ rw (k.as_slice-2.ensures.value) (ap (ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss)
+            (k.split_at.ensures.front ∙ ap (take k.if-len-gt16384.n) k.as_slice-3.ensures.value ∙ CUT.0)) in
+    own_steps λ _ e. rw (R.0) (writes-stopped-eq C B e)
+
+pub h2_flush-returns {𝓁} : needs.h2_flush-returns-goal {𝓁}
+h2_flush-returns k =
+    let R = k.requires.plain in
+    let H = k.args.k.old.head in
+    let CUT : Cut H k.if-len-gt16384.n = elim k.if-len-gt16384.branch [
+        inl b ↦ cut-big H _ b.n-is
+      | inr b ↦ cut-small H _ (b.n-is ∙ b.len-n.ensures.value) (grind (b.if-len-gt16384.is, k.len.ensures.value))
+      ] in
+    let C = then stay (h2sent _ _ _ _ _ _ _ _ _ R.2 k.if-ss-ge1048576.is) in
+    let B : k.app_seal_k-wb.result ≡ ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss (take 16384 H) =
+      k.app_seal_k-wb.ensures.value
+        ∙ rw (k.as_slice-2.ensures.value) (ap (ap_out (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss)
+            (k.split_at.ensures.front ∙ ap (take k.if-len-gt16384.n) k.as_slice-3.ensures.value ∙ CUT.0)) in
+    let P = k.drain-r.ensures.plain.value in
+    let D = rw B at k.drain-r.ensures.io in
+    elim k.if-r-eq3.branch [
+        inl b ↦
+          let L = P.1 b.if-r-eq3.is in
+          rw (k.end-k, b.k-tag-is, b.if-r-eq3.is) (record {
+            plain = (refl, λ _. ((L.0, L.1, grind, grind, λ _. R.1.3 (rw (R.0) refl)), λ h. absurd (grind (h))), λ h. absurd (grind (h)));
+            io = rw (R.0, k.after-head.ensures.value, k.as_slice-4.ensures.value) (drained-3 C (rw (b.if-r-eq3.is) at D)) })
+      | inr b ↦ elim P.0 [
+            inl z ↦ rw (k.end-k, b.k-tag-is, z) (record {
+                plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+                io = rw (R.0) (drained-0 C (rw (z) at D)) })
+          | inr z ↦ elim z [
+                inl y ↦ rw (k.end-k, b.k-tag-is, y) (record {
+                    plain = (refl, λ _. ((R.1.0, R.1.1, λ h. absurd (grind (h, R.0)), R.1.3), λ h. absurd (grind (h, R.0))), λ h. absurd (grind (h)));
+                    io = rw (R.0, k.after-head.ensures.value, k.as_slice-4.ensures.value) (then (drained-1 C (rw (y) at D)) (h2back _ _ _ _ _ _ _ _ _)) })
+              | inr y ↦ absurd (b.if-r-eq3.is y)
+              ]
+          ]
+      ]
+
+-- h2_feed: a serve step then the SETTINGS timeout check, at one clock reading.
+pub h2_feed-tick-now-always {𝓁} : needs.h2_feed-tick-now-always-goal {𝓁}
+h2_feed-tick-now-always k =
+    let R = k.requires.plain in
+    own_steps λ _ e. rw (R.0) (at-seg (then stay (h2fed _ _ _ _ _ _ _ _ _ _ (secs_of (clock_bytes e.call)) (e, refl))))
+
+pub h2_feed-notify2-always {𝓁} : needs.h2_feed-notify2-always-goal {𝓁}
+h2_feed-notify2-always k =
+    let R = k.requires.plain in
+    let S0 = then stay (h2fed _ _ _ _ _ _ _ _ _ _ _ k.tick-now.ensures.io) in
+    own_steps λ _ e. rw (R.0) (notify2-stopped S0 (rw (k.as_slice-then-n-eq0.ensures.value) at e))
+
+pub h2_feed-returns-then-n-eq0 {𝓁} : needs.h2_feed-returns-then-n-eq0-goal {𝓁}
+h2_feed-returns-then-n-eq0 k =
+    let R = k.requires.plain in
+    let S0 = then stay (h2fed _ _ _ _ _ _ _ _ _ _ _ k.tick-now.ensures.io) in
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (R.0) (notify2-shut S0 (rw (k.as_slice-then-n-eq0.ensures.value) at k.notify2.ensures.io)) })
+
+pub h2_feed-returns {𝓁} : needs.h2_feed-returns-goal {𝓁}
+h2_feed-returns k =
+    let R = k.requires.plain in
+    let S0 = then stay (h2fed _ _ _ _ _ _ _ _ _ _ _ k.tick-now.ensures.io) in
+    let N = rw (k.replace-g.ensures.value, k.as_slice.ensures.value) at k.step-n.ensures.value in
+    let H1 = rw (k.as_slice-2.ensures.value) at k.extend_from_copies.ensures.value in
+    let H = rw (H1, k.as_slice-3.ensures.value) at k.extend_from_copies-2.ensures.value in
+    let P = rw (k.as_slice-4.ensures.value) at k.after-pend.ensures.value in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((R.1.0, R.1.1, λ h. absurd (grind (h, R.0)), R.1.3), λ h. absurd (grind (h, R.0))), λ h. absurd (grind (h)));
+      io = rw (R.0, H, happ _ _ _, P, k.expire-o2.ensures.value, N) S0 })
+
+-- h2_open: the next record, opened into the bytes not used yet.
+pub h2_open-notify2-always {𝓁} : needs.h2_open-notify2-always-goal {𝓁}
+h2_open-notify2-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify2-stopped stay (rw (k.as_slice.ensures.value) at e))
+
+pub h2_open-returns-then-len-gt32768 {𝓁} : needs.h2_open-returns-then-len-gt32768-goal {𝓁}
+h2_open-returns-then-len-gt32768 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify2-shut stay (rw (k.as_slice.ensures.value) at k.notify2.ensures.io)) })
+
+pub h2_open-returns-in-None {𝓁} : needs.h2_open-returns-in-None-goal {𝓁}
+h2_open-returns-in-None k =
+    let R = k.requires.plain in
+    let T = (rw k.in-None.is at k.take_record.ensures).value in
+    rw (k.end-k) (record { plain = (refl, λ _. (R.1, λ h. absurd (grind (h, R.0))), λ _. rw (T.1) T.0); io = rw (T.1) stay })
+
+pub h2_open-notify2-in-None-always {𝓁} : needs.h2_open-notify2-in-None-always-goal {𝓁}
+h2_open-notify2-in-None-always k = own_steps λ _ e. rw (k.requires.plain.0) (notify2-stopped stay (rw (k.as_slice-in-None.ensures.value) at e))
+
+pub h2_open-returns-in-None-2 {𝓁} : needs.h2_open-returns-in-None-2-goal {𝓁}
+h2_open-returns-in-None-2 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (k.requires.plain.0) (notify2-shut stay (rw (k.as_slice-in-None.ensures.value) at k.notify2-in-None.ensures.io)) })
+
+pub h2_open-returns {𝓁} : needs.h2_open-returns-goal {𝓁}
+h2_open-returns k =
+    let R = k.requires.plain in
+    let R4 = R.1.3 (rw (R.0) refl) in
+    let T = (rw k.in-Some.is at k.take_record.ensures).value in
+    let A : ap_in (vals (λ y. y.field-0) k.args.k.old.c) k.args.k.old.cs (take 5 (rec_of k.args.k.old.inbox)) (drop 5 (rec_of k.args.k.old.inbox))
+        ≡ Some k.in-Some-app_open_k.field-0 =
+      grind (k.app_open_k.ensures.value, k.in-Some-app_open_k.is, k.split_at-h.ensures.front, k.split_at-h.ensures.rest,
+        k.deref.ensures.value, k.as_slice-2.ensures.value, T.1) in
+    let M = rw (k.as_slice-3.ensures.value) at k.extend_from_copies.ensures.value in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((R.1.0, R.1.1, λ h. absurd (grind (h, R.0)), λ _. (R4.0, R4.1, grind (k.if-cs-ge1048576.is), R4.3)), λ h. absurd (grind (h, R.0))), λ h. absurd (grind (h)));
+      io = rw (R.0, M, T.2) (then stay (h2open _ _ _ _ _ _ _ _ _ _ T.0 k.if-cs-ge1048576.is A)) })
+
+-- h2_step: which of the above runs.
+
+pub h2_step-drain-r-always {𝓁} : needs.h2_step-drain-r-always-goal {𝓁}
+h2_step-drain-r-always k =
+    let R = k.requires.plain in
+    let B : k.alert_seal_k-wb.result ≡ ap_alert (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss =
+      k.alert_seal_k-wb.ensures.value ∙ ap (λ x. ap_alert (vals (λ y. y.field-0) x) k.args.k.old.ss) k.as_slice.ensures.value in
+    let S = then stay (h2notify _ _ _ _ _ _ _ _ _ k.args.k.old.inbox) in
+    own_steps λ _ e. rw (R.0) (writes-stopped-eq S B e)
+
+pub h2_step-returns-then-r-eq3 {𝓁} : needs.h2_step-returns-then-r-eq3-goal {𝓁}
+h2_step-returns-then-r-eq3 k =
+    let R = k.requires.plain in
+    let B : k.alert_seal_k-wb.result ≡ ap_alert (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss =
+      k.alert_seal_k-wb.ensures.value ∙ ap (λ x. ap_alert (vals (λ y. y.field-0) x) k.args.k.old.ss) k.as_slice.ensures.value in
+    let S = then stay (h2notify _ _ _ _ _ _ _ _ _ k.args.k.old.inbox) in
+    let L = k.drain-r.ensures.plain.value.1 k.if-r-eq3.is in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. ((L.0, L.1, grind, grind, λ h. elim h [ inl z ↦ absurd (grind (z)) | inr z ↦ absurd (grind (z)) ]), λ h. absurd (grind (h))), λ h. absurd (grind (h)));
+      io = rw (R.0) (drained-3 S (rw (B, k.if-r-eq3.is) at k.drain-r.ensures.io)) })
+
+pub h2_step-returns-then-h2-eq3 {𝓁} : needs.h2_step-returns-then-h2-eq3-goal {𝓁}
+h2_step-returns-then-h2-eq3 k =
+    let R = k.requires.plain in
+    let B : k.alert_seal_k-wb.result ≡ ap_alert (vals (λ x. x.field-0) k.args.k.old.s) k.args.k.old.ss =
+      k.alert_seal_k-wb.ensures.value ∙ ap (λ x. ap_alert (vals (λ y. y.field-0) x) k.args.k.old.ss) k.as_slice.ensures.value in
+    let S = then stay (h2notify _ _ _ _ _ _ _ _ _ k.args.k.old.inbox) in
+    let D = rw B at k.drain-r.ensures.io in
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = rw (R.0) (elim k.drain-r.ensures.plain.value.0 [
+          inl z ↦ drained-0 S (rw (z) at D)
+        | inr z ↦ elim z [ inl y ↦ inl (_, _, drained-1 S (rw (y) at D), h2bye-closable [] refl) | inr y ↦ absurd (k.if-r-eq3.is y) ] ]) })
+
+pub h2_step-returns {𝓁} : needs.h2_step-returns-goal {𝓁}
+h2_step-returns k =
+    let R = k.requires.plain in
+    rw (k.end-k) (record {
+      plain = (refl, λ _. (R.1, λ h. absurd (grind (h, R.0))), λ _. rw (k.as_slice-3.ensures.value) at (sym k.has_record.ensures.value ∙ k.if-has_record.is));
+      io = stay })
+
+-- ---- pump ----
+
+pub stepped-seg : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {a now : List Exchange} {ph : Phase} {st : Stage} {ib ib2 wb : List ℕ} (r : ℕ)
+    → ¬ (r ≡ 0) → ¬ (r ≡ 3) → Stepped ch d fd a ph ib r now st wb ib2 → Seg ch d fd a ph ib now (reading st) ib2
+stepped-seg r h0 h3 t = rw (eqb-false r 0 h0, eqb-false r 3 h3) at t
+
+pub pump-loop-r-init {𝓁} : needs.pump-loop-r-init-goal {𝓁}
+pump-loop-r-init k = (stay, refl, k.requires.plain.0, k.requires.plain.1)
+
+pub pump-stage-r-always {𝓁} : needs.pump-stage-r-always-goal {𝓁}
+pump-stage-r-always k =
+    let inv = k.loop-r.invariant in
+    own_steps λ _ e. stopped-trans inv.0 (rw (inv.1) at e)
+
+pub pump-returns-then-r-eq0 {𝓁} : needs.pump-returns-then-r-eq0-goal {𝓁}
+pump-returns-then-r-eq0 k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    rw (k.end-k) (record { plain = (P.0 ∙ inv.1, inl refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = shut-trans inv.0 (rw (inv.1) at (rw k.if-r-eq0.is at k.stage-r.ensures.io)) })
+
+pub pump-returns-then-r-eq3 {𝓁} : needs.pump-returns-then-r-eq3-goal {𝓁}
+pump-returns-then-r-eq3 k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    let N0 : ¬ (k.stage-r.result ≡ 0) = λ e. grind (e, k.if-r-eq3.is) in
+    rw (k.end-k) (record { plain = (P.0 ∙ inv.1, inr (inr refl), λ _. rw (k.if-r-eq3.is) at (P.1 N0), λ h. absurd (grind (h)));
+      io = stepped-then 3 inv.0 (rw (inv.1, k.if-r-eq3.is) at k.stage-r.ensures.io) })
+
+pub pump-loop-r-preserved {𝓁} : needs.pump-loop-r-preserved-goal {𝓁}
+pump-loop-r-preserved k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    let G = P.1 k.if-r-eq0.is in
+    (seg-trans inv.0 (rw (inv.1) at (stepped-seg _ k.if-r-eq0.is k.if-r-eq3.is k.stage-r.ensures.io)), P.0 ∙ inv.1, rw (eqb-false k.stage-r.result 3 k.if-r-eq3.is) at G.0, G.1)
+
+pub pump-returns-then-fits {𝓁} : needs.pump-returns-then-fits-goal {𝓁}
+pump-returns-then-fits k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    let N0 : ¬ (k.stage-r.result ≡ 0) = λ e. grind (e, k.if-r-eq2.is) in
+    let N3 : ¬ (k.stage-r.result ≡ 3) = λ e. grind (e, k.if-r-eq2.is) in
+    let G = P.1 N0 in
+    let SD = rw (eqb-false k.stage-r.result 3 N3) at G.0 in
+    let S = seg-trans inv.0 (rw (inv.1) at (stepped-seg _ N0 N3 k.stage-r.ensures.io)) in
+    let FD : k.borrow-stage.new.fd ≡ k.args.k.old.fd = P.0 ∙ inv.1 in
+    rw (k.end-k) (record {
+      plain = (FD, inr (inl refl), λ _. (SD, G.1), λ _. (P.2 k.if-r-eq2.is, sym (k.fits.ensures.value ∙ ap fits k.as_slice.ensures.value) ∙ k.if-fits.is));
+      io = S })
+
+pub pump-notify-always {𝓁} : needs.pump-notify-always-goal {𝓁}
+pump-notify-always k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    let N0 : ¬ (k.stage-r.result ≡ 0) = λ e. grind (e, k.if-r-eq2.is) in
+    let N3 : ¬ (k.stage-r.result ≡ 3) = λ e. grind (e, k.if-r-eq2.is) in
+    let G = P.1 N0 in
+    let SD = rw (eqb-false k.stage-r.result 3 N3) at G.0 in
+    let S = seg-trans inv.0 (rw (inv.1) at (stepped-seg _ N0 N3 k.stage-r.ensures.io)) in
+    let FD : k.borrow-stage.new.fd ≡ k.args.k.old.fd = P.0 ∙ inv.1 in
+    let S3 = rw (tag-3 k.borrow-stage.new k.if-tag-eq3.is) at S in
+    own_steps λ _ e. notify-stopped S3 (rw (FD, k.as_slice-then-tag-eq3.ensures.value) at e)
+
+pub pump-notify2-always {𝓁} : needs.pump-notify2-always-goal {𝓁}
+pump-notify2-always k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    let N0 : ¬ (k.stage-r.result ≡ 0) = λ e. grind (e, k.if-r-eq2.is) in
+    let N3 : ¬ (k.stage-r.result ≡ 3) = λ e. grind (e, k.if-r-eq2.is) in
+    let G = P.1 N0 in
+    let SD = rw (eqb-false k.stage-r.result 3 N3) at G.0 in
+    let S = seg-trans inv.0 (rw (inv.1) at (stepped-seg _ N0 N3 k.stage-r.ensures.io)) in
+    let FD : k.borrow-stage.new.fd ≡ k.args.k.old.fd = P.0 ∙ inv.1 in
+    let S4 = rw (tag-4 k.borrow-stage.new k.if-tag-eq4.is) at S in
+    own_steps λ _ e. notify2-stopped S4 (rw (FD, k.as_slice-then-tag-eq4.ensures.value) at e)
+
+pub pump-returns {𝓁} : needs.pump-returns-goal {𝓁}
+pump-returns k =
+    let inv = k.loop-r.invariant in
+    let P = k.stage-r.ensures.plain.value in
+    let N0 : ¬ (k.stage-r.result ≡ 0) = λ e. grind (e, k.if-r-eq2.is) in
+    let N3 : ¬ (k.stage-r.result ≡ 3) = λ e. grind (e, k.if-r-eq2.is) in
+    let G = P.1 N0 in
+    let SD = rw (eqb-false k.stage-r.result 3 N3) at G.0 in
+    let S = seg-trans inv.0 (rw (inv.1) at (stepped-seg _ N0 N3 k.stage-r.ensures.io)) in
+    let FD : k.borrow-stage.new.fd ≡ k.args.k.old.fd = P.0 ∙ inv.1 in
+    elim k.if-tag-eq3.branch [
+        inl b ↦
+          let S3 = rw (tag-3 k.borrow-stage.new b.if-tag-eq3.is) at S in
+          rw (b.io-is, k.end-k) (record { plain = (FD, inl refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+            io = notify-shut S3 (rw (FD, b.as_slice-then-tag-eq3.ensures.value) at b.notify.ensures.io) })
+      | inr b ↦ elim b.if-tag-eq4.branch [
+            inl c ↦
+              let S4 = rw (tag-4 k.borrow-stage.new c.if-tag-eq4.is) at S in
+              rw (b.io-is, c.io-is, k.end-k) (record { plain = (FD, inl refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+                io = notify2-shut S4 (rw (FD, c.as_slice-then-tag-eq4.ensures.value) at c.notify2.ensures.io) })
+          | inr c ↦ rw (b.io-is, c.io-is, k.end-k) (record { plain = (FD, inl refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+              io = inl (_, _, S, low-closable _ _ _ _ _ _ _ _ _ _ _ _ SD.0 SD.1 b.if-tag-eq3.is c.if-tag-eq4.is) })
+          ]
+      ]
+
+-- ---- serve ----
+
+pub serve-grow-always {𝓁} : needs.serve-grow-always-goal {𝓁}
+serve-grow-always k = own_steps λ _ e. fill-stopped stay e
+
+pub serve-pump-always {𝓁} : needs.serve-pump-always-goal {𝓁}
+serve-pump-always k =
+    let S = fill-seg stay k.grow.ensures.io in
+    own_steps λ _ e. stopped-trans S e
+
+pub serve-notify-always {𝓁} : needs.serve-notify-always-goal {𝓁}
+serve-notify-always k =
+    own_steps λ _ e. rw (tag-3 k.args.k.old k.if-tag-eq3.is) (notify-stopped (fill-seg stay k.grow.ensures.io) (rw (k.as_slice.ensures.value) at e))
+
+pub serve-notify2-always {𝓁} : needs.serve-notify2-always-goal {𝓁}
+serve-notify2-always k =
+    own_steps λ _ e. rw (tag-4 k.args.k.old k.if-tag-eq4.is) (notify2-stopped (fill-seg stay k.grow.ensures.io) (rw (k.as_slice-then-tag-eq4.ensures.value) at e))
+
+pub serve-returns {𝓁} : needs.serve-returns-goal {𝓁}
+serve-returns k =
+    let R = k.requires.plain in
+    elim k.match-grow.branch [
+        inl b ↦ elim b.if-tag-eq3.branch [
+            inl c ↦
+              rw (b.value-is, b.io-is, c.io-is, b.end-k, tag-3 k.args.k.old c.if-tag-eq3.is) (record { plain = (refl, inl refl, λ h. absurd (h refl), λ h. absurd (h refl));
+                io = notify-shut (fill-seg stay k.grow.ensures.io) (rw (c.as_slice.ensures.value) at c.notify.ensures.io) })
+          | inr c ↦ elim c.if-tag-eq4.branch [
+                inl e ↦ rw (b.value-is, b.io-is, c.io-is, e.io-is, b.end-k, tag-4 k.args.k.old e.if-tag-eq4.is) (record { plain = (refl, inl refl, λ h. absurd (h refl), λ h. absurd (h refl));
+                    io = notify2-shut (fill-seg stay k.grow.ensures.io) (rw (e.as_slice-then-tag-eq4.ensures.value) at e.notify2.ensures.io) })
+              | inr e ↦ rw (b.value-is, b.io-is, c.io-is, e.io-is, b.end-k) (record { plain = (refl, inl refl, λ h. absurd (h refl), λ h. absurd (h refl));
+                  io = inl (_, _, fill-seg stay k.grow.ensures.io, low-closable _ _ _ _ _ _ _ _ _ _ _ _ R.0.0 R.0.1 c.if-tag-eq3.is e.if-tag-eq4.is) })
+              ]
+          ]
+      | inr b ↦
+          let S = fill-seg stay k.grow.ensures.io in
+          elim b.if-grow.branch [
+              inl c ↦
+                let PP = c.pump.ensures.plain.value in
+                rw (b.value-is, c.value-is, b.io-is, c.io-is) (record {
+                  plain = (PP.0, d3-d4 PP.1, PP.2, λ h0 h3. PP.3 (one-of _ PP.1 h0 h3));
+                  io = stepped-then c.pump.result S c.pump.ensures.io })
+            | inr c ↦
+                let E = (rw b.in-Some.is at k.grow.ensures.plain.value) c.if-grow.is in
+                rw (b.value-is, c.value-is, b.io-is, c.io-is, c.end-k) (record {
+                  plain = (refl, inr (inr (inl refl)), λ _. (R.0, R.1), λ _ _. (rw (E) R.2, rw (E) R.3)); io = S })
+            ]
+      ]
+
+-- ---- resume ----
+
+pub resume-drain-r-always {𝓁} : needs.resume-drain-r-always-goal {𝓁}
+resume-drain-r-always k = own_steps λ _ e. writes-stopped stay e
+
+pub resume-returns-then-r-ne1 {𝓁} : needs.resume-returns-then-r-ne1-goal {𝓁}
+resume-returns-then-r-ne1 k =
+    let R = k.requires.plain in
+    let P = k.drain-r.ensures.plain.value in
+    let D = k.drain-r.ensures.io in
+    elim P.0 [
+        inl z ↦ rw (k.end-k, z) (record { plain = (refl, inl refl, λ h. absurd (h refl), λ h. absurd (grind (h))); io = drained-0 stay (rw (z) at D) })
+      | inr z ↦ elim z [
+            inl y ↦ absurd (k.if-r-ne1.is y)
+          | inr y ↦
+              let L = P.1 y in
+              rw (k.end-k, y) (record {
+                plain = (refl, inr (inr refl), λ _. ((L.0, L.1, R.2, R.3, R.4), λ h. absurd (grind (h, R.2))), λ h. absurd (grind (h)));
+                io = drained-3 stay (rw (y) at D) })
+          ]
+      ]
+
+pub resume-returns-then-tag-eq7 {𝓁} : needs.resume-returns-then-tag-eq7-goal {𝓁}
+resume-returns-then-tag-eq7 k =
+    let S1 = drained-1 stay (rw (k.if-r-ne1.is) at k.drain-r.ensures.io) in
+    rw (k.end-k) (record { plain = (refl, inl refl, λ h. absurd (h refl), λ h. absurd (grind (h)));
+      io = inl (_, _, S1, elim k.after-if-tag-eq6-2.branch [
+          inl b ↦ rw (b.if-tag-eq6.is) (bye-closable [] refl)
+        | inr b ↦ rw (b.if-tag-eq7.is) (h2bye-closable [] refl) ]) })
+
+pub resume-respond-r2-always {𝓁} : needs.resume-respond-r2-always-goal {𝓁}
+resume-respond-r2-always k =
+    let P = k.drain-r.ensures.plain.value in
+    let S1 = drained-1 stay (rw (k.if-r-ne1.is) at k.drain-r.ensures.io) in
+    own_steps λ _ e. stopped-trans S1 (rw (P.2 k.if-r-ne1.is) at e)
+
+pub resume-returns-then-r2-ne1 {𝓁} : needs.resume-returns-then-r2-ne1-goal {𝓁}
+resume-returns-then-r2-ne1 k =
+    let P = k.drain-r.ensures.plain.value in
+    let S1 = drained-1 stay (rw (k.if-r-ne1.is) at k.drain-r.ensures.io) in
+    let RP = k.respond-r2.ensures.plain.value in
+    rw (k.end-k) (record { plain = (RP.0, RP.1, RP.2, λ h. absurd (k.if-r2-ne1.is h));
+      io = stepped-then k.respond-r2.result S1 (rw (P.2 k.if-r-ne1.is) at k.respond-r2.ensures.io) })
+
+pub resume-pump-always {𝓁} : needs.resume-pump-always-goal {𝓁}
+resume-pump-always k =
+    let P = k.drain-r.ensures.plain.value in
+    let S1 = drained-1 stay (rw (k.if-r-ne1.is) at k.drain-r.ensures.io) in
+    elim k.if-tag-eq8.branch [
+        inl b ↦
+          let T8 = tag-8 k.args.k.old b.if-tag-eq8.is in
+          let S8 = then (rw (T8) at S1) (h2back _ _ _ _ _ _ _ _ _) in
+          rw (b.k-is, b.io-is, T8) (own_steps λ _ e. stopped-trans S8 e)
+      | inr b ↦
+          let S5 = seg-trans S1 (rw (P.2 k.if-r-ne1.is, b.if-r2-ne1.is) at b.respond-r2.ensures.io) in
+          rw (b.k-is, b.io-is) (own_steps λ _ e. stopped-trans S5 (rw (b.respond-r2.ensures.plain.value.0) at e))
+      ]
+
+pub resume-returns {𝓁} : needs.resume-returns-goal {𝓁}
+resume-returns k =
+    let P = k.drain-r.ensures.plain.value in
+    let S1 = drained-1 stay (rw (k.if-r-ne1.is) at k.drain-r.ensures.io) in
+    elim k.if-tag-eq8.branch [
+        inl b ↦
+          let T8 = tag-8 k.args.k.old b.if-tag-eq8.is in
+          let S8 = then (rw (T8) at S1) (h2back _ _ _ _ _ _ _ _ _) in
+          rw (T8) (record { plain = rw (b.k-is) at k.pump.ensures.plain.value;
+            io = stepped-then k.pump.result S8 (rw (b.k-is, b.io-is) at k.pump.ensures.io) })
+      | inr b ↦
+          let S5 = seg-trans S1 (rw (P.2 k.if-r-ne1.is, b.if-r2-ne1.is) at b.respond-r2.ensures.io) in
+          let PP = rw (b.k-is) at k.pump.ensures.plain.value in
+          let RF = b.respond-r2.ensures.plain.value.0 in
+          record { plain = (PP.0 ∙ RF, PP.1, PP.2, PP.3);
+            io = stepped-then k.pump.result S5 (rw (RF) at (rw (b.k-is, b.io-is) at k.pump.ensures.io)) }
+      ]
+
+
+pub cond-then : {ch : List (List ℕ)} {d : List ℕ} {fd : ℕ} {x a now : List Exchange} {p0 p p2 : Phase} {i0 i i2 : List ℕ} (b : Bool)
+    → Seg ch d fd x p0 i0 a p i → cond b (Seg ch d fd a p i now p2 i2) (Shut ch d fd a p i now)
+    → cond b (Seg ch d fd x p0 i0 now p2 i2) (Shut ch d fd x p0 i0 now)
+cond-then true s t = seg-trans s t
+cond-then false s t = shut-trans s t
+
+-- ---- A slot's turn ----
+
+pub slot-is-live : (t fd : ℕ) (p : Phase) (ib : List ℕ) → ¬ (t ≡ 0) → cond (eqb t 0) free (live fd p ib) ≡ live fd p ib
+slot-is-live zero fd p ib h = absurd (h refl)
+slot-is-live (suc t) fd p ib h = rw (eqb-suc t) refl
+
+pub slot-free : (t fd : ℕ) (p : Phase) (ib : List ℕ) → t ≡ 0 → cond (eqb t 0) free (live fd p ib) ≡ free
+slot-free t fd p ib e = rw (e) refl
+
+pub part-live : {ch : List (List ℕ)} {d : List ℕ} {a now : List Exchange} {t fd : ℕ} {p : Phase} {ib : List ℕ}
+    → ¬ (t ≡ 0) → TurnPart ch d (live fd p ib) a now → TurnPart ch d (cond (eqb t 0) free (live fd p ib)) a now
+part-live {t = t} {fd = fd} {p = p} {ib = ib} h q = rw (slot-is-live t fd p ib h) q
+
+pub turn-live : {ch : List (List ℕ)} {d : List ℕ} {a now : List Exchange} {t fd : ℕ} {p : Phase} {ib : List ℕ} {l2 : Live}
+    → ¬ (t ≡ 0) → Turn ch d (live fd p ib) a l2 now → Turn ch d (cond (eqb t 0) free (live fd p ib)) a l2 now
+turn-live {t = t} {fd = fd} {p = p} {ib = ib} h q = rw (slot-is-live t fd p ib h) q
+
+pub turn-stay : {ch : List (List ℕ)} {d : List ℕ} {a : List Exchange} (t fd : ℕ) (p : Phase) (ib : List ℕ)
+    → Turn ch d (cond (eqb t 0) free (live fd p ib)) a (cond (eqb t 0) free (live fd p ib)) a
+turn-stay zero fd p ib = (refl, refl)
+turn-stay (suc t) fd p ib = rw (eqb-suc t) (inl (_, _, stay, refl))
+
+-- A live slot between events: sound and reading (tags 1 to 4), or waiting for the socket (5 to 8).
+pub calm-live : {t : ℕ} {c s : List ℕ} {cs : ℕ} {head ib wb : List ℕ} {K : Type 0} → Calm t c s cs head ib wb K → ¬ (t ≡ 0)
+    → (Sound t c s cs head K × (ready ib ≡ false) × (fits ib ≡ true)) ⊎ Waits t c s cs wb K
+calm-live q h = elim q [ inl z ↦ absurd (h (grind (z))) | inr z ↦ z ]
+
+-- A slot's turn, by where its step left it: reading, waiting for the socket, or ended.
+pub turn-read : {ch : List (List ℕ)} {d : List ℕ} {a now : List Exchange} {p0 : Phase} (k0 k : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → Seg ch d k0.fd a p0 k0.inbox now (reading (cst k)) k.inbox
+    → ¬ (k.tag ≡ 0) → k.tag ≤ 4 → k.fd ≡ k0.fd → Turn ch d (cm k0) a (cm k) now
+turn-read k0 k h0 e0 s h1 h4 f =
+    rw (slot-is-live k0.tag k0.fd (cph k0) k0.inbox h0, e0)
+      (inl (_, _, s, slot-is-live k.tag k.fd (cph k) k.inbox h1 ∙ ap (λ q. live k.fd q k.inbox) (cph-low k h4) ∙ ap (λ g. live g (reading (cst k)) k.inbox) f))
+
+pub turn-write : {ch : List (List ℕ)} {d : List ℕ} {a now : List Exchange} {p0 : Phase} (k0 k : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → Seg ch d k0.fd a p0 k0.inbox now (writing (cst k) k.wb) k.inbox
+    → ¬ (k.tag ≡ 0) → 5 ≤ k.tag → k.fd ≡ k0.fd → Turn ch d (cm k0) a (cm k) now
+turn-write k0 k h0 e0 s h1 h5 f =
+    rw (slot-is-live k0.tag k0.fd (cph k0) k0.inbox h0, e0)
+      (inl (_, _, s, slot-is-live k.tag k.fd (cph k) k.inbox h1 ∙ ap (λ q. live k.fd q k.inbox) (cph-high k h5) ∙ ap (λ g. live g (writing (cst k) k.wb) k.inbox) f))
+
+pub turn-end : {ch : List (List ℕ)} {d : List ℕ} {a sent now : List Exchange} {p0 : Phase} (k0 k : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → Shut ch d k0.fd a p0 k0.inbox sent → Ended k0.fd sent now → k.tag ≡ 0
+    → Turn ch d (cm k0) a (cm k) now
+turn-end k0 k h0 e0 s en t = rw (slot-is-live k0.tag k0.fd (cph k0) k0.inbox h0, e0) (inr (_, s, en, slot-free k.tag k.fd (cph k) k.inbox t))
+
+pub part-in : {ch : List (List ℕ)} {d : List ℕ} {a now : List Exchange} {p0 : Phase} (k0 : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → TurnPart ch d (live k0.fd p0 k0.inbox) a now → TurnPart ch d (cm k0) a now
+part-in k0 h0 e0 q = rw (slot-is-live k0.tag k0.fd (cph k0) k0.inbox h0, e0) q
+
+pub on_event-returns {𝓁} : needs.on_event-returns-goal {𝓁}
+on_event-returns k =
+    let NZ = k.if-tag-eq0.is in
+    elim k.if-was.branch [
+        inl b ↦
+          let H5 : 5 ≤ k.args.k.old.tag = grind (b.if-was.is, k.was.is) in
+          let RP = b.resume-r.ensures.plain.value in
+          let X = b.resume-r.ensures.io in
+          elim k.if-r-eq0.branch [
+              inl c ↦
+                let R0 : b.resume-r.result ≡ 0 = sym b.r-is ∙ c.if-r-eq0.is in
+                let T0 = c.finish.ensures.plain.value in
+                rw (k.end-k, c.k-is, c.io-is) (record {
+                  plain = (inl (rw (T0) refl), λ h. absurd (grind (h, T0)));
+                  io = turn-end k.args.k.old c.borrow-finish.new NZ (cph-high k.args.k.old H5) (rw (R0) at X)
+                    (rw (b.k-is, b.io-is, RP.0) at c.finish.ensures.io) T0 })
+            | inr c ↦
+                let NR0 : ¬ (b.resume-r.result ≡ 0) = λ h. c.if-r-eq0.is (b.r-is ∙ h) in
+                let G = RP.2 NR0 in
+                elim RP.1 [
+                        inl z ↦ absurd (NR0 z)
+                      | inr z ↦ elim z [
+                            inl y ↦ rw (k.end-k, c.k-is, c.io-is, b.k-is, b.io-is) (record {
+                            plain = (inr (inl (rw (y) at G.0, (RP.3 y).0, (RP.3 y).1)), G.1);
+                            io = turn-read k.args.k.old b.borrow-resume.new NZ (cph-high k.args.k.old H5) (rw (y) at X) (λ h. grind (h, (rw (y) at G.0).0)) (rw (y) at G.0).1 RP.0 })
+                          | inr y ↦ rw (k.end-k, c.k-is, c.io-is, b.k-is, b.io-is) (record {
+                            plain = (inr (inr (rw (y) at G.0)), G.1);
+                            io = turn-write k.args.k.old b.borrow-resume.new NZ (cph-high k.args.k.old H5) (rw (y) at X).0 (λ h. grind (h, (rw (y) at G.0).2)) (rw (y) at G.0).2 RP.0 })
+                          ]
+                      ]
+            ]
+      | inr b ↦
+          let H4 : k.args.k.old.tag ≤ 4 = grind (b.if-was.is, k.was.is) in
+          let RP = b.serve-r.ensures.plain.value in
+          let X = b.serve-r.ensures.io in
+          elim k.if-r-eq0.branch [
+              inl c ↦
+                let R0 : b.serve-r.result ≡ 0 = sym b.r-is ∙ c.if-r-eq0.is in
+                let T0 = c.finish.ensures.plain.value in
+                rw (k.end-k, c.k-is, c.io-is) (record {
+                  plain = (inl (rw (T0) refl), λ h. absurd (grind (h, T0)));
+                  io = turn-end k.args.k.old c.borrow-finish.new NZ (cph-low k.args.k.old H4) (rw (R0) at X)
+                    (rw (b.k-is, b.io-is, RP.0) at c.finish.ensures.io) T0 })
+            | inr c ↦
+                let NR0 : ¬ (b.serve-r.result ≡ 0) = λ h. c.if-r-eq0.is (b.r-is ∙ h) in
+                let G = RP.2 NR0 in
+                elim RP.1 [
+                        inl z ↦ absurd (NR0 z)
+                      | inr z ↦ elim z [
+                            inl y ↦ rw (k.end-k, c.k-is, c.io-is, b.k-is, b.io-is) (record {
+                            plain = (inr (inl (rw (y) at G.0, (RP.3 NR0 (λ h. grind (h, y))).0, (RP.3 NR0 (λ h. grind (h, y))).1)), G.1);
+                            io = turn-read k.args.k.old b.borrow-serve.new NZ (cph-low k.args.k.old H4) (rw (y) at X) (λ h. grind (h, (rw (y) at G.0).0)) (rw (y) at G.0).1 RP.0 })
+                          | inr z2 ↦ elim z2 [
+                                inl y ↦ rw (k.end-k, c.k-is, c.io-is, b.k-is, b.io-is) (record {
+                            plain = (inr (inl (rw (y) at G.0, (RP.3 NR0 (λ h. grind (h, y))).0, (RP.3 NR0 (λ h. grind (h, y))).1)), G.1);
+                            io = turn-read k.args.k.old b.borrow-serve.new NZ (cph-low k.args.k.old H4) (rw (y) at X) (λ h. grind (h, (rw (y) at G.0).0)) (rw (y) at G.0).1 RP.0 })
+                              | inr y ↦ rw (k.end-k, c.k-is, c.io-is, b.k-is, b.io-is) (record {
+                            plain = (inr (inr (rw (y) at G.0)), G.1);
+                            io = turn-write k.args.k.old b.borrow-serve.new NZ (cph-low k.args.k.old H4) (rw (y) at X).0 (λ h. grind (h, (rw (y) at G.0).2)) (rw (y) at G.0).2 RP.0 })
+                              ]
+                          ]
+                      ]
+            ]
+      ]
+
+-- h2_end: GOAWAY at the idle deadline, then what waits, then close_notify.
+pub h2_end-pump-always {𝓁} : needs.h2_end-pump-always-goal {𝓁}
+h2_end-pump-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    own_steps λ _ e. rw (R.0) (stopped-trans (then stay (h2idle _ _ _ _ _ _ _ _ _)) (rw (R.0, H, I) at e))
+
+pub h2_end-notify-always {𝓁} : needs.h2_end-notify-always-goal {𝓁}
+h2_end-notify-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump.ensures.io in
+    let P = k.pump.ensures.plain.value in
+    let SP = seg-trans S0 (rw k.if-pump-eq1.is at PE) in
+    own_steps λ _ e. rw (R.0) (notify-stopped (rw (tag-3 k.borrow-pump.new k.if-tag-eq3.is) at SP) (rw (P.0, k.as_slice-then-tag-eq3.ensures.value) at e))
+
+pub h2_end-notify2-always {𝓁} : needs.h2_end-notify2-always-goal {𝓁}
+h2_end-notify2-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump.ensures.io in
+    let P = k.pump.ensures.plain.value in
+    let SP = seg-trans S0 (rw k.if-pump-eq1.is at PE) in
+    own_steps λ _ e. rw (R.0) (notify2-stopped (rw (tag-4 k.borrow-pump.new k.if-tag-eq4.is) at SP) (rw (P.0, k.as_slice-then-tag-eq4.ensures.value) at e))
+
+pub h2_end-returns {𝓁} : needs.h2_end-returns-goal {𝓁}
+h2_end-returns k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump.ensures.io in
+    let P = k.pump.ensures.plain.value in
+    elim k.if-pump-eq1.branch [
+        inl b ↦
+          let SP = seg-trans S0 (rw b.if-pump-eq1.is at PE) in
+          let G = P.2 (λ h. grind (h, b.if-pump-eq1.is)) in
+          let SD = rw (b.if-pump-eq1.is) at G.0 in
+          elim b.if-tag-eq3.branch [
+              inl c ↦ rw (b.io-is, c.io-is, k.end-k) (record { plain = P.0;
+                  io = rw (R.0) (notify-shut (rw (tag-3 k.borrow-pump.new c.if-tag-eq3.is) at SP) (rw (P.0, c.as_slice-then-tag-eq3.ensures.value) at c.notify.ensures.io)) })
+            | inr c ↦ elim c.if-tag-eq4.branch [
+                  inl d ↦ rw (b.io-is, c.io-is, d.io-is, k.end-k) (record { plain = P.0;
+                      io = rw (R.0) (notify2-shut (rw (tag-4 k.borrow-pump.new d.if-tag-eq4.is) at SP) (rw (P.0, d.as_slice-then-tag-eq4.ensures.value) at d.notify2.ensures.io)) })
+                | inr d ↦ rw (b.io-is, c.io-is, d.io-is, k.end-k) (record { plain = P.0;
+                    io = rw (R.0) (inl (_, _, SP, low-closable _ _ _ _ _ _ _ _ _ _ _ _ SD.0 SD.1 c.if-tag-eq3.is d.if-tag-eq4.is)) })
+                ]
+            ]
+      | inr b ↦ rw (b.io-is, k.end-k) (record { plain = P.0; io = rw (R.0) (stepped-shut _ P.1 b.if-pump-eq1.is S0 PE) })
+      ]
+
+-- close_out: close_notify for a sound slot at its deadline.
+pub close_out-notify-always {𝓁} : needs.close_out-notify-always-goal {𝓁}
+close_out-notify-always k =
+    own_steps λ _ e. rw (tag-3 k.args.k.old k.if-tag-eq3.is) (notify-stopped stay (rw (k.as_slice.ensures.value) at e))
+
+pub close_out-notify-requires {𝓁} : needs.close_out-notify-requires-goal {𝓁}
+close_out-notify-requires k =
+    let R3 = k.requires.plain.2 (rw (k.if-tag-eq3.is) refl) in
+    record { plain = rw (k.as_slice.ensures.value) R3.4.1; io = tt }
+
+pub close_out-returns {𝓁} : needs.close_out-returns-goal {𝓁}
+close_out-returns k =
+    let R = k.requires.plain in
+    elim k.if-tag-eq3.branch [
+        inl b ↦ rw (b.io-is, b.end-k) (record { plain = refl;
+            io = rw (tag-3 k.args.k.old b.if-tag-eq3.is) (notify-shut stay (rw (b.as_slice.ensures.value) at b.notify.ensures.io)) })
+      | inr b ↦ elim b.if-tag-eq4.branch [
+            inl c ↦ rw (b.io-is, c.io-is) (record { plain = c.h2_end.ensures.plain.value; io = c.h2_end.ensures.io })
+          | inr c ↦ rw (b.io-is, c.io-is, c.end-k) (record { plain = refl;
+              io = inl (_, _, stay, low-closable _ _ _ _ _ _ _ _ _ _ _ _ R.0 R.1 b.if-tag-eq3.is c.if-tag-eq4.is) })
+          ]
+      ]
+
+-- expire: a waiting slot tries the socket once more; a sound one gets close_out; then finish.
+pub expire-close_out-always {𝓁} : needs.expire-close_out-always-goal {𝓁}
+expire-close_out-always k =
+    let NZ = k.if-tag-ne0.is in
+    elim k.if-tag-ge5.branch [
+        inl b ↦
+          let RP = b.resume-r.ensures.plain.value in
+          let R1 : b.resume-r.result ≡ 1 = sym b.r-is ∙ k.if-r-eq1.is in
+          let S = rw (R1) at b.resume-r.ensures.io in
+          rw (b.k-is, b.io-is) (own_steps λ _ e. part-in k.args.k.old NZ (cph-high k.args.k.old b.if-tag-ge5.is) (inl (stopped-trans S (rw (RP.0) at e))))
+      | inr b ↦
+          rw (b.k-is, b.io-is) (own_steps λ _ e. part-in k.args.k.old NZ (cph-low k.args.k.old (grind (b.if-tag-ge5.is))) (inl e))
+      ]
+
+pub expire-close_out-requires {𝓁} : needs.expire-close_out-requires-goal {𝓁}
+expire-close_out-requires k =
+    elim k.if-tag-ge5.branch [
+        inl b ↦
+          let RP = b.resume-r.ensures.plain.value in
+          let R1 : b.resume-r.result ≡ 1 = sym b.r-is ∙ k.if-r-eq1.is in
+          rw (b.k-is) (record { plain = rw (R1) at (RP.2 (λ h. grind (h, R1))).0; io = tt })
+      | inr b ↦
+          let C = calm-live {head = k.args.k.old.head} {ib = k.args.k.old.inbox} {wb = k.args.k.old.wb} k.requires.plain.0 k.if-tag-ne0.is in
+          rw (b.k-is) (record { plain = elim C [ inl z ↦ z.0 | inr z ↦ absurd (grind (z.2, b.if-tag-ge5.is)) ]; io = tt })
+      ]
+
+pub expire-finish-always {𝓁} : needs.expire-finish-always-goal {𝓁}
+expire-finish-always k =
+    let NZ = k.if-tag-ne0.is in
+    elim k.if-tag-ge5.branch [
+        inl b ↦
+          let PH = cph-high k.args.k.old b.if-tag-ge5.is in
+          let RP = b.resume-r.ensures.plain.value in
+          elim k.if-r-eq1.branch [
+              inl c ↦
+                let R1 : b.resume-r.result ≡ 1 = sym b.r-is ∙ c.if-r-eq1.is in
+                let S = rw (R1) at b.resume-r.ensures.io in
+                let CO = rw (b.k-is, b.io-is) at c.close_out.ensures.io in
+                own_steps λ _ e. part-in k.args.k.old NZ PH (inr (_, (shut-trans S (rw (RP.0) at CO)), rw (c.k-is, c.io-is, c.close_out.ensures.plain.value, b.k-is, RP.0) at e))
+            | inr c ↦
+                let SH = stepped-shut _ RP.1 (λ h. c.if-r-eq1.is (b.r-is ∙ h)) stay b.resume-r.ensures.io in
+                own_steps λ _ e. part-in k.args.k.old NZ PH (inr (_, SH, rw (c.k-is, c.io-is, b.k-is, b.io-is, RP.0) at e))
+            ]
+      | inr b ↦
+          let PH = cph-low k.args.k.old (grind (b.if-tag-ge5.is)) in
+          elim k.if-r-eq1.branch [
+              inl c ↦
+                own_steps λ _ e. part-in k.args.k.old NZ PH (inr (_, (rw (b.k-is, b.io-is) at c.close_out.ensures.io), rw (c.k-is, c.io-is, c.close_out.ensures.plain.value, b.k-is) at e))
+            | inr c ↦ absurd (c.if-r-eq1.is b.r-is)
+            ]
+      ]
+
+pub expire-returns {𝓁} : needs.expire-returns-goal {𝓁}
+expire-returns k =
+    elim k.after-if-tag-ne0.branch [
+        inl a ↦
+          let T0 = a.finish.ensures.plain.value in
+          let NZ = a.if-tag-ne0.is in
+          elim a.if-tag-ge5.branch [
+              inl b ↦
+                let PH = cph-high k.args.k.old b.if-tag-ge5.is in
+                let RP = b.resume-r.ensures.plain.value in
+                elim a.if-r-eq1.branch [
+                    inl c ↦
+                      let R1 : b.resume-r.result ≡ 1 = sym b.r-is ∙ c.if-r-eq1.is in
+                      let S = rw (R1) at b.resume-r.ensures.io in
+                      let CO = rw (b.k-is, b.io-is) at c.close_out.ensures.io in
+                      rw (a.io-is) (record { plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = (λ _. T0, inl T0) };
+                          io = turn-end k.args.k.old k.args.k.new NZ PH (shut-trans S (rw (RP.0) at CO)) (rw (c.k-is, c.io-is, c.close_out.ensures.plain.value, b.k-is, RP.0) at a.finish.ensures.io) T0 })
+                  | inr c ↦
+                      let SH = stepped-shut _ RP.1 (λ h. c.if-r-eq1.is (b.r-is ∙ h)) stay b.resume-r.ensures.io in
+                      rw (a.io-is) (record { plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = (λ _. T0, inl T0) };
+                          io = turn-end k.args.k.old k.args.k.new NZ PH SH (rw (c.k-is, c.io-is, b.k-is, b.io-is, RP.0) at a.finish.ensures.io) T0 })
+                  ]
+            | inr b ↦
+                let PH = cph-low k.args.k.old (grind (b.if-tag-ge5.is)) in
+                elim a.if-r-eq1.branch [
+                    inl c ↦
+                      rw (a.io-is) (record { plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = (λ _. T0, inl T0) };
+                          io = turn-end k.args.k.old k.args.k.new NZ PH (rw (b.k-is, b.io-is) at c.close_out.ensures.io) (rw (c.k-is, c.io-is, c.close_out.ensures.plain.value, b.k-is) at a.finish.ensures.io) T0 })
+                  | inr c ↦ absurd (c.if-r-eq1.is b.r-is)
+                  ]
+            ]
+      | inr a ↦ rw (a.io-is, a.end-k) (record { plain = record { value = k.requires.plain; unnamed-2 = (λ h.
+          elim a.not-then-tag-ne0.branch [ inl c ↦ c.if-tag-ne0.is | inr c ↦ absurd (grind (h, c.if-until-now.is)) ], inr refl) }; io = turn-stay _ _ _ _ })
+      ]
+
+
+pub vacancy-returns-then-tag-eq0 {𝓁} : needs.vacancy-returns-then-tag-eq0-goal {𝓁}
+vacancy-returns-then-tag-eq0 k =
+    let v = k.element-conns.value in
+    (grind (k.loop-i-test.is, k.len.ensures.value),
+     at-map k.args.conns.now k.loop-i.i v cm free k.element-conns.is ∙ slot-free v.tag v.fd (cph v) v.inbox k.if-tag-eq0.is)
+
+-- ---- The table's run ----
+
+pub run-one : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {w w2 : List Live} {a now : List Exchange}
+    → Step ch d s ep w a w2 now → Run ch d s ep w a w2 now
+run-one st = onward _ _ _ _ origin st
+
+pub within-step : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {w w2 : List Live} {a now : List Exchange}
+    → Step ch d s ep w a w2 now → Within ch d s ep w a now
+within-step st = (_, _, run-one st, inl refl)
+
+pub accepted-of : {s fd : ℕ} {a b : List Exchange} (it : Appends (syscall "accept4_no_address" [ s,0,0,2048 ] []) a b) (r : ℤ)
+    → r ≡ it.call.result → pos 3 ≤ℤ r → fd ≡ positive_part r → ¬ (fd ≡ s) → Accepted s fd a b
+accepted-of it r g h f n = (it, sym g ∙ (atleast3 r h).0 ∙ ap pos (sym f), rw (f) (atleast3 r h).1, n)
+
+pub set-back : (w : List Live) (i : ℕ) (l : Live) → get_or w i free ≡ free → set (set w i l) i free ≡ w
+set-back w i l g = set-set w i l free ∙ ap (set w i) (sym g) ∙ set-get_or w i free
+
+pub every-set : {A : Type 0} {P : A → Type 0} (l : List A) (i : ℕ) (a : A) → Every P l → P a → Every P (set l i a)
+unfolding Every
+every-set [] i a E p = tt
+every-set (x ∷ l) zero a E p = (p, E.1)
+every-set (x ∷ l) (suc i) a E p = (E.0, every-set l i a E.1 p)
+
+-- ---- admit ----
+
+pub admit-accept4_no_address-incoming-always {𝓁} : needs.admit-accept4_no_address-incoming-always-goal {𝓁}
+admit-accept4_no_address-incoming-always k = own_steps λ _ e. within-step (tried _ _ _ e)
+
+pub admit-returns-then-incoming-gt {𝓁} : needs.admit-returns-then-incoming-gt-goal {𝓁}
+admit-returns-then-incoming-gt k =
+    rw (k.end-conns) (record { plain = (k.requires.plain, refl); io = run-one (tried _ _ _ k.accept4_no_address-incoming.ensures.io.0) })
+
+pub admit-returns-then-holds {𝓁} : needs.admit-returns-then-holds-goal {𝓁}
+admit-returns-then-holds k =
+    rw (k.end-conns) (record { plain = (k.requires.plain, refl); io = run-one (tried _ _ _ k.accept4_no_address-incoming.ensures.io.0) })
+
+pub admit-close-always {𝓁} : needs.admit-close-always-goal {𝓁}
+admit-close-always k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inl refl) e)
+
+pub admit-returns-in-None {𝓁} : needs.admit-returns-in-None-goal {𝓁}
+admit-returns-in-None k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    rw (k.end-conns) (record { plain = (k.requires.plain, refl);
+      io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inl refl) k.close.ensures.io.0) })
+
+pub admit-epoll_ctl_add-always {𝓁} : needs.admit-epoll_ctl_add-always-goal {𝓁}
+admit-epoll_ctl_add-always k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. (_, _, origin, inr (inr (inr (_, _, _, U, k.if-fd-ep.is, AC, e))))
+
+pub admit-close-then-epoll_ctl_add-ne0-always {𝓁} : needs.admit-close-then-epoll_ctl_add-ne0-always-goal {𝓁}
+admit-close-then-epoll_ctl_add-ne0-always k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inr (_, k.epoll_ctl_add.ensures.io.0)) e)
+
+pub admit-returns-then-epoll_ctl_add-ne0 {𝓁} : needs.admit-returns-then-epoll_ctl_add-ne0-goal {𝓁}
+admit-returns-then-epoll_ctl_add-ne0 k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    rw (k.end-conns) (record { plain = (k.requires.plain, refl);
+      io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inr (_, k.epoll_ctl_add.ensures.io.0)) k.close-then-epoll_ctl_add-ne0.ensures.io.0) })
+
+pub admit-start-always {𝓁} : needs.admit-start-always-goal {𝓁}
+admit-start-always k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live k.fd.result fresh []) free LW in
+    own_steps λ _ e. (_, _, run-one JOIN, inr (inl (_, _, _, _, GS, inr (_, _, _, stay, e))))
+
+pub admit-shutdown-always {𝓁} : needs.admit-shutdown-always-goal {𝓁}
+admit-shutdown-always k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live k.fd.result fresh []) free LW in
+    let ST = (rw k.in-None-start.is at k.start.ensures).io in
+    own_steps λ _ e. (_, _, run-one JOIN, inr (inr (inl (_, _, _, _, _, GS, ST, e))))
+
+pub admit-close-in-None-always {𝓁} : needs.admit-close-in-None-always-goal {𝓁}
+admit-close-in-None-always k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live k.fd.result fresh []) free LW in
+    let ST = (rw k.in-None-start.is at k.start.ensures).io in
+    own_steps λ _ e. (_, _, onward _ _ _ _ (run-one JOIN) (dropped _ _ _ _ _ _ _ _ _ GS ST k.shutdown.ensures.io.0 e), inl refl)
+
+pub admit-returns {𝓁} : needs.admit-returns-goal {𝓁}
+admit-returns k =
+    let A = k.accept4_no_address-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live k.fd.result fresh []) free LW in
+    elim k.match-start.branch [
+        inl b ↦
+          let ST = (rw b.in-None-start.is at k.start.ensures).io in
+          let R = onward _ _ _ _ (run-one JOIN) (dropped _ _ _ _ _ _ _ _ _ GS ST b.shutdown.ensures.io.0 b.close-in-None.ensures.io.0) in
+          rw (b.io-is, b.end-conns) (record { plain = (k.requires.plain, refl); io = rw (set-back W k.in-Some.field-0 _ VC.1) at R })
+      | inr b ↦
+          let K = b.in-Some-start.field-0 in
+          let SP = (rw b.in-Some-start.is at k.start.ensures.plain.value) in
+          let SEG = (rw b.in-Some-start.is at k.start.ensures).io in
+          let DM = b.deref_mut.ensures in
+          let C : k.args.conns.new ≡ set k.args.conns.old k.in-Some.field-0 K =
+            sym DM.after ∙ b.end-value ∙ ap (λ l. set l k.in-Some.field-0 K) DM.before in
+          let T1 : ¬ (K.tag ≡ 0) = λ e. grind (e, SP.1) in
+          let CMK : cm K ≡ live k.fd.result (reading (cst K)) K.inbox =
+            slot-is-live K.tag K.fd (cph K) K.inbox T1 ∙ ap (λ f. live f (cph K) K.inbox) SP.0
+              ∙ ap (λ q. live k.fd.result q K.inbox) (cph-low K (grind (SP.1))) in
+          let EQ : set (set W k.in-Some.field-0 (live k.fd.result fresh [])) k.in-Some.field-0 (live k.fd.result (reading (cst K)) K.inbox)
+              ≡ map cm k.args.conns.new =
+            set-set W k.in-Some.field-0 _ _ ∙ ap (set W k.in-Some.field-0) (sym CMK)
+              ∙ sym (map-set cm k.args.conns.old k.in-Some.field-0 K) ∙ ap (map cm) (sym C) in
+          let R = onward _ _ _ _ (run-one JOIN) (moved _ _ _ _ _ _ _ _ _ GS SEG) in
+          let CK : Calm K.tag (vals (λ y. y.field-0) K.c) (vals (λ y. y.field-0) K.s) K.cs K.head K.inbox K.wb (Keyed (vals (λ y. y.field-0) K.c) (vals (λ y. y.field-0) K.kc.0) K.kc.1 (map (s4 (λ y. y.field-0)) K.kc.2) K.kc.3.field-0 × Keyed (vals (λ y. y.field-0) K.s) (vals (λ y. y.field-0) K.ks.0) K.ks.1 (map (s4 (λ y. y.field-0)) K.ks.2) K.ks.3.field-0) × (K.tag ≡ 3 → K.state ≡ rstate K.head) =
+            rw (SP.1, SP.2) (inr (inl ((grind tt, grind tt, λ h. absurd (grind (h)), λ h. absurd (grind (h))), refl, refl)), λ h. absurd (grind (h))) in
+          rw (b.io-is) (record { plain = rw (C) (every-set k.args.conns.old k.in-Some.field-0 K k.requires.plain CK, length-set k.args.conns.old k.in-Some.field-0 K);
+            io = rw (EQ) at R })
+      ]
+
+pub main-socket-raw-always {𝓁} : needs.main-socket-raw-always-goal {𝓁}
+main-socket-raw-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    own_steps λ _ e. lg-socket BOOT e
+
+pub main-setsockopt_reuseaddr-always {𝓁} : needs.main-setsockopt_reuseaddr-always-goal {𝓁}
+main-setsockopt_reuseaddr-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    own_steps λ _ e. lg-reuse BOOT SK e
+
+pub main-setsockopt_reuseport-always {𝓁} : needs.main-setsockopt_reuseport-always-goal {𝓁}
+main-setsockopt_reuseport-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.with_tickets.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    own_steps λ _ e. lg-port BOOT OP e
+
+pub main-bind-always {𝓁} : needs.main-bind-always-goal {𝓁}
+main-bind-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.with_tickets.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.with_tickets.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    own_steps λ _ e. lg-bind BOOT RU e k.address.ensures.value
+
+pub main-listen-always {𝓁} : needs.main-listen-always-goal {𝓁}
+main-listen-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.with_tickets.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.with_tickets.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    let (bit, bg) = k.bind.ensures.io in
+    let BD = bound-of RU bit (sym bg.0 ∙ k.if-bind-ne0.is) k.address.ensures.value in
+    own_steps λ _ e. lg-listen BOOT BD e
+
+-- ---- main's loop ----
+
+abbrev pub ck : Conn-Value → Type 0
+ck k = Calm k.tag (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (Keyed (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.kc.0) k.kc.1 (map (s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × Keyed (vals (λ y. y.field-0) k.s) (vals (λ y. y.field-0) k.ks.0) k.ks.1 (map (s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0) × (k.tag ≡ 3 → k.state ≡ rstate k.head)
+
+pub run-trans : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {w0 : List Live} {a : List Exchange} {w : List Live} {b : List Exchange} {w2 : List Live} {c : List Exchange}
+    → Run ch d s ep w0 a w b → Run ch d s ep w b w2 c → Run ch d s ep w0 a w2 c
+run-trans R origin = R
+run-trans R (onward w p w2 n R2 st) = onward w p w2 n (run-trans R R2) st
+
+pub run-to : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {w0 w w2 : List Live} {a b : List Exchange}
+    → w ≡ w2 → Run ch d s ep w0 a w b → Run ch d s ep w0 a w2 b
+run-to e R = rw (sym e) R
+
+pub within-legal : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} {b0 : List Exchange} {w : List Live} {a now : List Exchange}
+    → Polling ch d s ep b0 → Run ch d s ep empty b0 w a → Within ch d s ep w a now → Legal now
+within-legal P R W = let (w1, b, R1, q) = W in lg-loop P (run-trans R R1) q
+
+pub part-within : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} (W : List Live) (i : ℕ) (l : Live) (a now : List Exchange)
+    → get_or W i free ≡ l → TurnPart ch d l a now → Within ch d s ep W a now
+part-within W i free a now g p = (W, a, origin, inl (sym p))
+part-within W i (live fd ph ib) a now g p =
+    elim p [
+        inl st ↦ (W, a, origin, inr (inl (i, fd, ph, ib, g, st)))
+      | inr q ↦
+          let (sn, st, en) = q in
+          elim en [
+              inl sh ↦ (W, a, origin, inr (inr (inl (i, fd, ph, ib, sn, g, st, sh))))
+            | inr ed ↦ let (shut, sh, cl) = ed in
+                (set W i free, now, run-one (dropped W i fd ph ib a sn shut now g st sh cl), inl refl)
+            ]
+      ]
+
+pub turn-run : {ch : List (List ℕ)} {d : List ℕ} {s ep : ℕ} (W : List Live) (i : ℕ) (l l2 : Live) (a now : List Exchange)
+    → get_or W i free ≡ l → Turn ch d l a l2 now → Run ch d s ep W a (set W i l2) now
+turn-run W i free l2 a now g t =
+    let (e1, e2) = t in rw (e1, e2) (run-to (sym (ap (set W i) (sym g) ∙ set-get_or W i free)) origin)
+turn-run W i (live fd ph ib) l2 a now g t =
+    elim t [
+        inl m ↦ let (ph2, ib2, sg, e) = m in rw (e) (run-one (moved W i fd ph ph2 ib ib2 a now g sg))
+      | inr q ↦ let (sn, st, ed, e) = q in let (shut, sh, cl) = ed in
+          rw (e) (run-one (dropped W i fd ph ib a sn shut now g st sh cl))
+      ]
+
+pub every-at : {A : Type 0} {P : A → Type 0} (l : List A) (n : ℕ) (v : A) → Every P l → get_elem? l n ≡ Some v → P v
+unfolding Every
+every-at [] n v E h = absurd (grind (h))
+every-at (x ∷ l) zero v E h = let e : x ≡ v = grind (h) in rw (sym e) E.0
+every-at (x ∷ l) (suc n) v E h = every-at l n v E.1 (grind (h))
+
+pub every-push : {A : Type 0} {P : A → Type 0} (l : List A) (x : A) → Every P l → P x → Every P (l ++ [ x ])
+unfolding Every
+every-push [] x E p = (p, tt)
+every-push (y ∷ l) x E p = (E.0, every-push l x E.1 p)
+
+pub vac-map : (l : List Conn-Value) → Every (λ k. k.tag ≡ 0) l → map cm l ≡ replicate (length l) free
+unfolding Every replicate
+vac-map [] E = refl
+vac-map (x ∷ l) E = ap (λ h. h ∷ map cm l) (slot-free x.tag x.fd (cph x) x.inbox E.0) ∙ ap (λ t. free ∷ t) (vac-map l E.1)
+
+pub vac-ck : (x : Conn-Value) → x.tag ≡ 0 → ck x
+vac-ck x e = (rw (e) (inl refl), λ h. absurd (grind (h, e)))
+
+pub vac-calm : (l : List Conn-Value) → Every (λ k. k.tag ≡ 0) l → Every ck l
+unfolding Every
+vac-calm [] E = tt
+vac-calm (x ∷ l) E = (vac-ck x E.0, vac-calm l E.1)
+
+pub main-epoll_create1-made-always {𝓁} : needs.main-epoll_create1-made-always-goal {𝓁}
+main-epoll_create1-made-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.with_tickets.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.with_tickets.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    let (bit, bg) = k.bind.ensures.io in
+    let BD = bound-of RU bit (sym bg.0 ∙ k.if-bind-ne0.is) k.address.ensures.value in
+    let (lit, lg) = k.listen.ensures.io in
+    let LS : Listening k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-with_tickets.field-0) k.server.result k.listen.io = (_, _, BOOT, BD, lit, sym lg.0 ∙ k.if-listen-ne0.is) in
+    own_steps λ _ e. lg-create LS e
+
+pub main-epoll_ctl_add-always {𝓁} : needs.main-epoll_ctl_add-always-goal {𝓁}
+main-epoll_ctl_add-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.with_tickets.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.with_tickets.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    let (bit, bg) = k.bind.ensures.io in
+    let BD = bound-of RU bit (sym bg.0 ∙ k.if-bind-ne0.is) k.address.ensures.value in
+    let (lit, lg) = k.listen.ensures.io in
+    let LS : Listening k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-with_tickets.field-0) k.server.result k.listen.io = (_, _, BOOT, BD, lit, sym lg.0 ∙ k.if-listen-ne0.is) in
+    let (cit, cg) = k.epoll_create1-made.ensures.io in
+    let A4 = atleast3 _ k.if-made-lt3.is in
+    let CR : Created k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-with_tickets.field-0) k.server.result k.ep.result k.epoll_create1-made.io =
+      (_, LS, cit, sym cg.0 ∙ A4.0 ∙ ap pos (sym k.ep.is), rw (k.ep.is) A4.1, k.if-ep-server.is) in
+    own_steps λ _ e. lg-add CR e
+
+pub main-loop-conns-init {𝓁} : needs.main-loop-conns-init-goal {𝓁}
+unfolding Every
+main-loop-conns-init k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let BOOT = boot-of S1 S2 P1 L1 E P2 L2 KK TK in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.with_tickets.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.with_tickets.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.with_tickets.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    let (bit, bg) = k.bind.ensures.io in
+    let BD = bound-of RU bit (sym bg.0 ∙ k.if-bind-ne0.is) k.address.ensures.value in
+    let (lit, lg) = k.listen.ensures.io in
+    let LS : Listening k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-with_tickets.field-0) k.server.result k.listen.io = (_, _, BOOT, BD, lit, sym lg.0 ∙ k.if-listen-ne0.is) in
+    let (cit, cg) = k.epoll_create1-made.ensures.io in
+    let A4 = atleast3 _ k.if-made-lt3.is in
+    let CR : Created k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-with_tickets.field-0) k.server.result k.ep.result k.epoll_create1-made.io =
+      (_, LS, cit, sym cg.0 ∙ A4.0 ∙ ap pos (sym k.ep.is), rw (k.ep.is) A4.1, k.if-ep-server.is) in
+    let (ait, ag) = k.epoll_ctl_add.ensures.io in
+    let PO : Polling k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-with_tickets.field-0) k.server.result k.ep.result k.epoll_ctl_add.io = (_, _, CR, ait, sym ag.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    rw (k.new-conns.ensures.value) (PO, tt, grind tt)
+
+pub main-loop-conns-preserved {𝓁} : needs.main-loop-conns-preserved-goal {𝓁}
+main-loop-conns-preserved k =
+    let I = k.loop-conns.invariant in
+    rw (k.push.ensures.value) (I.0, every-push _ _ I.1 k.vacant.ensures.value.0,
+      rw (length-append k.loop-conns.conns [ k.vacant.result ]) (grind (k.loop-conns-test.is, k.len-2.ensures.value)))
+
+pub main-loop-events-init {𝓁} : needs.main-loop-events-init-goal {𝓁}
+main-loop-events-init k =
+    let I = k.loop-conns.invariant in
+    let L : length k.loop-conns.conns ≡ 256 = grind (I.2, k.loop-conns-test.is, k.len-2.ensures.value) in
+    let M : map cm k.loop-conns.conns ≡ empty = vac-map _ I.1 ∙ ap (λ n. replicate n free) L in
+    (_, I.0, run-to (sym M) origin, vac-calm _ I.1)
+
+pub main-epoll_wait-n-always {𝓁} : needs.main-epoll_wait-n-always-goal {𝓁}
+main-epoll_wait-n-always k =
+    let (b0, PO, R, EV) = k.loop-events.invariant in
+    own_steps λ _ e. lg-loop PO (onward _ _ _ _ R (waited _ _ _ e)) (inl refl)
+
+pub main-clock_gettime-always {𝓁} : needs.main-clock_gettime-always-goal {𝓁}
+main-clock_gettime-always k =
+    let (b0, PO, R, EV) = k.loop-events.invariant in
+    let R2 = onward _ _ _ _ R (waited _ _ _ k.epoll_wait-n.ensures.io.0) in
+    own_steps λ _ e. lg-loop PO (onward _ _ _ _ R2 (clocked _ _ _ e)) (inl refl)
+
+pub main-loop-j-init {𝓁} : needs.main-loop-j-init-goal {𝓁}
+main-loop-j-init k =
+    let (b0, PO, R, EV) = k.loop-events.invariant in
+    let R2 = onward _ _ _ _ R (waited _ _ _ k.epoll_wait-n.ensures.io.0) in
+    (b0, PO, onward _ _ _ _ R2 (clocked _ _ _ k.clock_gettime.ensures.io.0), EV)
+
+pub main-admit-always {𝓁} : needs.main-admit-always-goal {𝓁}
+main-admit-always k =
+    let (b0, PO, R, EV) = k.loop-j.invariant in
+    own_steps λ _ e. within-legal PO R (rw (k.as_slice-then-fd-server.ensures.value, k.as_slice-then-fd-server-2.ensures.value) at e)
+
+pub main-on_event-w-requires {𝓁} : needs.main-on_event-w-requires-goal {𝓁}
+main-on_event-w-requires k =
+    let (b0, PO, R, EV) = k.loop-j.invariant in
+    record { plain = every-at _ _ _ EV (rw (k.deref_mut.ensures.before) at k.element-value-2.is); io = tt }
+
+pub main-on_event-w-always {𝓁} : needs.main-on_event-w-always-goal {𝓁}
+main-on_event-w-always k =
+    let (b0, PO, R, EV) = k.loop-j.invariant in
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value-2.is in
+    let G = at-map k.loop-j.conns k.in-Some-slot_of.field-0 k.element-value-2.value cm free EL in
+    own_steps λ _ e. within-legal PO R
+      (part-within _ k.in-Some-slot_of.field-0 _ _ _ G (rw (k.as_slice-in-Some.ensures.value, k.as_slice-in-Some-2.ensures.value) at e))
+
+pub main-watch-always {𝓁} : needs.main-watch-always-goal {𝓁}
+main-watch-always k =
+    let (b0, PO, R, EV) = k.loop-j.invariant in
+    let DM = k.deref_mut.ensures in
+    let i = k.in-Some-slot_of.field-0 in
+    let C = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i k.borrow-on_event.new) DM.before in
+    let EL = rw (DM.before) at k.element-value-2.is in
+    let G = at-map k.loop-j.conns i k.element-value-2.value cm free EL in
+    let T = rw (k.as_slice-in-Some.ensures.value, k.as_slice-in-Some-2.ensures.value) at k.on_event-w.ensures.io in
+    let EQ = sym (map-set cm k.loop-j.conns i k.borrow-on_event.new) ∙ ap (map cm) (sym C) in
+    let RR = run-to EQ (run-trans R (turn-run _ i _ _ _ _ G T)) in
+    own_steps λ _ e. within-legal PO (onward _ _ _ _ RR (watched _ _ _ _ _ e.1)) (_, _, origin, inl refl)
+
+pub main-loop-j-preserved {𝓁} : needs.main-loop-j-preserved-goal {𝓁}
+main-loop-j-preserved k =
+    let (b0, PO, R, EV) = k.loop-j.invariant in
+    elim k.if-fd-server.branch [
+        inl b ↦
+          let AE = b.admit.ensures in
+          rw (b.conns-is, b.io-is) (b0, PO,
+            run-trans R (rw (b.as_slice-then-fd-server.ensures.value, b.as_slice-then-fd-server-2.ensures.value) at AE.io), AE.plain.value.0)
+      | inr b ↦
+          elim b.match-slot_of.branch [
+              inl c ↦ rw (b.conns-is, b.io-is, c.conns-is, c.io-is) (b0, PO, R, EV)
+            | inr c ↦
+                let DM = c.deref_mut.ensures in
+                let i = c.in-Some-slot_of.field-0 in
+                let C = sym DM.after ∙ c.end-value ∙ ap (λ l. set l i c.borrow-on_event.new) DM.before in
+                let EL = rw (DM.before) at c.element-value-2.is in
+                let G = at-map k.loop-j.conns i c.element-value-2.value cm free EL in
+                let T = rw (c.as_slice-in-Some.ensures.value, c.as_slice-in-Some-2.ensures.value) at c.on_event-w.ensures.io in
+                let EQ = sym (map-set cm k.loop-j.conns i c.borrow-on_event.new) ∙ ap (map cm) (sym C) in
+                let RR = run-to EQ (run-trans R (turn-run _ i _ _ _ _ G T)) in
+                rw (b.conns-is, b.io-is, c.conns-is, c.io-is) (elim c.watch.ensures.io [
+                    inl z ↦ (b0, PO, rw (z) RR, rw (C) (every-set _ _ _ EV c.on_event-w.ensures.plain.value))
+                  | inr z ↦ (b0, PO, onward _ _ _ _ RR (watched _ _ _ _ _ z.1), rw (C) (every-set _ _ _ EV c.on_event-w.ensures.plain.value))
+                  ])
+            ]
+      ]
+
+pub main-expire-requires {𝓁} : needs.main-expire-requires-goal {𝓁}
+main-expire-requires k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    record { plain = every-at _ _ _ EV (rw (k.deref_mut-2.ensures.before) at k.element-value-2.is); io = tt }
+
+pub main-expire-always {𝓁} : needs.main-expire-always-goal {𝓁}
+main-expire-always k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let EL = rw (k.deref_mut-2.ensures.before) at k.element-value-2.is in
+    let G = at-map k.loop-i.conns k.loop-i.i k.element-value-2.value cm free EL in
+    own_steps λ _ e. within-legal PO R
+      (part-within _ k.loop-i.i _ _ _ G (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value) at e))
+
+pub main-loop-i-preserved {𝓁} : needs.main-loop-i-preserved-goal {𝓁}
+main-loop-i-preserved k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let DM = k.deref_mut-2.ensures in
+    let i = k.loop-i.i in
+    let C = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i k.borrow-expire.new) DM.before in
+    let EL = rw (DM.before) at k.element-value-2.is in
+    let G = at-map k.loop-i.conns i k.element-value-2.value cm free EL in
+    let T = rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value) at k.expire.ensures.io in
+    let RR = run-trans R (turn-run _ i _ _ _ _ G T) in
+    let EQ = sym (map-set cm k.loop-i.conns i k.borrow-expire.new) ∙ ap (map cm) (sym C) in
+    let X = k.expire.ensures.plain.unnamed-2 in
+    ((b0, PO, run-to EQ RR, rw (C) (every-set _ _ _ EV k.expire.ensures.plain.value)),
+     rw (C) (swept-step k.loop-i.conns i _ _ k.element-value-2.value k.borrow-expire.new (grind (k.i.is)) k.loop-i.invariant.1
+       (grind (k.loop-i-test.is, k.len-3.ensures.value)) EL X.0 X.1))
+
+-- Each completed sweep leaves no slot past its deadline (Deadline.antt).
+pub main-swept-requires {𝓁} : needs.main-swept-requires-goal {𝓁}
+main-swept-requires k =
+    rw (k.as_slice-6.ensures.value) (swept-every k.loop-i.conns k.loop-i.i _ k.loop-i.invariant.1
+      (grind (k.loop-i-test.is, k.len-3.ensures.value)))
+
+-- ---- The clock ----
+
+-- The clock buffer starts as 16 zeros: afterwards it is what the call gave, over zeros.
+pub tick-io-returns {𝓁} : needs.tick-io-returns-goal {𝓁}
+unfolding native.List.replicate
+tick-io-returns k =
+    let (it, gave) = k.clock_gettime.ensures.io in
+    let got = get_or it.call.received 0 [] in
+    let tk : take (length got) k.borrow-clock_gettime.new ≡ got = gave.1.0.1 in
+    let dr : drop (length got) k.borrow-clock_gettime.new ≡ drop (length got) zeros16 = gave.1.1.0 in
+    let nb : k.borrow-clock_gettime.new ≡ clock_bytes it.call =
+      sym (take-drop (length got) k.borrow-clock_gettime.new) ∙ rw (tk, dr) refl in
+    record { plain = tt; io = (it, k.secs_of.ensures.value ∙ ap secs_of nb) }

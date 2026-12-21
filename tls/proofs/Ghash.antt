@@ -1,0 +1,600 @@
+-- The fast GHASH multiply: carry-less products from integer products with holes, then the reduction.
+from RattleGenerated.Prelude use ThisTarget
+mod Ghash ⦃this_target : ThisTarget⦄ where
+from std.Bool use beq
+from RattleGenerated.Prelude use not, inl, inr, ◌⊎◌, ◌||◌, cond, eqb, Bool, true, false, leb, ltb, ◌&&◌, ◌^◌, bit_and, bit_xor, ◌<◌, ℕ, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌≤◌, refl
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from native.Nat use div-div-eq-div-mul, pow-add, mod-mod, pow-suc, div-lt_iff_lt-mul, div-le_self
+from native.Bits use test_bit, test_bit_def, digit_laws, bit_laws, eq_of_test_bit-eq, test_bit-mod-two-pow, test_bit-div-two-pow, zero-bit_xor, test_bit-bit_xor, test_bit-mul-two-pow, zero-test_bit, bit_xor-mod-two-pow, bit_xor-div-two-pow, bit_xor-mul-two-pow, bit_xor-zero, bit_xor_self, bit_xor-lt-two-pow, two-pow-pos, test_bit-zero, test_bit-mul-two, test_bit-div-two, test_bit_of_lt-two-pow
+from native.Bool use all_below, of_all_below
+from native.Bits use bit_and-two-pow-sub-one, bit_and-le_right, test_bit-bit_and, test_bit-two-pow, bit_and-zero, mul-two-pow-lt-two-pow
+from Rattle.tls.crate.needs use secret-impl-Secret128-2-lo64-returns-goal, clmul64-returns-goal, gf128-returns-goal
+from Rattle.tls.specs use clm, mask128, gf_from, gf128
+
+pub clm-zero : (a b : ℕ) → clm 0 a b ≡ 0
+unfolding Rattle.tls.specs.clm
+clm-zero a b = refl
+
+pub clm-suc : (n a b : ℕ) → clm (suc n) a b ≡ bit_xor (b * (a % 2)) (clm n (a / 2) b * 2)
+unfolding Rattle.tls.specs.clm
+clm-suc n a b = refl
+
+-- Digit k of z in base 32.
+abbrev pub dg : ℕ → ℕ → ℕ
+dg z k = z / 2 ^ (5 * k) % 32
+
+pub dg-bit : (z k : ℕ) → test_bit z (5 * k) ≡ eqb (dg z k % 2) 1
+dg-bit z k = grind (test_bit_def z (5 * k))
+
+pub dg-suc : (z k : ℕ) → dg z (suc k) ≡ dg (z / 32) k
+dg-suc z k =
+  let p : 2 ^ (5 * suc k) ≡ 32 * 2 ^ (5 * k) = grind (pow-add 2 5 (5 * k)) in
+  grind (p, div-div-eq-div-mul z 32 (2 ^ (5 * k)))
+
+
+-- Adding two numbers whose base-32 digits sum below 32 adds digit by digit.
+pub nocarry : (k x y : ℕ) → ((j : ℕ) → dg x j + dg y j < 32) → dg (x + y) k ≡ dg x k + dg y k
+nocarry zero x y h = grind (h 0)
+nocarry (suc k) x y h =
+  let q : (x + y) / 32 ≡ x / 32 + y / 32 = grind (h 0) in
+  let h2 : (j : ℕ) → dg (x / 32) j + dg (y / 32) j < 32 = λ j. grind (h (suc j), dg-suc x j, dg-suc y j) in
+  grind (dg-suc (x + y) k, dg-suc x k, dg-suc y k, q, nocarry k (x / 32) (y / 32) h2)
+
+pub dg-shift0 : (y : ℕ) → dg (y * 32) 0 ≡ 0
+dg-shift0 y = grind
+
+pub dg-shift : (y k : ℕ) → dg (y * 32) (suc k) ≡ dg y k
+dg-shift y k = grind (dg-suc (y * 32) k)
+
+-- a has bits only at the places that are r mod 5.
+abbrev pub sparse : ℕ → ℕ → Type 0
+sparse r a = (j : ℕ) → test_bit a j ≡ true → j % 5 ≡ r
+
+pub low-only : (b k : ℕ) → sparse 0 b → b / 2 ^ (5 * k) % 2 ^ 5 ≡ b / 2 ^ (5 * k) % 2 ^ 1
+low-only b k h = eq_of_test_bit-eq _ _ λ i.
+  grind (test_bit-mod-two-pow 5 (b / 2 ^ (5 * k)) i, test_bit-mod-two-pow 1 (b / 2 ^ (5 * k)) i,
+    test_bit-div-two-pow (5 * k) b i, h (5 * k + i))
+
+pub dg-sparse : (b k : ℕ) → sparse 0 b → dg b k ≤ 1
+dg-sparse b k h = grind (low-only b k h)
+
+pub sparse-div32 : (a : ℕ) → sparse 0 a → sparse 0 (a / 32)
+sparse-div32 a h j t = grind (h (5 + j) (sym (test_bit-div-two-pow 5 a j) ∙ t))
+
+pub clm-even : (n a b : ℕ) → a % 2 ≡ 0 → clm (suc n) a b ≡ clm n (a / 2) b * 2
+clm-even n a b h = grind (clm-suc n a b, zero-bit_xor (clm n (a / 2) b * 2), h)
+
+pub clm-five : (n a b : ℕ) → sparse 0 a → clm (suc (suc (suc (suc (suc n))))) a b ≡ bit_xor (b * (a % 2)) (clm n (a / 32) b * 32)
+clm-five n a b h =
+  let l : a % 32 ≡ a % 2 = grind (low-only a 0 h) in
+  grind (l, clm-suc (suc (suc (suc (suc n)))) a b, clm-even (suc (suc (suc n))) (a / 2) b (grind (l)),
+    clm-even (suc (suc n)) (a / 2 / 2) b (grind (l)), clm-even (suc n) (a / 2 / 2 / 2) b (grind (l)),
+    clm-even n (a / 2 / 2 / 2 / 2) b (grind (l)))
+
+-- The parity of a digit, when two digits add with no carry.
+pub par-add : (x y k : ℕ) → ((j : ℕ) → dg x j + dg y j < 32) → test_bit (x + y) (5 * k) ≡ not (beq (test_bit x (5 * k)) (test_bit y (5 * k)))
+par-add x y k h = grind (nocarry k x y h, dg-bit (x + y) k, dg-bit x k, dg-bit y k)
+
+pub five-suc : (m : ℕ) → 5 * suc m ≡ suc (suc (suc (suc (suc (5 * m)))))
+five-suc m = grind
+
+pub mul-bit : (b d : ℕ) → d ≤ 1 → (b * d ≡ 0) ⊎ (b * d ≡ b)
+mul-bit b zero h = inl (grind)
+mul-bit b (suc zero) h = inr (grind)
+mul-bit b (suc (suc d)) h = absurd (grind (h))
+
+pub dg-shift-le : (y m j : ℕ) → ((k : ℕ) → dg y k ≤ m) → dg (y * 32) j ≤ m
+dg-shift-le y m zero h = grind (dg-shift0 y)
+dg-shift-le y m (suc j) h = grind (dg-shift y j, h j)
+
+pub bit-shift : (y c k : ℕ) → ((j : ℕ) → test_bit y (5 * j) ≡ test_bit c (5 * j)) → test_bit (y * 32) (5 * k) ≡ test_bit (c * 32) (5 * k)
+bit-shift y c zero h = grind (test_bit-mul-two-pow 5 y 0, test_bit-mul-two-pow 5 c 0)
+bit-shift y c (suc k) h = grind (test_bit-mul-two-pow 5 y (5 * suc k), test_bit-mul-two-pow 5 c (5 * suc k), h k)
+
+-- A product of two numbers with bits only at multiples of 5 (a below 2^(5m)) has base-32 digits
+-- of at most m, so no carry; the low bit of each digit is the carry-less product's.
+pub sparse-prod : (m a b : ℕ) → m ≤ 31 → sparse 0 a → a < 2 ^ (5 * m) → sparse 0 b →
+    ((k : ℕ) → dg (a * b) k ≤ m) × ((k : ℕ) → test_bit (a * b) (5 * k) ≡ test_bit (clm (5 * m) a b) (5 * k))
+sparse-prod zero a b hm ha hl hb =
+  let z : a ≡ 0 = grind (hl) in
+  (λ k. grind (z), λ k. grind (z, clm-zero a b, zero-test_bit (5 * k)))
+sparse-prod (suc m) a b hm ha hl hb =
+  let a2 = a / 32 in
+  let l : a % 32 ≡ a % 2 = grind (low-only a 0 ha) in
+  let split : a * b ≡ b * (a % 2) + a2 * b * 32 = grind (l) in
+  let ih = sparse-prod m a2 b (grind (hm)) (sparse-div32 a ha) (grind (hl, pow-add 2 5 (5 * m), five-suc m)) hb in
+  let dx : (j : ℕ) → dg (b * (a % 2)) j ≤ 1 = λ j.
+    elim (mul-bit b (a % 2) (grind)) [ inl e ↦ grind (e) | inr e ↦ grind (e, dg-sparse b j hb) ] in
+  let dy : (j : ℕ) → dg (a2 * b * 32) j ≤ m = λ j. dg-shift-le (a2 * b) m j ih.0 in
+  let nc : (j : ℕ) → dg (b * (a % 2)) j + dg (a2 * b * 32) j < 32 = λ j. grind (dx j, dy j, hm) in
+  let c5 : clm (5 * suc m) a b ≡ bit_xor (b * (a % 2)) (clm (5 * m) a2 b * 32) =
+    ap (λ t. clm t a b) (five-suc m) ∙ clm-five (5 * m) a b ha in
+  (λ k. grind (split, nocarry k (b * (a % 2)) (a2 * b * 32) nc, dx k, dy k),
+   λ k. grind (split, c5, par-add (b * (a % 2)) (a2 * b * 32) k nc, test_bit-bit_xor (b * (a % 2)) (clm (5 * m) a2 b * 32) (5 * k),
+     bit-shift (a2 * b) (clm (5 * m) a2 b) k ih.1))
+
+-- ---- Algebra of clm ----
+
+pub clm-of-zero : (n b : ℕ) → clm n 0 b ≡ 0
+clm-of-zero zero b = clm-zero 0 b
+clm-of-zero (suc n) b = grind (clm-suc n 0 b, clm-of-zero n b)
+
+pub mul-xor-bits : (b p q : ℕ) → p ≤ 1 → q ≤ 1 → b * bit_xor p q ≡ bit_xor (b * p) (b * q)
+mul-xor-bits b zero zero hp hq = grind
+mul-xor-bits b zero (suc zero) hp hq = grind (zero-bit_xor b)
+mul-xor-bits b zero (suc (suc q)) hp hq = absurd (grind (hq))
+mul-xor-bits b (suc zero) zero hp hq = grind (bit_xor-zero b)
+mul-xor-bits b (suc zero) (suc zero) hp hq = grind (bit_xor_self b)
+mul-xor-bits b (suc zero) (suc (suc q)) hp hq = absurd (grind (hq))
+mul-xor-bits b (suc (suc p)) q hp hq = absurd (grind (hp))
+
+pub xor-mul-bit : (b c d : ℕ) → d ≤ 1 → bit_xor b c * d ≡ bit_xor (b * d) (c * d)
+xor-mul-bit b c zero h = grind
+xor-mul-bit b c (suc zero) h = grind
+xor-mul-bit b c (suc (suc d)) h = absurd (grind (h))
+
+pub xor-assoc3 : (a b c : ℕ) → bit_xor a (bit_xor b c) ≡ bit_xor (bit_xor a b) c
+xor-assoc3 a b c = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub xor4 : (p q r t : ℕ) → bit_xor (bit_xor p q) (bit_xor r t) ≡ bit_xor (bit_xor p r) (bit_xor q t)
+xor4 p q r t = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub clm-lin-a : (n a a2 b : ℕ) → clm n (bit_xor a a2) b ≡ bit_xor (clm n a b) (clm n a2 b)
+clm-lin-a zero a a2 b = grind (clm-zero (bit_xor a a2) b, clm-zero a b, clm-zero a2 b)
+clm-lin-a (suc n) a a2 b =
+  let m : bit_xor a a2 % 2 ≡ bit_xor (a % 2) (a2 % 2) = bit_xor-mod-two-pow 1 a a2 in
+  let d : bit_xor a a2 / 2 ≡ bit_xor (a / 2) (a2 / 2) = bit_xor-div-two-pow 1 a a2 in
+  let p = mul-xor-bits b (a % 2) (a2 % 2) (grind) (grind) in
+  let sh : bit_xor (clm n (a / 2) b) (clm n (a2 / 2) b) * 2 ≡ bit_xor (clm n (a / 2) b * 2) (clm n (a2 / 2) b * 2) =
+    bit_xor-mul-two-pow 1 (clm n (a / 2) b) (clm n (a2 / 2) b) in
+  grind (clm-suc n (bit_xor a a2) b, clm-suc n a b, clm-suc n a2 b, m, d, p, sh, clm-lin-a n (a / 2) (a2 / 2) b,
+    xor4 (b * (a % 2)) (b * (a2 % 2)) (clm n (a / 2) b * 2) (clm n (a2 / 2) b * 2))
+
+pub clm-lin-b : (n a b b2 : ℕ) → clm n a (bit_xor b b2) ≡ bit_xor (clm n a b) (clm n a b2)
+clm-lin-b zero a b b2 = grind (clm-zero a (bit_xor b b2), clm-zero a b, clm-zero a b2)
+clm-lin-b (suc n) a b b2 =
+  let p = xor-mul-bit b b2 (a % 2) (grind) in
+  let sh : bit_xor (clm n (a / 2) b) (clm n (a / 2) b2) * 2 ≡ bit_xor (clm n (a / 2) b * 2) (clm n (a / 2) b2 * 2) =
+    bit_xor-mul-two-pow 1 (clm n (a / 2) b) (clm n (a / 2) b2) in
+  grind (clm-suc n a (bit_xor b b2), clm-suc n a b, clm-suc n a b2, p, sh, clm-lin-b n (a / 2) b b2,
+    xor4 (b * (a % 2)) (b2 * (a % 2)) (clm n (a / 2) b * 2) (clm n (a / 2) b2 * 2))
+
+pub clm-shift-b : (n a b s : ℕ) → clm n a (b * 2 ^ s) ≡ clm n a b * 2 ^ s
+clm-shift-b zero a b s = grind (clm-zero a (b * 2 ^ s), clm-zero a b)
+clm-shift-b (suc n) a b s =
+  let sh = bit_xor-mul-two-pow s (b * (a % 2)) (clm n (a / 2) b * 2) in
+  grind (clm-suc n a (b * 2 ^ s), clm-suc n a b, sh, clm-shift-b n (a / 2) b s)
+
+pub clm-shift-a : (r n a b : ℕ) → clm (n + r) (a * 2 ^ r) b ≡ clm n a b * 2 ^ r
+clm-shift-a zero n a b = grind
+clm-shift-a (suc r) n a b =
+  let e : n + suc r ≡ suc (n + r) = grind in
+  let ev = clm-even (n + r) (a * 2 ^ suc r) b (grind (pow-suc 2 r)) in
+  let h : a * 2 ^ suc r / 2 ≡ a * 2 ^ r = grind (pow-suc 2 r) in
+  grind (ap (λ t. clm t (a * 2 ^ suc r) b) e, ev, h, clm-shift-a r n a b, pow-suc 2 r)
+
+pub clm-extend : (n j a b : ℕ) → a < 2 ^ n → clm (n + j) a b ≡ clm n a b
+clm-extend zero j a b h = grind (h, clm-of-zero j b, clm-zero a b)
+clm-extend (suc n) j a b h =
+  let e : suc n + j ≡ suc (n + j) = grind in
+  grind (ap (λ t. clm t a b) e, clm-suc (n + j) a b, clm-suc n a b, clm-extend n j (a / 2) b (grind (h, pow-suc 2 n)))
+
+pub clm-bound : (n w a b : ℕ) → b < 2 ^ w → clm n a b < 2 ^ (n + w)
+clm-bound zero w a b h = grind (clm-zero a b, h)
+clm-bound (suc n) w a b h =
+  let e : 2 ^ (suc n + w) ≡ 2 ^ (n + w) * 2 = grind (pow-suc 2 (n + w)) in
+  let x : b * (a % 2) < 2 ^ (suc n + w) = grind (e, h, two-pow-pos (n + w), pow-add 2 n w) in
+  let y : clm n (a / 2) b * 2 < 2 ^ (suc n + w) = grind (e, clm-bound n w (a / 2) b h) in
+  grind (clm-suc n a b, bit_xor-lt-two-pow (suc n + w) (b * (a % 2)) (clm n (a / 2) b * 2) x y)
+
+pub xor-true : (p q : Bool) → not (beq p q) ≡ true → (p ≡ true) ⊎ (q ≡ true)
+xor-true true q h = inl refl
+xor-true false true h = inr refl
+xor-true false false h = absurd (grind (h))
+
+pub bit01 : (d : ℕ) → d < 2 → (d ≡ 0) ⊎ (d ≡ 1)
+bit01 zero h = inl refl
+bit01 (suc zero) h = inr refl
+bit01 (suc (suc d)) h = absurd (grind (h))
+
+-- A carry-less product of bits at places r and s mod 5 has its bits at places r + s mod 5.
+pub clm-sparse : (n r s a b : ℕ) → r < 5 → s < 5 → sparse r a → sparse s b → sparse ((r + s) % 5) (clm n a b)
+clm-sparse zero r s a b hr hs ha hb j t = absurd (grind (t, clm-zero a b, zero-test_bit j))
+clm-sparse (suc n) r s a b hr hs ha hb j t =
+  let c = clm n (a / 2) b in
+  let ha2 : sparse ((r + 4) % 5) (a / 2) = λ i u. grind (ha (1 + i) (sym (test_bit-div-two a i) ∙ u), hr) in
+  let ih = clm-sparse n ((r + 4) % 5) s (a / 2) b (grind) hs ha2 hb in
+  let t2 : not (beq (test_bit (b * (a % 2)) j) (test_bit (c * 2) j)) ≡ true =
+    sym (test_bit-bit_xor (b * (a % 2)) (c * 2) j) ∙ (ap (λ z. test_bit z j) (sym (clm-suc n a b)) ∙ t) in
+  elim (xor-true _ _ t2) [
+    inl u ↦
+      elim (bit01 (a % 2) (grind)) [
+        inl e ↦ absurd (grind (u, e, zero-test_bit j))
+      | inr e ↦ grind (hb j (grind (u, e)), ha 0 (grind (e, test_bit-zero a)), hs) ]
+  | inr u ↦
+      let tc : test_bit c (j - 1) ≡ true = grind (u, test_bit-mul-two c j) in
+      grind (ih (j - 1) tc, u, test_bit-mul-two c j, hr, hs)
+  ]
+
+-- The bits of a constant, checked by computation below w.
+pub mask-bits : (m w : ℕ) (p : ℕ → Bool) → m < 2 ^ w → all_below w (λ i. beq (test_bit m i) (p i)) ≡ true
+    → (i : ℕ) → test_bit m i ≡ (ltb i w && p i)
+mask-bits m w p hm ha i = grind (of_all_below w (λ i. beq (test_bit m i) (p i)) ha i, test_bit_of_lt-two-pow w m i hm)
+
+pub low-zero : (r x : ℕ) → r < 5 → sparse r x → x % 2 ^ r ≡ 0
+low-zero r x hr hx = eq_of_test_bit-eq _ _ λ i. grind (test_bit-mod-two-pow r x i, zero-test_bit i, hx i)
+
+-- One product of the fast multiply: the integer product's bits at places r + s mod 5 are the carry-less product's.
+pub term : (r s x y i : ℕ) → r < 5 → s < 5 → sparse r x → sparse s y → x < 2 ^ 64 → y < 2 ^ 64 → i % 5 ≡ (r + s) % 5
+    → test_bit (x * y) i ≡ test_bit (clm 64 x y) i
+term r s x y i hr hs hx hy bx by hi =
+  let ex : x ≡ x / 2 ^ r * 2 ^ r = grind (low-zero r x hr hx) in
+  let ey : y ≡ y / 2 ^ s * 2 ^ s = grind (low-zero s y hs hy) in
+  let sx : sparse 0 (x / 2 ^ r) = λ j u. grind (hx (r + j) (sym (test_bit-div-two-pow r x j) ∙ u), hr) in
+  let sy : sparse 0 (y / 2 ^ s) = λ j u. grind (hy (s + j) (sym (test_bit-div-two-pow s y j) ∙ u), hs) in
+  let xx = x / 2 ^ r in
+  let yy = y / 2 ^ s in
+  let e64 : 64 - r + r ≡ 64 = grind (hr) in
+  let pe : 2 ^ (64 - r) * 2 ^ r ≡ 2 ^ 64 = sym (pow-add 2 (64 - r) r) ∙ ap (λ t. 2 ^ t) e64 in
+  let bxx : xx < 2 ^ (64 - r) = (div-lt_iff_lt-mul {k = 2 ^ r} {x = x} {y = 2 ^ (64 - r)} (two-pow-pos r)).1 (grind (bx, pe)) in
+  let sp = sparse-prod 13 xx yy (grind) sx (grind (bx, div-le_self x (2 ^ r))) sy in
+  let e65 : 64 - r + suc r ≡ 65 = grind (hr) in
+  let c1 : clm 64 x y ≡ clm 65 xx yy * 2 ^ r * 2 ^ s =
+    grind (ap (λ t. clm 64 t y) ex, ap (λ t. clm 64 (xx * 2 ^ r) t) ey, clm-shift-b 64 (xx * 2 ^ r) yy s,
+      ap (λ t. clm t (xx * 2 ^ r) yy) e64, clm-shift-a r (64 - r) xx yy,
+      clm-extend (64 - r) (suc r) xx yy bxx, ap (λ t. clm t xx yy) e65) in
+  let c2 : clm 64 x y ≡ clm 65 xx yy * 2 ^ (r + s) = grind (c1, pow-add 2 r s) in
+  let p1 : x * y ≡ xx * yy * 2 ^ (r + s) = grind (ex, ey, pow-add 2 r s) in
+  let kk : r + s ≤ i → 5 * ((i - (r + s)) / 5) ≡ i - (r + s) = λ h. grind (hi, h) in
+  grind (p1, c2, test_bit-mul-two-pow (r + s) (xx * yy) i, test_bit-mul-two-pow (r + s) (clm 65 xx yy) i,
+    sp.1 ((i - (r + s)) / 5), kk)
+
+pub secret-impl-Secret128-2-lo64-returns {𝓁} : secret-impl-Secret128-2-lo64-returns-goal {𝓁}
+secret-impl-Secret128-2-lo64-returns k = grind (bit_and-two-pow-sub-one 64 k.args.self.field-0)
+
+-- ---- The 64-bit multiply ----
+
+-- The masks of the code: bits below 64 (or 128) at places r mod 5.
+abbrev pub m64 : ℕ → ℕ
+m64 r = 0x1084_2108_4210_8421 * 2 ^ r % 2 ^ 64
+
+abbrev pub m128 : ℕ → ℕ
+m128 r = 0x2108_4210_8421_0842_1084_2108_4210_8421 * 2 ^ r % 2 ^ 128
+
+abbrev pub pa : ℕ → ℕ → ℕ
+pa a r = bit_and a (m64 r)
+
+pub m64-bits : (r j : ℕ) → r < 5 → test_bit (m64 r) j ≡ (ltb j 64 && eqb (j % 5) r)
+unfolding test_bit
+m64-bits zero j h = mask-bits (m64 0) 64 (λ j. eqb (j % 5) 0) (grind) refl j
+m64-bits (suc zero) j h = mask-bits (m64 1) 64 (λ j. eqb (j % 5) 1) (grind) refl j
+m64-bits (suc (suc zero)) j h = mask-bits (m64 2) 64 (λ j. eqb (j % 5) 2) (grind) refl j
+m64-bits (suc (suc (suc zero))) j h = mask-bits (m64 3) 64 (λ j. eqb (j % 5) 3) (grind) refl j
+m64-bits (suc (suc (suc (suc zero)))) j h = mask-bits (m64 4) 64 (λ j. eqb (j % 5) 4) (grind) refl j
+m64-bits (suc (suc (suc (suc (suc r))))) j h = absurd (grind (h))
+
+pub m128-bits : (r j : ℕ) → r < 5 → test_bit (m128 r) j ≡ (ltb j 128 && eqb (j % 5) r)
+unfolding test_bit
+m128-bits zero j h = mask-bits (m128 0) 128 (λ j. eqb (j % 5) 0) (grind) refl j
+m128-bits (suc zero) j h = mask-bits (m128 1) 128 (λ j. eqb (j % 5) 1) (grind) refl j
+m128-bits (suc (suc zero)) j h = mask-bits (m128 2) 128 (λ j. eqb (j % 5) 2) (grind) refl j
+m128-bits (suc (suc (suc zero))) j h = mask-bits (m128 3) 128 (λ j. eqb (j % 5) 3) (grind) refl j
+m128-bits (suc (suc (suc (suc zero)))) j h = mask-bits (m128 4) 128 (λ j. eqb (j % 5) 4) (grind) refl j
+m128-bits (suc (suc (suc (suc (suc r))))) j h = absurd (grind (h))
+
+pub pa-sparse : (a r : ℕ) → r < 5 → sparse r (pa a r)
+pa-sparse a r h j t = grind (t, test_bit-bit_and a (m64 r) j, m64-bits r j h)
+
+pub pa-bound : (a r : ℕ) → pa a r < 2 ^ 64
+pa-bound a r = grind (bit_and-le_right a (m64 r))
+
+pub split64 : (a : ℕ) → a < 2 ^ 64 → bit_xor (bit_xor (bit_xor (bit_xor (pa a 0) (pa a 1)) (pa a 2)) (pa a 3)) (pa a 4) ≡ a
+split64 a h = eq_of_test_bit-eq _ _ λ i.
+  grind (test_bit-bit_xor (pa a 0) (pa a 1) i, test_bit-bit_xor (bit_xor (pa a 0) (pa a 1)) (pa a 2) i, test_bit-bit_xor (bit_xor (bit_xor (pa a 0) (pa a 1)) (pa a 2)) (pa a 3) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (pa a 0) (pa a 1)) (pa a 2)) (pa a 3)) (pa a 4) i, test_bit-bit_and a (m64 0) i, test_bit-bit_and a (m64 1) i, test_bit-bit_and a (m64 2) i, test_bit-bit_and a (m64 3) i, test_bit-bit_and a (m64 4) i, m64-bits 0 i (grind), m64-bits 1 i (grind), m64-bits 2 i (grind), m64-bits 3 i (grind), m64-bits 4 i (grind), test_bit_of_lt-two-pow 64 a i h)
+
+pub clm-split-a : (a b : ℕ) → a < 2 ^ 64 → clm 64 a b ≡ bit_xor (bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b)) (clm 64 (pa a 4) b)
+clm-split-a a b h =
+  ap (λ t. clm 64 t b) (sym (split64 a h)) ∙ grind (clm-lin-a 64 (bit_xor (bit_xor (bit_xor (pa a 0) (pa a 1)) (pa a 2)) (pa a 3)) (pa a 4) b, clm-lin-a 64 (bit_xor (bit_xor (pa a 0) (pa a 1)) (pa a 2)) (pa a 3) b,
+    clm-lin-a 64 (bit_xor (pa a 0) (pa a 1)) (pa a 2) b, clm-lin-a 64 (pa a 0) (pa a 1) b)
+
+pub clm-split-b : (x b : ℕ) → b < 2 ^ 64 → clm 64 x b ≡ bit_xor (bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0) ) (clm 64 x (pa b 1) )) (clm 64 x (pa b 2) )) (clm 64 x (pa b 3) )) (clm 64 x (pa b 4) )
+clm-split-b x b h =
+  ap (λ t. clm 64 x t) (sym (split64 b h)) ∙ grind (clm-lin-b 64 x (bit_xor (bit_xor (bit_xor (pa b 0) (pa b 1)) (pa b 2)) (pa b 3)) (pa b 4), clm-lin-b 64 x (bit_xor (bit_xor (pa b 0) (pa b 1)) (pa b 2)) (pa b 3),
+    clm-lin-b 64 x (bit_xor (pa b 0) (pa b 1)) (pa b 2), clm-lin-b 64 x (pa b 0) (pa b 1))
+
+-- Against b's part at places s mod 5, the other four parts give no bit at place i.
+pub row : (s x b r i : ℕ) → s < 5 → r < 5 → sparse r x → (r + s) % 5 ≡ i % 5 → b < 2 ^ 64
+    → test_bit (clm 64 x b) i ≡ test_bit (clm 64 x (pa b s)) i
+row zero x b r i hs hr hx hi hb =
+  grind (ap (λ t. test_bit t i) (clm-split-b x b hb), test_bit-bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1)) i, test_bit-bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2)) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3))) (clm 64 x (pa b 4)) i,
+    clm-sparse 64 r 0 x (pa b 0) hr (grind) hx (pa-sparse b 0 (grind)) i, clm-sparse 64 r 1 x (pa b 1) hr (grind) hx (pa-sparse b 1 (grind)) i, clm-sparse 64 r 2 x (pa b 2) hr (grind) hx (pa-sparse b 2 (grind)) i, clm-sparse 64 r 3 x (pa b 3) hr (grind) hx (pa-sparse b 3 (grind)) i, clm-sparse 64 r 4 x (pa b 4) hr (grind) hx (pa-sparse b 4 (grind)) i, hi, hr)
+row (suc zero) x b r i hs hr hx hi hb =
+  grind (ap (λ t. test_bit t i) (clm-split-b x b hb), test_bit-bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1)) i, test_bit-bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2)) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3))) (clm 64 x (pa b 4)) i,
+    clm-sparse 64 r 0 x (pa b 0) hr (grind) hx (pa-sparse b 0 (grind)) i, clm-sparse 64 r 1 x (pa b 1) hr (grind) hx (pa-sparse b 1 (grind)) i, clm-sparse 64 r 2 x (pa b 2) hr (grind) hx (pa-sparse b 2 (grind)) i, clm-sparse 64 r 3 x (pa b 3) hr (grind) hx (pa-sparse b 3 (grind)) i, clm-sparse 64 r 4 x (pa b 4) hr (grind) hx (pa-sparse b 4 (grind)) i, hi, hr)
+row (suc (suc zero)) x b r i hs hr hx hi hb =
+  grind (ap (λ t. test_bit t i) (clm-split-b x b hb), test_bit-bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1)) i, test_bit-bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2)) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3))) (clm 64 x (pa b 4)) i,
+    clm-sparse 64 r 0 x (pa b 0) hr (grind) hx (pa-sparse b 0 (grind)) i, clm-sparse 64 r 1 x (pa b 1) hr (grind) hx (pa-sparse b 1 (grind)) i, clm-sparse 64 r 2 x (pa b 2) hr (grind) hx (pa-sparse b 2 (grind)) i, clm-sparse 64 r 3 x (pa b 3) hr (grind) hx (pa-sparse b 3 (grind)) i, clm-sparse 64 r 4 x (pa b 4) hr (grind) hx (pa-sparse b 4 (grind)) i, hi, hr)
+row (suc (suc (suc zero))) x b r i hs hr hx hi hb =
+  grind (ap (λ t. test_bit t i) (clm-split-b x b hb), test_bit-bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1)) i, test_bit-bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2)) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3))) (clm 64 x (pa b 4)) i,
+    clm-sparse 64 r 0 x (pa b 0) hr (grind) hx (pa-sparse b 0 (grind)) i, clm-sparse 64 r 1 x (pa b 1) hr (grind) hx (pa-sparse b 1 (grind)) i, clm-sparse 64 r 2 x (pa b 2) hr (grind) hx (pa-sparse b 2 (grind)) i, clm-sparse 64 r 3 x (pa b 3) hr (grind) hx (pa-sparse b 3 (grind)) i, clm-sparse 64 r 4 x (pa b 4) hr (grind) hx (pa-sparse b 4 (grind)) i, hi, hr)
+row (suc (suc (suc (suc zero)))) x b r i hs hr hx hi hb =
+  grind (ap (λ t. test_bit t i) (clm-split-b x b hb), test_bit-bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1)) i, test_bit-bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2)) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 x (pa b 0)) (clm 64 x (pa b 1))) (clm 64 x (pa b 2))) (clm 64 x (pa b 3))) (clm 64 x (pa b 4)) i,
+    clm-sparse 64 r 0 x (pa b 0) hr (grind) hx (pa-sparse b 0 (grind)) i, clm-sparse 64 r 1 x (pa b 1) hr (grind) hx (pa-sparse b 1 (grind)) i, clm-sparse 64 r 2 x (pa b 2) hr (grind) hx (pa-sparse b 2 (grind)) i, clm-sparse 64 r 3 x (pa b 3) hr (grind) hx (pa-sparse b 3 (grind)) i, clm-sparse 64 r 4 x (pa b 4) hr (grind) hx (pa-sparse b 4 (grind)) i, hi, hr)
+row (suc (suc (suc (suc (suc s))))) x b r i hs hr hx hi hb = absurd (grind (hs))
+
+-- The code's sum for the bits at places t mod 5.
+abbrev pub zt : ℕ → ℕ → ℕ → ℕ
+zt a b t = bit_xor (bit_xor (bit_xor (bit_xor (pa a 0 * pa b ((t + 0) % 5)) (pa a 1 * pa b ((t + 4) % 5))) (pa a 2 * pa b ((t + 3) % 5))) (pa a 3 * pa b ((t + 2) % 5))) (pa a 4 * pa b ((t + 1) % 5))
+
+abbrev pub fast : ℕ → ℕ → ℕ
+fast a b = bit_xor (bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3))) (bit_and (zt a b 4) (m128 4))
+
+pub fast64-at : (t a b i : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → i % 5 ≡ t → test_bit (fast a b) i ≡ test_bit (clm 64 a b) i
+fast64-at zero a b i ha hb h =
+  grind (test_bit-bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1)) i, test_bit-bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3))) (bit_and (zt a b 4) (m128 4)) i, test_bit-bit_and (zt a b 0) (m128 0) i, m128-bits 0 i (grind), test_bit-bit_and (zt a b 1) (m128 1) i, m128-bits 1 i (grind), test_bit-bit_and (zt a b 2) (m128 2) i, m128-bits 2 i (grind), test_bit-bit_and (zt a b 3) (m128 3) i, m128-bits 3 i (grind), test_bit-bit_and (zt a b 4) (m128 4) i, m128-bits 4 i (grind), test_bit-bit_xor (pa a 0 * pa b 0) (pa a 1 * pa b 4) i, test_bit-bit_xor (bit_xor (pa a 0 * pa b 0) (pa a 1 * pa b 4)) (pa a 2 * pa b 3) i, test_bit-bit_xor (bit_xor (bit_xor (pa a 0 * pa b 0) (pa a 1 * pa b 4)) (pa a 2 * pa b 3)) (pa a 3 * pa b 2) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (pa a 0 * pa b 0) (pa a 1 * pa b 4)) (pa a 2 * pa b 3)) (pa a 3 * pa b 2)) (pa a 4 * pa b 1) i, term 0 0 (pa a 0) (pa b 0) i (grind) (grind) (pa-sparse a 0 (grind)) (pa-sparse b 0 (grind)) (pa-bound a 0) (pa-bound b 0) (grind (h)), term 1 4 (pa a 1) (pa b 4) i (grind) (grind) (pa-sparse a 1 (grind)) (pa-sparse b 4 (grind)) (pa-bound a 1) (pa-bound b 4) (grind (h)), term 2 3 (pa a 2) (pa b 3) i (grind) (grind) (pa-sparse a 2 (grind)) (pa-sparse b 3 (grind)) (pa-bound a 2) (pa-bound b 3) (grind (h)), term 3 2 (pa a 3) (pa b 2) i (grind) (grind) (pa-sparse a 3 (grind)) (pa-sparse b 2 (grind)) (pa-bound a 3) (pa-bound b 2) (grind (h)), term 4 1 (pa a 4) (pa b 1) i (grind) (grind) (pa-sparse a 4 (grind)) (pa-sparse b 1 (grind)) (pa-bound a 4) (pa-bound b 1) (grind (h)), test_bit-bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b) i, test_bit-bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b)) (clm 64 (pa a 4) b) i, ap (λ z. test_bit z i) (clm-split-a a b ha), row 0 (pa a 0) b 0 i (grind) (grind) (pa-sparse a 0 (grind)) (grind (h)) hb, row 4 (pa a 1) b 1 i (grind) (grind) (pa-sparse a 1 (grind)) (grind (h)) hb, row 3 (pa a 2) b 2 i (grind) (grind) (pa-sparse a 2 (grind)) (grind (h)) hb, row 2 (pa a 3) b 3 i (grind) (grind) (pa-sparse a 3 (grind)) (grind (h)) hb, row 1 (pa a 4) b 4 i (grind) (grind) (pa-sparse a 4 (grind)) (grind (h)) hb, test_bit_of_lt-two-pow 128 (clm 64 a b) i (clm-bound 64 64 a b hb), h)
+fast64-at (suc zero) a b i ha hb h =
+  grind (test_bit-bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1)) i, test_bit-bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3))) (bit_and (zt a b 4) (m128 4)) i, test_bit-bit_and (zt a b 0) (m128 0) i, m128-bits 0 i (grind), test_bit-bit_and (zt a b 1) (m128 1) i, m128-bits 1 i (grind), test_bit-bit_and (zt a b 2) (m128 2) i, m128-bits 2 i (grind), test_bit-bit_and (zt a b 3) (m128 3) i, m128-bits 3 i (grind), test_bit-bit_and (zt a b 4) (m128 4) i, m128-bits 4 i (grind), test_bit-bit_xor (pa a 0 * pa b 1) (pa a 1 * pa b 0) i, test_bit-bit_xor (bit_xor (pa a 0 * pa b 1) (pa a 1 * pa b 0)) (pa a 2 * pa b 4) i, test_bit-bit_xor (bit_xor (bit_xor (pa a 0 * pa b 1) (pa a 1 * pa b 0)) (pa a 2 * pa b 4)) (pa a 3 * pa b 3) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (pa a 0 * pa b 1) (pa a 1 * pa b 0)) (pa a 2 * pa b 4)) (pa a 3 * pa b 3)) (pa a 4 * pa b 2) i, term 0 1 (pa a 0) (pa b 1) i (grind) (grind) (pa-sparse a 0 (grind)) (pa-sparse b 1 (grind)) (pa-bound a 0) (pa-bound b 1) (grind (h)), term 1 0 (pa a 1) (pa b 0) i (grind) (grind) (pa-sparse a 1 (grind)) (pa-sparse b 0 (grind)) (pa-bound a 1) (pa-bound b 0) (grind (h)), term 2 4 (pa a 2) (pa b 4) i (grind) (grind) (pa-sparse a 2 (grind)) (pa-sparse b 4 (grind)) (pa-bound a 2) (pa-bound b 4) (grind (h)), term 3 3 (pa a 3) (pa b 3) i (grind) (grind) (pa-sparse a 3 (grind)) (pa-sparse b 3 (grind)) (pa-bound a 3) (pa-bound b 3) (grind (h)), term 4 2 (pa a 4) (pa b 2) i (grind) (grind) (pa-sparse a 4 (grind)) (pa-sparse b 2 (grind)) (pa-bound a 4) (pa-bound b 2) (grind (h)), test_bit-bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b) i, test_bit-bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b)) (clm 64 (pa a 4) b) i, ap (λ z. test_bit z i) (clm-split-a a b ha), row 1 (pa a 0) b 0 i (grind) (grind) (pa-sparse a 0 (grind)) (grind (h)) hb, row 0 (pa a 1) b 1 i (grind) (grind) (pa-sparse a 1 (grind)) (grind (h)) hb, row 4 (pa a 2) b 2 i (grind) (grind) (pa-sparse a 2 (grind)) (grind (h)) hb, row 3 (pa a 3) b 3 i (grind) (grind) (pa-sparse a 3 (grind)) (grind (h)) hb, row 2 (pa a 4) b 4 i (grind) (grind) (pa-sparse a 4 (grind)) (grind (h)) hb, test_bit_of_lt-two-pow 128 (clm 64 a b) i (clm-bound 64 64 a b hb), h)
+fast64-at (suc (suc zero)) a b i ha hb h =
+  grind (test_bit-bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1)) i, test_bit-bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3))) (bit_and (zt a b 4) (m128 4)) i, test_bit-bit_and (zt a b 0) (m128 0) i, m128-bits 0 i (grind), test_bit-bit_and (zt a b 1) (m128 1) i, m128-bits 1 i (grind), test_bit-bit_and (zt a b 2) (m128 2) i, m128-bits 2 i (grind), test_bit-bit_and (zt a b 3) (m128 3) i, m128-bits 3 i (grind), test_bit-bit_and (zt a b 4) (m128 4) i, m128-bits 4 i (grind), test_bit-bit_xor (pa a 0 * pa b 2) (pa a 1 * pa b 1) i, test_bit-bit_xor (bit_xor (pa a 0 * pa b 2) (pa a 1 * pa b 1)) (pa a 2 * pa b 0) i, test_bit-bit_xor (bit_xor (bit_xor (pa a 0 * pa b 2) (pa a 1 * pa b 1)) (pa a 2 * pa b 0)) (pa a 3 * pa b 4) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (pa a 0 * pa b 2) (pa a 1 * pa b 1)) (pa a 2 * pa b 0)) (pa a 3 * pa b 4)) (pa a 4 * pa b 3) i, term 0 2 (pa a 0) (pa b 2) i (grind) (grind) (pa-sparse a 0 (grind)) (pa-sparse b 2 (grind)) (pa-bound a 0) (pa-bound b 2) (grind (h)), term 1 1 (pa a 1) (pa b 1) i (grind) (grind) (pa-sparse a 1 (grind)) (pa-sparse b 1 (grind)) (pa-bound a 1) (pa-bound b 1) (grind (h)), term 2 0 (pa a 2) (pa b 0) i (grind) (grind) (pa-sparse a 2 (grind)) (pa-sparse b 0 (grind)) (pa-bound a 2) (pa-bound b 0) (grind (h)), term 3 4 (pa a 3) (pa b 4) i (grind) (grind) (pa-sparse a 3 (grind)) (pa-sparse b 4 (grind)) (pa-bound a 3) (pa-bound b 4) (grind (h)), term 4 3 (pa a 4) (pa b 3) i (grind) (grind) (pa-sparse a 4 (grind)) (pa-sparse b 3 (grind)) (pa-bound a 4) (pa-bound b 3) (grind (h)), test_bit-bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b) i, test_bit-bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b)) (clm 64 (pa a 4) b) i, ap (λ z. test_bit z i) (clm-split-a a b ha), row 2 (pa a 0) b 0 i (grind) (grind) (pa-sparse a 0 (grind)) (grind (h)) hb, row 1 (pa a 1) b 1 i (grind) (grind) (pa-sparse a 1 (grind)) (grind (h)) hb, row 0 (pa a 2) b 2 i (grind) (grind) (pa-sparse a 2 (grind)) (grind (h)) hb, row 4 (pa a 3) b 3 i (grind) (grind) (pa-sparse a 3 (grind)) (grind (h)) hb, row 3 (pa a 4) b 4 i (grind) (grind) (pa-sparse a 4 (grind)) (grind (h)) hb, test_bit_of_lt-two-pow 128 (clm 64 a b) i (clm-bound 64 64 a b hb), h)
+fast64-at (suc (suc (suc zero))) a b i ha hb h =
+  grind (test_bit-bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1)) i, test_bit-bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3))) (bit_and (zt a b 4) (m128 4)) i, test_bit-bit_and (zt a b 0) (m128 0) i, m128-bits 0 i (grind), test_bit-bit_and (zt a b 1) (m128 1) i, m128-bits 1 i (grind), test_bit-bit_and (zt a b 2) (m128 2) i, m128-bits 2 i (grind), test_bit-bit_and (zt a b 3) (m128 3) i, m128-bits 3 i (grind), test_bit-bit_and (zt a b 4) (m128 4) i, m128-bits 4 i (grind), test_bit-bit_xor (pa a 0 * pa b 3) (pa a 1 * pa b 2) i, test_bit-bit_xor (bit_xor (pa a 0 * pa b 3) (pa a 1 * pa b 2)) (pa a 2 * pa b 1) i, test_bit-bit_xor (bit_xor (bit_xor (pa a 0 * pa b 3) (pa a 1 * pa b 2)) (pa a 2 * pa b 1)) (pa a 3 * pa b 0) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (pa a 0 * pa b 3) (pa a 1 * pa b 2)) (pa a 2 * pa b 1)) (pa a 3 * pa b 0)) (pa a 4 * pa b 4) i, term 0 3 (pa a 0) (pa b 3) i (grind) (grind) (pa-sparse a 0 (grind)) (pa-sparse b 3 (grind)) (pa-bound a 0) (pa-bound b 3) (grind (h)), term 1 2 (pa a 1) (pa b 2) i (grind) (grind) (pa-sparse a 1 (grind)) (pa-sparse b 2 (grind)) (pa-bound a 1) (pa-bound b 2) (grind (h)), term 2 1 (pa a 2) (pa b 1) i (grind) (grind) (pa-sparse a 2 (grind)) (pa-sparse b 1 (grind)) (pa-bound a 2) (pa-bound b 1) (grind (h)), term 3 0 (pa a 3) (pa b 0) i (grind) (grind) (pa-sparse a 3 (grind)) (pa-sparse b 0 (grind)) (pa-bound a 3) (pa-bound b 0) (grind (h)), term 4 4 (pa a 4) (pa b 4) i (grind) (grind) (pa-sparse a 4 (grind)) (pa-sparse b 4 (grind)) (pa-bound a 4) (pa-bound b 4) (grind (h)), test_bit-bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b) i, test_bit-bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b)) (clm 64 (pa a 4) b) i, ap (λ z. test_bit z i) (clm-split-a a b ha), row 3 (pa a 0) b 0 i (grind) (grind) (pa-sparse a 0 (grind)) (grind (h)) hb, row 2 (pa a 1) b 1 i (grind) (grind) (pa-sparse a 1 (grind)) (grind (h)) hb, row 1 (pa a 2) b 2 i (grind) (grind) (pa-sparse a 2 (grind)) (grind (h)) hb, row 0 (pa a 3) b 3 i (grind) (grind) (pa-sparse a 3 (grind)) (grind (h)) hb, row 4 (pa a 4) b 4 i (grind) (grind) (pa-sparse a 4 (grind)) (grind (h)) hb, test_bit_of_lt-two-pow 128 (clm 64 a b) i (clm-bound 64 64 a b hb), h)
+fast64-at (suc (suc (suc (suc zero)))) a b i ha hb h =
+  grind (test_bit-bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1)) i, test_bit-bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3)) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (bit_and (zt a b 0) (m128 0)) (bit_and (zt a b 1) (m128 1))) (bit_and (zt a b 2) (m128 2))) (bit_and (zt a b 3) (m128 3))) (bit_and (zt a b 4) (m128 4)) i, test_bit-bit_and (zt a b 0) (m128 0) i, m128-bits 0 i (grind), test_bit-bit_and (zt a b 1) (m128 1) i, m128-bits 1 i (grind), test_bit-bit_and (zt a b 2) (m128 2) i, m128-bits 2 i (grind), test_bit-bit_and (zt a b 3) (m128 3) i, m128-bits 3 i (grind), test_bit-bit_and (zt a b 4) (m128 4) i, m128-bits 4 i (grind), test_bit-bit_xor (pa a 0 * pa b 4) (pa a 1 * pa b 3) i, test_bit-bit_xor (bit_xor (pa a 0 * pa b 4) (pa a 1 * pa b 3)) (pa a 2 * pa b 2) i, test_bit-bit_xor (bit_xor (bit_xor (pa a 0 * pa b 4) (pa a 1 * pa b 3)) (pa a 2 * pa b 2)) (pa a 3 * pa b 1) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (pa a 0 * pa b 4) (pa a 1 * pa b 3)) (pa a 2 * pa b 2)) (pa a 3 * pa b 1)) (pa a 4 * pa b 0) i, term 0 4 (pa a 0) (pa b 4) i (grind) (grind) (pa-sparse a 0 (grind)) (pa-sparse b 4 (grind)) (pa-bound a 0) (pa-bound b 4) (grind (h)), term 1 3 (pa a 1) (pa b 3) i (grind) (grind) (pa-sparse a 1 (grind)) (pa-sparse b 3 (grind)) (pa-bound a 1) (pa-bound b 3) (grind (h)), term 2 2 (pa a 2) (pa b 2) i (grind) (grind) (pa-sparse a 2 (grind)) (pa-sparse b 2 (grind)) (pa-bound a 2) (pa-bound b 2) (grind (h)), term 3 1 (pa a 3) (pa b 1) i (grind) (grind) (pa-sparse a 3 (grind)) (pa-sparse b 1 (grind)) (pa-bound a 3) (pa-bound b 1) (grind (h)), term 4 0 (pa a 4) (pa b 0) i (grind) (grind) (pa-sparse a 4 (grind)) (pa-sparse b 0 (grind)) (pa-bound a 4) (pa-bound b 0) (grind (h)), test_bit-bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b) i, test_bit-bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b) i, test_bit-bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b) i, test_bit-bit_xor (bit_xor (bit_xor (bit_xor (clm 64 (pa a 0) b) (clm 64 (pa a 1) b)) (clm 64 (pa a 2) b)) (clm 64 (pa a 3) b)) (clm 64 (pa a 4) b) i, ap (λ z. test_bit z i) (clm-split-a a b ha), row 4 (pa a 0) b 0 i (grind) (grind) (pa-sparse a 0 (grind)) (grind (h)) hb, row 3 (pa a 1) b 1 i (grind) (grind) (pa-sparse a 1 (grind)) (grind (h)) hb, row 2 (pa a 2) b 2 i (grind) (grind) (pa-sparse a 2 (grind)) (grind (h)) hb, row 1 (pa a 3) b 3 i (grind) (grind) (pa-sparse a 3 (grind)) (grind (h)) hb, row 0 (pa a 4) b 4 i (grind) (grind) (pa-sparse a 4 (grind)) (grind (h)) hb, test_bit_of_lt-two-pow 128 (clm 64 a b) i (clm-bound 64 64 a b hb), h)
+fast64-at (suc (suc (suc (suc (suc t))))) a b i ha hb h = absurd (grind (h))
+
+pub fast64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → fast a b ≡ clm 64 a b
+fast64 a b ha hb = eq_of_test_bit-eq _ _ λ i. fast64-at (i % 5) a b i ha hb refl
+
+pub clmul64-returns {𝓁} : clmul64-returns-goal {𝓁}
+clmul64-returns k = grind (fast64 k.args.a.field-0 k.args.b.field-0 k.ranges.a-field-0 k.ranges.b-field-0)
+
+-- ---- The reduction ----
+
+-- A 128-bit block times x^128, folded back by x^128 = x^7 + x^2 + x + 1 (bit order reflected):
+-- l and the bits that the shifts push out, ov l, each folded once.
+pub fo : ℕ → ℕ
+fo l = bit_xor (bit_xor (bit_xor l (l / 2 ^ 1)) (l / 2 ^ 2)) (l / 2 ^ 7)
+
+pub ov : ℕ → ℕ
+ov l = bit_xor (bit_xor ((l * 2 ^ 127) % 2 ^ 128) ((l * 2 ^ 126) % 2 ^ 128)) ((l * 2 ^ 121) % 2 ^ 128)
+
+pub rd : ℕ → ℕ → ℕ
+rd h l = bit_xor (bit_xor h (fo l)) (fo (ov l))
+
+-- A 256-bit product (x^0 at the top bit) reduced to a block.
+pub rdw : ℕ → ℕ
+rdw w = rd (w / 2 ^ 128 % 2 ^ 128) (w % 2 ^ 128)
+
+pub fo-lin : (l m : ℕ) → fo (bit_xor l m) ≡ bit_xor (fo l) (fo m)
+unfolding fo
+fo-lin l m = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub ov-lin : (l m : ℕ) → ov (bit_xor l m) ≡ bit_xor (ov l) (ov m)
+unfolding ov
+ov-lin l m = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub xor6 : (a b c d e f : ℕ) → bit_xor (bit_xor (bit_xor a b) (bit_xor c d)) (bit_xor e f) ≡ bit_xor (bit_xor (bit_xor a c) e) (bit_xor (bit_xor b d) f)
+xor6 a b c d e f = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub rd-lin : (h h2 l l2 : ℕ) → rd (bit_xor h h2) (bit_xor l l2) ≡ bit_xor (rd h l) (rd h2 l2)
+unfolding rd
+rd-lin h h2 l l2 = grind (fo-lin l l2, ov-lin l l2, fo-lin (ov l) (ov l2), xor6 h h2 (fo l) (fo l2) (fo (ov l)) (fo (ov l2)))
+
+pub rdw-lin : (v w : ℕ) → rdw (bit_xor v w) ≡ bit_xor (rdw v) (rdw w)
+unfolding rdw
+rdw-lin v w = grind (bit_xor-div-two-pow 128 v w, bit_xor-mod-two-pow 128 (v / 2 ^ 128) (w / 2 ^ 128), bit_xor-mod-two-pow 128 v w,
+  rd-lin (v / 2 ^ 128 % 2 ^ 128) (w / 2 ^ 128 % 2 ^ 128) (v % 2 ^ 128) (w % 2 ^ 128))
+
+pub rdw-zero : rdw 0 ≡ 0
+unfolding rdw rd fo ov
+rdw-zero = refl
+
+pub rdw-bit : (w c : ℕ) → c ≤ 1 → rdw (w * c) ≡ rdw w * c
+rdw-bit w zero h = grind (rdw-zero)
+rdw-bit w (suc zero) h = grind
+rdw-bit w (suc (suc c)) h = absurd (grind (h))
+
+pub mask-bit : (v c : ℕ) → v < 2 ^ 128 → c ≤ 1 → bit_and v (mask128 c) ≡ v * c
+mask-bit v zero hv h = grind (bit_and-zero v)
+mask-bit v (suc zero) hv h = grind (bit_and-two-pow-sub-one 128 v, hv)
+mask-bit v (suc (suc c)) hv h = absurd (grind (h))
+
+-- Two functions that are linear for xor and agree on the powers of 2 below 2^n agree below 2^n.
+pub lin-ext : (f g : ℕ → ℕ) → ((a b : ℕ) → f (bit_xor a b) ≡ bit_xor (f a) (f b)) → ((a b : ℕ) → g (bit_xor a b) ≡ bit_xor (g a) (g b))
+    → (n : ℕ) → ((j : ℕ) → j < n → f (2 ^ j) ≡ g (2 ^ j)) → (v : ℕ) → v < 2 ^ n → f v ≡ g v
+lin-ext f g lf lg zero hb v hv =
+  let z : v ≡ 0 = grind (hv) in
+  grind (z, lf 0 0, lg 0 0, bit_xor_self (f 0), bit_xor_self (g 0))
+lin-ext f g lf lg (suc n) hb v hv =
+  elim (bit01 (v / 2 ^ n) (grind (hv, pow-suc 2 n))) [
+    inl e ↦ lin-ext f g lf lg n (λ j h. hb j (grind (h))) v (grind (e))
+  | inr e ↦
+      let d : v ≡ bit_xor (v % 2 ^ n) (2 ^ n) = eq_of_test_bit-eq _ _ λ i.
+        grind (test_bit-bit_xor (v % 2 ^ n) (2 ^ n) i, test_bit-mod-two-pow n v i, test_bit-two-pow n i,
+          test_bit_def v n, e, test_bit_of_lt-two-pow (suc n) v i hv) in
+      let lo = lin-ext f g lf lg n (λ j h. hb j (grind (h))) (v % 2 ^ n) (grind) in
+      grind (ap f d, ap g d, lf (v % 2 ^ n) (2 ^ n), lg (v % 2 ^ n) (2 ^ n), lo, hb n (grind))
+  ]
+
+abbrev pub E : ℕ
+E = 225 * 2 ^ 120
+
+-- Times x, after the reduction: the block shifts down one bit, and the bit pushed out folds back as E.
+abbrev pub ax : ℕ → ℕ
+ax v = bit_xor (v / 2) (E * (v % 2))
+
+pub ax-lin : (a b : ℕ) → ax (bit_xor a b) ≡ bit_xor (ax a) (ax b)
+ax-lin a b =
+  grind (bit_xor-div-two-pow 1 a b, bit_xor-mod-two-pow 1 a b, mul-xor-bits E (a % 2) (b % 2) (grind) (grind),
+    xor4 (a / 2) (b / 2) (E * (a % 2)) (E * (b % 2)))
+
+pub rdw-dbl-lin : (a b : ℕ) → ax (rdw (bit_xor a b * 2)) ≡ bit_xor (ax (rdw (a * 2))) (ax (rdw (b * 2)))
+rdw-dbl-lin a b = grind (bit_xor-mul-two-pow 1 a b, rdw-lin (a * 2) (b * 2), ax-lin (rdw (a * 2)) (rdw (b * 2)))
+
+pub ax-basis : all_below 255 (λ j. eqb (rdw (2 ^ j)) (ax (rdw (2 ^ j * 2)))) ≡ true
+unfolding rdw rd fo ov
+ax-basis = refl
+
+-- The reduction commutes with the multiplication by x, for products below 2^255.
+pub rdw-ax : (v : ℕ) → v < 2 ^ 255 → rdw v ≡ ax (rdw (v * 2))
+rdw-ax v h = lin-ext rdw (λ w. ax (rdw (w * 2))) rdw-lin rdw-dbl-lin 255
+  (λ j hj. grind (of_all_below 255 (λ j. eqb (rdw (2 ^ j)) (ax (rdw (2 ^ j * 2)))) ax-basis j hj)) v h
+
+-- clm with the top bit of t taken last.
+pub clm-top : (n t w : ℕ) → t < 2 ^ suc n → clm (suc n) t w ≡ bit_xor (clm n (t % 2 ^ n) w) (w * 2 ^ n * (t / 2 ^ n))
+clm-top zero t w h = grind (clm-suc 0 t w, clm-zero (t / 2) w, clm-zero (t % 1) w, h, bit_xor-zero (w * (t % 2)), zero-bit_xor (w * 1 * (t / 1)))
+clm-top (suc n) t w h =
+  let ih = clm-top n (t / 2) w (grind (h, pow-suc 2 (suc n), pow-suc 2 n)) in
+  let m2 : t % 2 ^ suc n % 2 ≡ t % 2 = grind (pow-suc 2 n) in
+  let d2 : t % 2 ^ suc n / 2 ≡ t / 2 % 2 ^ n = grind (pow-suc 2 n) in
+  let q : t / 2 ^ suc n ≡ t / 2 / 2 ^ n = grind (div-div-eq-div-mul t 2 (2 ^ n), pow-suc 2 n) in
+  let sh = bit_xor-mul-two-pow 1 (clm n (t / 2 % 2 ^ n) w) (w * 2 ^ n * (t / 2 / 2 ^ n)) in
+  grind (clm-suc (suc n) t w, ih, clm-suc n (t % 2 ^ suc n) w, m2, d2, q, sh, pow-suc 2 n,
+    xor-assoc3 (w * (t % 2)) (clm n (t / 2 % 2 ^ n) w * 2) (w * 2 ^ n * (t / 2 / 2 ^ n) * 2))
+
+
+-- ---- The spec's bit-serial multiply is the reduced carry-less product ----
+
+pub gf-step : (n x v z : ℕ) → gf_from (suc n) x v z ≡ gf_from n ((x * 2) % 2 ^ 128)
+    (bit_xor (v / 2) (bit_and (225 * 2 ^ 120) (mask128 (v % 2)))) (bit_xor z (bit_and v (mask128 (x / 2 ^ 127))))
+unfolding Rattle.tls.specs.gf_from
+gf-step n x v z = refl
+
+pub gf-zero : (x v z : ℕ) → gf_from 0 x v z ≡ z
+unfolding Rattle.tls.specs.gf_from
+gf-zero x v z = refl
+
+pub fo-lt : (l : ℕ) → l < 2 ^ 128 → fo l < 2 ^ 128
+unfolding fo
+fo-lt l h = grind (bit_xor-lt-two-pow 128 l (l / 2 ^ 1) h (grind (h)), bit_xor-lt-two-pow 128 (bit_xor l (l / 2 ^ 1)) (l / 2 ^ 2) (bit_xor-lt-two-pow 128 l (l / 2 ^ 1) h (grind (h))) (grind (h)),
+  bit_xor-lt-two-pow 128 (bit_xor (bit_xor l (l / 2 ^ 1)) (l / 2 ^ 2)) (l / 2 ^ 7)
+    (bit_xor-lt-two-pow 128 (bit_xor l (l / 2 ^ 1)) (l / 2 ^ 2) (bit_xor-lt-two-pow 128 l (l / 2 ^ 1) h (grind (h))) (grind (h))) (grind (h)))
+
+pub ov-lt : (l : ℕ) → ov l < 2 ^ 128
+unfolding ov
+ov-lt l = grind (bit_xor-lt-two-pow 128 ((l * 2 ^ 127) % 2 ^ 128) ((l * 2 ^ 126) % 2 ^ 128) (grind) (grind),
+  bit_xor-lt-two-pow 128 (bit_xor ((l * 2 ^ 127) % 2 ^ 128) ((l * 2 ^ 126) % 2 ^ 128)) ((l * 2 ^ 121) % 2 ^ 128)
+    (bit_xor-lt-two-pow 128 ((l * 2 ^ 127) % 2 ^ 128) ((l * 2 ^ 126) % 2 ^ 128) (grind) (grind)) (grind))
+
+pub rdw-lt : (w : ℕ) → rdw w < 2 ^ 128
+unfolding rdw rd
+rdw-lt w =
+  let h = w / 2 ^ 128 % 2 ^ 128 in
+  let l = w % 2 ^ 128 in
+  let a = bit_xor-lt-two-pow 128 h (fo l) (grind) (fo-lt l (grind)) in
+  grind (a, bit_xor-lt-two-pow 128 (bit_xor h (fo l)) (fo (ov l)) a (fo-lt (ov l) (ov-lt l)))
+
+pub rd-y0 : (y : ℕ) → rd y 0 ≡ y
+unfolding rd fo ov
+rd-y0 y = grind (bit_xor-zero y, bit_xor-zero (bit_xor y 0))
+
+pub rdw-top : (y : ℕ) → y < 2 ^ 128 → rdw (y * 2 ^ 128) ≡ y
+unfolding rdw
+rdw-top y h =
+  let a : y * 2 ^ 128 / 2 ^ 128 % 2 ^ 128 ≡ y = grind (h) in
+  let b : y * 2 ^ 128 % 2 ^ 128 ≡ 0 = grind in
+  grind (a, b, rd-y0 y)
+
+pub xor-swap : (z a b : ℕ) → bit_xor (bit_xor z a) b ≡ bit_xor z (bit_xor b a)
+xor-swap z a b = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub x-shift : (n x : ℕ) → n ≤ 127 → (x * 2) % 2 ^ 128 / 2 ^ (128 - n) ≡ x / 2 ^ (127 - n) % 2 ^ n
+x-shift n x h = eq_of_test_bit-eq _ _ λ i.
+  grind (test_bit-div-two-pow (128 - n) ((x * 2) % 2 ^ 128) i, test_bit-mod-two-pow 128 (x * 2) (128 - n + i),
+    test_bit-mul-two x (128 - n + i), test_bit-mod-two-pow n (x / 2 ^ (127 - n)) i, test_bit-div-two-pow (127 - n) x i, h)
+
+-- After 128 - n steps, v and z are the reductions of w x^(128-n) and of the partial product.
+pub gf-inv : (n x w z : ℕ) → n ≤ 128 → x < 2 ^ 128 → w < 2 ^ 128
+    → gf_from n x (rdw (w * 2 ^ n)) (rdw z) ≡ rdw (bit_xor z (clm n (x / 2 ^ (128 - n)) w * 2))
+gf-inv zero x w z hn hx hw = grind (gf-zero x (rdw (w * 1)) (rdw z), clm-zero (x / 2 ^ 128) w, bit_xor-zero z)
+gf-inv (suc n) x w z hn hx hw =
+  let v = rdw (w * 2 ^ suc n) in
+  let c = x / 2 ^ 127 in
+  let t = x / 2 ^ (127 - n) in
+  let p : w * 2 ^ n * 2 ≡ w * 2 ^ suc n = grind (pow-suc 2 n) in
+  let ax1 = rdw-ax (w * 2 ^ n) (mul-two-pow-lt-two-pow 128 n 255 w hw (grind (hn))) in
+  let v2 : bit_xor (v / 2) (bit_and (225 * 2 ^ 120) (mask128 (v % 2))) ≡ rdw (w * 2 ^ n) =
+    grind (ax1, p, mask-bit (225 * 2 ^ 120) (v % 2) (grind) (grind)) in
+  let z2 : bit_xor (rdw z) (bit_and v (mask128 c)) ≡ rdw (bit_xor z (w * 2 ^ suc n * c)) =
+    grind (mask-bit v c (rdw-lt (w * 2 ^ suc n)) (grind (hx)), rdw-bit (w * 2 ^ suc n) c (grind (hx)), rdw-lin z (w * 2 ^ suc n * c)) in
+  let ih = gf-inv n ((x * 2) % 2 ^ 128) w (bit_xor z (w * 2 ^ suc n * c)) (grind (hn)) (grind) hw in
+  let top = clm-top n t w (grind (hx, pow-add 2 (127 - n) (suc n), div-lt_iff_lt-mul {k = 2 ^ (127 - n)} {x = x} {y = 2 ^ suc n} (two-pow-pos (127 - n)))) in
+  let tq : t / 2 ^ n ≡ c = grind (div-div-eq-div-mul x (2 ^ (127 - n)) (2 ^ n), pow-add 2 (127 - n) n, hn) in
+  let sh = bit_xor-mul-two-pow 1 (clm n (t % 2 ^ n) w) (w * 2 ^ n * c) in
+  let e : 128 - suc n ≡ 127 - n = grind (hn) in
+  grind (gf-step n x v (rdw z), v2, z2, ih, top, tq, sh, x-shift n x (grind (hn)), ap (λ k. x / 2 ^ k) e,
+    xor-swap z (w * 2 ^ suc n * c) (clm n (t % 2 ^ n) w * 2), p)
+
+pub gf-clm : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → gf128 x y ≡ rdw (clm 128 x y * 2)
+gf-clm x y hx hy = grind (gf-inv 128 x y 0 (grind) hx hy, rdw-top y hy, rdw-zero, zero-bit_xor (clm 128 x y * 2))
+
+-- ---- The code's 128-bit product ----
+
+pub kara : (x0 x1 y0 y1 : ℕ) → bit_xor (bit_xor (clm 64 (bit_xor x0 x1) (bit_xor y0 y1)) (clm 64 x0 y0)) (clm 64 x1 y1)
+    ≡ bit_xor (clm 64 x0 y1) (clm 64 x1 y0)
+kara x0 x1 y0 y1 =
+  let e : clm 64 (bit_xor x0 x1) (bit_xor y0 y1) ≡ bit_xor (bit_xor (clm 64 x0 y0) (clm 64 x0 y1)) (bit_xor (clm 64 x1 y0) (clm 64 x1 y1)) =
+    grind (clm-lin-a 64 x0 x1 (bit_xor y0 y1), clm-lin-b 64 x0 y0 y1, clm-lin-b 64 x1 y0 y1) in
+  rw e (eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf)
+
+pub halves : (x : ℕ) → x ≡ bit_xor (x / 2 ^ 64 * 2 ^ 64) (x % 2 ^ 64)
+halves x = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub clm-row : (x1 y : ℕ) → clm 64 x1 y ≡ bit_xor (clm 64 x1 (y / 2 ^ 64) * 2 ^ 64) (clm 64 x1 (y % 2 ^ 64))
+clm-row x1 y = grind (ap (λ t. clm 64 x1 t) (halves y), clm-lin-b 64 x1 (y / 2 ^ 64 * 2 ^ 64) (y % 2 ^ 64), clm-shift-b 64 x1 (y / 2 ^ 64) 64)
+
+pub split128 : (x y : ℕ) → x < 2 ^ 128 → clm 128 x y ≡ bit_xor (bit_xor (clm 64 (x / 2 ^ 64) (y / 2 ^ 64) * 2 ^ 128)
+    (bit_xor (clm 64 (x % 2 ^ 64) (y / 2 ^ 64)) (clm 64 (x / 2 ^ 64) (y % 2 ^ 64)) * 2 ^ 64)) (clm 64 (x % 2 ^ 64) (y % 2 ^ 64))
+split128 x y h =
+  let x1 = x / 2 ^ 64 in
+  let x0 = x % 2 ^ 64 in
+  let a : clm 128 x y ≡ bit_xor (clm 64 x1 y * 2 ^ 64) (clm 64 x0 y) =
+    grind (ap (λ t. clm 128 t y) (halves x), clm-lin-a 128 (x1 * 2 ^ 64) x0 y, clm-shift-a 64 64 x1 y, clm-extend 64 64 x0 y (grind)) in
+  let c11 = clm 64 x1 (y / 2 ^ 64) in
+  let c10 = clm 64 x1 (y % 2 ^ 64) in
+  let c01 = clm 64 x0 (y / 2 ^ 64) in
+  let c00 = clm 64 x0 (y % 2 ^ 64) in
+  let b : bit_xor (bit_xor c11 (c11 * 0) * 2 ^ 64) c00 ≡ bit_xor (c11 * 2 ^ 64) c00 = grind (bit_xor-zero c11) in
+  rw a (grind (clm-row x1 y, clm-row x0 y, pow-add 2 64 64,
+    eq_of_test_bit-eq (bit_xor (bit_xor (c11 * 2 ^ 64) c10 * 2 ^ 64) (bit_xor (c01 * 2 ^ 64) c00))
+      (bit_xor (bit_xor (c11 * 2 ^ 128) (bit_xor c01 c10 * 2 ^ 64)) c00) λ i. simp digit_laws grind_qf))
+
+pub hl : (c11 mid c00 : ℕ) → c00 < 2 ^ 128 → bit_xor (bit_xor (c11 * 2 ^ 128) (mid * 2 ^ 64)) c00
+    ≡ bit_xor (bit_xor c11 (mid / 2 ^ 64) * 2 ^ 128) (bit_xor c00 ((mid * 2 ^ 64) % 2 ^ 128))
+hl c11 mid c00 h = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind (test_bit_of_lt-two-pow 128 c00 i h))
+
+pub dbl-hi : (h l : ℕ) → l < 2 ^ 128 → bit_xor (h * 2 ^ 128) l * 2 / 2 ^ 128 % 2 ^ 128 ≡ bit_xor ((h * 2) % 2 ^ 128) (l / 2 ^ 127)
+dbl-hi h l hl = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, test_bit-mul-two) (grind (test_bit_of_lt-two-pow 128 l (128 + i) hl, test_bit_of_lt-two-pow 128 l (127 + i) hl))
+
+pub dbl-lo : (h l : ℕ) → bit_xor (h * 2 ^ 128) l * 2 % 2 ^ 128 ≡ (l * 2) % 2 ^ 128
+dbl-lo h l = eq_of_test_bit-eq _ _ λ i. simp (digit_laws, test_bit-mul-two) grind_qf
+
+-- The code's halves of the 256-bit product: high h, low l.
+abbrev pub cmid : ℕ → ℕ → ℕ
+cmid x y = bit_xor (bit_xor (clm 64 (bit_xor (x % 2 ^ 64) (x / 2 ^ 64)) (bit_xor (y % 2 ^ 64) (y / 2 ^ 64))) (clm 64 (x % 2 ^ 64) (y % 2 ^ 64))) (clm 64 (x / 2 ^ 64) (y / 2 ^ 64))
+
+abbrev pub chh : ℕ → ℕ → ℕ
+chh x y = bit_xor (clm 64 (x / 2 ^ 64) (y / 2 ^ 64)) (cmid x y / 2 ^ 64)
+
+abbrev pub cll : ℕ → ℕ → ℕ
+cll x y = bit_xor (clm 64 (x % 2 ^ 64) (y % 2 ^ 64)) ((cmid x y * 2 ^ 64) % 2 ^ 128)
+
+pub gf-code : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128
+    → rd (bit_xor ((chh x y * 2) % 2 ^ 128) (cll x y / 2 ^ 127)) ((cll x y * 2) % 2 ^ 128) ≡ gf128 x y
+unfolding rdw
+gf-code x y hx hy =
+  let x1 = x / 2 ^ 64 in
+  let x0 = x % 2 ^ 64 in
+  let y1 = y / 2 ^ 64 in
+  let y0 = y % 2 ^ 64 in
+  let k = kara x0 x1 y0 y1 in
+  let b00 : clm 64 x0 y0 < 2 ^ 128 = clm-bound 64 64 x0 y0 (grind) in
+  let c : clm 128 x y ≡ bit_xor (chh x y * 2 ^ 128) (cll x y) =
+    grind (split128 x y hx, k, hl (clm 64 x1 y1) (bit_xor (clm 64 x0 y1) (clm 64 x1 y0)) (clm 64 x0 y0) b00) in
+  let bl : cll x y < 2 ^ 128 = bit_xor-lt-two-pow 128 (clm 64 x0 y0) ((cmid x y * 2 ^ 64) % 2 ^ 128) b00 (grind) in
+  grind (gf-clm x y hx hy, c, dbl-hi (chh x y) (cll x y) bl, dbl-lo (chh x y) (cll x y))
+
+pub gf128-returns {𝓁} : gf128-returns-goal {𝓁}
+unfolding rd fo ov
+gf128-returns k = grind (gf-code k.args.x.field-0 k.args.y.field-0 k.ranges.x-field-0 k.ranges.y-field-0)

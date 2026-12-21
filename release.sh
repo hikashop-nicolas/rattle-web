@@ -1,0 +1,164 @@
+#!/bin/bash
+# Release build of tlsweb from one committed revision, with the evidence that its exact bytes passed.
+#   ./release.sh          HEAD, refused if the working tree is dirty
+#   ./release.sh REV      any commit (the working tree is not read)
+# Output: out/release/<rev>/tlsweb, web, logs/ and evidence.txt (written only when everything passed).
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ $# -gt 1 ]]; then echo "usage: $0 [REV]" >&2; exit 2; fi
+if [[ $# -eq 0 && -n "$(git status --porcelain)" ]]; then
+    echo "release: the working tree is dirty; commit first or name a revision" >&2; exit 2
+fi
+rev="$(git rev-parse --verify "${1:-HEAD}^{commit}")"
+# Pin the revision now: the queued rerun gets it as its argument.
+set -- "$rev"
+source ./lock.sh
+
+toolchain=3237c1496bb7566637d2bacf51c67d8c984d4e56
+image=rattle-web-check:3237c14
+volume=rattle-web-local-3237c14
+# Suites that need /certs empty and writable (they make their own keys); the others get a fresh cert.
+empty_certs=" tlsweb_ticketkey "
+# Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
+# need a running server and are run by another script (not_alone).
+required="tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey"
+not_alone=" tlsweb_h2cases "
+# HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
+h2spec_min=146
+h2image=rattle-h2tools:local
+
+dir="out/release/$rev"
+work="out/release/.work-$$"
+mkdir -p "$dir/logs" "$work/snap"
+rm -f "$dir/evidence.txt" "$dir/evidence.failed.txt"
+trap 'rm -rf "$work"' EXIT
+ev="$work/evidence"
+fail=0
+note() { echo "$*" | tee -a "$ev"; }
+bad() { note "FAILED: $*"; fail=1; }
+
+note "release: tlsweb"
+note "git_revision: $rev"
+note "git_subject: $(git log -1 --format=%s "$rev")"
+note "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Clean snapshot of the revision; everything below reads only this.
+git archive "$rev" | tar -xf - -C "$work/snap"
+for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
+[[ -f "$work/snap/tests/tlsweb_h2_run.sh" ]] || bad "tests/tlsweb_h2_run.sh missing at $rev"
+[[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
+
+# Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
+docker exec rw-dev bash -c 'cd /build/rattle && bazel --output_user_root=/build/cache shutdown' >/dev/null 2>&1 || true
+docker build -q -t "$image" - < "$work/snap/Dockerfile.prebuilt" >/dev/null
+docker build -q -t "$h2image" -f "$work/snap/tests/h2tools.Dockerfile" "$work/snap/tests" >/dev/null
+flags=(--rm --mount "type=volume,source=$volume,target=/build")
+if ! docker run "${flags[@]}" "$image" test -f /build/.ready; then
+    git -C upstream archive "$toolchain" | docker run "${flags[@]}" -i "$image" tar -xf - -C /build
+    docker run "${flags[@]}" "$image" touch /build/.ready
+fi
+pkgs=(http tls tlsweb); [[ -d "$work/snap/h2" ]] && pkgs+=(h2)
+for p in "${pkgs[@]}"; do
+    (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
+done
+(cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py) | \
+    docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb"; [[ -d "$work/snap/h2" ]] && targets+=" //h2:h2"
+docker run "${flags[@]}" --name rw-release "$image" bash -ec "
+bazel --batch --output_user_root=/build/cache build --jobs=6 --define checked=off $targets
+cmp bazel-bin/web/web bazel-bin/web/web.verdict
+cmp bazel-bin/tlsweb/tlsweb bazel-bin/tlsweb/tlsweb.verdict" > "$dir/logs/build.log" 2>&1 \
+    || { tail -20 "$dir/logs/build.log"; bad "build or verdict comparison (logs/build.log)"; mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
+note "verdict: tlsweb and web are byte-identical to their .verdict outputs"
+note "compiler_sha256: $(docker run --rm "$image" sha256sum /opt/rattle | cut -d' ' -f1)"
+note "toolchain_revision: $toolchain"
+note "check_image: $image $(docker image inspect -f '{{.Id}}' "$image")"
+note "h2tools_image: $h2image $(docker image inspect -f '{{.Id}}' "$h2image")"
+
+# Export through a temp file and an atomic rename; the copy must hash like the build output.
+for b in tlsweb web; do
+    want="$(docker run "${flags[@]}" "$image" sha256sum "bazel-bin/$b/$b" | cut -d' ' -f1)"
+    tmp="$dir/.$b.$$"
+    docker run "${flags[@]}" "$image" cat "bazel-bin/$b/$b" > "$tmp"
+    chmod 755 "$tmp"
+    got="$(shasum -a 256 "$tmp" | cut -d' ' -f1)"
+    [[ "$got" == "$want" ]] || { rm -f "$tmp"; bad "$b export hashes $got, build has $want"; mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
+    if [[ -f "$dir/$b" && "$(shasum -a 256 "$dir/$b" | cut -d' ' -f1)" != "$got" ]]; then
+        note "note: $dir/$b of an earlier run had other bytes (build not reproducible?)"
+    fi
+    mv -f "$tmp" "$dir/$b"
+    note "${b}_sha256: $got"
+done
+sha="$(shasum -a 256 "$dir/tlsweb" | cut -d' ' -f1)"
+
+# Each suite: its own container, no network, a fresh /certs, the exported bytes read-only.
+abs="$PWD"
+suite() { # name, binary, certs mode (cert|empty|none), image, docker flags (one word), command...
+    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code pass failn
+    shift 5
+    mounts=(-v "$abs/$dir/$bin:/rel/$bin:ro" -v "$abs/$work/snap:/t:ro")
+    [[ -z "$extra" ]] || mounts+=("$extra")
+    if [[ $mode != none ]]; then
+        mkdir -p "$certs"; mounts+=(-v "$abs/$certs:/certs")
+        if [[ $mode == cert ]]; then
+            docker run --rm --network none -v "$abs/$certs:/certs" "$image" bash -ec '
+                openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out /certs/privkey.pem 2>/dev/null
+                openssl req -x509 -new -key /certs/privkey.pem -subj /CN=localhost -days 2 -out /certs/fullchain.pem'
+        fi
+    fi
+    set +e
+    docker run --rm --network none "${mounts[@]}" -w /tmp "$img" timeout 900 "$@" > "$log" 2>&1
+    code=$?
+    set -e
+    pass=$(grep -c '^PASS' "$log" || true); failn=$(grep -c '^FAIL' "$log" || true)
+    rm -rf "$certs"
+    if [[ $code -eq 0 && $failn -eq 0 && $pass -gt 0 ]]; then
+        note "suite $name: pass ($pass passed, 0 failed) on $bin, logs/$name.log"
+    else
+        bad "suite $name: exit $code, $pass passed, $failn failed on $bin, logs/$name.log"
+        grep -E '^FAIL|Error|Traceback' "$log" | head -5 || true
+    fi
+}
+py() { suite "$1" "$2" "$3" "$image" "" python3 "/t/$4" "/rel/$2"; }
+py smoke web none smoke.py
+py conformance web none tests/conformance.py
+for f in "$work"/snap/tests/tlsweb_*.py; do
+    n="$(basename "$f" .py)"
+    [[ "$not_alone" != *" $n "* ]] || continue
+    if [[ "$empty_certs" == *" $n "* ]]; then py "$n" tlsweb empty "tests/$n.py"; else py "$n" tlsweb cert "tests/$n.py"; fi
+done
+# HTTP/2: curl, idle GOAWAY, tests/tlsweb_h2cases.py, nghttp, h2load and h2spec, with a small TCP
+# send buffer as tests/tlsweb_h2.sh has. A "KNOWN LIMIT" line is neither PASS nor FAIL.
+suite tlsweb_h2 tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" bash /t/tests/tlsweb_h2_run.sh /rel/tlsweb
+h2s="$(grep -E '^[0-9]+ tests, [0-9]+ passed' "$dir/logs/tlsweb_h2.log" | tail -1 || true)"
+if [[ "$h2s" =~ ^([0-9]+)\ tests,\ ([0-9]+)\ passed,\ ([0-9]+)\ skipped,\ ([0-9]+)\ failed ]] \
+   && (( BASH_REMATCH[2] == BASH_REMATCH[1] && BASH_REMATCH[1] >= h2spec_min && BASH_REMATCH[3] == 0 && BASH_REMATCH[4] == 0 )); then
+    note "h2spec: ${BASH_REMATCH[2]} of ${BASH_REMATCH[1]} passed (at least $h2spec_min required)"
+else
+    bad "h2spec: '${h2s:-no summary line}', want all of at least $h2spec_min passed"
+fi
+note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
+
+# Latest negative-control run, if any: logs/controls-*/summary.txt of this checkout (./controls.sh).
+ctl="$(ls -t logs/controls-*/summary.txt 2>/dev/null | head -1 || true)"
+if [[ -n "$ctl" ]]; then
+    r=$(sed -n 's/^refused: //p' "$ctl"); s=$(sed -n 's/^survived: //p' "$ctl"); h=$(sed -n 's/^harness: \([0-9]*\)$/\1/p' "$ctl")
+    note "controls_summary: $ctl (${r:-?} refused, ${s:-?} survived, ${h:-?} harness errors, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
+    [[ "${s:-x}" == 0 && "${h:-x}" == 0 ]] || bad "controls in $ctl: ${s:-?} survived, ${h:-?} harness errors"
+else
+    note "controls_summary: none found (logs/controls-*/summary.txt)"
+fi
+
+# Every field must be there before the evidence counts.
+for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 controls_summary \
+         "suite smoke" "suite conformance" "suite tlsweb_h2" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+    grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
+done
+if [[ $fail -ne 0 ]]; then
+    note "result: FAIL"; mv "$ev" "$dir/evidence.failed.txt"
+    echo "release: FAILED, see $dir/evidence.failed.txt" >&2; exit 1
+fi
+note "result: PASS"
+note "finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mv "$ev" "$dir/evidence.txt"
+echo "release: $dir/tlsweb sha256 $sha (evidence in $dir/evidence.txt)"

@@ -1,0 +1,517 @@
+// HTTP/2 connection engine (RFC 9113 §3.4, §5, §6) for a server that never pushes: pure, no system
+// calls; each function is proved equal to its spec in specs/Engine.antt (E below).
+
+use crate::{b4, u31, flag, frame_parse, body_span, window_frame, rst_frame, goaway_frame, our_settings, settings_ack, ping_ack};
+
+ghost { use Rattle.h2.specs.Engine as E };
+ghost { from Rattle.h2.specs use render_all };
+
+// A stream: (id, state, send window + 2^31); states 1 open, 2 half-closed (remote), 3 half-closed (local).
+pub type Strm = (usize, usize, usize);
+// (kind, stream, END_STREAM, start, length): see E.Ev.
+pub type Ev = (usize, usize, usize, usize, usize);
+// (phase, block stream, block END_STREAM, block kind, last stream, connection send window + 2^31,
+// client initial window, acked, (resets, pings, settings, empty frames), streams, block): see E.St.
+pub type Eng = (usize, usize, usize, usize, usize, usize, usize, usize, (usize, usize, usize, usize), Vec<Strm>, Vec<u8>);
+// (error kind, error code, bytes to send, event, state).
+pub type Hr = (usize, usize, Vec<u8>, Ev, Eng);
+// (bytes used, bytes to send, event, state).
+pub type Out = (usize, Vec<u8>, Ev, Eng);
+
+const NONE: Ev = (0, 0, 0, 0, 0);
+const BIAS: usize = 2147483648;
+const LIMIT: usize = 4294967295;
+const MAX_WINDOW: usize = 2147483647;
+const MAX_BLOCK: usize = 8192;
+const MAX_STREAMS: usize = 100;
+const MAX_RESETS: usize = 1000;
+const MAX_PINGS: usize = 1000;
+const MAX_SETTINGS: usize = 1000;
+const MAX_EMPTY: usize = 1000;
+
+const P_PREFACE: usize = 1;
+const P_FIRST: usize = 2;
+const P_INBLOCK: usize = 3;
+const P_STRAY: usize = 4;
+const P_IDLE: usize = 5;
+const P_EVEN: usize = 6;
+const P_HCLOSED: usize = 7;
+const P_DCLOSED: usize = 8;
+const P_REFUSED: usize = 9;
+const P_BIGBLOCK: usize = 10;
+const P_CWINDOW: usize = 11;
+const P_SWINDOW: usize = 12;
+const P_INITIAL: usize = 13;
+const P_RESETS: usize = 14;
+const P_PINGS: usize = 15;
+const P_SETTINGS: usize = 16;
+const P_EMPTY: usize = 17;
+
+// The error table (§5.4, §7): (kind, code), 2 stream error, 3 connection error.
+#[total]
+pub fn err_of(p: usize) -> (usize, usize)
+    ensures { result ≡ E.err_of p }
+{
+    if p == P_PREFACE { return (3, 1); }
+    if p == P_FIRST { return (3, 1); }
+    if p == P_INBLOCK { return (3, 1); }
+    if p == P_STRAY { return (3, 1); }
+    if p == P_IDLE { return (3, 1); }
+    if p == P_EVEN { return (3, 1); }
+    if p == P_HCLOSED { return (3, 5); }
+    if p == P_DCLOSED { return (2, 5); }
+    if p == P_REFUSED { return (2, 7); }
+    if p == P_BIGBLOCK { return (3, 11); }
+    if p == P_CWINDOW { return (3, 3); }
+    if p == P_SWINDOW { return (2, 3); }
+    if p == P_INITIAL { return (3, 3); }
+    if p == P_RESETS { return (3, 11); }
+    if p == P_PINGS { return (3, 11); }
+    if p == P_SETTINGS { return (3, 11); }
+    if p == P_EMPTY { return (3, 11); }
+    (0, 0)
+}
+
+// ---- The stream table ----
+
+#[total]
+pub fn look(t: &[Strm], s: usize) -> (usize, usize)
+    ensures { result ≡ E.look s t.now }
+{
+    for &x in t {
+        if x.0 == s {
+            return (x.1, x.2);
+        }
+    }
+    (0, 0)
+}
+
+#[total]
+pub fn put(t: &[Strm], s: usize, a: usize, w: usize) -> Vec<Strm>
+    ensures { result ≡ E.put s a w t.now }
+{
+    let mut out: Vec<Strm> = Vec::new();
+    for &x in t {
+        if x.0 == s {
+            if a != 0 {
+                out.push((s, a, w));
+            }
+        } else {
+            out.push(x);
+        }
+    }
+    out
+}
+
+// §6.9.2: every stream window moved by nw - ow, or None if one leaves the range.
+#[total]
+fn shift(t: &[Strm], nw: usize, ow: usize) -> Option<Vec<Strm>>
+    requires { nw ≤ 2147483647 }
+    ensures { result ≡ E.shift nw ow t.now }
+{
+    let mut out: Vec<Strm> = Vec::new();
+    for &x in t {
+        if !(x.2 <= LIMIT && ow <= x.2 + nw && x.2 + nw - ow <= LIMIT) {
+            return None;
+        }
+        out.push((x.0, x.1, x.2 + nw - ow));
+    }
+    Some(out)
+}
+
+// ---- Small pieces ----
+
+// take n (drop a p), as a new vector.
+#[total]
+pub fn sub(p: &[u8], a: usize, n: usize) -> Vec<u8>
+    ensures { result ≡ take n (drop a p.now) }
+    ensures { length result ≤ n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if a < p.len() {
+        let rest = p.split_at(a).1;
+        if n < rest.len() {
+            out.extend_from_copies(rest.split_at(n).0);
+        } else {
+            out.extend_from_copies(rest);
+        }
+    }
+    out
+}
+
+#[total]
+fn bad(e: Eng, p: usize) -> Hr
+    ensures { result ≡ E.hbytes (E.bad e p) }
+{
+    let v = err_of(p);
+    (v.0, v.1, Vec::new(), NONE, e)
+}
+
+#[total]
+pub fn with_ph(e: Eng, v: usize) -> Eng
+    ensures { result ≡ E.with_ph v e }
+{
+    let (_ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    (v, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk)
+}
+
+#[total]
+pub fn drop_strm(s: usize, e: Eng) -> Eng
+    ensures { result ≡ E.drop_strm s e }
+{
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, 0, 0), blk)
+}
+
+#[total]
+fn clamp(v: usize) -> usize
+    ensures { result ≡ E.clamp v }
+{
+    if v > MAX_WINDOW { MAX_WINDOW } else { v }
+}
+
+#[total]
+fn smaller(a: usize, b: usize) -> usize
+    ensures { result ≡ E.smaller a b }
+{
+    if a < b { a } else { b }
+}
+
+#[total]
+fn avail(w: usize) -> usize
+    ensures { result ≡ E.avail w }
+{
+    if w > BIAS { w - BIAS } else { 0 }
+}
+
+// A window plus an increment, refused past 2^31-1.
+#[total]
+fn over(w: usize, inc: usize) -> bool
+    ensures { result ≡ E.over w inc }
+{
+    w > LIMIT || inc > LIMIT - w
+}
+
+#[total]
+fn cwu(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ render_all (E.cwu p.now) }
+{
+    if p.len() > 0 { window_frame(0, p.len()) } else { Vec::new() }
+}
+
+// ---- DATA (§6.1) ----
+
+#[total]
+fn on_data(e: Eng, fl: usize, s: usize, p: &[u8]) -> Hr
+    ensures { result ≡ E.hbytes (E.on_data e fl s p.now) }
+{
+    if e.4 < s { return bad(e, P_IDLE); }
+    let (a, w) = look(e.9.as_slice(), s);
+    if a == 0 || a == 2 {
+        let v = err_of(P_DCLOSED);
+        return (v.0, v.1, cwu(p), NONE, e);
+    }
+    let end = flag(fl, 1);
+    let (bs, bl) = body_span(0, fl, p);
+    let empty = bl == 0 && !end;
+    if empty && e.8.3 >= MAX_EMPTY { return bad(e, P_EMPTY); }
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let mut out = cwu(p);
+    if p.len() > 0 && !end {
+        out.extend_from_copies(window_frame(s, p.len()).as_slice());
+    }
+    let a2 = if end { if a == 1 { 2 } else { 0 } } else { a };
+    let n2 = if empty { nempty + 1 } else { nempty };
+    (0, 0, out, (4, s, if end { 1 } else { 0 }, bs, bl),
+        (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, n2), put(t.as_slice(), s, a2, w), blk))
+}
+
+// ---- Field blocks (§4.3, §6.2, §6.10) ----
+
+#[total]
+fn empty_block(fl: usize, frag: &[u8]) -> bool
+    ensures { result ≡ E.empty_block fl frag.now }
+{
+    frag.len() == 0 && !flag(fl, 4)
+}
+
+// HPACK HOOK (part 2): a completed block is in the state's last field, named by the event.
+#[total]
+fn block(e: Eng, fl: usize, s: usize, end: usize, k: usize, frag: Vec<u8>, emp: bool) -> Hr
+    requires { emp ≡ true → e.8.3 < 1000 }
+    ensures { result ≡ E.hbytes (E.block e fl s end k frag emp) }
+{
+    let (ph, _hs, _he, _ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, _blk) = e;
+    let n2 = if emp { nempty + 1 } else { nempty };
+    if flag(fl, 4) {
+        let v = if k == 3 { err_of(P_REFUSED) } else { (0, 0) };
+        return (v.0, v.1, Vec::new(), (k, s, end, 0, 0), (ph, 0, 0, 0, last, csw, init, acked, (nrst, nping, nset, n2), t, frag));
+    }
+    (0, 0, Vec::new(), NONE, (ph, s, end, k, last, csw, init, acked, (nrst, nping, nset, n2), t, frag))
+}
+
+#[total]
+fn new_window(init: usize) -> usize
+    ensures { result ≡ E.new_window init }
+{
+    BIAS + clamp(init)
+}
+
+#[total]
+fn hdr_new(e: Eng, fl: usize, s: usize, frag: Vec<u8>) -> Hr
+    requires { E.empty_block fl frag ≡ true → e.8.3 < 1000 }
+    ensures { result ≡ E.hbytes (E.hdr_new e fl s frag) }
+{
+    let end = if flag(fl, 1) { 1 } else { 0 };
+    let emp = empty_block(fl, frag.as_slice());
+    let full = e.9.len() >= MAX_STREAMS;
+    let w = new_window(e.6);
+    let (ph, hs, he, ht, _last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let mut t2 = t;
+    if !full {
+        t2.push((s, if end == 1 { 2 } else { 1 }, w));
+    }
+    block((ph, hs, he, ht, s, csw, init, acked, (nrst, nping, nset, nempty), t2, blk), fl, s, end, if full { 3 } else { 1 }, frag, emp)
+}
+
+#[total]
+fn hdr_trail(e: Eng, fl: usize, s: usize, frag: Vec<u8>) -> Hr
+    requires { E.empty_block fl frag ≡ true → e.8.3 < 1000 }
+    ensures { result ≡ E.hbytes (E.hdr_trail e fl s frag) }
+{
+    let end = flag(fl, 1);
+    let emp = empty_block(fl, frag.as_slice());
+    let (a, w) = look(e.9.as_slice(), s);
+    let a2 = if end { if a == 1 { 2 } else { 0 } } else { a };
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let t2 = put(t.as_slice(), s, a2, w);
+    block((ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t2, blk), fl, s, if end { 1 } else { 0 }, 2, frag, emp)
+}
+
+#[total]
+fn on_headers(e: Eng, fl: usize, s: usize, p: &[u8]) -> Hr
+    ensures { result ≡ E.hbytes (E.on_headers e fl s p.now) }
+{
+    if s % 2 == 0 { return bad(e, P_EVEN); }
+    let (bs, bl) = body_span(1, fl, p);
+    let frag = sub(p, bs, bl);
+    if frag.len() > MAX_BLOCK { return bad(e, P_BIGBLOCK); }
+    if empty_block(fl, frag.as_slice()) && e.8.3 >= MAX_EMPTY { return bad(e, P_EMPTY); }
+    if e.4 < s { return hdr_new(e, fl, s, frag); }
+    let a = look(e.9.as_slice(), s).0;
+    if a == 1 || a == 3 { return hdr_trail(e, fl, s, frag); }
+    bad(e, P_HCLOSED)
+}
+
+#[total]
+fn on_cont(e: Eng, fl: usize, p: &[u8]) -> Hr
+    ensures { result ≡ E.hbytes (E.on_cont e fl p.now) }
+{
+    if e.1 == 0 { return bad(e, P_STRAY); }
+    if e.10.len() > MAX_BLOCK || p.len() > MAX_BLOCK - e.10.len() { return bad(e, P_BIGBLOCK); }
+    let emp = empty_block(fl, p);
+    if emp && e.8.3 >= MAX_EMPTY { return bad(e, P_EMPTY); }
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    let mut b = blk;
+    b.extend_from_copies(p);
+    block((ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, Vec::new()), fl, hs, he, ht, b, emp)
+}
+
+// ---- RST_STREAM, SETTINGS, PING, WINDOW_UPDATE ----
+
+#[total]
+fn on_rst(e: Eng, s: usize) -> Hr
+    ensures { result ≡ E.hbytes (E.on_rst e s) }
+{
+    if e.4 < s { return bad(e, P_IDLE); }
+    if e.8.0 >= MAX_RESETS { return bad(e, P_RESETS); }
+    let a = look(e.9.as_slice(), s).0;
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    if a == 0 {
+        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst + 1, nping, nset, nempty), t, blk));
+    }
+    (0, 0, Vec::new(), (5, s, 0, 0, 0), (ph, hs, he, ht, last, csw, init, acked, (nrst + 1, nping, nset, nempty), put(t.as_slice(), s, 0, 0), blk))
+}
+
+// The last INITIAL_WINDOW_SIZE among k0 entries from byte i0, else cur0.
+#[total]
+fn init_of(p: &[u8], k0: usize, i0: usize, cur0: usize) -> usize
+    requires { (length p.now < 2 ^ 24) × (i0 + 6 * k0 < 2 ^ 25) }
+    ensures { result ≡ E.init_of k0 p.now i0 cur0 }
+{
+    let mut k = k0;
+    let mut i = i0;
+    let mut cur = cur0;
+    while k > 0 {
+        if crate::b2(p, i) == 4 {
+            cur = b4(p, i + 2);
+        }
+        k -= 1;
+        i += 6;
+    }
+    cur
+}
+
+#[total]
+fn on_settings(e: Eng, fl: usize, p: &[u8]) -> Hr
+    requires { length p.now < 2 ^ 24 }
+    ensures { result ≡ E.hbytes (E.on_settings e fl p.now) }
+{
+    if flag(fl, 1) {
+        let (ph, hs, he, ht, last, csw, init, _acked, (nrst, nping, nset, nempty), t, blk) = e;
+        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, 1, (nrst, nping, nset, nempty), t, blk));
+    }
+    if e.8.2 >= MAX_SETTINGS { return bad(e, P_SETTINGS); }
+    let nw = clamp(init_of(p, p.len() / 6, 0, e.6));
+    match shift(e.9.as_slice(), nw, e.6) {
+        None => bad(e, P_INITIAL),
+        Some(t2) => {
+            let (ph, hs, he, ht, last, csw, _init, acked, (nrst, nping, nset, nempty), _t, blk) = e;
+            (0, 0, settings_ack(), NONE, (ph, hs, he, ht, last, csw, nw, acked, (nrst, nping, nset + 1, nempty), t2, blk))
+        }
+    }
+}
+
+#[total]
+fn on_ping(e: Eng, fl: usize, p: &[u8]) -> Hr
+    ensures { result ≡ E.hbytes (E.on_ping e fl p.now) }
+{
+    if flag(fl, 1) { return (0, 0, Vec::new(), NONE, e); }
+    if e.8.1 >= MAX_PINGS { return bad(e, P_PINGS); }
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    (0, 0, ping_ack(p), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping + 1, nset, nempty), t, blk))
+}
+
+#[total]
+fn on_window(e: Eng, s: usize, p: &[u8]) -> Hr
+    ensures { result ≡ E.hbytes (E.on_window e s p.now) }
+{
+    let inc = u31(p, 0);
+    if s == 0 {
+        if over(e.5, inc) { return bad(e, P_CWINDOW); }
+        let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+        return (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw + inc, init, acked, (nrst, nping, nset, nempty), t, blk));
+    }
+    if e.4 < s { return bad(e, P_IDLE); }
+    let (a, w) = look(e.9.as_slice(), s);
+    if a == 0 { return (0, 0, Vec::new(), NONE, e); }
+    if over(w, inc) { return bad(e, P_SWINDOW); }
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    (0, 0, Vec::new(), NONE, (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a, w + inc), blk))
+}
+
+// ---- One frame ----
+
+#[total]
+fn dispatch(e: Eng, k: usize, c: usize, t: usize, fl: usize, s: usize, p: &[u8]) -> Hr
+    requires { length p.now < 2 ^ 24 }
+    ensures { result ≡ E.hbytes (E.dispatch e k c t fl s p.now) }
+{
+    if e.1 != 0 && !(t == 9 && s == e.1) { return bad(e, P_INBLOCK); }
+    if e.0 == 1 && !(t == 4 && !flag(fl, 1)) { return bad(e, P_FIRST); }
+    if k == 1 { return (0, 0, Vec::new(), NONE, e); }
+    if k == 2 {
+        if e.4 < s { return (3, c, Vec::new(), NONE, e); }
+        return (2, c, Vec::new(), NONE, e);
+    }
+    if t == 0 { return on_data(e, fl, s, p); }
+    if t == 1 { return on_headers(e, fl, s, p); }
+    if t == 3 { return on_rst(e, s); }
+    if t == 4 { return on_settings(e, fl, p); }
+    if t == 6 { return on_ping(e, fl, p); }
+    if t == 7 { return (0, 0, Vec::new(), (6, 0, 0, 0, 0), e); }
+    if t == 8 { return on_window(e, s, p); }
+    if t == 9 { return on_cont(e, fl, p); }
+    (0, 0, Vec::new(), NONE, e)
+}
+
+#[total]
+fn settle(n: usize, s: usize, h: Hr) -> Out
+    ensures { result ≡ E.settle_b n s h }
+{
+    let (k, c, out, ev, st) = h;
+    if k == 3 {
+        let last = st.4;
+        return (n, goaway_frame(last, c), NONE, with_ph(st, 3));
+    }
+    if k == 2 {
+        let mut o = out;
+        o.extend_from_copies(rst_frame(s, c).as_slice());
+        return (n, o, ev, drop_strm(s, with_ph(st, 2)));
+    }
+    (n, out, ev, with_ph(st, 2))
+}
+
+#[total]
+fn preface_ok(m: &[u8]) -> bool
+    ensures { result ≡ E.preface_ok m.now }
+{
+    b4(m, 0) == 1347569952 && b4(m, 4) == 706758740 && b4(m, 8) == 1414541106
+        && b4(m, 12) == 774901002 && b4(m, 16) == 218780493 && b4(m, 20) == 218762506
+}
+
+// ---- What the caller uses ----
+
+#[total]
+pub fn start() -> Eng
+    ensures { result ≡ E.start }
+{
+    (0, 0, 0, 0, 0, BIAS + 65535, 65535, 0, (0, 0, 0, 0), Vec::new(), Vec::new())
+}
+
+// What the bytes m received lead to: (bytes used, bytes to send, event, next state). 0 bytes used:
+// wait for more, or (phase 3) the connection is over.
+#[total]
+pub fn recv(e: Eng, m: &[u8]) -> Out
+    ensures { result ≡ E.obytes (E.recv e m.now) }
+{
+    if e.0 == 3 { return (0, Vec::new(), NONE, e); }
+    if e.0 == 0 {
+        if m.len() < 24 { return (0, Vec::new(), NONE, e); }
+        if preface_ok(m) { return (24, our_settings(), NONE, with_ph(e, 1)); }
+        let mut out = our_settings();
+        out.extend_from_copies(goaway_frame(e.4, err_of(P_PREFACE).1).as_slice());
+        return (24, out, NONE, with_ph(e, 3));
+    }
+    match frame_parse(m) {
+        None => (0, Vec::new(), NONE, e),
+        Some(v) => {
+            if v.0 == 3 {
+                return settle(9 + v.5, v.4, (v.0, v.1, Vec::new(), NONE, e));
+            }
+            let p = sub(m, 9, v.5);
+            settle(9 + v.5, v.4, dispatch(e, v.0, v.1, v.2, v.3, v.4, p.as_slice()))
+        }
+    }
+}
+
+// How many bytes of DATA may go on stream s now (at most want), and the state with both windows debited.
+#[total]
+pub fn grant(e: Eng, s: usize, want: usize) -> (usize, Eng)
+    ensures { result ≡ E.grant e s want }
+{
+    let (a, w) = look(e.9.as_slice(), s);
+    let n = if a == 1 || a == 2 { smaller(smaller(want, 16384), smaller(avail(e.5), avail(w))) } else { 0 };
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    (n, (ph, hs, he, ht, last, csw - n, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a, w - n), blk))
+}
+
+// We sent END_STREAM on s.
+#[total]
+pub fn finish(e: Eng, s: usize) -> Eng
+    ensures { result ≡ E.finish e s }
+{
+    let (a, w) = look(e.9.as_slice(), s);
+    let a2 = if a == 1 { 3 } else { if a == 2 { 0 } else { a } };
+    let (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), t, blk) = e;
+    (ph, hs, he, ht, last, csw, init, acked, (nrst, nping, nset, nempty), put(t.as_slice(), s, a2, w), blk)
+}
+
+// GOAWAY NO_ERROR (the idle deadline), then the connection is over.
+#[total]
+pub fn shutdown(e: Eng) -> (Vec<u8>, Eng)
+    ensures { result ≡ (render_all (E.shutdown e).0, (E.shutdown e).1) }
+{
+    let last = e.4;
+    (goaway_frame(last, 0), with_ph(e, 3))
+}

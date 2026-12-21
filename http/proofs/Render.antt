@@ -1,0 +1,361 @@
+-- Phase 5: every well-formed response parses under the response grammar (RFC 9112 2.1, 4,
+-- 5, 6.3), whatever its field values: render-ok. Responses with a Date rely on it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, length, take, true, not, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌<◌, ◌%◌, ◌/◌, refl, ⊤
+from std.Path use ap, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append
+from Rattle.http.specs use
+    complete, split_from, split_head, all_crlf, crlf_byte, find, Wire, wire, wire_ok, wires_ok, fields_wire, named,
+    field_bytes, field_lines, fields_wf, token, field_value, field_chars, ows_all, status_code, reason_char, reason_chars,
+    status_bytes, status_line, status_of, w_http11, render, Resp, resp_frame, resp_okb, parse_response, scan_head,
+    digits, prefix, lastb, chop
+from Rattle.http.specs use
+    field_char, field_vchar, starts_vchar, ends_vchar, two, four, day_name, month_name, w_GMT, date_part, tod_part,
+    imf_parts, imf, civil, f_date, dated, f_cc, cached, page_reply, w_no_cache, w_no_store, count_named, first_named, last_named, ieq, w_transfer_encoding, w_content_length
+from Rattle.http.crate.proofs.Head use fields-complete, wire-avoid, find-append-none, find-cons-none
+from Rattle.http.crate.proofs.Grammar use find-after-at, take-at, drop-at
+from Rattle.http.crate.proofs.Reader use snoc-view
+
+-- ---- Where the head ends ----
+
+-- complete looks at the last four bytes only.
+pub complete-cons : (x : ℕ) (r : List ℕ) → 4 ≤ length r → complete (x ∷ r) ≡ complete r
+complete-cons x r h =
+    let e : length (x ∷ r) - 4 ≡ suc (length r - 4) = grind (h) in
+    grind (e)
+
+pub len-app-ge : (r q : List ℕ) → length q ≤ length (r ++ q)
+len-app-ge r q = grind (length-append)
+
+-- A byte other than LF never ends a head.
+pub complete-not-lf : (s : List ℕ) (b : ℕ) → eqb b 10 ≡ false → complete (s ++ [ b ]) ≡ false
+complete-not-lf [] b h = grind (h)
+complete-not-lf (a ∷ []) b h = grind (h)
+complete-not-lf (a ∷ (c ∷ [])) b h = grind (h)
+complete-not-lf (a ∷ (c ∷ (e ∷ []))) b h = grind (h)
+complete-not-lf (a ∷ (c ∷ (e ∷ (g ∷ r)))) b h =
+    let l : 4 ≤ length ((c ∷ (e ∷ (g ∷ r))) ++ [ b ]) = grind (length-append) in
+    complete-cons a ((c ∷ (e ∷ (g ∷ r))) ++ [ b ]) l ∙ complete-not-lf (c ∷ (e ∷ (g ∷ r))) b h
+
+-- Nor does the CRLF after a line that ends with a byte other than LF.
+pub complete-line : (p : List ℕ) (z : ℕ) → eqb z 10 ≡ false → complete (p ++ (z ∷ (13 ∷ (10 ∷ [])))) ≡ false
+complete-line [] z h = grind (h)
+complete-line (a ∷ []) z h = grind (h)
+complete-line (a ∷ (c ∷ r)) z h =
+    let l : 4 ≤ length ((c ∷ r) ++ (z ∷ (13 ∷ (10 ∷ [])))) = grind (length-append) in
+    complete-cons a ((c ∷ r) ++ (z ∷ (13 ∷ (10 ∷ [])))) l ∙ complete-line (c ∷ r) z h
+
+-- An empty line after a line ends the head.
+pub complete-end : (u : List ℕ) (x : ℕ) → complete (u ++ (x ∷ (13 ∷ (10 ∷ (13 ∷ (10 ∷ [])))))) ≡ true
+complete-end [] x = grind
+complete-end (a ∷ r) x =
+    let l : 4 ≤ length (r ++ (x ∷ (13 ∷ (10 ∷ (13 ∷ (10 ∷ [])))))) = grind (length-append) in
+    complete-cons a (r ++ (x ∷ (13 ∷ (10 ∷ (13 ∷ (10 ∷ [])))))) l ∙ complete-end r x
+
+pub crlf-end : (u : List ℕ) (x : ℕ) (q : List ℕ) → crlf_byte x ≡ false → all_crlf (u ++ (x ∷ q)) ≡ false
+crlf-end [] x q h = grind (h)
+crlf-end (a ∷ r) x q h = grind (crlf-end r x q h)
+
+-- Bytes without LF just pass.
+pub split-skip : (s l ys : List ℕ) → find 10 l ≡ None → split_from s (l ++ ys) ≡ split_from (s ++ l) ys
+split-skip s [] ys _ = rw (append-nil s) refl
+split-skip s (x ∷ r) ys h =
+    let hx : eqb x 10 ≡ false = grind (h) in
+    let hr : find 10 r ≡ None = grind (h) in
+    let c : complete (s ++ [ x ]) ≡ false = complete-not-lf s x hx in
+    let one : split_from s ((x ∷ r) ++ ys) ≡ split_from (s ++ [ x ]) (r ++ ys) = grind (c) in
+    one ∙ split-skip (s ++ [ x ]) r ys hr ∙ ap (λ z. split_from z ys) (append_assoc s [ x ] r)
+
+pub find-last : (c : ℕ) (p : List ℕ) (z : ℕ) → find c (p ++ [ z ]) ≡ None → eqb z c ≡ false
+find-last c [] z h = grind (h)
+find-last c (a ∷ r) z h = find-last c r z (grind (h))
+
+-- A non-empty line without CR or LF: its last byte, and the line as chop ++ [ last ].
+abbrev pub Line : List ℕ → Type 0
+Line l = (1 ≤ length l) × (find 13 l ≡ None) × (find 10 l ≡ None)
+
+pub line-last : (l : List ℕ) → Line l → (l ≡ chop l ++ [ lastb l ]) × (crlf_byte (lastb l) ≡ false)
+line-last l h =
+    let v : l ≡ chop l ++ [ lastb l ] = snoc-view l h.0 in
+    let n13 : eqb (lastb l) 13 ≡ false = find-last 13 (chop l) (lastb l) (rw (← v) h.1) in
+    let n10 : eqb (lastb l) 10 ≡ false = find-last 10 (chop l) (lastb l) (rw (← v) h.2) in
+    (v, grind (n13, n10))
+
+-- A line then CRLF, after any bytes: the head goes on.
+pub split-line : (s l ys : List ℕ) → Line l
+    → split_from s (l ++ (13 ∷ (10 ∷ ys))) ≡ split_from ((s ++ chop l) ++ (lastb l ∷ (13 ∷ (10 ∷ [])))) ys
+split-line s l ys h =
+    let ll = line-last l h in
+    let z = lastb l in
+    let nz : eqb z 10 ≡ false = grind (ll.1) in
+    let sl : s ++ l ≡ (s ++ chop l) ++ [ z ] = ap (λ w. s ++ w) ll.0 ∙ sym (append_assoc s (chop l) [ z ]) in
+    let c13 : complete ((s ++ l) ++ [ 13 ]) ≡ false = complete-not-lf (s ++ l) 13 refl in
+    let shape : ((s ++ l) ++ [ 13 ]) ++ [ 10 ] ≡ (s ++ chop l) ++ (z ∷ (13 ∷ (10 ∷ []))) =
+      grind (sl, append_assoc) in
+    let c10 : complete (((s ++ l) ++ [ 13 ]) ++ [ 10 ]) ≡ false = rw (shape) (complete-line (s ++ chop l) z nz) in
+    let a : split_from (s ++ l) (13 ∷ (10 ∷ ys)) ≡ split_from (((s ++ l) ++ [ 13 ]) ++ [ 10 ]) ys = grind (c13, c10) in
+    split-skip s l _ h.2 ∙ a ∙ ap (λ w. split_from w ys) shape
+
+-- Each field line passes; the empty line ends the head.
+abbrev pub Lines : List Wire → Type 0
+Lines [] = ⊤
+Lines (w ∷ ws) = Line (wire w) × Lines ws
+
+pub split-fields : (ws : List Wire) (u : List ℕ) (x : ℕ) (body : List ℕ) → crlf_byte x ≡ false → Lines ws
+    → split_from (u ++ (x ∷ (13 ∷ (10 ∷ [])))) (fields_wire ws ++ body)
+      ≡ Some ((u ++ (x ∷ (13 ∷ (10 ∷ [])))) ++ fields_wire ws, body)
+split-fields [] u x body hx _ =
+    let s = u ++ (x ∷ (13 ∷ (10 ∷ []))) in
+    let c13 : complete (s ++ [ 13 ]) ≡ false = complete-not-lf s 13 refl in
+    let shape : (s ++ [ 13 ]) ++ [ 10 ] ≡ u ++ (x ∷ (13 ∷ (10 ∷ (13 ∷ (10 ∷ []))))) = grind (append_assoc) in
+    let c10 : complete ((s ++ [ 13 ]) ++ [ 10 ]) ≡ true = rw (shape) (complete-end u x) in
+    let n : all_crlf ((s ++ [ 13 ]) ++ [ 10 ]) ≡ false = rw (shape) (crlf-end u x _ hx) in
+    let back : (s ++ [ 13 ]) ++ [ 10 ] ≡ s ++ fields_wire [] = grind (append_assoc) in
+    grind (c13, c10, n, back)
+split-fields (w ∷ ws) u x body hx h =
+    let s = u ++ (x ∷ (13 ∷ (10 ∷ []))) in
+    let ll = line-last (wire w) h.0 in
+    let e1 : fields_wire (w ∷ ws) ++ body ≡ wire w ++ (13 ∷ (10 ∷ (fields_wire ws ++ body))) = grind (append_assoc) in
+    let st = split-line s (wire w) (fields_wire ws ++ body) h.0 in
+    let rec = split-fields ws (s ++ chop (wire w)) (lastb (wire w)) body ll.1 h.1 in
+    let back : ((s ++ chop (wire w)) ++ (lastb (wire w) ∷ (13 ∷ (10 ∷ [])))) ++ fields_wire ws ≡ s ++ fields_wire (w ∷ ws) =
+      grind (append_assoc, ll.0) in
+    ap (λ z. split_from s z) e1 ∙ st ∙ rec ∙ ap (λ z. Some (z, body)) back
+
+-- ---- A response, as status line, field wires and content ----
+
+abbrev pub sline : List ℕ → List ℕ → List ℕ
+sline code reason = w_http11 ++ (32 ∷ (code ++ (32 ∷ reason)))
+
+abbrev pub wires : List (List ℕ × List ℕ) → List Wire
+wires [] = []
+wires (f ∷ fs) = (f.0, [ 32 ], f.1, []) ∷ wires fs
+
+pub wires-lines : (fs : List (List ℕ × List ℕ)) (body : List ℕ)
+    → field_lines fs ++ (13 ∷ (10 ∷ body)) ≡ fields_wire (wires fs) ++ body
+wires-lines [] body = refl
+wires-lines (f ∷ fs) body = grind (wires-lines fs body, append_assoc)
+
+pub wires-named : (fs : List (List ℕ × List ℕ)) → named (wires fs) ≡ fs
+wires-named [] = refl
+wires-named (f ∷ fs) = grind (wires-named fs)
+
+pub wires-ok : (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → wires_ok (wires fs) ≡ true
+wires-ok [] _ = refl
+wires-ok (f ∷ fs) h = grind (h, wires-ok fs (grind (h)))
+
+pub wires-lines-ok : (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → Lines (wires fs)
+wires-lines-ok [] _ = tt
+wires-lines-ok (f ∷ fs) h =
+    let w : Wire = (f.0, [ 32 ], f.1, []) in
+    let ok : wire_ok w ≡ true = grind (h) in
+    let ne : 1 ≤ length (wire w) = grind (length-append) in
+    ((ne, wire-avoid 13 refl refl refl w ok, wire-avoid 10 refl refl refl w ok), wires-lines-ok fs (grind (h)))
+
+pub render-shape : (r : Resp) → render r ≡ sline r.0 r.1 ++ (13 ∷ (10 ∷ (fields_wire (wires r.2) ++ r.3)))
+render-shape r = grind (wires-lines r.2 r.3, append_assoc)
+
+pub digits-avoid : (c : ℕ) (xs : List ℕ) → (leb 48 c && leb c 57) ≡ false → digits xs ≡ true → find c xs ≡ None
+digits-avoid c [] _ _ = refl
+digits-avoid c (x ∷ r) hc h = grind (h, hc, digits-avoid c r hc (grind (h)))
+
+pub reason-avoid : (c : ℕ) (xs : List ℕ) → reason_char c ≡ false → reason_chars xs ≡ true → find c xs ≡ None
+reason-avoid c [] _ _ = refl
+reason-avoid c (x ∷ r) hc h = grind (h, hc, reason-avoid c r hc (grind (h)))
+
+pub sline-avoid : (c : ℕ) (code reason : List ℕ) → (leb 48 c && leb c 57) ≡ false → reason_char c ≡ false
+    → eqb c 32 ≡ false → eqb c 72 ≡ false → eqb c 84 ≡ false → eqb c 80 ≡ false → eqb c 47 ≡ false
+    → eqb c 49 ≡ false → eqb c 46 ≡ false
+    → status_code code ≡ true → reason_chars reason ≡ true → find c (sline code reason) ≡ None
+sline-avoid c code reason hd hr h32 h72 h84 h80 h47 h49 h46 sc rc =
+    let fc : find c code ≡ None = digits-avoid c code hd (grind (sc)) in
+    let fr : find c reason ≡ None = reason-avoid c reason hr rc in
+    let tail : find c (32 ∷ (code ++ (32 ∷ reason))) ≡ None =
+      find-cons-none c 32 _ (grind (h32)) (find-append-none c code _ fc (find-cons-none c 32 reason (grind (h32)) fr)) in
+    let w : find c w_http11 ≡ None = grind (h72, h84, h80, h47, h49, h46) in
+    find-append-none c w_http11 (32 ∷ (code ++ (32 ∷ reason))) w tail
+
+pub sline-status : (code reason : List ℕ) → status_code code ≡ true → reason_chars reason ≡ true
+    → (status_line (sline code reason) ≡ true) × (status_of (sline code reason) ≡ code)
+sline-status [] reason sc rc = absurd (grind (sc))
+sline-status (a ∷ []) reason sc rc = absurd (grind (sc))
+sline-status (a ∷ (b ∷ [])) reason sc rc = absurd (grind (sc))
+sline-status (a ∷ (b ∷ (c ∷ []))) reason sc rc = (grind (sc, rc), grind)
+sline-status (a ∷ (b ∷ (c ∷ (d ∷ r)))) reason sc rc = absurd (grind (sc))
+
+pub drop-len : (a b : List ℕ) → drop (length a) (a ++ b) ≡ b
+drop-len [] b = refl
+drop-len (x ∷ r) b = drop-len r b
+
+pub drop-len2s : (a b : List ℕ) (x y : ℕ) → drop (suc (suc (length a))) (a ++ (x ∷ (y ∷ b))) ≡ b
+drop-len2s [] b x y = refl
+drop-len2s (z ∷ r) b x y = drop-len2s r b x y
+
+pub drop-len2 : (a b : List ℕ) (x y : ℕ) → drop (length a + 2) (a ++ (x ∷ (y ∷ b))) ≡ b
+drop-len2 a b x y =
+    let e : length a + 2 ≡ suc (suc (length a)) = grind in
+    rw (e) (drop-len2s a b x y)
+
+-- ---- Theorem ----
+
+-- A response with a 3-digit status code, a reason phrase, and token names with field-values
+-- parses, whatever those values; it is complete, framed by its head, exactly when the
+-- framing (9112 6.3) gives a length and the content has that length.
+pub render-ok : (r : Resp) (hd cn : Bool) → status_code r.0 ≡ true → reason_chars r.1 ≡ true → fields_wf r.2 ≡ true
+    → resp_okb hd cn (render r) ≡ (eqb (resp_frame hd cn r.0 r.2).0 0 && eqb (length r.3) (resp_frame hd cn r.0 r.2).1)
+render-ok r hd cn sc rc fw =
+    let sl = sline r.0 r.1 in
+    let fws = fields_wire (wires r.2) in
+    let n13 : find 13 sl ≡ None = sline-avoid 13 r.0 r.1 refl refl refl refl refl refl refl refl refl sc rc in
+    let n10 : find 10 sl ≡ None = sline-avoid 10 r.0 r.1 refl refl refl refl refl refl refl refl refl sc rc in
+    let ne : 1 ≤ length sl = grind (length-append) in
+    let ll = line-last sl (ne, n13, n10) in
+    let lines = wires-lines-ok r.2 fw in
+    let sp : split_head (render r) ≡ Some (sl ++ (13 ∷ (10 ∷ fws)), r.3) =
+      let a : split_head (render r) ≡ split_from [] (sl ++ (13 ∷ (10 ∷ (fws ++ r.3)))) = ap (λ z. split_from [] z) (render-shape r) in
+      let b = split-line [] sl (fws ++ r.3) (ne, n13, n10) in
+      let c = split-fields (wires r.2) ([] ++ chop sl) (lastb sl) r.3 ll.1 lines in
+      let back : (([] ++ chop sl) ++ (lastb sl ∷ (13 ∷ (10 ∷ [])))) ++ fws ≡ sl ++ (13 ∷ (10 ∷ fws)) =
+        grind (append_assoc, ll.0) in
+      a ∙ b ∙ c ∙ ap (λ z. Some (z, r.3)) back in
+    let fi : find 13 (sl ++ (13 ∷ (10 ∷ fws))) ≡ Some (length sl) = find-after-at 13 sl _ n13 in
+    let tk : take (length sl) (sl ++ (13 ∷ (10 ∷ fws))) ≡ sl = take-at sl _ 13 in
+    let dr : drop (length sl) (sl ++ (13 ∷ (10 ∷ fws))) ≡ 13 ∷ (10 ∷ fws) = drop-len sl (13 ∷ (10 ∷ fws)) in
+    let dr2 : drop (length sl + 2) (sl ++ (13 ∷ (10 ∷ fws))) ≡ fws = drop-len2 sl fws 13 10 in
+    let ss = sline-status r.0 r.1 sc rc in
+    let sc2 : scan_head fws [] false true sl [] ≡ Some (sl, r.2) =
+      fields-complete (wires r.2) sl [] (wires-ok r.2 fw) ∙ ap (λ z. Some (sl, z)) (wires-named r.2) in
+    grind (sp, fi, tk, dr, dr2, ss.0, ss.1, sc2)
+
+-- ---- The Date field (RFC 9110 5.6.7, 6.6.1) ----
+
+pub fc-app : (a b : List ℕ) → field_chars (a ++ b) ≡ (field_chars a && field_chars b)
+fc-app [] b = refl
+fc-app (x ∷ r) b = grind (fc-app r b)
+
+pub fc-digit : (n : ℕ) → field_char (48 + n % 10) ≡ true
+fc-digit n = grind
+
+pub fc-two : (n : ℕ) → field_chars (two n) ≡ true
+fc-two n = grind (fc-digit (n / 10), fc-digit n)
+
+pub fc-four : (n : ℕ) → field_chars (four n) ≡ true
+fc-four n = grind (fc-digit (n / 1000), fc-digit (n / 100), fc-digit (n / 10), fc-digit n)
+
+pub fc-day : (w : ℕ) → field_chars (day_name w) ≡ true
+fc-day w = grind
+
+pub fc-month : (m : ℕ) → field_chars (month_name m) ≡ true
+fc-month m = grind
+
+pub fc-imf : (t : ℕ) (c : ℕ × ℕ × ℕ) → field_chars (imf_parts t c) ≡ true
+fc-imf t c =
+    let w = (t / 86400 + 4) % 7 in
+    let tod : field_chars (tod_part t) ≡ true =
+      grind (fc-app (two (t % 86400 / 3600)) (58 ∷ (two (t % 3600 / 60) ++ (58 ∷ two (t % 60)))),
+        fc-app (two (t % 3600 / 60)) (58 ∷ two (t % 60)), fc-two (t % 86400 / 3600), fc-two (t % 3600 / 60), fc-two (t % 60)) in
+    let dp : field_chars (date_part c) ≡ true =
+      grind (fc-app (two c.2) (32 ∷ (month_name c.1 ++ (32 ∷ four c.0))), fc-app (month_name c.1) (32 ∷ four c.0),
+        fc-two c.2, fc-month c.1, fc-four c.0) in
+    grind (fc-app (day_name w) (44 ∷ (32 ∷ (date_part c ++ (32 ∷ (tod_part t ++ (32 ∷ w_GMT)))))),
+      fc-app (date_part c) (32 ∷ (tod_part t ++ (32 ∷ w_GMT))), fc-app (tod_part t) (32 ∷ w_GMT), fc-day w, dp, tod)
+
+pub sv-day : (w : ℕ) (q : List ℕ) → starts_vchar (day_name w ++ q) ≡ true
+sv-day w q = grind
+
+pub ev-cons : (x : ℕ) (b : List ℕ) → 1 ≤ length b → ends_vchar (x ∷ b) ≡ ends_vchar b
+ev-cons x [] h = absurd (grind (h))
+ev-cons x (y ∷ r) h = grind
+
+pub ev-app : (a b : List ℕ) → 1 ≤ length b → ends_vchar (a ++ b) ≡ ends_vchar b
+ev-app [] b h = refl
+ev-app (x ∷ r) b h =
+    let l : 1 ≤ length (r ++ b) = grind (h, len-app-ge r b) in
+    ev-cons x (r ++ b) l ∙ ev-app r b h
+
+pub ev-imf : (t : ℕ) (c : ℕ × ℕ × ℕ) → ends_vchar (imf_parts t c) ≡ true
+ev-imf t c =
+    let g = 32 ∷ w_GMT in
+    let tg = tod_part t ++ g in
+    let r3 = 32 ∷ tg in
+    let dr = date_part c ++ r3 in
+    let r1 = 44 ∷ (32 ∷ dr) in
+    let e1 : ends_vchar (day_name ((t / 86400 + 4) % 7) ++ r1) ≡ ends_vchar r1 = ev-app (day_name ((t / 86400 + 4) % 7)) r1 grind in
+    let e2 : ends_vchar r1 ≡ ends_vchar (32 ∷ dr) = ev-cons 44 (32 ∷ dr) grind in
+    let e3 : ends_vchar (32 ∷ dr) ≡ ends_vchar dr = ev-cons 32 dr (grind (len-app-ge (date_part c) r3)) in
+    let e4 : ends_vchar dr ≡ ends_vchar r3 = ev-app (date_part c) r3 grind in
+    let e5 : ends_vchar r3 ≡ ends_vchar tg = ev-cons 32 tg (grind (len-app-ge (tod_part t) g)) in
+    let e6 : ends_vchar tg ≡ ends_vchar g = ev-app (tod_part t) g grind in
+    let e7 : ends_vchar g ≡ true = refl in
+    e1 ∙ e2 ∙ e3 ∙ e4 ∙ e5 ∙ e6 ∙ e7
+
+-- Every IMF-fixdate the server can write is a valid field value.
+pub imf-parts-value : (t : ℕ) (c : ℕ × ℕ × ℕ) → field_value (imf_parts t c) ≡ true
+imf-parts-value t c = grind (fc-imf t c, sv-day ((t / 86400 + 4) % 7) (44 ∷ (32 ∷ (date_part c ++ (32 ∷ (tod_part t ++ (32 ∷ w_GMT)))))), ev-imf t c)
+
+pub imf-value : (t : ℕ) → field_value (imf t) ≡ true
+imf-value t = imf-parts-value t (civil t)
+
+-- Date is not a framing field: the framing of a response does not change with it.
+pub ln-skip : (f : List ℕ × List ℕ) (fs : List (List ℕ × List ℕ)) (n : List ℕ) (o : Option (List ℕ))
+    → ieq f.0 n ≡ false → last_named fs n ≡ o → last_named (f ∷ fs) n ≡ last_named fs n
+ln-skip f fs n None h e = grind (h, e)
+ln-skip f fs n (Some v) h e = grind (h, e)
+
+pub frame-date : (d : List ℕ) (hd cn : Bool) (code : List ℕ) (fs : List (List ℕ × List ℕ))
+    → resp_frame hd cn code (f_date d ∷ fs) ≡ resp_frame hd cn code fs
+frame-date d hd cn code fs =
+    let it : ieq [ 68, 97, 116, 101 ] w_transfer_encoding ≡ false = refl in
+    let ic : ieq [ 68, 97, 116, 101 ] w_content_length ≡ false = refl in
+    let ct : count_named (f_date d ∷ fs) w_transfer_encoding ≡ count_named fs w_transfer_encoding = grind (it) in
+    let cc : count_named (f_date d ∷ fs) w_content_length ≡ count_named fs w_content_length = grind (ic) in
+    let fc : first_named (f_date d ∷ fs) w_content_length ≡ first_named fs w_content_length = grind (ic) in
+    let lt : last_named (f_date d ∷ fs) w_transfer_encoding ≡ last_named fs w_transfer_encoding =
+      ln-skip (f_date d) fs w_transfer_encoding _ it refl in
+    grind (ct, cc, fc, lt)
+
+-- Adding a valid Date field in front keeps a well-formed response complete.
+pub dated-ok : (d : List ℕ) (r : Resp) (hd cn : Bool) → field_value d ≡ true → status_code r.0 ≡ true
+    → reason_chars r.1 ≡ true → fields_wf r.2 ≡ true → resp_okb hd cn (render r) ≡ true
+    → resp_okb hd cn (render (dated d r)) ≡ true
+dated-ok d r hd cn v sc rc fw h =
+    let fw2 : fields_wf (f_date d ∷ r.2) ≡ true = grind (v, fw) in
+    let a = render-ok (dated d r) hd cn sc rc fw2 in
+    let b = render-ok r hd cn sc rc fw in
+    let f = frame-date d hd cn r.0 r.2 in
+    grind (a, b, f, h)
+
+-- RFC 9111: the Cache-Control field is not a framing field either.
+pub frame-cc : (k : ℕ) (hd cn : Bool) (code : List ℕ) (fs : List (List ℕ × List ℕ))
+    → resp_frame hd cn code (f_cc k ∷ fs) ≡ resp_frame hd cn code fs
+frame-cc k hd cn code fs =
+    let it : ieq (f_cc k).0 w_transfer_encoding ≡ false = refl in
+    let ic : ieq (f_cc k).0 w_content_length ≡ false = refl in
+    let ct : count_named (f_cc k ∷ fs) w_transfer_encoding ≡ count_named fs w_transfer_encoding = grind (it) in
+    let cc : count_named (f_cc k ∷ fs) w_content_length ≡ count_named fs w_content_length = grind (ic) in
+    let fc : first_named (f_cc k ∷ fs) w_content_length ≡ first_named fs w_content_length = grind (ic) in
+    let lt : last_named (f_cc k ∷ fs) w_transfer_encoding ≡ last_named fs w_transfer_encoding =
+      ln-skip (f_cc k) fs w_transfer_encoding _ it refl in
+    grind (ct, cc, fc, lt)
+
+-- The Cache-Control field is a token name and a valid value, whatever the reply.
+pub cc-wf : (k : ℕ) → (token (f_cc k).0 && field_value (f_cc k).1) ≡ true
+cc-wf k = go (page_reply k) refl
+  where
+    go : (b : Bool) → page_reply k ≡ b → (token (f_cc k).0 && field_value (f_cc k).1) ≡ true
+    go true e = grind (e)
+    go false e = grind (e)
+
+-- Adding Cache-Control in front keeps a well-formed response well formed and complete.
+pub cached-ok : (k : ℕ) (r : Resp) (hd cn : Bool) → status_code r.0 ≡ true
+    → reason_chars r.1 ≡ true → fields_wf r.2 ≡ true → resp_okb hd cn (render r) ≡ true
+    → (fields_wf (cached k r).2 ≡ true) × (resp_okb hd cn (render (cached k r)) ≡ true)
+cached-ok k r hd cn sc rc fw h =
+    let fw2 : fields_wf (f_cc k ∷ r.2) ≡ true = grind (cc-wf k, fw) in
+    let a = render-ok (cached k r) hd cn sc rc fw2 in
+    let b = render-ok r hd cn sc rc fw in
+    let f = frame-cc k hd cn r.0 r.2 in
+    (fw2, grind (a, b, f, h))

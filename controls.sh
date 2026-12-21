@@ -1,0 +1,250 @@
+#!/bin/bash
+# Negative controls: each mutation must make the checker refuse.
+# Usage: ./controls.sh [--log-dir DIR] [FILE]   (FILE defaults to controls.txt)
+# Lines in FILE: [prefix: ]<old text> ||| <new text> ("\n" for a newline). The prefix picks the
+# file and the trial (table below); no prefix means http/src/lib.rt with dev.sh.
+# To add a source file, add one row to the table.
+#
+# Every control ends as exactly one of:
+#   refused   the trial failed with a checker diagnostic in the mutated crate
+#             (kind "proof": unproved goals or a failed equation; kind "compile": only type or
+#             name errors, so the contract is guarded by typing alone)
+#   survived  the trial passed: the contract does not catch this mutation
+#   harness   anything else (missing script, lock or Docker failure, timeout, no diagnostic,
+#             diagnostics only in other crates, a mutation that does not apply)
+# Survivors, harness errors and setup failures make the run fail.
+#
+# Mutations go to a disposable snapshot of this checkout (tracked and untracked sources), never
+# to the checkout itself: editing or merging here during a run is safe, and an interruption
+# removes the snapshot. Each needed trial first runs once unmutated and must pass. Each trial
+# takes the shared build lock on its own, so other jobs get turns in between.
+# Results: DIR (default logs/controls-<time>/) gets one log per control, results.tsv and summary.txt.
+# Knobs: CONTROLS_TIMEOUT (seconds per trial, default 3600), CONTROLS_LOCK (lock file, for tests).
+set -uo pipefail
+{  # bash reads scripts as it goes: parse all of it first, so edits during a run are safe
+#        prefix      file                  trial
+targets=("|          http/src/lib.rt       ./dev.sh"
+         "web|       src/main.rt           ./webdev.sh"
+         "tls|       tls/src/lib.rt        ./tlsdev.sh"
+         "secret|    tls/src/secret.rt     ./tlsdev.sh"
+         "tlsweb|    tlsweb/src/main.rt    ./tlswebdev.sh"
+         "h2|        h2/src/lib.rt         ./h2dev.sh"
+         "h2engine|  h2/src/engine.rt      ./h2dev.sh"
+         "hpack|     h2/src/hpack.rt       ./h2dev.sh"
+         "h2serve|   h2/src/serve.rt       ./h2dev.sh")
+
+die() { echo "controls: setup failed: $*" >&2; exit 2; }
+here="$(cd "$(dirname "$0")" && pwd)"
+logdir=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --log-dir) [[ $# -ge 2 ]] || die "--log-dir needs a directory"; logdir="$2"; shift 2 ;;
+        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        *) break ;;
+    esac
+done
+[[ $# -le 1 ]] || die "too many arguments"
+root="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" || die "$here is not in a git checkout"
+ctl="${1:-controls.txt}"
+[[ -f "$ctl" || "$ctl" == /* ]] || ctl="$root/$ctl"
+[[ -f "$ctl" ]] || die "no control file: $ctl"
+ctl="$(cd "$(dirname "$ctl")" && pwd)/$(basename "$ctl")"
+timeout="${CONTROLS_TIMEOUT:-3600}"
+[[ "$timeout" =~ ^[0-9]+$ && "$timeout" -gt 0 ]] || die "CONTROLS_TIMEOUT must be a positive number of seconds"
+lock="${CONTROLS_LOCK:-}"
+if [[ -z "$lock" ]]; then
+    common="$(cd "$root" && git rev-parse --git-common-dir)" || die "no git common dir"
+    lock="$(cd "$root" && cd "$common" && pwd)/build.lock"
+fi
+rev="$(git -C "$root" rev-parse HEAD 2>/dev/null)" || die "no HEAD revision"
+dirty="$(git -C "$root" status --porcelain --untracked-files=normal 2>/dev/null)"
+[[ -n "$dirty" ]] && rev="$rev+dirty"
+[[ -n "$logdir" ]] || logdir="$root/logs/controls-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$logdir" || die "cannot make $logdir"
+logdir="$(cd "$logdir" && pwd)"
+
+# --- snapshot ------------------------------------------------------------------------------
+work="$(mktemp -d "${TMPDIR:-/tmp}/rattle-controls.XXXXXX")" || die "mktemp failed"
+child=""
+cleanup() { [[ -n "$child" ]] && kill -TERM "$child" 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+trap 'echo "controls: interrupted; snapshot removed, checkout untouched" >&2; cleanup; trap - EXIT; exit 130' INT TERM HUP
+cp "$ctl" "$work/controls.txt" || die "cannot read $ctl"
+(cd "$root" && git ls-files -z -co --exclude-standard) | python3 -c '
+import os, shutil, sys
+root, dst = sys.argv[1], sys.argv[2]
+for rel in sys.stdin.buffer.read().decode().split("\0"):
+    if not rel or rel.startswith(("logs/", "out/")): continue
+    src = os.path.join(root, rel)
+    if not os.path.lexists(src): continue
+    out = os.path.join(dst, rel); os.makedirs(os.path.dirname(out), exist_ok=True)
+    if os.path.islink(src): os.symlink(os.readlink(src), out)
+    elif os.path.isfile(src): shutil.copy2(src, out)
+' "$root" "$work/tree" || die "snapshot failed"
+[[ -d "$work/tree" ]] || die "snapshot is empty"
+if [[ -n "$dirty" ]]; then
+    { git -C "$root" diff HEAD; printf '\n# untracked\n'; git -C "$root" ls-files -o --exclude-standard; } > "$logdir/source.diff"
+fi
+for t in "${targets[@]}"; do
+    read -r f _ <<<"${t#*|}"
+    [[ -f "$work/tree/$f" ]] || continue
+    mkdir -p "$work/base/$(dirname "$f")"; cp "$work/tree/$f" "$work/base/$f"
+done
+
+# --- trials ------------------------------------------------------------------------------
+# run_trial SCRIPT LOG: run the snapshot's copy of SCRIPT under the shared lock, with a timeout.
+run_trial() {
+    local script="$work/tree/${1#./}" log="$2" status
+    if [[ ! -x "$script" ]]; then
+        echo "controls-runner: trial script missing: $1" > "$log"; return 127
+    fi
+    RW_LOCK_HELD=1 perl -MFcntl=:flock -MPOSIX=:sys_wait_h -e '
+        my ($lock, $limit, @cmd) = @ARGV;
+        open(my $f, ">>", $lock) or do { print "controls-runner: lock unavailable: $!\n"; exit 125 };
+        unless (flock($f, LOCK_EX | LOCK_NB)) {
+            print STDERR "build queue: waiting for another container job\n";
+            flock($f, LOCK_EX) or do { print "controls-runner: lock unavailable: $!\n"; exit 125 };
+        }
+        my $pid = fork() // do { print "controls-runner: fork failed: $!\n"; exit 125 };
+        if (!$pid) { setpgrp(0, 0); exec @cmd or do { print "controls-runner: exec failed: $!\n"; exit 125 } }
+        my $stop = sub { kill "TERM", -$pid; sleep 2; kill "KILL", -$pid; waitpid($pid, 0); exit 130 };
+        $SIG{TERM} = $SIG{INT} = $SIG{HUP} = $stop;
+        $SIG{ALRM} = sub { kill "TERM", -$pid; sleep 2; kill "KILL", -$pid; waitpid($pid, 0);
+                           print "\ncontrols-runner: timeout after ${limit}s\n"; exit 124 };
+        alarm $limit;
+        waitpid($pid, 0);
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8);' "$lock" "$timeout" "$script" < /dev/null > "$log" 2>&1 &
+    child=$!
+    wait "$child"; status=$?
+    child=""
+    return $status
+}
+
+# classify STATUS LOG FILE -> "outcome<TAB>kind<TAB>reason"
+classify() {
+    python3 - "$@" <<'PY'
+import re, sys
+status, log, f = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+text = open(log, errors="replace").read()
+lines = text.splitlines()
+def out(o, k, r): print(f"{o}\t{k}\t{' '.join(r.split())[:300]}"); sys.exit(0)
+for m in ("controls-runner: timeout", "controls-runner: lock", "controls-runner: trial script missing",
+          "controls-runner: exec failed", "controls-runner: fork failed"):
+    for l in lines:
+        if l.startswith(m): out("harness", "-", l[len("controls-runner: "):])
+passed = re.search(r"^\S+ passes its trial", text, re.M)
+if status == 0:
+    if passed: out("survived", "-", "trial passed")
+    out("harness", "-", "trial exited 0 without 'passes its trial'")
+# Checker diagnostics: "error: msg" then, within a few lines, "--> path:line:col".
+diags = []
+for i, l in enumerate(lines):
+    m = re.match(r"error(\[\w+\])?: (.*)", l)
+    if not m: continue
+    loc = None
+    for l2 in lines[i + 1:i + 4]:
+        m2 = re.match(r"\s*--> (\S+?):(\d+):(\d+)\s*$", l2)
+        if m2: loc = f"{m2.group(1)}:{m2.group(2)}"; break
+        if l2.startswith("error"): break
+    diags.append((m.group(2), loc))
+# The plain web server (src/, specs/, proofs/ here) is web/ in the container.
+comp = ("src/", "specs/", "proofs/", "web/") if f.startswith("src/") else (f.split("/")[0] + "/",)
+# Proof failures: unproved goals and failed tactics anywhere, and any error in a .antt proof
+# except naming and typing ones (a missing field or name, privacy, arity).
+goal = re.compile(r"has goals that|this hole needs|found no proof|goal does not follow|limit of splits")
+typing = re.compile(r"has no field|has no `|can be named from here|is private|field here is private"
+                    r"|doesn't implement|not in scope|argument\(s\) but has|is not a constructor|components but its type")
+mine = [(m, l) for m, l in diags if (l and l.startswith(comp)) or (not l and goal.search(m))]
+if not mine:
+    if diags:
+        locs = sorted({l or "?" for _, l in diags})
+        out("harness", "-", f"exit {status}; diagnostics only outside {comp[0]}: " + ", ".join(locs[:5]))
+    tail = next((l for l in reversed(lines) if l.strip()), "")
+    out("harness", "-", f"exit {status}; no checker diagnostic; last line: {tail}")
+proof = [(m, l) for m, l in mine if goal.search(m) or (l and l.split(":")[0].endswith(".antt") and not typing.search(m))]
+m, l = (proof or mine)[0]
+out("refused", "proof" if proof else "compile", f"{m} @ {l or 'no location'}")
+PY
+}
+
+# --- parse ---------------------------------------------------------------------------------
+n=0; trials=""
+: > "$work/plan"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
+    raw="$line"; file=http/src/lib.rt; check=./dev.sh
+    for t in "${targets[@]}"; do
+        p="${t%%|*}"; read -r f c <<<"${t#*|}"
+        if [[ -n "$p" && "$line" == "$p: "* ]]; then line="${line#"$p: "}"; file=$f; check=$c; break; fi
+    done
+    id="L$n-$(printf '%s' "$raw" | shasum | cut -c1-8)"
+    printf '%s\t%s\t%s\t%s\n' "$id" "$file" "$check" "$line" >> "$work/plan"
+    [[ " $trials " == *" $check "* ]] || trials="$trials $check"
+done < "$work/controls.txt"
+total=$(wc -l < "$work/plan" | tr -d ' ')
+[[ "$total" -gt 0 ]] || die "no controls in $ctl"
+echo "controls: $total controls from $ctl at $rev; logs in $logdir"
+
+# --- baseline: every needed trial passes unmutated -----------------------------------------
+for check in $trials; do
+    blog="$logdir/baseline-$(basename "$check" .sh).log"
+    run_trial "$check" "$blog"; st=$?
+    if [[ $st -ne 0 ]] || ! grep -qE '^[^ ]+ passes its trial' "$blog"; then
+        die "$check does not pass unmutated (exit $st, see $blog)"
+    fi
+    echo "baseline: $check passes"
+done
+
+# --- mutants -------------------------------------------------------------------------------
+printf 'id\toutcome\tkind\tfile\ttrial\trevision\treason\n' > "$logdir/results.tsv"
+i=0
+while IFS=$'\t' read -r id file check line; do
+    i=$((i + 1))
+    old="${line%% ||| *}"; new="${line#* ||| }"
+    clog="$logdir/$id.log"
+    st=""
+    tree="$work/tree/$file"
+    if [[ ! -f "$work/base/$file" ]]; then
+        echo "controls-runner: source file missing in snapshot: $file" > "$clog"; st=1
+        res=$(printf 'harness\t-\tsource file missing: %s' "$file")
+    else
+        cp "$work/base/$file" "$tree"
+        if ! F="$tree" OLD="$old" NEW="$new" python3 -c '
+import os, sys
+p = os.environ["F"]; o = os.environ["OLD"].replace("\\n", "\n"); n = os.environ["NEW"].replace("\\n", "\n")
+s = open(p, newline="").read()
+if s.count(o) != 1: sys.exit(f"old text occurs {s.count(o)} times")
+if o == n: sys.exit("old and new text are equal")
+open(p, "w", newline="").write(s.replace(o, n))' > "$clog" 2>&1; then
+            res=$(printf 'harness\t-\tmutation does not apply: %s' "$(tail -1 "$clog")")
+        else
+            run_trial "$check" "$clog"; st=$?
+            res=$(classify "$st" "$clog" "$file") || res=$(printf 'harness\t-\tclassifier failed')
+        fi
+        cp "$work/base/$file" "$tree"
+    fi
+    IFS=$'\t' read -r outcome kind reason <<<"$res"
+    { printf '\n== control %s\nfile: %s\ntrial: %s\nrevision: %s\nold: %s\nnew: %s\nstatus: %s\noutcome: %s (%s)\nreason: %s\n' \
+        "$id" "$file" "$check" "$rev" "$old" "$new" "${st:-none}" "$outcome" "$kind" "$reason"; } >> "$clog"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$outcome" "$kind" "$file" "$check" "$rev" "$reason" >> "$logdir/results.tsv"
+    tag="$outcome"; [[ "$outcome" == refused ]] && tag="refused($kind)"
+    echo "[$i/$total] $tag $id: $reason"
+done < "$work/plan"
+
+# --- summary -------------------------------------------------------------------------------
+{
+    echo "controls: $total from $ctl at $rev"
+    for o in refused survived harness; do
+        echo "$o: $(awk -F'\t' -v o="$o" 'NR > 1 && $2 == o' "$logdir/results.tsv" | wc -l | tr -d ' ')"
+    done
+    echo "refused by compile errors only: $(awk -F'\t' 'NR > 1 && $3 == "compile"' "$logdir/results.tsv" | wc -l | tr -d ' ')"
+    for o in survived harness; do
+        awk -F'\t' -v o="$o" 'NR > 1 && $2 == o { print o ": " $1 " " $4 ": " $7 }' "$logdir/results.tsv"
+    done
+    awk -F'\t' 'NR > 1 && $3 == "compile" { print "compile-only: " $1 " " $4 ": " $7 }' "$logdir/results.tsv"
+} > "$logdir/summary.txt"
+cat "$logdir/summary.txt"
+bad=$(awk -F'\t' 'NR > 1 && $2 != "refused"' "$logdir/results.tsv" | wc -l | tr -d ' ')
+[[ "$bad" -eq 0 ]] && exit 0 || exit 1
+}

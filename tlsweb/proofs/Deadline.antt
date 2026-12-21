@@ -1,0 +1,80 @@
+-- RFC 9112 9.5 (idle deadline): a completed sweep of the event loop ends every slot past its deadline.
+-- What is assumed about the clock and the sweep is in HTTP-PLAN.md ("The deadline").
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌≡◌, ◌<◌, ◌≤◌, ℕ, refl, length, Some, ◌⊎◌, inl, inr, ◌+◌
+from native.List use get_elem?, set
+from std.Path use sym, ◌∙◌
+from Rattle.tlsweb.contracts use Conn-Value
+from Rattle.tlsweb.specs use Live, free, slot_of, Stage, Every
+
+-- A slot past its deadline: live, and its deadline (10 s after its last move) is before the clock.
+abbrev pub Expired : ℕ → Conn-Value → Type 0
+Expired now k = (¬ (k.tag ≡ 0)) × (k.until < now)
+
+-- The sweep so far: none of the first i slots is past its deadline.
+abbrev pub Swept : ℕ → List Conn-Value → ℕ → Type 0
+Swept i conns now = (j : ℕ) (v : Conn-Value) → j < i → get_elem? conns j ≡ Some v → v.until < now → v.tag ≡ 0
+
+pub get-set-same : {A : Type 0} (l : List A) (i : ℕ) (a : A) → i < length l → get_elem? (set l i a) i ≡ Some a
+get-set-same [] i a h = absurd (grind (h))
+get-set-same (x ∷ r) zero a h = refl
+get-set-same (x ∷ r) (suc i) a h = get-set-same r i a (grind (h))
+
+pub get-set-other : {A : Type 0} (l : List A) (i j : ℕ) (a : A) → ¬ (j ≡ i) → get_elem? (set l i a) j ≡ get_elem? l j
+get-set-other [] i j a h = refl
+get-set-other (x ∷ r) zero zero a h = absurd (h refl)
+get-set-other (x ∷ r) zero (suc j) a h = refl
+get-set-other (x ∷ r) (suc i) zero a h = refl
+get-set-other (x ∷ r) (suc i) (suc j) a h = get-set-other r i j a (λ e. h (grind (e)))
+
+pub get-some-lt : {A : Type 0} (l : List A) (j : ℕ) (v : A) → get_elem? l j ≡ Some v → j < length l
+get-some-lt [] j v h = absurd (grind (h))
+get-some-lt (x ∷ r) zero v h = grind
+get-some-lt (x ∷ r) (suc j) v h = grind (get-some-lt r j v (grind (h)))
+
+pub lt-succ : (j i : ℕ) → j < suc i → (j < i) ⊎ (j ≡ i)
+lt-succ zero zero h = inr refl
+lt-succ zero (suc i) h = inl (grind)
+lt-succ (suc j) zero h = absurd (grind (h))
+lt-succ (suc j) (suc i) h = elim (lt-succ j i (grind (h))) [ inl a ↦ inl (grind (a)) | inr a ↦ inr (grind (a)) ]
+
+-- Nothing is swept before the first slot.
+pub swept-start : (conns : List Conn-Value) (now : ℕ) → Swept 0 conns now
+swept-start conns now j v lt = absurd (grind (lt))
+
+-- One slot more: expire ended the slot if its deadline had passed, and otherwise ended it or kept its deadline.
+pub swept-step : (conns : List Conn-Value) (i now n : ℕ) (old e : Conn-Value)
+    → n ≡ i + 1 → Swept i conns now → i < length conns → get_elem? conns i ≡ Some old
+    → (old.until < now → e.tag ≡ 0) → ((e.tag ≡ 0) ⊎ (e.until ≡ old.until))
+    → Swept n (set conns i e) now
+swept-step conns i now n old e N S L G T K j v lt g u = elim (lt-succ j i (grind (lt, N))) [
+    inl a ↦ S j v a (sym (get-set-other conns i j e (λ q. absurd (grind (a, q)))) ∙ g) u
+  | inr q ↦
+      let E : Some e ≡ Some v = sym (get-set-same conns i e L) ∙ rw (q) at g in
+      let V : e ≡ v = grind (E) in
+      elim K [ inl z ↦ rw (sym V) z | inr U ↦ rw (sym V) (T (rw (sym U) (rw (V) u))) ]
+  ]
+
+pub every-of : {P : Conn-Value → Type 0} (l : List Conn-Value)
+    → ((j : ℕ) (v : Conn-Value) → j < length l → get_elem? l j ≡ Some v → P v) → Every P l
+unfolding Every
+every-of [] f = tt
+every-of (x ∷ r) f = (f zero x (grind) refl, every-of r (λ j v lt g. f (suc j) v (grind (lt)) g))
+
+-- What main's no-op call `swept` requires where each sweep ends: no slot is past its deadline.
+pub swept-every : (conns : List Conn-Value) (i now : ℕ) → Swept i conns now → length conns ≤ i
+    → Every (λ k. k.until < now → k.tag ≡ 0) conns
+swept-every conns i now S L = every-of conns (λ j v lt g u. S j v (grind (lt, L)) g u)
+
+-- The deadline theorem: once the sweep has passed every slot, no slot is past its deadline,
+-- and every slot whose deadline passed is free in the spec's table (it was shut and closed).
+pub sweep-done : (conns : List Conn-Value) (i now : ℕ) → Swept i conns now → length conns ≤ i
+    → (j : ℕ) (v : Conn-Value) → get_elem? conns j ≡ Some v → v.until < now
+    → (v.tag ≡ 0) × ((st : Stage) → slot_of v.tag v.fd st v.inbox ≡ free)
+sweep-done conns i now S L j v g u =
+    let T = S j v (grind (get-some-lt conns j v g, L)) g u in
+    (T, λ st. rw (T) refl)
+
+pub none-expired : (conns : List Conn-Value) (i now : ℕ) → Swept i conns now → length conns ≤ i
+    → (j : ℕ) (v : Conn-Value) → get_elem? conns j ≡ Some v → ¬ (Expired now v)
+none-expired conns i now S L j v g x = x.0 (sweep-done conns i now S L j v g x.1).0

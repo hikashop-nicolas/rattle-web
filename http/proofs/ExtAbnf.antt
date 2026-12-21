@@ -1,0 +1,363 @@
+-- chunk-ext as RFC 9112 7.1.1 writes it, and the proof that the state machine in
+-- specs/ (exts 0) accepts exactly that language.
+--   chunk-ext     = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+--   chunk-ext-val = token / quoted-string
+--   quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+--   quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, not, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append
+from Rattle.http.specs use tchar, tchars, token, ows_char, ows_all, qdtext, ext_step, ext_end, exts
+
+abbrev pub qpair_char : ℕ → Bool
+qpair_char c = eqb c 9 || eqb c 32 || (leb 33 c && leb c 126) || leb 128 c
+
+pub data QBody : List ℕ → Type 0 where
+  qnil : QBody []
+  qtext : (c : ℕ) (q : List ℕ) → qdtext c ≡ true → QBody q → QBody (c ∷ q)
+  qpair : (c : ℕ) (q : List ℕ) → qpair_char c ≡ true → QBody q → QBody (92 ∷ (c ∷ q))
+
+pub data ExtVal : List ℕ → Type 0 where
+  tok : (t : List ℕ) → token t ≡ true → ExtVal t
+  quoted : (q : List ℕ) → QBody q → ExtVal (34 ∷ (q ++ [ 34 ]))
+
+-- BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ]
+pub data ExtOne : List ℕ → Type 0 where
+  bare : (w1 w2 n : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ExtOne (w1 ++ (59 ∷ (w2 ++ n)))
+  valued : (w1 w2 n w3 w4 v : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → ExtVal v
+    → ExtOne (w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ v)))))))
+
+pub data ChunkExt : List ℕ → Type 0 where
+  enil : ChunkExt []
+  econs : (x y : List ℕ) → ExtOne x → ChunkExt y → ChunkExt (x ++ y)
+
+-- The machine run as a partial function.
+abbrev pub ext_run : ℕ → List ℕ → Option ℕ
+ext_run st [] = Some st
+ext_run st (c ∷ r) = elim (ext_step st c) [ None ↦ None | Some s ↦ ext_run s r ]
+
+pub exts-run : (st : ℕ) (xs : List ℕ) → exts st xs ≡ elim (ext_run st xs) [ None ↦ false | Some s ↦ ext_end s ]
+exts-run st [] = refl
+exts-run st (c ∷ r) = go (ext_step st c) refl (λ s. exts-run s r)
+  where
+    go : (o : Option ℕ) → ext_step st c ≡ o
+      → ((s : ℕ) → exts s r ≡ elim (ext_run s r) [ None ↦ false | Some s' ↦ ext_end s' ])
+      → exts st (c ∷ r) ≡ elim (ext_run st (c ∷ r)) [ None ↦ false | Some s ↦ ext_end s ]
+    go None e _ = grind (e)
+    go (Some s) e k = grind (e, k s)
+
+pub run-append : (st : ℕ) (x y : List ℕ) (s : ℕ) → ext_run st x ≡ Some s → ext_run st (x ++ y) ≡ ext_run s y
+run-append st [] y s e = grind (e)
+run-append st (c ∷ r) y s e = go (ext_step st c) refl (λ m. run-append m r y s)
+  where
+    go : (o : Option ℕ) → ext_step st c ≡ o
+      → ((m : ℕ) → ext_run m r ≡ Some s → ext_run m (r ++ y) ≡ ext_run s y)
+      → ext_run st ((c ∷ r) ++ y) ≡ ext_run s y
+    go None e' _ = absurd (grind (e, e'))
+    go (Some m) e' k = grind (e', k m (grind (e, e')))
+
+-- Self loops.
+pub ows-loop : (st : ℕ) → (eqb st 1 || eqb st 3 || eqb st 4 || eqb st 7) ≡ true
+    → (w : List ℕ) → ows_all w ≡ true → ext_run st w ≡ Some st
+ows-loop st hs [] _ = refl
+ows-loop st hs (c ∷ r) h = grind (ows-loop st hs r (grind))
+
+pub tchars-loop : (st : ℕ) → (eqb st 2 || eqb st 5) ≡ true
+    → (t : List ℕ) → tchars t ≡ true → ext_run st t ≡ Some st
+tchars-loop st hs [] _ = refl
+tchars-loop st hs (c ∷ r) h = grind (tchars-loop st hs r (grind))
+
+pub qbody-loop : (q : List ℕ) → QBody q → ext_run 6 q ≡ Some 6
+qbody-loop _ qnil = refl
+qbody-loop _ (qtext c q h b) = grind (qbody-loop q b)
+qbody-loop _ (qpair c q h b) = grind (qbody-loop q b)
+
+-- From the end of an extension (or the start): BWS ";" reaches state 1.
+pub lead : (s : ℕ) → ext_end s ≡ true → (w : List ℕ) → ows_all w ≡ true → ext_run s (w ++ [ 59 ]) ≡ Some 1
+lead s hs [] _ = grind
+lead s hs (c ∷ r) h =
+    let first : ext_step s c ≡ Some (cond (eqb s 2) 3 7) = grind in
+    let loop : ext_run (cond (eqb s 2) 3 7) (r ++ [ 59 ]) ≡ Some 1 =
+      run-append (cond (eqb s 2) 3 7) r [ 59 ] (cond (eqb s 2) 3 7) (ows-loop _ (grind) r (grind)) ∙ grind in
+    grind (first, loop)
+
+-- BWS chunk-ext-name, from state 1.
+pub name-run : (w n : List ℕ) → ows_all w ≡ true → token n ≡ true → ext_run 1 (w ++ n) ≡ Some 2
+name-run w [] _ hn = absurd (grind)
+name-run w (c ∷ r) hw hn =
+    run-append 1 w (c ∷ r) 1 (ows-loop 1 refl w hw) ∙ grind (tchars-loop 2 refl r (grind))
+
+-- BWS "=" from state 2.
+pub eq-run : (w : List ℕ) → ows_all w ≡ true → ext_run 2 (w ++ [ 61 ]) ≡ Some 4
+eq-run [] _ = grind
+eq-run (c ∷ r) h = grind (run-append 3 r [ 61 ] 3 (ows-loop 3 refl r (grind)))
+
+-- BWS chunk-ext-val from state 4: a token ends in 5, a quoted string in 0.
+pub val-run : (w v : List ℕ) → ows_all w ≡ true → ExtVal v → (s : ℕ) × (ext_run 4 (w ++ v) ≡ Some s) × (ext_end s ≡ true)
+val-run w _ hw (tok [] ht) = absurd (grind)
+val-run w _ hw (tok (c ∷ r) ht) =
+    (5, run-append 4 w (c ∷ r) 4 (ows-loop 4 refl w hw) ∙ grind (tchars-loop 5 refl r (grind)), refl)
+val-run w _ hw (quoted q b) =
+    (0, run-append 4 w (34 ∷ (q ++ [ 34 ])) 4 (ows-loop 4 refl w hw)
+        ∙ grind (run-append 6 q [ 34 ] 6 (qbody-loop q b)), refl)
+
+pub one-run : (s : ℕ) → ext_end s ≡ true → (x : List ℕ) → ExtOne x
+    → (s' : ℕ) × (ext_run s x ≡ Some s') × (ext_end s' ≡ true)
+one-run s hs _ (bare w1 w2 n h1 h2 hn) =
+    let a = run-append s (w1 ++ [ 59 ]) (w2 ++ n) 1 (lead s hs w1 h1) in
+    (2, sym (ap (ext_run s) (append_assoc w1 [ 59 ] (w2 ++ n))) ∙ a ∙ name-run w2 n h2 hn, refl)
+one-run s hs _ (valued w1 w2 n w3 w4 v h1 h2 hn h3 h4 hv) =
+    let vr = val-run w4 v h4 hv in
+    let a = run-append s (w1 ++ [ 59 ]) (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ v))))) 1 (lead s hs w1 h1) in
+    let b = run-append 1 (w2 ++ n) (w3 ++ (61 ∷ (w4 ++ v))) 2 (name-run w2 n h2 hn) in
+    let c = run-append 2 (w3 ++ [ 61 ]) (w4 ++ v) 4 (eq-run w3 h3) in
+    (vr.0, sym (ap (ext_run s) (append_assoc w1 [ 59 ] (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ v))))))) ∙ a
+        ∙ sym (ap (ext_run 1) (append_assoc w2 n (w3 ++ (61 ∷ (w4 ++ v))))) ∙ b
+        ∙ sym (ap (ext_run 2) (append_assoc w3 [ 61 ] (w4 ++ v))) ∙ c ∙ vr.1, vr.2)
+
+pub chain-run : (s : ℕ) → ext_end s ≡ true → (y : List ℕ) → ChunkExt y → exts s y ≡ true
+chain-run s hs _ enil = grind (hs)
+chain-run s hs _ (econs x y o rest) =
+    let r = one-run s hs x o in
+    exts-run s (x ++ y) ∙ ap (λ z. elim z [ None ↦ false | Some s' ↦ ext_end s' ]) (run-append s x y r.0 r.1)
+      ∙ sym (exts-run r.0 y) ∙ chain-run r.0 r.2 y rest
+
+-- The grammar's language is contained in the machine's.
+pub abnf-to-exts : (xs : List ℕ) → ChunkExt xs → exts 0 xs ≡ true
+abnf-to-exts xs c = chain-run 0 refl xs c
+
+-- The converse. The bytes of the extension in progress, by machine state.
+pub data Pre : ℕ → List ℕ → Type 0 where
+  p0 : Pre 0 []
+  p7 : (w : List ℕ) → ows_all w ≡ true → Pre 7 w
+  p1 : (w1 w2 : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → Pre 1 (w1 ++ (59 ∷ w2))
+  p2 : (w1 w2 n : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → Pre 2 (w1 ++ (59 ∷ (w2 ++ n)))
+  p3 : (w1 w2 n w3 : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true → ows_all w3 ≡ true
+    → Pre 3 (w1 ++ (59 ∷ (w2 ++ (n ++ w3))))
+  p4 : (w1 w2 n w3 w4 : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true
+    → Pre 4 (w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ w4))))))
+  p5 : (w1 w2 n w3 w4 t : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → token t ≡ true
+    → Pre 5 (w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ t)))))))
+  p6 : (w1 w2 n w3 w4 q : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → QBody q
+    → Pre 6 (w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ q))))))))
+  p9 : (w1 w2 n w3 w4 q : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → QBody q
+    → Pre 9 (w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ (q ++ [ 92 ])))))))))
+
+pub ows-snoc : (w : List ℕ) (c : ℕ) → ows_all w ≡ true → ows_char c ≡ true → ows_all (w ++ [ c ]) ≡ true
+ows-snoc [] c _ hc = grind
+ows-snoc (x ∷ r) c h hc = grind (ows-snoc r c (grind) hc)
+
+pub tchars-snoc : (w : List ℕ) (c : ℕ) → tchars w ≡ true → tchar c ≡ true → tchars (w ++ [ c ]) ≡ true
+tchars-snoc [] c _ hc = grind
+tchars-snoc (x ∷ r) c h hc = grind (tchars-snoc r c (grind) hc)
+
+pub token-snoc : (w : List ℕ) (c : ℕ) → token w ≡ true → tchar c ≡ true → token (w ++ [ c ]) ≡ true
+token-snoc w c h hc = grind (tchars-snoc w c (grind) hc, length-append)
+
+pub qbody-snoc : (q : List ℕ) (c : ℕ) → QBody q → qdtext c ≡ true → QBody (q ++ [ c ])
+qbody-snoc _ c qnil hc = qtext c [] hc qnil
+qbody-snoc _ c (qtext d q h b) hc = qtext d (q ++ [ c ]) h (qbody-snoc q c b hc)
+qbody-snoc _ c (qpair d q h b) hc = qpair d (q ++ [ c ]) h (qbody-snoc q c b hc)
+
+pub qbody-snoc2 : (q : List ℕ) (c : ℕ) → QBody q → qpair_char c ≡ true → QBody (q ++ (92 ∷ (c ∷ [])))
+qbody-snoc2 _ c qnil hc = qpair c [] hc qnil
+qbody-snoc2 _ c (qtext d q h b) hc = qtext d (q ++ (92 ∷ (c ∷ []))) h (qbody-snoc2 q c b hc)
+qbody-snoc2 _ c (qpair d q h b) hc = qpair d (q ++ (92 ∷ (c ∷ []))) h (qbody-snoc2 q c b hc)
+
+-- One byte that stays inside the extension in progress.
+pub adv : (st : ℕ) (acc : List ℕ) (x : ℕ) (r : List ℕ) → exts st (x ∷ r) ≡ true
+    → ((st' : ℕ) (acc' : List ℕ) → Pre st' acc' → exts st' r ≡ true → ChunkExt (acc' ++ r))
+    → (st' : ℕ) (acc' : List ℕ) → ext_step st x ≡ Some st' → acc ++ [ x ] ≡ acc' → Pre st' acc'
+    → ChunkExt (acc ++ (x ∷ r))
+adv st acc x r h k st' acc' e eq p =
+    let inner : exts st' r ≡ true = grind (h, e) in
+    subst ChunkExt (ap (λ w. w ++ r) (sym eq) ∙ append_assoc acc [ x ] r) (k st' acc' p inner)
+
+-- One byte that ends the extension e1 and starts acc'.
+pub close : (st : ℕ) (acc : List ℕ) (x : ℕ) (r : List ℕ) → exts st (x ∷ r) ≡ true
+    → ((st' : ℕ) (acc' : List ℕ) → Pre st' acc' → exts st' r ≡ true → ChunkExt (acc' ++ r))
+    → (st' : ℕ) (e1 acc' : List ℕ) → ExtOne e1 → ext_step st x ≡ Some st' → acc ++ [ x ] ≡ e1 ++ acc' → Pre st' acc'
+    → ChunkExt (acc ++ (x ∷ r))
+close st acc x r h k st' e1 acc' o e eq p =
+    let inner : exts st' r ≡ true = grind (h, e) in
+    subst ChunkExt (sym (append_assoc e1 acc' r) ∙ ap (λ w. w ++ r) (sym eq) ∙ append_assoc acc [ x ] r)
+      (econs e1 (acc' ++ r) o (k st' acc' p inner))
+
+pub base : (st : ℕ) (acc : List ℕ) → Pre st acc → exts st [] ≡ true → ChunkExt (acc ++ [])
+base _ _ p0 _ = enil
+base _ _ (p7 w hw) h = absurd (grind (h))
+base _ _ (p1 w1 w2 h1 h2) h = absurd (grind (h))
+base _ _ (p2 w1 w2 n h1 h2 hn) _ = econs _ [] (bare w1 w2 n h1 h2 hn) enil
+base _ _ (p3 w1 w2 n w3 h1 h2 hn h3) h = absurd (grind (h))
+base _ _ (p4 w1 w2 n w3 w4 h1 h2 hn h3 h4) h = absurd (grind (h))
+base _ _ (p5 w1 w2 n w3 w4 t h1 h2 hn h3 h4 ht) _ = econs _ [] (valued w1 w2 n w3 w4 t h1 h2 hn h3 h4 (tok t ht)) enil
+base _ _ (p6 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq) h = absurd (grind (h))
+base _ _ (p9 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq) h = absurd (grind (h))
+
+abbrev pub K : List ℕ → Type 0
+K r = (st' : ℕ) (acc' : List ℕ) → Pre st' acc' → exts st' r ≡ true → ChunkExt (acc' ++ r)
+
+step0 : (x : ℕ) (r : List ℕ) → exts 0 (x ∷ r) ≡ true → K r → ChunkExt ([] ++ (x ∷ r))
+step0 x r h k = go (ows_char x) refl
+  where
+    go : (b : Bool) → ows_char x ≡ b → ChunkExt ([] ++ (x ∷ r))
+    go true c = adv 0 [] x r h k 7 [ x ] (grind (c)) refl (p7 [ x ] (grind (c)))
+    go false c = go2 (eqb x 59) refl
+      where
+        go2 : (b : Bool) → eqb x 59 ≡ b → ChunkExt ([] ++ (x ∷ r))
+        go2 true d = adv 0 [] x r h k 1 _ (grind (c, d)) (grind (d)) (p1 [] [] refl refl)
+        go2 false d = absurd (grind (h, c, d))
+
+step7 : (w : List ℕ) → ows_all w ≡ true → (x : ℕ) (r : List ℕ) → exts 7 (x ∷ r) ≡ true → K r → ChunkExt (w ++ (x ∷ r))
+step7 w hw x r h k = go (ows_char x) refl
+  where
+    go : (b : Bool) → ows_char x ≡ b → ChunkExt (w ++ (x ∷ r))
+    go true c = adv 7 w x r h k 7 (w ++ [ x ]) (grind (c)) refl (p7 (w ++ [ x ]) (ows-snoc w x hw c))
+    go false c = go2 (eqb x 59) refl
+      where
+        go2 : (b : Bool) → eqb x 59 ≡ b → ChunkExt (w ++ (x ∷ r))
+        go2 true d = adv 7 w x r h k 1 _ (grind (c, d)) (grind (d)) (p1 w [] hw refl)
+        go2 false d = absurd (grind (h, c, d))
+
+step1 : (w1 w2 : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true
+    → (x : ℕ) (r : List ℕ) → exts 1 (x ∷ r) ≡ true → K r → ChunkExt ((w1 ++ (59 ∷ w2)) ++ (x ∷ r))
+step1 w1 w2 h1 h2 x r h k = go (ows_char x) refl
+  where
+    go : (b : Bool) → ows_char x ≡ b → ChunkExt ((w1 ++ (59 ∷ w2)) ++ (x ∷ r))
+    go true c = adv 1 _ x r h k 1 _ (grind (c)) (grind (append_assoc)) (p1 w1 (w2 ++ [ x ]) h1 (ows-snoc w2 x h2 c))
+    go false c = go2 (tchar x) refl
+      where
+        go2 : (b : Bool) → tchar x ≡ b → ChunkExt ((w1 ++ (59 ∷ w2)) ++ (x ∷ r))
+        go2 true d = adv 1 _ x r h k 2 _ (grind (c, d)) (grind (append_assoc)) (p2 w1 w2 [ x ] h1 h2 (grind (d)))
+        go2 false d = absurd (grind (h, c, d))
+
+step2 : (w1 w2 n : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → (x : ℕ) (r : List ℕ) → exts 2 (x ∷ r) ≡ true → K r → ChunkExt ((w1 ++ (59 ∷ (w2 ++ n))) ++ (x ∷ r))
+step2 w1 w2 n h1 h2 hn x r h k = go (tchar x) refl
+  where
+    go : (b : Bool) → tchar x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ n))) ++ (x ∷ r))
+    go true c = adv 2 _ x r h k 2 _ (grind (c)) (grind (append_assoc)) (p2 w1 w2 (n ++ [ x ]) h1 h2 (token-snoc n x hn c))
+    go false c = go2 (eqb x 59) refl
+      where
+        go2 : (b : Bool) → eqb x 59 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ n))) ++ (x ∷ r))
+        go2 true d = close 2 _ x r h k 1 _ _ (bare w1 w2 n h1 h2 hn) (grind (c, d)) (grind (d)) (p1 [] [] refl refl)
+        go2 false d = go3 (eqb x 61) refl
+          where
+            go3 : (b : Bool) → eqb x 61 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ n))) ++ (x ∷ r))
+            go3 true e = adv 2 _ x r h k 4 _ (grind (c, d, e)) (grind (e, append_assoc, append-nil)) (p4 w1 w2 n [] [] h1 h2 hn refl refl)
+            go3 false e = go4 (ows_char x) refl
+              where
+                go4 : (b : Bool) → ows_char x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ n))) ++ (x ∷ r))
+                go4 true f = adv 2 _ x r h k 3 _ (grind (c, d, e, f)) (grind (append_assoc)) (p3 w1 w2 n [ x ] h1 h2 hn (grind (f)))
+                go4 false f = absurd (grind (h, c, d, e, f))
+
+step3 : (w1 w2 n w3 : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true → ows_all w3 ≡ true
+    → (x : ℕ) (r : List ℕ) → exts 3 (x ∷ r) ≡ true → K r → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ w3)))) ++ (x ∷ r))
+step3 w1 w2 n w3 h1 h2 hn h3 x r h k = go (ows_char x) refl
+  where
+    go : (b : Bool) → ows_char x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ w3)))) ++ (x ∷ r))
+    go true c = adv 3 _ x r h k 3 _ (grind (c)) (grind (append_assoc)) (p3 w1 w2 n (w3 ++ [ x ]) h1 h2 hn (ows-snoc w3 x h3 c))
+    go false c = go2 (eqb x 59) refl
+      where
+        go2 : (b : Bool) → eqb x 59 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ w3)))) ++ (x ∷ r))
+        go2 true d = close 3 _ x r h k 1 _ _ (bare w1 w2 n h1 h2 hn) (grind (c, d)) (grind (d, append_assoc)) (p1 w3 [] h3 refl)
+        go2 false d = go3 (eqb x 61) refl
+          where
+            go3 : (b : Bool) → eqb x 61 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ w3)))) ++ (x ∷ r))
+            go3 true e = adv 3 _ x r h k 4 _ (grind (c, d, e)) (grind (e, append_assoc)) (p4 w1 w2 n w3 [] h1 h2 hn h3 refl)
+            go3 false e = absurd (grind (h, c, d, e))
+
+step4 : (w1 w2 n w3 w4 : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true
+    → (x : ℕ) (r : List ℕ) → exts 4 (x ∷ r) ≡ true → K r
+    → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ w4)))))) ++ (x ∷ r))
+step4 w1 w2 n w3 w4 h1 h2 hn h3 h4 x r h k = go (ows_char x) refl
+  where
+    go : (b : Bool) → ows_char x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ w4)))))) ++ (x ∷ r))
+    go true c = adv 4 _ x r h k 4 _ (grind (c)) (grind (append_assoc)) (p4 w1 w2 n w3 (w4 ++ [ x ]) h1 h2 hn h3 (ows-snoc w4 x h4 c))
+    go false c = go2 (tchar x) refl
+      where
+        go2 : (b : Bool) → tchar x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ w4)))))) ++ (x ∷ r))
+        go2 true d = adv 4 _ x r h k 5 _ (grind (c, d)) (grind (append_assoc)) (p5 w1 w2 n w3 w4 [ x ] h1 h2 hn h3 h4 (grind (d)))
+        go2 false d = go3 (eqb x 34) refl
+          where
+            go3 : (b : Bool) → eqb x 34 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ w4)))))) ++ (x ∷ r))
+            go3 true e = adv 4 _ x r h k 6 _ (grind (c, d, e)) (grind (e, append_assoc, append-nil)) (p6 w1 w2 n w3 w4 [] h1 h2 hn h3 h4 qnil)
+            go3 false e = absurd (grind (h, c, d, e))
+
+step5 : (w1 w2 n w3 w4 t : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → token t ≡ true
+    → (x : ℕ) (r : List ℕ) → exts 5 (x ∷ r) ≡ true → K r
+    → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ t))))))) ++ (x ∷ r))
+step5 w1 w2 n w3 w4 t h1 h2 hn h3 h4 ht x r h k = go (tchar x) refl
+  where
+    go : (b : Bool) → tchar x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ t))))))) ++ (x ∷ r))
+    go true c = adv 5 _ x r h k 5 _ (grind (c)) (grind (append_assoc)) (p5 w1 w2 n w3 w4 (t ++ [ x ]) h1 h2 hn h3 h4 (token-snoc t x ht c))
+    go false c = go2 (eqb x 59) refl
+      where
+        go2 : (b : Bool) → eqb x 59 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ t))))))) ++ (x ∷ r))
+        go2 true d = close 5 _ x r h k 1 _ _ (valued w1 w2 n w3 w4 t h1 h2 hn h3 h4 (tok t ht)) (grind (c, d)) (grind (d)) (p1 [] [] refl refl)
+        go2 false d = go3 (ows_char x) refl
+          where
+            go3 : (b : Bool) → ows_char x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ t))))))) ++ (x ∷ r))
+            go3 true e = close 5 _ x r h k 7 _ [ x ] (valued w1 w2 n w3 w4 t h1 h2 hn h3 h4 (tok t ht)) (grind (c, d, e)) refl (p7 [ x ] (grind (e)))
+            go3 false e = absurd (grind (h, c, d, e))
+
+step6 : (w1 w2 n w3 w4 q : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → QBody q
+    → (x : ℕ) (r : List ℕ) → exts 6 (x ∷ r) ≡ true → K r
+    → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ q)))))))) ++ (x ∷ r))
+step6 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq x r h k = go (eqb x 34) refl
+  where
+    go : (b : Bool) → eqb x 34 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ q)))))))) ++ (x ∷ r))
+    go true c = close 6 _ x r h k 0 _ [] (valued w1 w2 n w3 w4 _ h1 h2 hn h3 h4 (quoted q hq)) (grind (c)) (grind (c, append_assoc, append-nil)) p0
+    go false c = go2 (eqb x 92) refl
+      where
+        go2 : (b : Bool) → eqb x 92 ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ q)))))))) ++ (x ∷ r))
+        go2 true d = adv 6 _ x r h k 9 _ (grind (c, d)) (grind (d, append_assoc)) (p9 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq)
+        go2 false d = go3 (qdtext x) refl
+          where
+            go3 : (b : Bool) → qdtext x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ q)))))))) ++ (x ∷ r))
+            go3 true e = adv 6 _ x r h k 6 _ (grind (c, d, e)) (grind (append_assoc)) (p6 w1 w2 n w3 w4 (q ++ [ x ]) h1 h2 hn h3 h4 (qbody-snoc q x hq e))
+            go3 false e = absurd (grind (h, c, d, e))
+
+step9 : (w1 w2 n w3 w4 q : List ℕ) → ows_all w1 ≡ true → ows_all w2 ≡ true → token n ≡ true
+    → ows_all w3 ≡ true → ows_all w4 ≡ true → QBody q
+    → (x : ℕ) (r : List ℕ) → exts 9 (x ∷ r) ≡ true → K r
+    → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ (q ++ [ 92 ]))))))))) ++ (x ∷ r))
+step9 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq x r h k = go (qpair_char x) refl
+  where
+    go : (b : Bool) → qpair_char x ≡ b → ChunkExt ((w1 ++ (59 ∷ (w2 ++ (n ++ (w3 ++ (61 ∷ (w4 ++ (34 ∷ (q ++ [ 92 ]))))))))) ++ (x ∷ r))
+    go true c = adv 9 _ x r h k 6 _ (grind (c)) (grind (append_assoc))
+      (p6 w1 w2 n w3 w4 (q ++ (92 ∷ (x ∷ []))) h1 h2 hn h3 h4 (qbody-snoc2 q x hq c))
+    go false c = absurd (grind (h, c))
+
+one : (x : ℕ) (r : List ℕ) → K r → K (x ∷ r)
+one x r k _ _ p0 h = step0 x r h k
+one x r k _ _ (p7 w hw) h = step7 w hw x r h k
+one x r k _ _ (p1 w1 w2 h1 h2) h = step1 w1 w2 h1 h2 x r h k
+one x r k _ _ (p2 w1 w2 n h1 h2 hn) h = step2 w1 w2 n h1 h2 hn x r h k
+one x r k _ _ (p3 w1 w2 n w3 h1 h2 hn h3) h = step3 w1 w2 n w3 h1 h2 hn h3 x r h k
+one x r k _ _ (p4 w1 w2 n w3 w4 h1 h2 hn h3 h4) h = step4 w1 w2 n w3 w4 h1 h2 hn h3 h4 x r h k
+one x r k _ _ (p5 w1 w2 n w3 w4 t h1 h2 hn h3 h4 ht) h = step5 w1 w2 n w3 w4 t h1 h2 hn h3 h4 ht x r h k
+one x r k _ _ (p6 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq) h = step6 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq x r h k
+one x r k _ _ (p9 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq) h = step9 w1 w2 n w3 w4 q h1 h2 hn h3 h4 hq x r h k
+
+walk : (r : List ℕ) → K r
+walk [] = base
+walk (x ∷ r) = one x r (walk r)
+
+-- The machine's language is contained in the grammar's.
+pub exts-to-abnf : (xs : List ℕ) → exts 0 xs ≡ true → ChunkExt xs
+exts-to-abnf xs h = walk xs 0 [] p0 h

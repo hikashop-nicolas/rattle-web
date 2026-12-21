@@ -1,0 +1,473 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+from Rattle.h2.specs use
+    render_all, frame_parse, payload, flag, b2, b4, be4, Fr, MAX_FRAME, MAX_LIST, PROTOCOL_ERROR, INTERNAL_ERROR, COMPRESSION_ERROR,
+    SETTINGS_TIMEOUT, HEADERS, SETTINGS, END_STREAM, END_HEADERS, ACK, DATA
+from Rattle.h2.specs.Engine use
+    St, Ev, start, recv, look, f_goaway, f_rst, with_ph, drop_strm, grant, grant_n, finish, sendable, smaller, shutdown
+from Rattle.h2.specs.Hpack use hdecode, hencode, tsize, esize
+from Rattle.http.specs use
+    Req, Resp, reply_req, sent, dated, cached, imf, stamp, tchar, eq_bytes, count_named, first_named, host_value,
+    digits, dec_from, body_max, lower, year_now
+
+-- HTTP/2 requests and replies over the connection engine (RFC 9113 §8, H5 part 2): the HPACK hook, the
+-- field rules of §8.2 and §8.3, req_of_h2 and reply_req, h2_render, the 16384-byte body limit, the
+-- table size update of §4.3.1, unknown lower stream ids (§5.1.1) and the SETTINGS timeout (§6.5.3).
+
+-- ---- The HPACK hook (decided with H4: fields are (name, value) byte lists, Hpack.Field) ----
+
+abbrev pub Fld : Type 0
+Fld = List ℕ × List ℕ
+
+-- The decoder's dynamic table (H4): (entries, their size, maximum), as hpack::Table holds it.
+abbrev pub Hp : Type 0
+Hp = List Fld × ℕ × ℕ
+
+-- The table size, capped: 4097 once it passes 4096 (what the code computes before decoding).
+abbrev pub hsz : List Fld → ℕ → ℕ
+hsz [] acc = acc
+hsz (e ∷ es) acc = cond (ltb 4096 (length e.0) || ltb 4096 (length e.1) || ltb 4096 (acc + esize e)) 4097
+    (hsz es (acc + esize e))
+
+-- H4's precondition on a table (size right, within its maximum, maximum within 4096).
+abbrev pub hp_ok : Hp → Bool
+hp_ok hp = leb hp.1 hp.2 && leb hp.2 4096 && eqb (hsz hp.0 0) hp.1
+
+abbrev pub hp_of : Option (List Fld × List Fld × ℕ) → Option (List Fld) × Hp
+hp_of None = (None, ([], 0, 0))
+hp_of (Some d) = (Some d.0, (d.1, tsize d.1, d.2))
+
+-- HPACK HOOK: the fields of a complete block and the table after it; None is a connection error
+-- COMPRESSION_ERROR (§4.3), after which the table is not used. Blocks are at most 8192 bytes and
+-- tables stay valid (hpack-bounded); the check only spares a precondition through every function.
+abbrev pub decode : Hp → List ℕ → Option (List Fld) × Hp
+decode hp m = cond (ltb (length m) 4294967296 && hp_ok hp) (hp_of (hdecode m hp.0 hp.2)) (None, ([], 0, 0))
+
+-- Our encoder (H4, D4): static indexes and Huffman literals, never indexed.
+abbrev pub henc : List Fld → List ℕ
+henc fs = hencode fs
+
+-- RFC 7541 §6.3: a Dynamic Table Size Update, 001 and the size as a 5-bit prefix integer (§5.1);
+-- written for sizes up to 16414, and ours never exceed 4096.
+abbrev pub size_update : ℕ → List ℕ
+size_update v = cond (ltb v 31) ((32 + v) ∷ [])
+    (cond (ltb (v - 31) 128) (63 ∷ (v - 31) ∷ []) (63 ∷ ((v - 31) % 128 + 128) ∷ ((v - 31) / 128 % 256) ∷ []))
+
+-- ---- Field rules (§8.2) ----
+
+abbrev pub w_method : List ℕ
+w_method = [ 58, 109, 101, 116, 104, 111, 100 ]
+abbrev pub w_scheme : List ℕ
+w_scheme = [ 58, 115, 99, 104, 101, 109, 101 ]
+abbrev pub w_path : List ℕ
+w_path = [ 58, 112, 97, 116, 104 ]
+abbrev pub w_authority : List ℕ
+w_authority = [ 58, 97, 117, 116, 104, 111, 114, 105, 116, 121 ]
+abbrev pub w_status : List ℕ
+w_status = [ 58, 115, 116, 97, 116, 117, 115 ]
+abbrev pub w_connection : List ℕ
+w_connection = [ 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+abbrev pub w_proxy_connection : List ℕ
+w_proxy_connection = [ 112, 114, 111, 120, 121, 45, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+abbrev pub w_keep_alive : List ℕ
+w_keep_alive = [ 107, 101, 101, 112, 45, 97, 108, 105, 118, 101 ]
+abbrev pub w_transfer_encoding : List ℕ
+w_transfer_encoding = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+abbrev pub w_upgrade : List ℕ
+w_upgrade = [ 117, 112, 103, 114, 97, 100, 101 ]
+abbrev pub w_te : List ℕ
+w_te = [ 116, 101 ]
+abbrev pub w_trailers : List ℕ
+w_trailers = [ 116, 114, 97, 105, 108, 101, 114, 115 ]
+abbrev pub w_host : List ℕ
+w_host = [ 104, 111, 115, 116 ]
+abbrev pub w_content_length : List ℕ
+w_content_length = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+abbrev pub w_CONNECT : List ℕ
+w_CONNECT = [ 67, 79, 78, 78, 69, 67, 84 ]
+abbrev pub w_HEAD : List ℕ
+w_HEAD = [ 72, 69, 65, 68 ]
+
+-- §8.2.1: "A field name MUST NOT contain characters in the ranges 0x00-0x20, 0x41-0x5a, or 0x7f-0xff",
+-- nor a colon; and (SHOULD, RFC 9110 5.1) it is a token. So: tchar, not uppercase.
+abbrev pub name_byte : ℕ → Bool
+name_byte c = tchar c && not (leb 65 c && leb c 90)
+
+abbrev pub name_bytes : List ℕ → Bool
+name_bytes [] = true
+name_bytes (c ∷ n) = name_byte c && name_bytes n
+
+abbrev pub name_ok : List ℕ → Bool
+name_ok n = not (eqb (length n) 0) && name_bytes n
+
+-- §8.2.1: no NUL, LF or CR, and (RFC 9110 5.5) no other control byte: HTAB, SP, VCHAR, obs-text.
+abbrev pub value_byte : ℕ → Bool
+value_byte c = eqb c 9 || (leb 32 c && not (eqb c 127))
+
+abbrev pub value_bytes : List ℕ → Bool
+value_bytes [] = true
+value_bytes (c ∷ v) = value_byte c && value_bytes v
+
+-- §8.2.1: "A field value MUST NOT start or end with an ASCII whitespace character (ASCII SP or HTAB)".
+abbrev pub edge_ok : ℕ → Bool
+edge_ok c = not (eqb c 32 || eqb c 9)
+
+abbrev pub value_ok : List ℕ → Bool
+value_ok v = value_bytes v && (eqb (length v) 0 || (edge_ok (get_or v 0 0) && edge_ok (get_or v (length v - 1) 0)))
+
+-- §8.2.2: connection-specific fields; TE only as "trailers".
+abbrev pub conn_name : List ℕ → Bool
+conn_name n = eq_bytes n w_connection || eq_bytes n w_proxy_connection || eq_bytes n w_keep_alive
+    || eq_bytes n w_transfer_encoding || eq_bytes n w_upgrade
+
+abbrev pub regular_ok : Fld → Bool
+regular_ok f = name_ok f.0 && value_ok f.1 && not (conn_name f.0) && (not (eq_bytes f.0 w_te) || eq_bytes f.1 w_trailers)
+
+abbrev pub regulars : List Fld → Bool
+regulars [] = true
+regulars (f ∷ fs) = regular_ok f && regulars fs
+
+-- ---- Pseudo-header fields (§8.3) ----
+
+abbrev pub is_pseudo : List ℕ → Bool
+is_pseudo n = eqb (get_or n 0 0) 58
+
+-- Where :method, :scheme, :path and :authority are: 1 + their index in the block, 0 when absent.
+abbrev pub Ps : Type 0
+Ps = ℕ × ℕ × ℕ × ℕ
+
+-- The pseudo-header field f at index i: a known name not seen before, with a valid value (§8.3).
+abbrev pub pseudo : Ps → ℕ → Fld → Option Ps
+pseudo ps i f = cond (not (value_ok f.1)) None
+    (cond (eq_bytes f.0 w_method) (cond (eqb ps.0 0) (Some (i + 1, ps.1, ps.2, ps.3)) None)
+    (cond (eq_bytes f.0 w_scheme) (cond (eqb ps.1 0) (Some (ps.0, i + 1, ps.2, ps.3)) None)
+    (cond (eq_bytes f.0 w_path) (cond (eqb ps.2 0) (Some (ps.0, ps.1, i + 1, ps.3)) None)
+    (cond (eq_bytes f.0 w_authority) (cond (eqb ps.3 0) (Some (ps.0, ps.1, ps.2, i + 1)) None) None))))
+
+-- Pseudo-header fields first (§8.3), then regular fields only: (where they are, how many come first).
+abbrev pub walk : Ps → ℕ → List Fld → Option (Ps × ℕ)
+walk ps i [] = Some (ps, i)
+walk ps i (f ∷ fs) = cond (is_pseudo f.0) (elim (pseudo ps i f) [ None ↦ None | Some q ↦ walk q (i + 1) fs ])
+    (cond (regulars (f ∷ fs)) (Some (ps, i)) None)
+
+abbrev pub pv : List Fld → ℕ → List ℕ
+pv fs p = (get_or fs (p - 1) ([], [])).1
+
+-- §8.3.1: a Host field that names another authority than :authority makes the request malformed.
+abbrev pub agrees : List ℕ → List Fld → Bool
+agrees a rs = elim (first_named rs w_host) [ None ↦ true | Some h ↦ eq_bytes h a ]
+
+-- §8.3.1: ":path" "MUST NOT be empty for "http" or "https" URIs": origin-form, or "*".
+abbrev pub path_ok : List ℕ → Bool
+path_ok p = eqb (get_or p 0 0) 47 || eq_bytes p [ 42 ]
+
+-- §8.3.1: exactly one :method, :scheme and :path, except CONNECT (§8.5: :method and :authority only).
+-- The authority is :authority, else Host (T-177).
+abbrev pub build : List Fld → Ps → ℕ → Option Req
+build fs ps n = cond (eqb ps.0 0) None
+    (cond (eq_bytes (pv fs ps.0) w_CONNECT)
+      (cond (eqb ps.1 0 && eqb ps.2 0 && not (eqb ps.3 0) && agrees (pv fs ps.3) (drop n fs))
+        (Some (pv fs ps.0, pv fs ps.3, Some (pv fs ps.3), drop n fs)) None)
+      (cond (not (eqb ps.1 0) && not (eqb ps.2 0) && path_ok (pv fs ps.2))
+        (cond (eqb ps.3 0) (Some (pv fs ps.0, pv fs ps.2, first_named (drop n fs) w_host, drop n fs))
+          (cond (agrees (pv fs ps.3) (drop n fs)) (Some (pv fs ps.0, pv fs ps.2, Some (pv fs ps.3), drop n fs)) None))
+        None))
+
+-- req_of_h2 (HTTP2-PLAN.md D2): the version-neutral request of a field block, None when malformed.
+abbrev pub req_h2 : List Fld → Option Req
+req_h2 fs = elim (walk (0, 0, 0, 0) 0 fs) [ None ↦ None | Some w ↦ build fs w.0 w.1 ]
+
+-- §8.1.1: a Content-Length must match the DATA (one field of digits). Over body_max the request gets
+-- 413 whatever it says, so the length is only counted up to body_max + 1.
+abbrev pub cl_ok : List Fld → ℕ → Bool
+cl_ok rs blen = eqb (count_named rs w_content_length) 0 || (eqb (count_named rs w_content_length) 1
+    && elim (first_named rs w_content_length) [
+        None ↦ false
+      | Some v ↦ digits v && not (eqb (length v) 0) && (ltb body_max blen || eqb (dec_from 0 v) blen) ])
+
+-- What HTTP/2 decides before reply_req, as h1_gate does for HTTP/1.1: a bad authority or several
+-- Host fields 400 (3), a body over 16384 bytes 413 (10). Neither reply is routed, so no 421 applies.
+abbrev pub auth_ok : Req → Bool
+auth_ok r = leb (count_named r.3 w_host) 1 && elim r.2 [ None ↦ true | Some a ↦ host_value a ]
+
+abbrev pub reply_h2 : Bool → ℕ → Req → ℕ → ℕ
+reply_h2 tls cur r blen = cond (not (auth_ok r)) 3 (cond (ltb body_max blen) 10 (reply_req tls cur r))
+
+-- The reply to a complete request (fields fs, blen bytes of DATA): (reply number, HEAD), or None when
+-- it is malformed. Always over TLS (D1).
+abbrev pub h2_answer : List Fld → ℕ → ℕ → Option (ℕ × Bool)
+h2_answer fs blen cur = elim (req_h2 fs) [
+    None ↦ None
+  | Some r ↦ cond (cl_ok r.3 blen) (Some (reply_h2 true cur r blen, eq_bytes r.0 w_HEAD)) None ]
+
+-- The fields' size as §6.5.2 counts it; past MAX_LIST (8192, what we advertise) the reply is 431.
+-- The fields' size as §6.5.2 counts it (name, value, 32 each), past MAX_LIST (8192, what we advertise):
+-- the reply is then 431. Counting stops once past.
+abbrev pub big_from : ℕ → List Fld → Bool
+big_from acc [] = ltb MAX_LIST acc
+big_from acc (f ∷ fs) = ltb MAX_LIST acc || ltb MAX_LIST (length f.0) || ltb MAX_LIST (length f.1)
+    || big_from (acc + length f.0 + length f.1 + 32) fs
+
+abbrev pub big_list : List Fld → Bool
+big_list fs = big_from 0 fs
+
+-- ---- The reply (h2_render) ----
+
+-- The reply k at time now: the Resp HTTP/1.1 sends on a connection that stays open (Date, Cache-Control).
+abbrev pub h2_resp : ℕ → ℕ → Bool → Resp
+h2_resp now k hd = dated (imf (stamp now)) (cached k (sent k false hd))
+
+abbrev pub lname : List ℕ → List ℕ
+lname [] = []
+lname (c ∷ n) = lower c ∷ lname n
+
+abbrev pub lfields : List Fld → List Fld
+lfields [] = []
+lfields (f ∷ fs) = (lname f.0, f.1) ∷ lfields fs
+
+-- §8.3.2, §8.2: :status first, then the fields with lowercase names; no reason phrase. Connection is
+-- never among them (the reply is the one of a connection that stays open).
+abbrev pub h2_fields : Resp → List Fld
+h2_fields r = (w_status, r.0) ∷ lfields r.2
+
+-- The connection beyond the engine: 0 engine, 1 requests being read (stream, over the list size,
+-- fields, DATA bytes), 2 replies waiting for the window (stream, content left), 3 our encoder's
+-- table size, 4 a size update is due, 5 recent new stream ids, 6 when our SETTINGS went, 7 the
+-- highest stream that got a request entry, 8 the HPACK decoder's table.
+abbrev pub Rq : Type 0
+Rq = ℕ × Bool × List Fld × ℕ
+
+abbrev pub Pd : Type 0
+Pd = ℕ × List ℕ
+
+abbrev pub C : Type 0
+C = St × List Rq × List Pd × ℕ × Bool × List ℕ × ℕ × ℕ × Hp
+
+abbrev pub HPACK_TABLE : ℕ
+HPACK_TABLE = 4096
+
+abbrev pub cstart : C
+cstart = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE))
+
+abbrev pub with_eng : C → St → C
+with_eng c st = (st, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8)
+
+abbrev pub with_rqs : C → List Rq → C
+with_rqs c q = (c.0, q, c.2, c.3, c.4, c.5, c.6, c.7, c.8)
+
+-- What a handler gives: frames to send and the next state.
+abbrev pub R : Type 0
+R = List Fr × C
+
+-- A connection error found here (COMPRESSION_ERROR, PROTOCOL_ERROR, SETTINGS_TIMEOUT): GOAWAY, closed.
+abbrev pub cut : C → ℕ → R
+cut c code = (f_goaway c.0.4 code ∷ [], with_eng c (with_ph 3 c.0))
+
+-- §8.1.1, D5: a malformed request gets RST_STREAM PROTOCOL_ERROR; the stream is closed.
+abbrev pub malformed : C → ℕ → R
+malformed c s = (f_rst s PROTOCOL_ERROR ∷ [], with_eng c (drop_strm s c.0))
+
+-- RFC 9113 §4.3.1, RFC 7541 §4.2: after we acknowledged a lower SETTINGS_HEADER_TABLE_SIZE, our next
+-- block starts with a size update (T-019, K-007).
+abbrev pub block_of : C → List Fld → List ℕ
+block_of c fs = cond c.4 (size_update c.3) [] ++ henc fs
+
+-- h2_render: one HEADERS frame (END_HEADERS; END_STREAM when there is no content), the content later
+-- as DATA. A block over a frame (never for our replies) gets RST_STREAM INTERNAL_ERROR instead.
+abbrev pub answer : C → ℕ → Resp → R
+answer c s r = cond (leb (length (block_of c (h2_fields r))) MAX_FRAME)
+    (cond (eqb (length r.3) 0)
+      ((HEADERS, END_HEADERS + END_STREAM, s, block_of c (h2_fields r)) ∷ [],
+        (finish c.0 s, c.1, c.2, c.3, false, c.5, c.6, c.7, c.8))
+      ((HEADERS, END_HEADERS, s, block_of c (h2_fields r)) ∷ [],
+        (c.0, c.1, c.2 ++ ((s, r.3) ∷ []), c.3, false, c.5, c.6, c.7, c.8)))
+    (f_rst s INTERNAL_ERROR ∷ [], with_eng c (drop_strm s c.0))
+
+-- The request of stream s, and the others.
+abbrev pub pick : ℕ → List Rq → Option Rq × List Rq
+pick s [] = (None, [])
+pick s (q ∷ qs) = cond (eqb q.0 s) (Some q, qs) ((pick s qs).0, q ∷ (pick s qs).1)
+
+-- The reply to request q on stream s, whose entry is already gone from c.
+abbrev pub reply_q : C → ℕ → ℕ → Rq → R
+reply_q c s now q = cond q.1 (answer c s (h2_resp now 9 false))
+    (elim (h2_answer q.2 q.3 (year_now now)) [
+        None ↦ malformed c s
+      | Some a ↦ answer c s (h2_resp now a.0 a.1) ])
+
+-- Stream s ended (END_STREAM): its request is complete.
+abbrev pub complete : C → ℕ → ℕ → R
+complete c s now = elim (pick s c.1).0 [
+    None ↦ ([], with_rqs c (pick s c.1).1)
+  | Some q ↦ reply_q (with_rqs c (pick s c.1).1) s now q ]
+
+-- A request's field block (event kind 1): a new entry, only above every stream that had one.
+abbrev pub open_rq : C → ℕ → ℕ → ℕ → List Fld → R
+open_rq c now s e fs = cond (eqb e 1)
+    (complete (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8) s now)
+    ([], (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8))
+
+-- The engine's block decoded with the connection's table, and the connection with the new table.
+abbrev pub dec_c : C → Option (List Fld) × C
+dec_c c = ((decode c.8 c.0.10).0, (c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7, (decode c.8 c.0.10).1))
+
+abbrev pub on_block : C → ℕ → ℕ → ℕ → R
+on_block c now s e = elim (dec_c c).0 [
+    None ↦ cut (dec_c c).1 COMPRESSION_ERROR
+  | Some fs ↦ cond (ltb c.7 s) (open_rq (dec_c c).1 now s e fs) ([], (dec_c c).1) ]
+
+-- §8.1: trailers end the stream and hold no pseudo-header field; the fields follow §8.2 (T-148, T-149).
+abbrev pub on_trailers : C → ℕ → ℕ → ℕ → R
+on_trailers c now s e = elim (dec_c c).0 [
+    None ↦ cut (dec_c c).1 COMPRESSION_ERROR
+  | Some fs ↦ cond (eqb e 1 && regulars fs) (complete (dec_c c).1 s now) (malformed (dec_c c).1 s) ]
+
+-- A refused stream's block (kind 3) is decoded too, to keep the table in step (T-017).
+abbrev pub on_refused : C → R
+on_refused c = elim (dec_c c).0 [ None ↦ cut (dec_c c).1 COMPRESSION_ERROR | Some fs ↦ ([], (dec_c c).1) ]
+
+-- DATA bytes are counted (up to body_max + 1); the request is complete at END_STREAM.
+abbrev pub bump : ℕ → ℕ → ℕ
+bump b n = cond (ltb body_max b || ltb body_max n) (body_max + 1) (smaller (b + n) (body_max + 1))
+
+abbrev pub add_len : ℕ → ℕ → List Rq → List Rq
+add_len s n [] = []
+add_len s n (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, bump q.3 n) q ∷ add_len s n qs
+
+abbrev pub on_body : C → ℕ → ℕ → ℕ → ℕ → R
+on_body c now s e n = cond (eqb e 1) (complete (with_rqs c (add_len s n c.1)) s now) ([], with_rqs c (add_len s n c.1))
+
+abbrev pub on_event : C → ℕ → Ev → R
+on_event c now ev = cond (eqb ev.0 1) (on_block c now ev.1 ev.2)
+    (cond (eqb ev.0 2) (on_trailers c now ev.1 ev.2)
+    (cond (eqb ev.0 3) (on_refused c)
+    (cond (eqb ev.0 4) (on_body c now ev.1 ev.2 ev.4) ([], c))))
+
+-- ---- Sending the content (§5.2, §6.9: window-respected through the engine's grant) ----
+
+abbrev pub live_q : St → List Rq → List Rq
+live_q st [] = []
+live_q st (q ∷ qs) = cond (sendable (look q.0 st.9).0) (q ∷ []) [] ++ live_q st qs
+
+abbrev pub live_p : St → List Pd → List Pd
+live_p st [] = []
+live_p st (p ∷ ps) = cond (sendable (look p.0 st.9).0) (p ∷ []) [] ++ live_p st ps
+
+-- One DATA frame per waiting reply, as much as the windows allow; the last one ends the stream.
+abbrev pub Fl : Type 0
+Fl = List Fr × St × List Pd
+
+abbrev pub flush1 : Pd → ℕ → St → Fl → Fl
+flush1 p n st r = cond (eqb n (length p.1))
+    ((DATA, END_STREAM, p.0, p.1) ∷ r.0, r.1, r.2)
+    ((DATA, 0, p.0, take n p.1) ∷ r.0, r.1, (p.0, drop n p.1) ∷ r.2)
+
+-- The state after granting n of p's bytes (n is all of them: the stream ends).
+abbrev pub sent_st : Pd → ℕ × St → St
+sent_st p g = cond (eqb g.0 (length p.1)) (finish g.1 p.0) g.1
+
+abbrev pub flush : St → List Pd → Fl
+flush st [] = ([], st, [])
+flush st (p ∷ ps) = cond (eqb (grant st p.0 (length p.1)).0 0)
+    ((flush (grant st p.0 (length p.1)).1 ps).0, (flush (grant st p.0 (length p.1)).1 ps).1,
+      p ∷ (flush (grant st p.0 (length p.1)).1 ps).2)
+    (flush1 p (grant st p.0 (length p.1)).0 (sent_st p (grant st p.0 (length p.1))) (flush (sent_st p (grant st p.0 (length p.1))) ps))
+
+-- Drop what belongs to closed streams, then send what the windows allow.
+abbrev pub pump : C → R
+pump c = ((flush c.0 (live_p c.0 c.2)).0,
+    ((flush c.0 (live_p c.0 c.2)).1, live_q c.0 c.1, (flush c.0 (live_p c.0 c.2)).2, c.3, c.4, c.5, c.6, c.7, c.8))
+
+-- ---- One step ----
+
+abbrev pub MAX_SEEN : ℕ
+MAX_SEEN = 128
+
+abbrev pub mem : ℕ → List ℕ → Bool
+mem s [] = false
+mem s (x ∷ xs) = eqb x s || mem s xs
+
+-- §5.1.1: "An endpoint that receives an unexpected stream identifier MUST respond with a connection error
+-- of type PROTOCOL_ERROR": HEADERS on a lower id that no HEADERS ever opened (h2spec 5.1.1). A recently
+-- used id (the last MAX_SEEN) stays a closed stream (STREAM_CLOSED, as part 1 decides).
+abbrev pub stale : C → List ℕ → Bool
+stale c m = elim (frame_parse m) [
+    None ↦ false
+  | Some v ↦ eqb v.0 0 && eqb v.2 HEADERS && eqb c.0.0 2 && eqb c.0.1 0 && eqb (v.4 % 2) 1
+      && leb v.4 c.0.4 && eqb (look v.4 c.0.9).0 0 && not (mem v.4 c.5) ]
+
+abbrev pub note_seen : ℕ → ℕ → List ℕ → List ℕ
+note_seen old new seen = cond (ltb old new) (cond (leb MAX_SEEN (length seen)) (drop 1 seen) seen ++ (new ∷ [])) seen
+
+-- The last SETTINGS_HEADER_TABLE_SIZE (id 1) of the k entries from byte i, else cur.
+unfoldable pub hts_of : ℕ → List ℕ → ℕ → ℕ → ℕ
+hts_of zero p i cur = cur
+hts_of (suc k) p i cur = hts_of k p (i + 6) (cond (eqb (b2 p i) 1) (b4 p (i + 2)) cur)
+
+-- Our encoder's table size only goes down; each decrease is signalled (smallest last, K-008).
+abbrev pub lower_to : ℕ → ℕ → Bool → ℕ × Bool
+lower_to v cur due = cond (ltb v cur) (v, true) (cur, due)
+
+abbrev pub enc_after_of : ℕ → Bool → List ℕ → ℕ × Bool
+enc_after_of enc due m = elim (frame_parse m) [
+    None ↦ (enc, due)
+  | Some v ↦ cond (eqb v.0 0 && eqb v.2 SETTINGS && not (flag v.3 ACK))
+      (lower_to (hts_of (v.5 / 6) (payload m) 0 enc) enc due) (enc, due) ]
+
+abbrev pub enc_after : C → List ℕ → ℕ × Bool
+enc_after c m = enc_after_of c.3 c.4 m
+
+-- After the engine's step o: its state, the encoder size, the new id, when our SETTINGS went.
+abbrev pub note : C → ℕ → List ℕ → St → C
+note c now m st = (st, c.1, c.2, (enc_after c m).0, (enc_after c m).1, note_seen c.0.4 st.4 c.5,
+    cond (eqb c.0.0 0) now c.6, c.7, c.8)
+
+abbrev pub tail : List Fr → R → R
+tail fs r = cond (eqb r.1.0.0 3) (fs ++ r.0, r.1) (fs ++ r.0 ++ (pump r.1).0, (pump r.1).1)
+
+-- What the bytes m received at time now lead to: (bytes used, frames to send, next state).
+abbrev pub step : C → ℕ → List ℕ → ℕ × List Fr × C
+step c now m = cond (stale c m) (9 + (elim (frame_parse m) [ None ↦ 0 | Some v ↦ v.5 ]), (cut c PROTOCOL_ERROR).0, (cut c PROTOCOL_ERROR).1)
+    (cond (eqb (recv c.0 m).0 0) (0, [], with_eng c (recv c.0 m).3)
+      (cond (eqb (recv c.0 m).3.0 3) ((recv c.0 m).0, (recv c.0 m).1, with_eng c (recv c.0 m).3)
+        ((recv c.0 m).0, (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2)).0,
+          (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2)).1)))
+
+-- §6.5.3: our SETTINGS not acknowledged within SETTINGS_WAIT seconds is a connection error
+-- SETTINGS_TIMEOUT. The caller asks at its deadlines.
+abbrev pub SETTINGS_WAIT : ℕ
+SETTINGS_WAIT = 5
+
+abbrev pub expire : C → ℕ → R
+expire c now = cond (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb SETTINGS_WAIT (now - c.6))
+    (cut c SETTINGS_TIMEOUT) ([], c)
+
+-- The idle deadline (H6): past the preface, GOAWAY NO_ERROR with the highest stream id seen, then the
+-- connection is closed (§6.8: one GOAWAY, see HTTP2-PLAN.md H6 status). Before the preface, or closed: nothing.
+abbrev pub idle : C → R
+idle c = cond (eqb c.0.0 1 || eqb c.0.0 2) ((shutdown c.0).0, with_eng c (shutdown c.0).1) ([], c)
+
+-- ---- The code's results, as bytes ----
+
+abbrev pub rb : R → List ℕ × C
+rb r = (render_all r.0, r.1)
+
+abbrev pub sb : ℕ × List Fr × C → ℕ × List ℕ × C
+sb o = (o.0, render_all o.1, o.2)
+
+abbrev pub fpre : List Fld → Option (List Fld) → Option (List Fld)
+fpre o None = None
+fpre o (Some fs) = Some (o ++ fs)
+
+abbrev pub flb : List ℕ → List Pd → Fl → List ℕ × St × List Pd
+flb o k r = (o ++ render_all r.0, r.1, k ++ r.2)
+
+-- ---- What the theorems claim (proofs/Serve.antt) ----
+
+-- one-reply: every request entry's stream is at or below c.7, the highest stream that ever had one.
+abbrev pub ids_at_most : ℕ → List Rq → Bool
+ids_at_most t [] = true
+ids_at_most t (q ∷ qs) = leb q.0 t && ids_at_most t qs

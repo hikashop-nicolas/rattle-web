@@ -1,0 +1,351 @@
+pub mod Allows
+pub mod Engine
+pub mod Hpack
+pub mod Serve
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+
+-- HTTP/2 frames, RFC 9113 §4 and §6, as a server receives and sends them.
+
+-- §7: error codes.
+abbrev pub NO_ERROR : ℕ
+NO_ERROR = 0
+
+abbrev pub PROTOCOL_ERROR : ℕ
+PROTOCOL_ERROR = 1
+
+abbrev pub INTERNAL_ERROR : ℕ
+INTERNAL_ERROR = 2
+
+abbrev pub FLOW_CONTROL_ERROR : ℕ
+FLOW_CONTROL_ERROR = 3
+
+abbrev pub SETTINGS_TIMEOUT : ℕ
+SETTINGS_TIMEOUT = 4
+
+abbrev pub STREAM_CLOSED : ℕ
+STREAM_CLOSED = 5
+
+abbrev pub FRAME_SIZE_ERROR : ℕ
+FRAME_SIZE_ERROR = 6
+
+abbrev pub REFUSED_STREAM : ℕ
+REFUSED_STREAM = 7
+
+abbrev pub CANCEL : ℕ
+CANCEL = 8
+
+abbrev pub COMPRESSION_ERROR : ℕ
+COMPRESSION_ERROR = 9
+
+abbrev pub CONNECT_ERROR : ℕ
+CONNECT_ERROR = 10
+
+abbrev pub ENHANCE_YOUR_CALM : ℕ
+ENHANCE_YOUR_CALM = 11
+
+abbrev pub INADEQUATE_SECURITY : ℕ
+INADEQUATE_SECURITY = 12
+
+abbrev pub HTTP_1_1_REQUIRED : ℕ
+HTTP_1_1_REQUIRED = 13
+
+-- §6: frame types 0 to 9. Other types are unknown and ignored (§4.1, §5.5).
+abbrev pub DATA : ℕ
+DATA = 0
+
+abbrev pub HEADERS : ℕ
+HEADERS = 1
+
+abbrev pub PRIORITY : ℕ
+PRIORITY = 2
+
+abbrev pub RST_STREAM : ℕ
+RST_STREAM = 3
+
+abbrev pub SETTINGS : ℕ
+SETTINGS = 4
+
+abbrev pub PUSH_PROMISE : ℕ
+PUSH_PROMISE = 5
+
+abbrev pub PING : ℕ
+PING = 6
+
+abbrev pub GOAWAY : ℕ
+GOAWAY = 7
+
+abbrev pub WINDOW_UPDATE : ℕ
+WINDOW_UPDATE = 8
+
+abbrev pub CONTINUATION : ℕ
+CONTINUATION = 9
+
+-- Flags: END_STREAM and ACK share bit 0x1.
+abbrev pub END_STREAM : ℕ
+END_STREAM = 1
+
+abbrev pub ACK : ℕ
+ACK = 1
+
+abbrev pub END_HEADERS : ℕ
+END_HEADERS = 4
+
+abbrev pub PADDED : ℕ
+PADDED = 8
+
+abbrev pub PRIO : ℕ
+PRIO = 32
+
+-- D3: our SETTINGS_MAX_FRAME_SIZE is the default, 2^14; we advertise 100 streams and an 8192-byte header list.
+abbrev pub MAX_FRAME : ℕ
+MAX_FRAME = 16384
+
+abbrev pub MAX_STREAMS : ℕ
+MAX_STREAMS = 100
+
+abbrev pub MAX_LIST : ℕ
+MAX_LIST = 8192
+
+-- What a received frame leads to: (kind, error code). Kinds: 0 accept, 1 ignore, 2 stream error, 3 connection error (§5.4).
+abbrev pub accept : ℕ × ℕ
+accept = (0, 0)
+
+abbrev pub ignore : ℕ × ℕ
+ignore = (1, 0)
+
+abbrev pub strm : ℕ → ℕ × ℕ
+strm c = (2, c)
+
+abbrev pub conn : ℕ → ℕ × ℕ
+conn c = (3, c)
+
+-- Big-endian numbers at byte i, zeros past the end.
+abbrev pub b2 : List ℕ → ℕ → ℕ
+b2 m i = get_or m i 0 * 256 + get_or m (i + 1) 0
+
+abbrev pub b3 : List ℕ → ℕ → ℕ
+b3 m i = get_or m i 0 * 65536 + b2 m (i + 1)
+
+abbrev pub b4 : List ℕ → ℕ → ℕ
+b4 m i = get_or m i 0 * 16777216 + b3 m (i + 1)
+
+-- A 31-bit stream id or increment: the reserved top bit is ignored on receipt (§4.1, §6.9).
+abbrev pub u31 : List ℕ → ℕ → ℕ
+u31 m i = b4 m i % 2147483648
+
+abbrev pub flag : ℕ → ℕ → Bool
+flag fl b = eqb (fl / b % 2) 1
+
+-- §6.1, §6.2: the Pad Length field (with PADDED), the priority fields (HEADERS with PRIORITY), the padding.
+abbrev pub pad_field : ℕ → ℕ
+pad_field fl = cond (flag fl PADDED) 1 0
+
+abbrev pub prio_field : ℕ → ℕ → ℕ
+prio_field t fl = cond (eqb t HEADERS && flag fl PRIO) 5 0
+
+abbrev pub pad_len : ℕ → List ℕ → ℕ
+pad_len fl p = cond (flag fl PADDED) (get_or p 0 0) 0
+
+-- §6.1: "If a DATA frame is received whose Stream Identifier field is 0x00, the recipient MUST
+-- respond with a connection error of type PROTOCOL_ERROR." "If the length of the padding is the
+-- length of the frame payload or greater, the recipient MUST treat this as a connection error of
+-- type PROTOCOL_ERROR." A PADDED frame without room for Pad Length is too small (§4.2).
+abbrev pub check_data : ℕ → ℕ → List ℕ → ℕ × ℕ
+check_data fl s p = cond (eqb s 0) (conn PROTOCOL_ERROR)
+    (cond (ltb (length p) (pad_field fl)) (conn FRAME_SIZE_ERROR)
+    (cond (ltb (length p - pad_field fl) (pad_len fl p)) (conn PROTOCOL_ERROR) accept))
+
+-- §6.2: stream 0 is a PROTOCOL_ERROR; "Padding that exceeds the size remaining for the field block
+-- fragment MUST be treated as a PROTOCOL_ERROR"; too small for its fields, FRAME_SIZE_ERROR (§4.2:
+-- a connection error, the frame carries a field block). §5.3.1: a stream cannot depend on itself;
+-- we treat it as a connection error, as §5.4.1 permits, so HPACK state is never left behind.
+abbrev pub check_headers : ℕ → ℕ → List ℕ → ℕ × ℕ
+check_headers fl s p = cond (eqb s 0) (conn PROTOCOL_ERROR)
+    (cond (ltb (length p) (pad_field fl + prio_field HEADERS fl)) (conn FRAME_SIZE_ERROR)
+    (cond (ltb (length p - (pad_field fl + prio_field HEADERS fl)) (pad_len fl p)) (conn PROTOCOL_ERROR)
+    (cond (flag fl PRIO && eqb (u31 p (pad_field fl)) s) (conn PROTOCOL_ERROR) accept)))
+
+-- §6.3: stream 0 is a connection PROTOCOL_ERROR; "A PRIORITY frame with a length other than 5
+-- octets MUST be treated as a stream error of type FRAME_SIZE_ERROR"; a self-dependency is a
+-- stream error PROTOCOL_ERROR (§5.3.1). Priorities are then ignored (§5.3).
+abbrev pub check_priority : ℕ → List ℕ → ℕ × ℕ
+check_priority s p = cond (eqb s 0) (conn PROTOCOL_ERROR)
+    (cond (not (eqb (length p) 5)) (strm FRAME_SIZE_ERROR)
+    (cond (eqb (u31 p 0) s) (strm PROTOCOL_ERROR) accept))
+
+-- §6.4: stream 0 is a PROTOCOL_ERROR; "A RST_STREAM frame with a length other than 4 octets MUST be
+-- treated as a connection error of type FRAME_SIZE_ERROR."
+abbrev pub check_rst : ℕ → List ℕ → ℕ × ℕ
+check_rst s p = cond (eqb s 0) (conn PROTOCOL_ERROR)
+    (cond (not (eqb (length p) 4)) (conn FRAME_SIZE_ERROR) accept)
+
+-- §6.5.2: ENABLE_PUSH (2) other than 0 or 1 is a PROTOCOL_ERROR, INITIAL_WINDOW_SIZE (4) above
+-- 2^31-1 a FLOW_CONTROL_ERROR, MAX_FRAME_SIZE (5) outside [2^14, 2^24-1] a PROTOCOL_ERROR, all
+-- connection errors. Other identifiers, unknown ones included, are accepted (§6.5.2: ignored).
+abbrev pub check_setting : ℕ → ℕ → ℕ × ℕ
+check_setting id v = cond (eqb id 2 && ltb 1 v) (conn PROTOCOL_ERROR)
+    (cond (eqb id 4 && ltb 2147483647 v) (conn FLOW_CONTROL_ERROR)
+    (cond (eqb id 5 && (ltb v 16384 || ltb 16777215 v)) (conn PROTOCOL_ERROR) accept))
+
+-- The first refused entry of the k six-byte entries from byte i, else accept.
+unfoldable pub check_settings : ℕ → List ℕ → ℕ → ℕ × ℕ
+check_settings zero p i = accept
+check_settings (suc k) p i = cond (eqb (check_setting (b2 p i) (b4 p (i + 2))).0 0)
+    (check_settings k p (i + 6)) (check_setting (b2 p i) (b4 p (i + 2)))
+
+-- §6.5: a stream id other than 0 is a PROTOCOL_ERROR; "Receipt of a SETTINGS frame with the ACK flag
+-- set and a length field value other than 0 MUST be treated as a connection error of type
+-- FRAME_SIZE_ERROR"; a length that is not a multiple of 6 likewise.
+abbrev pub check_settings_frame : ℕ → ℕ → List ℕ → ℕ × ℕ
+check_settings_frame fl s p = cond (not (eqb s 0)) (conn PROTOCOL_ERROR)
+    (cond (flag fl ACK && not (eqb (length p) 0)) (conn FRAME_SIZE_ERROR)
+    (cond (not (eqb (length p % 6) 0)) (conn FRAME_SIZE_ERROR)
+    (check_settings (length p / 6) p 0)))
+
+-- §6.7: stream 0 only, "a length field value other than 8 MUST be treated as a connection error of
+-- type FRAME_SIZE_ERROR".
+abbrev pub check_ping : ℕ → List ℕ → ℕ × ℕ
+check_ping s p = cond (not (eqb s 0)) (conn PROTOCOL_ERROR)
+    (cond (not (eqb (length p) 8)) (conn FRAME_SIZE_ERROR) accept)
+
+-- §6.8: stream 0 only; Last-Stream-ID and Error Code take 8 bytes, debug data may follow.
+abbrev pub check_goaway : ℕ → List ℕ → ℕ × ℕ
+check_goaway s p = cond (not (eqb s 0)) (conn PROTOCOL_ERROR)
+    (cond (ltb (length p) 8) (conn FRAME_SIZE_ERROR) accept)
+
+-- §6.9: "A WINDOW_UPDATE frame with a length other than 4 octets MUST be treated as a connection
+-- error of type FRAME_SIZE_ERROR"; an increment of 0 is a PROTOCOL_ERROR, a stream error on a
+-- stream and a connection error on stream 0.
+abbrev pub check_window : ℕ → List ℕ → ℕ × ℕ
+check_window s p = cond (not (eqb (length p) 4)) (conn FRAME_SIZE_ERROR)
+    (cond (eqb (u31 p 0) 0) (cond (eqb s 0) (conn PROTOCOL_ERROR) (strm PROTOCOL_ERROR)) accept)
+
+-- §6.10: stream 0 is a PROTOCOL_ERROR. Where it may come (after HEADERS) is the engine's (§4.3).
+abbrev pub check_continuation : ℕ → ℕ × ℕ
+check_continuation s = cond (eqb s 0) (conn PROTOCOL_ERROR) accept
+
+-- What a server does with a received frame of type t, flags fl, stream s and payload p.
+-- §8.4: "A client cannot push. Thus, servers MUST treat the receipt of a PUSH_PROMISE frame as a
+-- connection error of type PROTOCOL_ERROR." §5.5: unknown types are ignored.
+abbrev pub frame_check : ℕ → ℕ → ℕ → List ℕ → ℕ × ℕ
+frame_check t fl s p = cond (eqb t DATA) (check_data fl s p)
+    (cond (eqb t HEADERS) (check_headers fl s p)
+    (cond (eqb t PRIORITY) (check_priority s p)
+    (cond (eqb t RST_STREAM) (check_rst s p)
+    (cond (eqb t SETTINGS) (check_settings_frame fl s p)
+    (cond (eqb t PUSH_PROMISE) (conn PROTOCOL_ERROR)
+    (cond (eqb t PING) (check_ping s p)
+    (cond (eqb t GOAWAY) (check_goaway s p)
+    (cond (eqb t WINDOW_UPDATE) (check_window s p)
+    (cond (eqb t CONTINUATION) (check_continuation s) ignore)))))))))
+
+-- §4.1: the 9-byte header. Length (24 bits), Type, Flags, R (1 bit), Stream Identifier (31 bits).
+abbrev pub f_len : List ℕ → ℕ
+f_len m = b3 m 0
+
+abbrev pub f_type : List ℕ → ℕ
+f_type m = get_or m 3 0
+
+abbrev pub f_flags : List ℕ → ℕ
+f_flags m = get_or m 4 0
+
+abbrev pub f_sid : List ℕ → ℕ
+f_sid m = u31 m 5
+
+abbrev pub payload : List ℕ → List ℕ
+payload m = take (f_len m) (drop 9 m)
+
+abbrev pub out6 : ℕ × ℕ → List ℕ → ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+out6 v m = (v.0, v.1, f_type m, f_flags m, f_sid m, f_len m)
+
+-- The frame at the start of m: None while it is incomplete, else (kind, code, type, flags, stream,
+-- length); it takes 9 + length bytes. §4.2: "An endpoint MUST send an error code of
+-- FRAME_SIZE_ERROR if a frame exceeds the size defined in SETTINGS_MAX_FRAME_SIZE"; we make it a
+-- connection error for every type (§5.4.1), decided from the header alone.
+abbrev pub frame_parse : List ℕ → Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ)
+frame_parse m = cond (ltb (length m) 9) None
+    (cond (ltb MAX_FRAME (f_len m)) (Some (out6 (conn FRAME_SIZE_ERROR) m))
+    (cond (ltb (length m) (9 + f_len m)) None
+    (Some (out6 (frame_check (f_type m) (f_flags m) (f_sid m) (payload m)) m))))
+
+-- The DATA or field block fragment of a DATA or HEADERS payload: (start, length) in p.
+abbrev pub body_start : ℕ → ℕ → ℕ
+body_start t fl = pad_field fl + prio_field t fl
+
+abbrev pub body_len : ℕ → ℕ → List ℕ → ℕ
+body_len t fl p = length p - body_start t fl - pad_len fl p
+
+abbrev pub body_of : ℕ → ℕ → List ℕ → List ℕ
+body_of t fl p = take (body_len t fl p) (drop (body_start t fl) p)
+
+-- Rendering. A frame is (type, flags, stream, payload); the reserved bit is sent as 0.
+abbrev pub Fr : Type 0
+Fr = ℕ × ℕ × ℕ × List ℕ
+
+abbrev pub be4 : ℕ → List ℕ
+be4 v = (v / 16777216 % 256) ∷ (v / 65536 % 256) ∷ (v / 256 % 256) ∷ (v % 256) ∷ []
+
+abbrev pub head9 : ℕ → ℕ → ℕ → ℕ → List ℕ
+head9 n t fl s = (n / 65536 % 256) ∷ (n / 256 % 256) ∷ (n % 256) ∷ t ∷ fl ∷ (s / 16777216 % 256) ∷ (s / 65536 % 256) ∷ (s / 256 % 256) ∷ (s % 256) ∷ []
+
+abbrev pub frame_bytes : ℕ → ℕ → ℕ → List ℕ → List ℕ
+frame_bytes t fl s p = head9 (length p) t fl s ++ p
+
+abbrev pub render : Fr → List ℕ
+render f = frame_bytes f.0 f.1 f.2 f.3
+
+abbrev pub render_all : List Fr → List ℕ
+render_all [] = []
+render_all (f ∷ fs) = render f ++ render_all fs
+
+-- A frame we can send: fields in range and at most MAX_FRAME bytes of payload.
+abbrev pub fr_ok : Fr → Bool
+fr_ok f = ltb f.0 256 && ltb f.1 256 && ltb f.2 2147483648 && leb (length f.3) MAX_FRAME
+
+abbrev pub all_ok : List Fr → Bool
+all_ok [] = true
+all_ok (f ∷ fs) = fr_ok f && all_ok fs
+
+-- The frame read back from m, and what follows it.
+abbrev pub frame_of : List ℕ → Fr
+frame_of m = (f_type m, f_flags m, f_sid m, payload m)
+
+abbrev pub after : List ℕ → List ℕ
+after m = drop (9 + f_len m) m
+
+-- The frames this server sends (§6). Flags: END_STREAM 1, ACK 1, END_HEADERS 4.
+abbrev pub data_frame : ℕ → Bool → List ℕ → List ℕ
+data_frame s e body = frame_bytes DATA (cond e END_STREAM 0) s body
+
+-- HEADERS with END_HEADERS: the whole field block in one frame.
+abbrev pub headers_frame : ℕ → Bool → List ℕ → List ℕ
+headers_frame s e block = frame_bytes HEADERS (END_HEADERS + cond e END_STREAM 0) s block
+
+abbrev pub continuation_frame : ℕ → Bool → List ℕ → List ℕ
+continuation_frame s e frag = frame_bytes CONTINUATION (cond e END_HEADERS 0) s frag
+
+abbrev pub rst_frame : ℕ → ℕ → List ℕ
+rst_frame s code = frame_bytes RST_STREAM 0 s (be4 code)
+
+-- §6.5.2: SETTINGS_MAX_CONCURRENT_STREAMS (3) and SETTINGS_MAX_HEADER_LIST_SIZE (6); the others keep
+-- their defaults, and a server does not send ENABLE_PUSH.
+abbrev pub our_settings : List ℕ
+our_settings = frame_bytes SETTINGS 0 0 ((0 ∷ 3 ∷ []) ++ be4 MAX_STREAMS ++ (0 ∷ 6 ∷ []) ++ be4 MAX_LIST)
+
+abbrev pub settings_ack : List ℕ
+settings_ack = frame_bytes SETTINGS ACK 0 []
+
+-- §6.7: "receivers of a PING frame that does not include an ACK flag MUST send a PING frame with the
+-- ACK flag set in response, with an identical frame payload."
+abbrev pub ping_ack : List ℕ → List ℕ
+ping_ack o = frame_bytes PING ACK 0 o
+
+abbrev pub goaway_frame : ℕ → ℕ → List ℕ
+goaway_frame last code = frame_bytes GOAWAY 0 0 (be4 last ++ be4 code)
+
+abbrev pub window_frame : ℕ → ℕ → List ℕ
+window_frame s inc = frame_bytes WINDOW_UPDATE 0 s (be4 inc)

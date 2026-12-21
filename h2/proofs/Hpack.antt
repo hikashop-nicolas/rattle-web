@@ -1,0 +1,142 @@
+-- HPACK lemmas: the default tactic of the hpack module, and the facts it needs.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from Rattle.core.specs.Lemmas.Auto use with_lists, with_elements
+from std.List use append-nil, append_assoc
+from Rattle.h2.specs.Hpack use icont, leq, sfind_from, nfind_from, STATIC, hencode, henc_field, hcont, hint, fit, tsize, esize, Field, ibound, hblock, hnext, hrep, dpre, fcons, Decoded
+from native.List use get_elem?, take-append-drop, length-append
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from std.Path use ap, sym, ◌∙◌
+from Rattle.h2.crate.proofs.HpackHuffman use msb-zero, msb-pos, msb-snoc, hbits-nil, hbits-cons, octets-msb8, hpad-msb8, hpad-one, hpad-8, hlen-le
+
+pub hcont-pos : (k : ℕ) (m : List ℕ) (i v w : ℕ) → 0 < k → hcont k m i v w
+    ≡ cond (leb (length m) i) None
+        (cond (leb 4294967296 (v + get_or m i 0 % 128 * w)) None
+        (cond (ltb (get_or m i 0) 128) (Some (v + get_or m i 0 % 128 * w, i + 1))
+        (hcont (k - 1) m (i + 1) (v + get_or m i 0 % 128 * w) (w * 128))))
+unfolding hcont
+hcont-pos zero m i v w h = absurd (grind (h))
+hcont-pos (suc k) m i v w _ = grind
+
+pub hcont-zero : (m : List ℕ) (i v w : ℕ) → hcont 0 m i v w ≡ None
+unfolding hcont
+hcont-zero m i v w = refl
+
+-- ---- The dynamic table ----
+
+pub fit-nil : (x : ℕ) → fit x [] ≡ []
+unfolding fit
+fit-nil x = refl
+
+pub fit-cons : (x : ℕ) (e : Field) (t : List Field) → fit x (e ∷ t) ≡ cond (leb (esize e) x) (e ∷ fit (x - esize e) t) []
+unfolding fit
+fit-cons x e t = refl
+
+pub tsize-nil : tsize [] ≡ 0
+unfolding tsize
+tsize-nil = refl
+
+pub tsize-cons : (e : Field) (t : List Field) → tsize (e ∷ t) ≡ esize e + tsize t
+unfolding tsize
+tsize-cons e t = refl
+
+pub tsize-append : (a b : List Field) → tsize (a ++ b) ≡ tsize a + tsize b
+unfolding tsize
+tsize-append [] b = grind (with_lists)
+tsize-append (e ∷ a) b = grind (with_lists, tsize-append a b)
+
+-- An entry is no larger than its table.
+pub esize-le : (t : List Field) (k : ℕ) (e : Field) → get_elem? t k ≡ Some e → esize e ≤ tsize t
+esize-le t k e h =
+    let d = drop_next t k h in
+    let s = tsize-append (take k t) (drop k t) in
+    let w = ap tsize (take-append-drop k t) in
+    let c = ap tsize d ∙ tsize-cons e (drop (k + 1) t) in
+    omega (s, w, c)
+
+-- The table that fit leaves fits.
+pub tsize-fit : (x : ℕ) (t : List Field) → tsize (fit x t) ≤ x
+unfolding fit tsize
+tsize-fit x [] = omega
+tsize-fit x (e ∷ t) = grind (tsize-fit (x - esize e) t)
+
+-- ---- The block decoder ----
+
+pub hblock-pos : (k : ℕ) (m : List ℕ) (i : ℕ) (t : List Field) (x : ℕ) (st : Bool) → 0 < k
+    → hblock k m i t x st ≡ cond (leb (length m) i) (Some ([], t, x)) (hnext (hblock (k - 1) m) st (hrep m i t x st))
+unfolding hblock
+hblock-pos zero m i t x st h = absurd (omega h)
+hblock-pos (suc k) m i t x st h = grind
+
+pub hblock-zero : (m : List ℕ) (i : ℕ) (t : List Field) (x : ℕ) (st : Bool)
+    → hblock 0 m i t x st ≡ cond (leb (length m) i) (Some ([], t, x)) None
+unfolding hblock
+hblock-zero m i t x st = refl
+
+pub dpre-nil : (d : Option Decoded) → dpre [] d ≡ d
+dpre-nil None = refl
+dpre-nil (Some d) = refl
+
+pub dpre-fcons : (o : List Field) (e : Field) (d : Option Decoded) → dpre o (fcons e d) ≡ dpre (o ++ [ e ]) d
+dpre-fcons o e None = refl
+dpre-fcons o e (Some d) = grind (append_assoc o [ e ] d.0)
+
+-- ---- Our encoder ----
+
+pub icont-zero : (x : ℕ) → icont 0 x ≡ []
+unfolding icont
+icont-zero x = refl
+
+pub icont-pos : (k x : ℕ) → 0 < k → icont k x ≡ cond (ltb x 128) [ x ] ((x % 128 + 128) ∷ icont (k - 1) (x / 128))
+unfolding icont
+icont-pos zero x h = absurd (grind (h))
+icont-pos (suc k) x _ = grind
+
+pub leq-refl : (a : List ℕ) → leq a a ≡ true
+unfolding leq
+leq-refl [] = refl
+leq-refl (x ∷ xs) = grind (leq-refl xs)
+
+pub leq-sound : (a b : List ℕ) → leq a b ≡ true → a ≡ b
+unfolding leq
+leq-sound [] [] h = refl
+leq-sound [] (y ∷ ys) h = absurd (grind (h))
+leq-sound (x ∷ xs) [] h = absurd (grind (h))
+leq-sound (x ∷ xs) (y ∷ ys) h = grind (h, leq-sound xs ys)
+
+pub leq-ne : (a b : List ℕ) → (a ≢ b) → leq a b ≡ false
+leq-ne a b h = grind (h, leq-sound a b)
+
+pub sfind-nil : (k : ℕ) (e : Field) → sfind_from [] k e ≡ 0
+unfolding sfind_from
+sfind-nil k e = refl
+
+pub sfind-cons : (f : Field) (fs : List Field) (k : ℕ) (e : Field)
+    → sfind_from (f ∷ fs) k e ≡ cond (leq f.0 e.0 && leq f.1 e.1) k (sfind_from fs (k + 1) e)
+unfolding sfind_from
+sfind-cons f fs k e = refl
+
+pub nfind-nil : (k : ℕ) (n : List ℕ) → nfind_from [] k n ≡ 0
+unfolding nfind_from
+nfind-nil k n = refl
+
+pub nfind-cons : (f : Field) (fs : List Field) (k : ℕ) (n : List ℕ)
+    → nfind_from (f ∷ fs) k n ≡ cond (leq f.0 n) k (nfind_from fs (k + 1) n)
+unfolding nfind_from
+nfind-cons f fs k n = refl
+
+pub static-length : length STATIC ≡ 61
+static-length = refl
+
+pub hencode-nil : hencode [] ≡ []
+unfolding hencode
+hencode-nil = refl
+
+pub hencode-cons : (e : Field) (fs : List Field) → hencode (e ∷ fs) ≡ henc_field e ++ hencode fs
+unfolding hencode
+hencode-cons e fs = refl
+
+pub ruleset hpack-default_tactic = (hcont-pos, hcont-zero, fit-nil, fit-cons, tsize-nil, tsize-cons, tsize-append, drop_next, take_next, esize-le, hblock-pos, hblock-zero, dpre-nil, dpre-fcons, msb-zero, msb-pos, hbits-nil, hbits-cons, hlen-le, icont-zero, icont-pos, leq-refl, leq-ne, sfind-nil, sfind-cons, nfind-nil, nfind-cons, static-length, hencode-nil, hencode-cons, with_lists, with_elements, append-nil, append_assoc)

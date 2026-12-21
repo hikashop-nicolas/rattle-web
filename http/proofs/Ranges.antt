@@ -1,0 +1,235 @@
+-- Phase 5, range requests: every 206 the server can send (the 120 ranges of the
+-- 15-byte page) is checked by computation; a reply number of 16 and up names one of them.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, cond, eqb, false, leb, length, true, not, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, refl, min, []
+from Rattle.http.specs use
+    part_bytes, part_resp, part, resp_okb, resp_wf, render, bare, eq_bytes, Resp, f_close, range_first, range_last,
+    reply_for, open_for, resp_for, sent, content_len, base_resp, reply_bytes, reply_head, open_bytes, open_head
+from Rattle.http.specs use
+    ranges_pick, part_code, ranged, range_pick, count_named, w_if_range, w_range, if_range_ok, has, first_named, by_method, route_path, w_GET, decide,
+    after_on, method_of, target_of, framing, host_ok, version_of
+from native.List use get_or
+from RattleGenerated.Prelude use Option, None, Some
+
+-- A response with Connection: close added last, or not (as resp_for does).
+abbrev pub closed : Resp → Bool → Resp
+closed r c = (r.0, r.1, r.2 ++ cond c [ f_close ] [], r.3)
+
+-- The 206 for bytes f to l, closing (c) or not: it parses with its declared length, it is
+-- well formed, and its bytes are render of part_resp, with and without content.
+abbrev pub part_ok1 : ℕ → ℕ → Bool → Bool
+part_ok1 f l c = resp_okb false false (part_bytes f l c false)
+    && resp_wf (closed (part_resp f l) c) (length (part f l))
+    && eq_bytes (render (closed (part_resp f l) c)) (part_bytes f l c false)
+    && eq_bytes (render (bare (closed (part_resp f l) c))) (part_bytes f l c true)
+
+abbrev pub part_ok : ℕ → ℕ → Bool
+part_ok f l = part_ok1 f l true && part_ok1 f l false
+
+-- p holds for 0 to n.
+abbrev pub upto : (ℕ → Bool) → ℕ → Bool
+upto p zero = p zero
+upto p (suc n) = p (suc n) && upto p n
+
+pub upto-at : (p : ℕ → Bool) (n i : ℕ) → upto p n ≡ true → leb i n ≡ true → p i ≡ true
+upto-at p zero i h hi = let e : i ≡ 0 = grind (hi) in rw (e) (grind (h))
+upto-at p (suc n) i h hi = go (leb i n) refl (upto-at p n i (grind (h)))
+  where
+    go : (b : Bool) → leb i n ≡ b → (leb i n ≡ true → p i ≡ true) → p i ≡ true
+    go true e r = r e
+    go false e _ = let ei : i ≡ suc n = grind (hi, e) in rw (ei) (grind (h))
+
+-- All 120 ranges, by computation.
+pub all-parts : upto (λ l. upto (λ f. cond (leb f l) (part_ok f l) true) l) 14 ≡ true
+all-parts = refl
+
+pub part-ok : (f l : ℕ) → leb f l ≡ true → leb l 14 ≡ true → part_ok f l ≡ true
+part-ok f l hf hl =
+    let a : upto (λ g. cond (leb g l) (part_ok g l) true) l ≡ true =
+      upto-at (λ m. upto (λ g. cond (leb g m) (part_ok g m) true) m) 14 l all-parts hl in
+    let b : cond (leb f l) (part_ok f l) true ≡ true = upto-at (λ g. cond (leb g l) (part_ok g l) true) l f a hf in
+    grind (b, hf)
+
+-- Whatever k is, its range is one of them.
+pub part-k : (k : ℕ) → part_ok (range_first k) (range_last k) ≡ true
+part-k k = part-ok (range_first k) (range_last k) (grind) (grind)
+
+pub bytes-eq : (a b : List ℕ) → eq_bytes a b ≡ true → a ≡ b
+bytes-eq [] [] _ = refl
+bytes-eq [] (y ∷ ys) h = absurd (grind)
+bytes-eq (x ∷ xs) [] h = absurd (grind)
+bytes-eq (x ∷ xs) (y ∷ ys) h =
+    let hx : x ≡ y = grind in
+    let hr : eq_bytes xs ys ≡ true = grind in
+    grind (bytes-eq xs ys hr)
+
+pub part-ok1 : (k : ℕ) (c : Bool) → part_ok1 (range_first k) (range_last k) c ≡ true
+part-ok1 k true = grind (part-k k)
+part-ok1 k false = grind (part-k k)
+
+-- A 206 parses with its declared length, closing or not.
+pub part-reply : (k : ℕ) → leb 16 k ≡ true → resp_okb false false (reply_for false k) ≡ true
+part-reply k e = grind (e, part-ok1 k true)
+
+pub part-open : (k : ℕ) → leb 16 k ≡ true → resp_okb false false (open_for false k) ≡ true
+part-open k e = grind (e, part-ok1 k false)
+
+-- Its bytes are render of its Resp.
+pub part-render : (k : ℕ) (c hd : Bool) → leb 16 k ≡ true
+    → render (sent k c hd) ≡ cond c (reply_for hd k) (open_for hd k)
+part-render k c true e =
+    let h : eq_bytes (render (bare (closed (part_resp (range_first k) (range_last k)) c)))
+      (part_bytes (range_first k) (range_last k) c true) ≡ true = grind (part-ok1 k c) in
+    let q = bytes-eq (render (bare (closed (part_resp (range_first k) (range_last k)) c))) (part_bytes (range_first k) (range_last k) c true) h in
+    grind (e, q)
+part-render k c false e =
+    let h : eq_bytes (render (closed (part_resp (range_first k) (range_last k)) c))
+      (part_bytes (range_first k) (range_last k) c false) ≡ true = grind (part-ok1 k c) in
+    let q = bytes-eq (render (closed (part_resp (range_first k) (range_last k)) c)) (part_bytes (range_first k) (range_last k) c false) h in
+    grind (e, q)
+
+-- It is well formed, with one Content-Length equal to its content.
+pub part-wf : (k : ℕ) (c : Bool) → leb 16 k ≡ true → resp_wf (resp_for k c) (content_len k) ≡ true
+part-wf k c e = grind (e, part-ok1 k c)
+
+-- The reading of Range values on examples (RFC 9110 14.1.1, 14.1.2, 14.2), by computation.
+-- bytes=0-4: the first five bytes
+pub ex-first : ranges_pick [ 98, 121, 116, 101, 115, 61, 48, 45, 52 ] ≡ part_code 0 4
+ex-first = refl
+-- bytes=10-: from position 10 to the end
+pub ex-open : ranges_pick [ 98, 121, 116, 101, 115, 61, 49, 48, 45 ] ≡ part_code 10 14
+ex-open = refl
+-- bytes=-5: the last five bytes
+pub ex-suffix : ranges_pick [ 98, 121, 116, 101, 115, 61, 45, 53 ] ≡ part_code 10 14
+ex-suffix = refl
+-- bytes=-100: a suffix longer than the page: all of it
+pub ex-suffix-long : ranges_pick [ 98, 121, 116, 101, 115, 61, 45, 49, 48, 48 ] ≡ part_code 0 14
+ex-suffix-long = refl
+-- bytes=3-1000: a last-pos past the end is cut to it
+pub ex-last-cut : ranges_pick [ 98, 121, 116, 101, 115, 61, 51, 45, 49, 48, 48, 48 ] ≡ part_code 3 14
+ex-last-cut = refl
+-- Bytes= , 2-2 ,: unit in any case, empty elements and OWS around them
+pub ex-case-ows : ranges_pick [ 66, 121, 116, 101, 115, 61, 32, 44, 32, 50, 45, 50, 32, 44 ] ≡ part_code 2 2
+ex-case-ows = refl
+-- bytes=0-999999999999...: a 40-digit last-pos (14.1.2, no overflow)
+pub ex-huge : ranges_pick [ 98, 121, 116, 101, 115, 61, 48, 45, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57 ] ≡ part_code 0 14
+ex-huge = refl
+-- bytes=15-: first-pos at the length: unsatisfiable, 416
+pub ex-past : ranges_pick [ 98, 121, 116, 101, 115, 61, 49, 53, 45 ] ≡ 14
+ex-past = refl
+-- bytes=99999999999999...: a 40-digit first-pos: 416
+pub ex-huge-first : ranges_pick [ 98, 121, 116, 101, 115, 61, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 45 ] ≡ 14
+ex-huge-first = refl
+-- bytes=-0: a zero suffix: 416
+pub ex-zero-suffix : ranges_pick [ 98, 121, 116, 101, 115, 61, 45, 48 ] ≡ 14
+ex-zero-suffix = refl
+-- bytes=5-2: last-pos below first-pos: invalid, ignored
+pub ex-backwards : ranges_pick [ 98, 121, 116, 101, 115, 61, 53, 45, 50 ] ≡ 0
+ex-backwards = refl
+-- bytes=0-1,4-5: two ranges: ignored, the whole page
+pub ex-two : ranges_pick [ 98, 121, 116, 101, 115, 61, 48, 45, 49, 44, 52, 45, 53 ] ≡ 0
+ex-two = refl
+-- items=0-1: another unit: ignored (14.2)
+pub ex-unit : ranges_pick [ 105, 116, 101, 109, 115, 61, 48, 45, 49 ] ≡ 0
+ex-unit = refl
+-- bytes=x: an other-range: ignored
+pub ex-other : ranges_pick [ 98, 121, 116, 101, 115, 61, 120 ] ≡ 0
+ex-other = refl
+-- bytes=0 -1: OWS inside a range-spec: not a range-set, ignored
+pub ex-space : ranges_pick [ 98, 121, 116, 101, 115, 61, 48, 32, 45, 49 ] ≡ 0
+ex-space = refl
+-- bytes=: no range-spec at all: ignored
+pub ex-empty : ranges_pick [ 98, 121, 116, 101, 115, 61 ] ≡ 0
+ex-empty = refl
+
+-- Range touches nothing but the page (14.2, S-237): every other reply number stays, so
+-- If-Range does nothing to another resource or method either (13.1.5, S-225).
+pub ranged-other : (cur : ℕ) (fs : List (List ℕ × List ℕ)) (k : ℕ) → eqb k 0 ≡ false → ranged cur fs k ≡ k
+ranged-other cur fs k e = grind (e)
+
+-- If-Range (13.1.5). Without one Range field it is ignored: the page is sent whole (S-224).
+pub if-range-no-range : (cur : ℕ) (fs : List (List ℕ × List ℕ)) → eqb (count_named fs w_range) 1 ≡ false
+    → range_pick cur fs ≡ 0
+if-range-no-range cur fs e = grind (e)
+
+-- A false If-Range makes the Range ignored: the page is sent whole (S-229).
+pub if-range-false : (cur : ℕ) (fs : List (List ℕ × List ℕ)) → if_range_ok cur fs ≡ false → range_pick cur fs ≡ 0
+if-range-false cur fs e = grind (e)
+
+-- A true If-Range, or none, leaves the Range as it would be read alone (S-228).
+pub if-range-true : (cur : ℕ) (fs : List (List ℕ × List ℕ)) → if_range_ok cur fs ≡ true
+    → range_pick cur fs ≡ cond (eqb (count_named fs w_range) 1) (elim (first_named fs w_range) [ None ↦ 0 | Some v ↦ ranges_pick v ]) 0
+if-range-true cur fs e = grind (e)
+
+pub if-range-absent : (cur : ℕ) (fs : List (List ℕ × List ℕ)) → has fs w_if_range ≡ false → if_range_ok cur fs ≡ true
+if-range-absent cur fs e = grind (e)
+
+-- Examples on real fields, the current year 2026. Our ETag is "rattle-1",
+-- Last-Modified Sun, 20 Dec 2026 00:00:00 GMT.
+-- our strong tag: the range is served
+pub ex-ir-tag : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 34, 114, 97, 116, 116, 108, 101, 45, 49, 34 ]) ] ≡ part_code 0 1
+ex-ir-tag = refl
+-- a weak tag never matches (strong comparison): the whole page
+pub ex-ir-weak : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 87, 47, 34, 114, 97, 116, 116, 108, 101, 45, 49, 34 ]) ] ≡ 0
+ex-ir-weak = refl
+-- another tag: the whole page
+pub ex-ir-other : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 34, 120, 34 ]) ] ≡ 0
+ex-ir-other = refl
+-- Last-Modified exactly: the range is served
+pub ex-ir-date : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ] ≡ part_code 0 1
+ex-ir-date = refl
+-- the same date in the rfc850 form
+pub ex-ir-rfc850 : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 83, 117, 110, 100, 97, 121, 44, 32, 50, 48, 45, 68, 101, 99, 45, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]) ] ≡ part_code 0 1
+ex-ir-rfc850 = refl
+-- a later date is not an exact match: the whole page
+pub ex-ir-later : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 49, 32, 71, 77, 84 ]) ] ≡ 0
+ex-ir-later = refl
+-- neither a tag nor a date: the whole page
+pub ex-ir-bad : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 114, 97, 116, 116, 108, 101, 45, 49 ]) ] ≡ 0
+ex-ir-bad = refl
+-- two If-Range fields: the whole page
+pub ex-ir-two : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 48, 45, 49 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 34, 114, 97, 116, 116, 108, 101, 45, 49, 34 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 34, 114, 97, 116, 116, 108, 101, 45, 49, 34 ]) ] ≡ 0
+ex-ir-two = refl
+-- a true If-Range keeps the 416 of an unsatisfiable range
+pub ex-ir-416 : range_pick 2026 [ ([ 82, 97, 110, 103, 101 ], [ 98, 121, 116, 101, 115, 61, 49, 53, 45 ]), ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 34, 114, 97, 116, 116, 108, 101, 45, 49, 34 ]) ] ≡ 14
+ex-ir-416 = refl
+-- If-Range without Range: ignored, the whole page
+pub ex-ir-alone : range_pick 2026 [ ([ 73, 102, 45, 82, 97, 110, 103, 101 ], [ 34, 114, 97, 116, 116, 108, 101, 45, 49, 34 ]) ] ≡ 0
+ex-ir-alone = refl
+
+-- The page (0) answers GET only, so a 206 or a 416 answers GET only.
+pub bm-zero-o : (m t : List ℕ) (o : Option (List ℕ)) → route_path t ≡ o → eqb (by_method m t) 0 ≡ true
+    → eq_bytes m w_GET ≡ true
+bm-zero-o m t None e h = grind (e, h)
+bm-zero-o m t (Some p) e h = grind (e, h)
+
+pub cond-zero : (b : Bool) (x y : ℕ) → eqb (cond b x y) 0 ≡ true → eqb x 0 ≡ false → eqb y 0 ≡ true
+cond-zero true _ _ h n = absurd (grind (h, n))
+cond-zero false _ _ h _ = h
+
+pub cond-zero-h : (b : Bool) (x y : ℕ) → eqb (cond b x y) 0 ≡ true → (b ≡ true → eqb x 0 ≡ false) → eqb y 0 ≡ true
+cond-zero-h true _ _ h n = absurd (grind (h, n refl))
+cond-zero-h false _ _ h _ = h
+
+pub framing-nz : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (framing rl fs).0 3 ≡ true → eqb (framing rl fs).1 0 ≡ false
+framing-nz rl fs h = grind (h)
+
+pub decide-zero : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (decide rl fs) 0 ≡ true
+    → eqb (by_method (method_of rl) (target_of rl)) 0 ≡ true
+decide-zero rl fs h =
+    let bm = by_method (method_of rl) (target_of rl) in
+    let c = eqb (framing rl fs).0 3 in
+    let s1 = cond-zero _ 7 (cond (not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))) 3 (cond c (framing rl fs).1 bm)) h refl in
+    let s2 = cond-zero _ 3 (cond c (framing rl fs).1 bm) s1 refl in
+    cond-zero-h c (framing rl fs).1 bm s2 (framing-nz rl fs)
+
+pub after_on-zero : (tls : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (after_on tls rl fs b) 0 ≡ true → eqb (decide rl fs) 0 ≡ true
+after_on-zero tls rl fs b h = grind (h)
+
+pub range-get-only : (tls : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (after_on tls rl fs b) 0 ≡ true → eq_bytes (method_of rl) w_GET ≡ true
+range-get-only tls rl fs b h =
+    bm-zero-o (method_of rl) (target_of rl) (route_path (target_of rl)) refl
+      (decide-zero rl fs (after_on-zero tls rl fs b h))

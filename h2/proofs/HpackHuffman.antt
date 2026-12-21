@@ -1,0 +1,285 @@
+-- The Huffman code by computation over its table: prefix-free, and the decoder's tree agrees with it.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌&&◌, ◌||◌, ◌⊎◌, inl, inr, ◌<◌, ◌≤◌, refl
+from native.List use get_elem?, get_or, length-append, get_or-append, get_or-append_right, get_elem?-eq-get_or, drop_of_length-le
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from std.List use append_assoc, append-nil
+from native.List use replicate
+from native.Nat use pow-succ', div-div-eq-div-mul
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from std.Path use ap, sym, ◌∙◌
+from RattleGenerated.Prelude use drop, ◌++◌
+from Rattle.h2.specs.Hpack use HUFF, hcode, hlen, hfind, hfind_from, TREE, TACC, TLEN, tacc, tlen, hrun, hcons, hpre, msb, bits_of, TPAD, hpad_ok, octets, hpad, hbits
+
+-- f holds below n.
+unfoldable pub all_below : ℕ → (ℕ → Bool) → Bool
+all_below zero f = true
+all_below (suc n) f = f n && all_below n f
+
+pub all_below-at : (n : ℕ) (f : ℕ → Bool) (k : ℕ) → all_below n f ≡ true → k < n → f k ≡ true
+unfolding all_below
+all_below-at zero f k h hk = absurd (grind (hk))
+all_below-at (suc n) f k h hk =
+    let cases : (k ≡ n) ⊎ (k < n) = omega in
+    elim cases [ inl e ↦ grind (h, e) | inr lt ↦ all_below-at n f k (grind (h)) lt ]
+
+-- Code j starts with code i: its hlen i top bits are code i.
+abbrev pub starts : ℕ → ℕ → Bool
+starts i j = leb (hlen i) (hlen j) && eqb (hcode j / 2 ^ (hlen j - hlen i)) (hcode i)
+
+abbrev pub pf_ok : Bool
+pf_ok = all_below 257 (λ i. all_below 257 (λ j. eqb i j || not (starts i j)))
+
+pub pf-check : pf_ok ≡ true
+unfolding all_below
+pf-check = refl
+
+-- The code is prefix-free: no code starts with another symbol's code (so no two are equal either),
+-- and a bit string splits into codes in one way only.
+pub huffman-prefix-free : (i j : ℕ) → i < 257 → j < 257 → i ≢ j → starts i j ≡ false
+huffman-prefix-free i j hi hj ne =
+    let a : all_below 257 (λ j. eqb i j || not (starts i j)) ≡ true =
+      all_below-at 257 (λ i. all_below 257 (λ j. eqb i j || not (starts i j))) i pf-check hi in
+    let b : (eqb i j || not (starts i j)) ≡ true = all_below-at 257 (λ j. eqb i j || not (starts i j)) j a hj in
+    grind (b, ne)
+
+-- One edge of the tree: from node s, bit b leads to node e < 256 whose path extends s's by b and
+-- is no code, or to the symbol e - 512 whose code is that path.
+abbrev pub edge_ok : ℕ → ℕ → Bool
+edge_ok s b = cond (ltb (get_or TREE (2 * s + b) 0) 512)
+    (eqb (hfind (2 * tacc s + b) (tlen s + 1)) 257 && ltb (get_or TREE (2 * s + b) 0) 256
+      && eqb (tacc (get_or TREE (2 * s + b) 0)) (2 * tacc s + b) && eqb (tlen (get_or TREE (2 * s + b) 0)) (tlen s + 1))
+    (eqb (hfind (2 * tacc s + b) (tlen s + 1)) (get_or TREE (2 * s + b) 0 - 512) && ltb (get_or TREE (2 * s + b) 0) 769)
+
+abbrev pub tree_ok : Bool
+tree_ok = all_below 256 (λ s. edge_ok s 0 && edge_ok s 1)
+
+pub tree-check : tree_ok ≡ true
+unfolding all_below Rattle.h2.specs.Hpack.hfind_from
+tree-check = refl
+
+pub tree-root : (tacc 0 ≡ 0) × (tlen 0 ≡ 0)
+tree-root = (refl, refl)
+
+pub edge-at : (s b : ℕ) → s < 256 → b < 2 → edge_ok s b ≡ true
+edge-at s b hs hb =
+    let a : (edge_ok s 0 && edge_ok s 1) ≡ true = all_below-at 256 (λ s. edge_ok s 0 && edge_ok s 1) s tree-check hs in
+    let cases : (b ≡ 0) ⊎ (b ≡ 1) = omega in
+    elim cases [ inl e ↦ grind (a, e) | inr e ↦ grind (a, e) ]
+
+pub hrun-cons : (b : ℕ) (bs : List ℕ) (a l : ℕ) → hrun (b ∷ bs) a l
+    ≡ cond (eqb (hfind (2 * a + b) (l + 1)) 257) (hrun bs (2 * a + b) (l + 1))
+        (cond (eqb (hfind (2 * a + b) (l + 1)) 256) None (hcons (hfind (2 * a + b) (l + 1)) (hrun bs 0 0)))
+unfolding hrun
+hrun-cons b bs a l = refl
+
+-- One bit through the tree is one step of the spec's decoder.
+pub tree-step : (s b : ℕ) (bs : List ℕ) → s < 256 → b < 2 →
+    hrun (b ∷ bs) (tacc s) (tlen s) ≡ cond (ltb (get_or TREE (2 * s + b) 0) 512)
+        (hrun bs (tacc (get_or TREE (2 * s + b) 0)) (tlen (get_or TREE (2 * s + b) 0)))
+        (cond (eqb (get_or TREE (2 * s + b) 0) 768) None (hcons (get_or TREE (2 * s + b) 0 - 512) (hrun bs 0 0)))
+tree-step s b bs hs hb = rw (hrun-cons b bs (tacc s) (tlen s)) (grind (edge-at s b hs hb))
+
+-- ---- Bits of a byte string ----
+
+pub length-msb : (n x : ℕ) → length (msb n x) ≡ n
+unfolding msb
+length-msb zero x = refl
+length-msb (suc n) x = omega (length-msb n x)
+
+pub length-bits_of : (m : List ℕ) → length (bits_of m) ≡ 8 * length m
+unfolding bits_of
+length-bits_of [] = refl
+length-bits_of (x ∷ m) = omega (length-append (msb 8 x) (bits_of m), length-msb 8 x, length-bits_of m)
+
+pub msb-at : (n x i : ℕ) → i < n → get_or (msb n x) i 0 ≡ x / 2 ^ (n - 1 - i) % 2
+unfolding msb
+msb-at zero x i h = absurd (omega h)
+msb-at (suc n) x zero h = ap (λ k. x / 2 ^ k % 2) (omega)
+msb-at (suc n) x (suc i) h = msb-at n x i (omega h) ∙ ap (λ k. x / 2 ^ k % 2) (omega)
+
+-- Bit i of m: bit 7 - i % 8 of octet i / 8.
+abbrev pub bitv : List ℕ → ℕ → ℕ
+bitv m i = get_or m (i / 8) 0 / 2 ^ (7 - i % 8) % 2
+
+pub bits-at : (m : List ℕ) (i : ℕ) → i < 8 * length m → get_or (bits_of m) i 0 ≡ bitv m i
+unfolding bits_of
+bits-at [] i h = absurd (omega h)
+bits-at (x ∷ m) i h =
+    let cases : (i < 8) ⊎ (8 ≤ i) = omega in
+    elim cases [
+      inl lt ↦
+        let a : get_or (msb 8 x ++ bits_of m) i 0 ≡ get_or (msb 8 x) i 0 =
+          get_or-append (msb 8 x) (bits_of m) 0 i (omega (length-msb 8 x, lt)) in
+        let q : i / 8 ≡ 0 = omega in
+        let r : i % 8 ≡ i = omega in
+        a ∙ msb-at 8 x i lt ∙ grind (q, r)
+    | inr ge ↦
+        let a : get_or (msb 8 x ++ bits_of m) i 0 ≡ get_or (bits_of m) (i - length (msb 8 x)) 0 =
+          get_or-append_right (msb 8 x) (bits_of m) 0 i (omega (length-msb 8 x, ge)) in
+        let l8 : length (msb 8 x) ≡ 8 = length-msb 8 x in
+        let b : get_or (bits_of m) (i - 8) 0 ≡ bitv m (i - 8) = bits-at m (i - 8) (omega h) in
+        let q : i / 8 ≡ suc ((i - 8) / 8) = omega in
+        let r : (i - 8) % 8 ≡ i % 8 = omega in
+        let e : i - length (msb 8 x) ≡ i - 8 = omega (l8) in
+        a ∙ ap (λ k. get_or (bits_of m) k 0) e ∙ b ∙ grind (q, r)
+    ]
+
+pub drop-bits : (m : List ℕ) (i : ℕ) → i < 8 * length m → drop i (bits_of m) ≡ bitv m i ∷ drop (i + 1) (bits_of m)
+drop-bits m i h =
+    let l : i < length (bits_of m) = omega (length-bits_of m, h) in
+    rw (← bits-at m i h) (drop_next (bits_of m) i (get_elem?-eq-get_or (bits_of m) 0 l))
+
+pub drop-bits-end : (m : List ℕ) → drop (8 * length m) (bits_of m) ≡ []
+drop-bits-end m = drop_of_length-le (bits_of m) (omega (length-bits_of m))
+
+pub hpre-cons : (o : List ℕ) (c : ℕ) (r : Option (List ℕ × ℕ × ℕ)) → hpre o (hcons c r) ≡ hpre (o ++ [ c ]) r
+hpre-cons o c None = refl
+hpre-cons o c (Some r) = grind (append_assoc o [ c ] r.0)
+
+pub hpre-nil : (r : Option (List ℕ × ℕ × ℕ)) → hpre [] r ≡ r
+hpre-nil None = refl
+hpre-nil (Some r) = refl
+
+pub tree-lt : (s b : ℕ) → s < 256 → b < 2 → get_or TREE (2 * s + b) 0 < 769
+tree-lt s b hs hb = grind (edge-at s b hs hb)
+
+pub tree-inner : (s b : ℕ) → s < 256 → b < 2 → get_or TREE (2 * s + b) 0 < 512 → get_or TREE (2 * s + b) 0 < 256
+tree-inner s b hs hb h = grind (edge-at s b hs hb)
+
+-- One step of the code's loop: bit i of m through node s.
+pub hdec-step : (m out : List ℕ) (i s : ℕ) → i < 8 * length m → s < 256 →
+    hpre out (hrun (drop i (bits_of m)) (tacc s) (tlen s))
+    ≡ cond (ltb (get_or TREE (2 * s + bitv m i) 0) 512)
+        (hpre out (hrun (drop (i + 1) (bits_of m)) (tacc (get_or TREE (2 * s + bitv m i) 0)) (tlen (get_or TREE (2 * s + bitv m i) 0))))
+        (cond (eqb (get_or TREE (2 * s + bitv m i) 0) 768) None
+          (hpre (out ++ [ get_or TREE (2 * s + bitv m i) 0 - 512 ]) (hrun (drop (i + 1) (bits_of m)) 0 0)))
+hdec-step m out i s hi hs =
+    let d = drop-bits m i hi in
+    let t = tree-step s (bitv m i) (drop (i + 1) (bits_of m)) hs (omega) in
+    let c = hpre-cons out (get_or TREE (2 * s + bitv m i) 0 - 512) (hrun (drop (i + 1) (bits_of m)) 0 0) in
+    rw (d, t) (grind (c, tree-root))
+
+pub tpad-check : all_below 256 (λ s. cond (eqb (get_or TPAD s 0) 1) (hpad_ok (tacc s) (tlen s)) (not (hpad_ok (tacc s) (tlen s)))) ≡ true
+unfolding all_below
+tpad-check = refl
+
+pub tpad-at : (s : ℕ) → s < 256 → eqb (get_or TPAD s 0) 1 ≡ hpad_ok (tacc s) (tlen s)
+tpad-at s h = grind (all_below-at 256 (λ s. cond (eqb (get_or TPAD s 0) 1) (hpad_ok (tacc s) (tlen s)) (not (hpad_ok (tacc s) (tlen s)))) s tpad-check h)
+
+pub hrun-nil : (a l : ℕ) → hrun [] a l ≡ Some ([], a, l)
+unfolding hrun
+hrun-nil a l = refl
+
+-- ---- Bits to octets, for the encoder ----
+
+pub msb-snoc : (n a b : ℕ) → b < 2 → msb n a ++ [ b ] ≡ msb (suc n) (2 * a + b)
+unfolding msb
+msb-snoc zero a b h = grind (with_lists)
+msb-snoc (suc n) a b h =
+    let p : (2 * a + b) / 2 ^ (suc n) ≡ a / 2 ^ n =
+      ap (λ q. (2 * a + b) / q) (pow-succ' 2 n) ∙ sym (div-div-eq-div-mul (2 * a + b) 2 (2 ^ n))
+      ∙ ap (λ y. y / 2 ^ n) (omega) in
+    grind (with_lists, msb-snoc n a b h, p)
+
+pub msb-pos : (n x : ℕ) → 0 < n → msb n x ≡ (x / 2 ^ (n - 1) % 2) ∷ msb (n - 1) x
+unfolding msb
+msb-pos zero x h = absurd (omega h)
+msb-pos (suc n) x h = grind
+
+pub msb8 : (v : ℕ) (z : List ℕ) → msb 8 v ++ z
+    ≡ (v / 128 % 2) ∷ (v / 64 % 2) ∷ (v / 32 % 2) ∷ (v / 16 % 2) ∷ (v / 8 % 2) ∷ (v / 4 % 2) ∷ (v / 2 % 2) ∷ (v / 1 % 2) ∷ z
+unfolding msb
+msb8 v z = grind (with_lists)
+
+pub octets-msb8 : (v : ℕ) (z : List ℕ) → v < 256 → octets (msb 8 v ++ z) ≡ v ∷ octets z
+unfolding octets
+octets-msb8 v z h =
+    let e : 128 * (v / 128 % 2) + 64 * (v / 64 % 2) + 32 * (v / 32 % 2) + 16 * (v / 16 % 2) + 8 * (v / 8 % 2)
+        + 4 * (v / 4 % 2) + 2 * (v / 2 % 2) + v / 1 % 2 ≡ v = omega in
+    rw (msb8 v z) (grind (e))
+
+pub hpad-msb8 : (v : ℕ) (y : List ℕ) → hpad (msb 8 v ++ y) ≡ msb 8 v ++ hpad y
+hpad-msb8 v y =
+    let l : length (msb 8 v ++ y) ≡ 8 + length y = omega (length-append (msb 8 v) y, length-msb 8 v) in
+    let m : (8 + length y) % 8 ≡ length y % 8 = omega in
+    grind (l, m, append_assoc (msb 8 v) y (replicate ((8 - length y % 8) % 8) 1))
+
+pub hpad-one : (n c : ℕ) → 0 < n → n < 8 → hpad (msb n c) ≡ hpad (msb (suc n) (2 * c + 1))
+unfolding replicate
+hpad-one n c h0 h8 =
+    let l1 : length (msb n c) ≡ n = length-msb n c in
+    let l2 : length (msb (suc n) (2 * c + 1)) ≡ suc n = length-msb (suc n) (2 * c + 1) in
+    let s = msb-snoc n c 1 omega in
+    let a : (8 - n % 8) % 8 ≡ suc (7 - n) = omega in
+    let b : (8 - suc n % 8) % 8 ≡ 7 - n = omega in
+    let r : replicate {A = ℕ} ((8 - n % 8) % 8) 1 ≡ [ 1 ] ++ replicate {A = ℕ} ((8 - suc n % 8) % 8) 1 =
+      rw (a, b) (grind (with_lists)) in
+    grind (l1, l2, s, r, append_assoc (msb n c) [ 1 ] (replicate ((8 - suc n % 8) % 8) 1))
+
+pub hpad-8 : (c : ℕ) → hpad (msb 8 c) ≡ msb 8 c
+unfolding replicate
+hpad-8 c = grind (length-msb 8 c, append-nil (msb 8 c))
+
+pub msb-zero : (x : ℕ) → msb 0 x ≡ []
+unfolding msb
+msb-zero x = refl
+
+pub hbits-nil : hbits [] ≡ []
+unfolding hbits
+hbits-nil = refl
+
+pub hbits-cons : (c : ℕ) (s : List ℕ) → hbits (c ∷ s) ≡ msb (hlen c) (hcode c) ++ hbits s
+unfolding hbits
+hbits-cons c s = refl
+
+-- Every code is at most 30 bits.
+pub hlen-check : all_below 257 (λ c. leb (hlen c) 30) ≡ true
+unfolding all_below
+hlen-check = refl
+
+pub hlen-le : (c : ℕ) → c < 257 → hlen c ≤ 30
+hlen-le c h = grind (all_below-at 257 (λ c. leb (hlen c) 30) c hlen-check h)
+
+-- One bit of a code into the octet being filled.
+pub henc-bit : (nb cur j code : ℕ) (r : List ℕ) → 0 < j
+    → msb nb cur ++ msb j code ++ r ≡ msb (nb + 1) (cur * 2 + code / 2 ^ (j - 1) % 2) ++ msb (j - 1) code ++ r
+henc-bit nb cur j code r hj =
+    let b2 : code / 2 ^ (j - 1) % 2 < 2 = omega in
+    let e1 = msb-pos j code hj in
+    let e2 = msb-snoc nb cur (code / 2 ^ (j - 1) % 2) b2 in
+    let l = msb (j - 1) code in
+    let core : msb nb cur ++ msb j code ≡ msb (nb + 1) (cur * 2 + code / 2 ^ (j - 1) % 2) ++ l =
+      grind (with_lists, e1, e2, append_assoc (msb nb cur) [ code / 2 ^ (j - 1) % 2 ] l) in
+    ap (λ z. z ++ r) core
+
+-- A full octet leaves the bit buffer.
+pub henc-flush : (o : List ℕ) (v : ℕ) (a y : List ℕ) → v < 256
+    → o ++ octets (hpad (msb 8 v ++ a ++ y)) ≡ (o ++ [ v ]) ++ octets (hpad (msb 0 0 ++ a ++ y))
+henc-flush o v a y h =
+    grind (with_lists, append_assoc (msb 8 v) a y, hpad-msb8 v (a ++ y), octets-msb8 v (hpad (a ++ y)) h,
+      append_assoc o [ v ] (octets (hpad (a ++ y))), msb-zero 0)
+
+pub henc-pad : (o : List ℕ) (nb cur : ℕ) → 0 < nb → nb < 8 → cur < 2 ^ nb
+    → (o ++ octets (hpad (msb nb cur)) ≡ o ++ octets (hpad (msb (nb + 1) (2 * cur + 1)))) × (2 * cur + 1 < 2 ^ (nb + 1))
+henc-pad o nb cur h0 h8 hc = (grind (hpad-one nb cur h0 h8), grind (pow-succ' 2 nb, hc))
+
+pub henc-last : (cur : ℕ) → cur < 256 → octets (hpad (msb 8 cur)) ≡ [ cur ]
+unfolding octets
+henc-last cur h = rw (hpad-8 cur) (grind (octets-msb8 cur [] h, append-nil (msb 8 cur)))
+
+pub henc-end : octets (hpad (msb 0 0 ++ [])) ≡ []
+unfolding octets replicate msb
+henc-end = refl
+
+pub henc-grow : (nb cur b : ℕ) → cur < 2 ^ nb → b < 2 → cur * 2 + b < 2 ^ (nb + 1)
+henc-grow nb cur b h hb = grind (pow-succ' 2 nb, h, hb)
+
+pub henc-next : (s : List ℕ) (i c : ℕ) → get_elem? s i ≡ Some c
+    → hbits (drop i s) ≡ msb (hlen c) (hcode c) ++ hbits (drop (i + 1) s)
+henc-next s i c h = grind (drop_next s i h, hbits-cons c (drop (suc i) s))
+
+pub henc-done : (s : List ℕ) (i : ℕ) → length s ≤ i → hbits (drop i s) ≡ []
+henc-done s i h = grind (drop_of_length-le s h, hbits-nil)

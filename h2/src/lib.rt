@@ -1,0 +1,346 @@
+// HTTP/2 frames (RFC 9113 §4, §6): a parser and renderers, each proved equal to its spec in specs/.
+#![targets("x86_64-linux")]
+
+pub mod engine;
+// HPACK (RFC 7541): header compression, in its own module.
+pub mod hpack;
+pub mod serve;
+
+ghost { from native.List use get_or };
+
+// The byte at i, 0 past the end.
+#[total]
+pub fn at(m: &[u8], i: usize) -> usize
+    ensures { result ≡ get_or m.now i 0 }
+{
+    if i < m.len() { m[i] as usize } else { 0 }
+}
+
+#[total]
+pub fn b2(m: &[u8], i: usize) -> usize
+    requires { i < 2 ^ 32 }
+    ensures { result ≡ specs.b2 m.now i }
+{
+    at(m, i) * 256 + at(m, i + 1)
+}
+
+#[total]
+pub fn b3(m: &[u8], i: usize) -> usize
+    requires { i < 2 ^ 31 }
+    ensures { result ≡ specs.b3 m.now i }
+{
+    at(m, i) * 65536 + b2(m, i + 1)
+}
+
+#[total]
+pub fn b4(m: &[u8], i: usize) -> usize
+    requires { i < 2 ^ 30 }
+    ensures { result ≡ specs.b4 m.now i }
+{
+    at(m, i) * 16777216 + b3(m, i + 1)
+}
+
+// A stream id or window increment: the reserved bit is ignored.
+#[total]
+pub fn u31(m: &[u8], i: usize) -> usize
+    requires { i < 2 ^ 30 }
+    ensures { result ≡ specs.u31 m.now i }
+{
+    b4(m, i) % 2147483648
+}
+
+#[total]
+pub fn flag(fl: usize, b: usize) -> bool
+    requires { 0 < b }
+    ensures { result ≡ specs.flag fl b }
+{
+    fl / b % 2 == 1
+}
+
+#[total]
+fn pad_field(fl: usize) -> usize
+    ensures { result ≡ specs.pad_field fl }
+{
+    if flag(fl, 8) { 1 } else { 0 }
+}
+
+#[total]
+fn prio_field(t: usize, fl: usize) -> usize
+    ensures { result ≡ specs.prio_field t fl }
+{
+    if t == 1 && flag(fl, 32) { 5 } else { 0 }
+}
+
+#[total]
+fn pad_len(fl: usize, p: &[u8]) -> usize
+    ensures { result ≡ specs.pad_len fl p.now }
+{
+    if flag(fl, 8) { at(p, 0) } else { 0 }
+}
+
+// ---- What a received frame leads to: (kind, code); kinds 0 accept, 1 ignore, 2 stream error, 3 connection error ----
+
+#[total]
+fn check_data(fl: usize, s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_data fl s p.now }
+{
+    if s == 0 { return (3, 1); }
+    if p.len() < pad_field(fl) { return (3, 6); }
+    if p.len() - pad_field(fl) < pad_len(fl, p) { return (3, 1); }
+    (0, 0)
+}
+
+#[total]
+fn check_headers(fl: usize, s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_headers fl s p.now }
+{
+    if s == 0 { return (3, 1); }
+    let need = pad_field(fl) + prio_field(1, fl);
+    if p.len() < need { return (3, 6); }
+    if p.len() - need < pad_len(fl, p) { return (3, 1); }
+    if flag(fl, 32) && u31(p, pad_field(fl)) == s { return (3, 1); }
+    (0, 0)
+}
+
+#[total]
+fn check_priority(s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_priority s p.now }
+{
+    if s == 0 { return (3, 1); }
+    if p.len() != 5 { return (2, 6); }
+    if u31(p, 0) == s { return (2, 1); }
+    (0, 0)
+}
+
+#[total]
+fn check_rst(s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_rst s p.now }
+{
+    if s == 0 { return (3, 1); }
+    if p.len() != 4 { return (3, 6); }
+    (0, 0)
+}
+
+#[total]
+fn check_setting(id: usize, v: usize) -> (usize, usize)
+    ensures { result ≡ specs.check_setting id v }
+{
+    if id == 2 && v > 1 { return (3, 1); }
+    if id == 4 && v > 2147483647 { return (3, 3); }
+    if id == 5 && (v < 16384 || v > 16777215) { return (3, 1); }
+    (0, 0)
+}
+
+// The first refused entry of the k entries from byte i0.
+#[total]
+fn check_settings(p: &[u8], k0: usize, i0: usize) -> (usize, usize)
+    requires { (length p.now < 2 ^ 24) × (i0 + 6 * k0 < 2 ^ 25) }
+    ensures { result ≡ specs.check_settings k0 p.now i0 }
+{
+    let mut k = k0;
+    let mut i = i0;
+    while k > 0 {
+        let v = check_setting(b2(p, i), b4(p, i + 2));
+        if v.0 != 0 {
+            return v;
+        }
+        k -= 1;
+        i += 6;
+    }
+    (0, 0)
+}
+
+#[total]
+fn check_settings_frame(fl: usize, s: usize, p: &[u8]) -> (usize, usize)
+    requires { length p.now < 2 ^ 24 }
+    ensures { result ≡ specs.check_settings_frame fl s p.now }
+{
+    if s != 0 { return (3, 1); }
+    if flag(fl, 1) && p.len() != 0 { return (3, 6); }
+    if p.len() % 6 != 0 { return (3, 6); }
+    check_settings(p, p.len() / 6, 0)
+}
+
+#[total]
+fn check_ping(s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_ping s p.now }
+{
+    if s != 0 { return (3, 1); }
+    if p.len() != 8 { return (3, 6); }
+    (0, 0)
+}
+
+#[total]
+fn check_goaway(s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_goaway s p.now }
+{
+    if s != 0 { return (3, 1); }
+    if p.len() < 8 { return (3, 6); }
+    (0, 0)
+}
+
+#[total]
+fn check_window(s: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ specs.check_window s p.now }
+{
+    if p.len() != 4 { return (3, 6); }
+    if u31(p, 0) == 0 {
+        if s == 0 { return (3, 1); }
+        return (2, 1);
+    }
+    (0, 0)
+}
+
+#[total]
+pub fn frame_check(t: usize, fl: usize, s: usize, p: &[u8]) -> (usize, usize)
+    requires { length p.now < 2 ^ 24 }
+    ensures { result ≡ specs.frame_check t fl s p.now }
+{
+    if t == 0 { return check_data(fl, s, p); }
+    if t == 1 { return check_headers(fl, s, p); }
+    if t == 2 { return check_priority(s, p); }
+    if t == 3 { return check_rst(s, p); }
+    if t == 4 { return check_settings_frame(fl, s, p); }
+    if t == 5 { return (3, 1); }
+    if t == 6 { return check_ping(s, p); }
+    if t == 7 { return check_goaway(s, p); }
+    if t == 8 { return check_window(s, p); }
+    if t == 9 {
+        if s == 0 { return (3, 1); }
+        return (0, 0);
+    }
+    (1, 0)
+}
+
+// The frame at the start of m: None while incomplete, else (kind, code, type, flags, stream, length).
+// An oversized frame is refused from its header, before its payload arrives.
+#[total]
+pub fn frame_parse(m: &[u8]) -> Option<(usize, usize, usize, usize, usize, usize)>
+    ensures { result ≡ specs.frame_parse m.now }
+{
+    if m.len() < 9 {
+        return None;
+    }
+    let n = b3(m, 0);
+    let t = at(m, 3);
+    let fl = at(m, 4);
+    let s = u31(m, 5);
+    if n > 16384 {
+        return Some((3, 6, t, fl, s, n));
+    }
+    if m.len() < 9 + n {
+        return None;
+    }
+    let v = frame_check(t, fl, s, m.split_at(9).1.split_at(n).0);
+    Some((v.0, v.1, t, fl, s, n))
+}
+
+// The DATA or field block fragment inside a DATA or HEADERS payload: (start, length).
+#[total]
+pub fn body_span(t: usize, fl: usize, p: &[u8]) -> (usize, usize)
+    ensures { result ≡ (specs.body_start t fl, specs.body_len t fl p.now) }
+{
+    let start = pad_field(fl) + prio_field(t, fl);
+    let rest = if p.len() > start { p.len() - start } else { 0 };
+    let pad = pad_len(fl, p);
+    (start, if rest > pad { rest - pad } else { 0 })
+}
+
+// ---- Rendering ----
+
+#[total]
+fn push4(b: &mut Vec<u8>, v: usize)
+    ensures { b.new ≡ b.old ++ specs.be4 v }
+{
+    b.push((v / 16777216 % 256) as u8);
+    b.push((v / 65536 % 256) as u8);
+    b.push((v / 256 % 256) as u8);
+    b.push((v % 256) as u8);
+}
+
+// A frame: the 9-byte header, reserved bit 0, then the payload.
+#[total]
+pub fn frame_render(t: u8, fl: u8, s: usize, p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.frame_bytes t fl s p.now }
+{
+    let n = p.len();
+    let mut b: Vec<u8> = Vec::new();
+    b.push((n / 65536 % 256) as u8);
+    b.push((n / 256 % 256) as u8);
+    b.push((n % 256) as u8);
+    b.push(t);
+    b.push(fl);
+    push4(&mut b, s);
+    b.extend_from_copies(p);
+    b
+}
+
+#[total]
+pub fn data_frame(s: usize, e: bool, body: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.data_frame s e body.now }
+{
+    frame_render(0, if e { 1 } else { 0 }, s, body)
+}
+
+#[total]
+pub fn headers_frame(s: usize, e: bool, block: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.headers_frame s e block.now }
+{
+    frame_render(1, if e { 5 } else { 4 }, s, block)
+}
+
+#[total]
+pub fn continuation_frame(s: usize, e: bool, frag: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.continuation_frame s e frag.now }
+{
+    frame_render(9, if e { 4 } else { 0 }, s, frag)
+}
+
+#[total]
+pub fn rst_frame(s: usize, code: usize) -> Vec<u8>
+    ensures { result ≡ specs.rst_frame s code }
+{
+    let mut p: Vec<u8> = Vec::new();
+    push4(&mut p, code);
+    frame_render(3, 0, s, p.as_slice())
+}
+
+#[total]
+pub fn our_settings() -> Vec<u8>
+    ensures { result ≡ specs.our_settings }
+{
+    frame_render(4, 0, 0, &[0, 3, 0, 0, 0, 100, 0, 6, 0, 0, 32, 0])
+}
+
+#[total]
+pub fn settings_ack() -> Vec<u8>
+    ensures { result ≡ specs.settings_ack }
+{
+    frame_render(4, 1, 0, &[])
+}
+
+#[total]
+pub fn ping_ack(o: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.ping_ack o.now }
+{
+    frame_render(6, 1, 0, o)
+}
+
+#[total]
+pub fn goaway_frame(last: usize, code: usize) -> Vec<u8>
+    ensures { result ≡ specs.goaway_frame last code }
+{
+    let mut p: Vec<u8> = Vec::new();
+    push4(&mut p, last);
+    push4(&mut p, code);
+    frame_render(7, 0, 0, p.as_slice())
+}
+
+#[total]
+pub fn window_frame(s: usize, inc: usize) -> Vec<u8>
+    ensures { result ≡ specs.window_frame s inc }
+{
+    let mut p: Vec<u8> = Vec::new();
+    push4(&mut p, inc);
+    frame_render(8, 0, s, p.as_slice())
+}

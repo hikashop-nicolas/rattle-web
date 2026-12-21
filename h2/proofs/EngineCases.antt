@@ -1,0 +1,181 @@
+-- h2spec-style cases for the connection engine, evaluated: each runs frames through recv from the start.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ℕ, ◌≡◌, ◌++◌, ◌∷◌, ◌+◌, refl
+from Rattle.h2.specs use Fr, frame_bytes, be4, check_settings
+from Rattle.h2.specs.Engine use
+    St, Ev, start, recv, init_of, look, f_settings, f_ack, f_goaway, f_rst, f_wu, f_pong, BIAS
+
+-- Feeds one frame (or the preface) per call; what was sent, and the state after.
+abbrev pub sent : St → List (List ℕ) → List Fr
+sent st [] = []
+sent st (m ∷ ms) = (recv st m).1 ++ sent (recv st m).3 ms
+
+abbrev pub after : St → List (List ℕ) → St
+after st [] = st
+after st (m ∷ ms) = after (recv st m).3 ms
+
+abbrev pub preface : List ℕ
+preface = [ 80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10 ]
+
+abbrev pub settings0 : List ℕ
+settings0 = frame_bytes 4 0 0 []
+
+-- The connection once both prefaces are through.
+abbrev pub ready : List (List ℕ) → List (List ℕ)
+ready ms = preface ∷ settings0 ∷ ms
+
+-- §3.4: our SETTINGS, then the client's acknowledged.
+pub case-prefaces : sent start (ready []) ≡ f_settings ∷ f_ack ∷ []
+unfolding check_settings init_of
+case-prefaces = refl
+
+-- §3.4: a wrong preface is a connection error PROTOCOL_ERROR.
+pub case-bad-preface : sent start ([ 71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10, 13, 10, 13, 10, 13, 10, 13, 10 ] ∷ [])
+    ≡ f_settings ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-bad-preface = refl
+
+-- §3.4: the first frame must be SETTINGS.
+pub case-first-not-settings : sent start (preface ∷ frame_bytes 6 0 0 [ 1, 2, 3, 4, 5, 6, 7, 8 ] ∷ [])
+    ≡ f_settings ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-first-not-settings = refl
+
+-- §6.7: PING answered with the same payload.
+pub case-ping : sent start (ready (frame_bytes 6 0 0 [ 1, 2, 3, 4, 5, 6, 7, 8 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_pong [ 1, 2, 3, 4, 5, 6, 7, 8 ] ∷ []
+unfolding check_settings init_of
+case-ping = refl
+
+-- A request: HEADERS with END_HEADERS and END_STREAM; the block waits for HPACK in the state.
+pub case-request : (recv (after start (ready [])) (frame_bytes 1 5 1 [ 130, 132 ])).2 ≡ (1, 1, 1, 0, 0)
+unfolding check_settings init_of
+case-request = refl
+
+pub case-request-block : (recv (after start (ready [])) (frame_bytes 1 5 1 [ 130, 132 ])).3.10 ≡ [ 130, 132 ]
+unfolding check_settings init_of
+case-request-block = refl
+
+-- h2spec 5.1.1: an even stream id is a connection error PROTOCOL_ERROR.
+pub case-even : sent start (ready (frame_bytes 1 5 2 [ 130 ] ∷ [])) ≡ f_settings ∷ f_ack ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-even = refl
+
+-- h2spec 5.1 (idle): DATA, RST_STREAM, WINDOW_UPDATE on an idle stream: PROTOCOL_ERROR.
+pub case-idle-data : sent start (ready (frame_bytes 0 0 1 [ 1 ] ∷ [])) ≡ f_settings ∷ f_ack ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-idle-data = refl
+
+pub case-idle-rst : sent start (ready (frame_bytes 3 0 1 (be4 8) ∷ [])) ≡ f_settings ∷ f_ack ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-idle-rst = refl
+
+pub case-idle-window : sent start (ready (frame_bytes 8 0 1 (be4 1) ∷ [])) ≡ f_settings ∷ f_ack ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-idle-window = refl
+
+-- §4.3, §6.10: a block is HEADERS then CONTINUATIONs on its stream, nothing in between.
+pub case-block-interrupted : sent start (ready (frame_bytes 1 1 1 [ 130 ] ∷ frame_bytes 6 0 0 [ 1, 2, 3, 4, 5, 6, 7, 8 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_goaway 1 1 ∷ []
+unfolding check_settings init_of
+case-block-interrupted = refl
+
+pub case-block-other-stream : sent start (ready (frame_bytes 1 1 1 [ 130 ] ∷ frame_bytes 9 4 3 [ 132 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_goaway 1 1 ∷ []
+unfolding check_settings init_of
+case-block-other-stream = refl
+
+pub case-continuation : (recv (after start (ready (frame_bytes 1 1 1 [ 130 ] ∷ []))) (frame_bytes 9 4 1 [ 132 ])).2 ≡ (1, 1, 1, 0, 0)
+unfolding check_settings init_of
+case-continuation = refl
+
+pub case-continuation-block : (after start (ready (frame_bytes 1 1 1 [ 130 ] ∷ frame_bytes 9 4 1 [ 132 ] ∷ []))).10 ≡ [ 130, 132 ]
+unfolding check_settings init_of
+case-continuation-block = refl
+
+-- h2spec 5.1 (idle / closed): a CONTINUATION with no block open: PROTOCOL_ERROR.
+pub case-stray-continuation : sent start (ready (frame_bytes 9 4 1 [ 132 ] ∷ [])) ≡ f_settings ∷ f_ack ∷ f_goaway 0 1 ∷ []
+unfolding check_settings init_of
+case-stray-continuation = refl
+
+-- h2spec 5.1 (half closed (remote)): DATA gets RST_STREAM STREAM_CLOSED; its bytes still count for the
+-- connection and are given back.
+pub case-halfclosed-data : sent start (ready (frame_bytes 1 5 1 [ 130 ] ∷ frame_bytes 0 0 1 [ 7, 7 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_wu 0 2 ∷ f_rst 1 5 ∷ []
+unfolding check_settings init_of
+case-halfclosed-data = refl
+
+-- h2spec 5.1 (half closed (remote)): HEADERS: STREAM_CLOSED (a connection error: HPACK stays in step).
+pub case-halfclosed-headers : sent start (ready (frame_bytes 1 5 1 [ 130 ] ∷ frame_bytes 1 5 1 [ 130 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_goaway 1 5 ∷ []
+unfolding check_settings init_of
+case-halfclosed-headers = refl
+
+-- A request body: both windows given back, and the data's place in the frame.
+pub case-data : sent start (ready (frame_bytes 1 4 1 [ 130 ] ∷ frame_bytes 0 0 1 [ 7, 7 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_wu 0 2 ∷ f_wu 1 2 ∷ []
+unfolding check_settings init_of
+case-data = refl
+
+pub case-data-event : (recv (after start (ready (frame_bytes 1 4 1 [ 130 ] ∷ []))) (frame_bytes 0 9 1 [ 1, 7, 7, 0 ])).2
+    ≡ (4, 1, 1, 1, 2)
+unfolding check_settings init_of
+case-data-event = refl
+
+-- END_STREAM on DATA: open becomes half-closed (remote).
+pub case-data-end : look 1 (after start (ready (frame_bytes 1 4 1 [ 130 ] ∷ frame_bytes 0 1 1 [ 7 ] ∷ []))).9 ≡ (2, BIAS + 65535)
+unfolding check_settings init_of
+case-data-end = refl
+
+-- §5.4.2 after a RST_STREAM from the client: DATA on the stream is STREAM_CLOSED.
+pub case-closed-data : sent start (ready (frame_bytes 1 4 1 [ 130 ] ∷ frame_bytes 3 0 1 (be4 8) ∷ frame_bytes 0 0 1 [ 7 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_wu 0 1 ∷ f_rst 1 5 ∷ []
+unfolding check_settings init_of
+case-closed-data = refl
+
+pub case-client-reset : (recv (after start (ready (frame_bytes 1 4 1 [ 130 ] ∷ []))) (frame_bytes 3 0 1 (be4 8))).2 ≡ (5, 1, 0, 0, 0)
+unfolding check_settings init_of
+case-client-reset = refl
+
+-- h2spec 5.1.1 (2): a stream id below one seen: an error (here STREAM_CLOSED; see the plan's open items).
+pub case-lower-id : sent start (ready (frame_bytes 1 5 3 [ 130 ] ∷ frame_bytes 1 5 1 [ 130 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_goaway 3 5 ∷ []
+unfolding check_settings init_of
+case-lower-id = refl
+
+-- §6.9.1: the connection window past 2^31-1: FLOW_CONTROL_ERROR.
+pub case-window-overflow : sent start (ready (frame_bytes 8 0 0 (be4 2147483647) ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_goaway 0 3 ∷ []
+unfolding check_settings init_of
+case-window-overflow = refl
+
+pub case-stream-window-overflow : sent start (ready (frame_bytes 1 5 1 [ 130 ] ∷ frame_bytes 8 0 1 (be4 2147483647) ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_rst 1 3 ∷ []
+unfolding check_settings init_of
+case-stream-window-overflow = refl
+
+-- §6.9.2: SETTINGS_INITIAL_WINDOW_SIZE moves the open streams' windows, here to -65435 (held as BIAS - 65435).
+pub case-initial-window : look 1 (after start (ready (frame_bytes 1 4 1 [ 130 ] ∷ frame_bytes 4 0 0 [ 0, 4, 0, 0, 0, 100 ] ∷ []))).9
+    ≡ (1, BIAS + 100)
+unfolding check_settings init_of
+case-initial-window = refl
+
+-- Flood counters: the 1001st RST_STREAM, PING or SETTINGS is GOAWAY ENHANCE_YOUR_CALM.
+abbrev pub busy : St
+busy = (2, 0, 0, 0, 1, BIAS + 65535, 65535, 0, (1000, 1000, 1000, 1000), [], [])
+
+pub case-rapid-reset : (recv busy (frame_bytes 3 0 1 (be4 8))).1 ≡ f_goaway 1 11 ∷ []
+unfolding check_settings init_of
+case-rapid-reset = refl
+
+pub case-ping-flood : (recv busy (frame_bytes 6 0 0 [ 1, 2, 3, 4, 5, 6, 7, 8 ])).1 ≡ f_goaway 1 11 ∷ []
+unfolding check_settings init_of
+case-ping-flood = refl
+
+pub case-settings-flood : (recv busy settings0).1 ≡ f_goaway 1 11 ∷ []
+unfolding check_settings init_of
+case-settings-flood = refl
+
+pub case-empty-flood : (recv busy (frame_bytes 9 0 1 [])).1 ≡ f_goaway 1 1 ∷ []
+unfolding check_settings init_of
+case-empty-flood = refl

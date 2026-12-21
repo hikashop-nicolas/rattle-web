@@ -1,0 +1,1797 @@
+pub mod Allows
+from Rattle.core.specs.Sequences.Search use starts_with, ends_with
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from native.List use get_or
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- RFC 5234 core rules, B.1. A byte is a natural below 256.
+abbrev pub ALPHA : ℕ → Bool
+ALPHA c = (leb 65 c && leb c 90) || (leb 97 c && leb c 122)
+
+abbrev pub DIGIT : ℕ → Bool
+DIGIT c = leb 48 c && leb c 57
+
+-- RFC 9110 5.6.2: tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+--   "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+abbrev pub tchar : ℕ → Bool
+tchar c = eqb c 33 || eqb c 35 || eqb c 36 || eqb c 37 || eqb c 38 || eqb c 39 || eqb c 42
+    || eqb c 43 || eqb c 45 || eqb c 46 || eqb c 94 || eqb c 95 || eqb c 96 || eqb c 124
+    || eqb c 126 || DIGIT c || ALPHA c
+
+-- *tchar, then token = 1*tchar
+abbrev pub tchars : List ℕ → Bool
+tchars [] = true
+tchars (c ∷ rest) = tchar c && tchars rest
+
+abbrev pub token : List ℕ → Bool
+token xs = not (eqb (length xs) 0) && tchars xs
+
+
+-- Byte list prefix test, as the slice method states it.
+abbrev pub prefix : List ℕ → List ℕ → Bool
+prefix xs tag = starts_with (λ x y. is_eq (nat_cmp x y)) xs tag
+
+abbrev pub shift : ℕ → Option ℕ → Option ℕ
+shift k o = elim o [ None ↦ None | Some i ↦ Some (k + i) ]
+
+-- Position of the first c.
+abbrev pub find : ℕ → List ℕ → Option ℕ
+find _ [] = None
+find c (x ∷ rest) = cond (eqb x c) (Some 0) (shift 1 (find c rest))
+
+-- HEXDIG = DIGIT / "A" / "B" / "C" / "D" / "E" / "F", case-insensitive (RFC 5234 2.3)
+abbrev pub HEXDIG : ℕ → Bool
+HEXDIG c = DIGIT c || (leb 65 c && leb c 70) || (leb 97 c && leb c 102)
+
+-- RFC 3986: unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
+abbrev pub unreserved : ℕ → Bool
+unreserved c = ALPHA c || DIGIT c || eqb c 45 || eqb c 46 || eqb c 95 || eqb c 126
+
+-- sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+abbrev pub sub_delims : ℕ → Bool
+sub_delims c = eqb c 33 || eqb c 36 || eqb c 38 || eqb c 39 || eqb c 40 || eqb c 41
+    || eqb c 42 || eqb c 43 || eqb c 44 || eqb c 59 || eqb c 61
+
+-- One-byte alternatives of pchar / "/" / "?": unreserved / sub-delims / ":" / "@" / "/" / "?"
+abbrev pub target_char : ℕ → Bool
+target_char c = unreserved c || sub_delims c || eqb c 58 || eqb c 64 || eqb c 47 || eqb c 63
+
+-- *( pchar / "/" / "?" ) where pct-encoded = "%" HEXDIG HEXDIG; h counts hex digits still owed.
+abbrev pub target_chars : List ℕ → ℕ → Bool
+target_chars [] h = eqb h 0
+target_chars (c ∷ rest) h =
+    cond (eqb h 0)
+      (cond (eqb c 37) (target_chars rest 2) (cond (target_char c) (target_chars rest 0) false))
+      (cond (HEXDIG c) (target_chars rest (h - 1)) false)
+
+-- origin-form = absolute-path [ "?" query ]; absolute-path = 1*( "/" segment )
+abbrev pub origin_form : List ℕ → Bool
+origin_form [] = false
+origin_form (c ∷ rest) = eqb c 47 && target_chars rest 0
+
+-- asterisk-form = "*"
+abbrev pub asterisk_form : List ℕ → Bool
+asterisk_form xs = list_eq (λ x y. is_eq (nat_cmp x y)) xs [ 42 ]
+
+-- RFC 9110 7.2: Host = uri-host [ ":" port ]; RFC 3986: port = *DIGIT,
+-- reg-name = *( unreserved / pct-encoded / sub-delims ). IPv4address is a reg-name.
+abbrev pub host_chars : List ℕ → ℕ → Bool → Bool
+host_chars [] h _ = eqb h 0
+host_chars (c ∷ rest) h port =
+    cond port (DIGIT c && host_chars rest h true)
+      (cond (eqb h 0)
+        (cond (eqb c 37) (host_chars rest 2 false)
+          (cond (eqb c 58) (host_chars rest 0 true)
+            (cond (unreserved c || sub_delims c) (host_chars rest 0 false) false)))
+        (cond (HEXDIG c) (host_chars rest (h - 1) false) false))
+
+
+-- Last position of c.
+abbrev pub rfind : ℕ → List ℕ → Option ℕ
+rfind _ [] = None
+rfind c (x ∷ rest) = elim (rfind c rest) [ None ↦ cond (eqb x c) (Some 0) None | Some i ↦ Some (suc i) ]
+
+-- First position of "::".
+abbrev pub find2 : List ℕ → Option ℕ
+find2 [] = None
+find2 (x ∷ rest) = cond (eqb x 58 && prefix rest [ 58 ]) (Some 0) (shift 1 (find2 rest))
+
+abbrev pub digits : List ℕ → Bool
+digits [] = true
+digits (c ∷ rest) = DIGIT c && digits rest
+
+-- RFC 3986 3.2.2: IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
+-- dec-octet = DIGIT / %x31-39 DIGIT / "1" 2DIGIT / "2" %x30-34 DIGIT / "25" %x30-35,
+-- that is 1 to 3 digits, no leading zero, at most 255. State: dots, value, digits, leading zero.
+abbrev pub octet_ok : ℕ → ℕ → Bool → Bool
+octet_ok v l z = leb 1 l && leb v 255 && (not z || eqb l 1)
+
+abbrev pub v4 : List ℕ → ℕ → ℕ → ℕ → Bool → Bool
+v4 [] d v l z = eqb d 3 && octet_ok v l z
+v4 (c ∷ rest) d v l z =
+    cond (eqb c 46) (octet_ok v l z && ltb d 3 && v4 rest (d + 1) 0 0 false)
+      (DIGIT c && ltb l 3 && v4 rest d (v * 10 + (c - 48)) (l + 1) (cond (eqb l 0) (eqb c 48) z))
+
+abbrev pub ipv4 : List ℕ → Bool
+ipv4 xs = v4 xs 0 0 0 false
+
+-- h16 *( ":" h16 ) or nothing, h16 = 1*4HEXDIG; the number of groups.
+abbrev pub h16s : List ℕ → ℕ → ℕ → Option ℕ
+h16s [] g k = cond (eqb g 0 && eqb k 0) (Some 0) (cond (eqb k 0) None (Some (g + 1)))
+h16s (c ∷ rest) g k =
+    cond (eqb c 58) (cond (eqb k 0) None (h16s rest (g + 1) 0))
+      (cond (HEXDIG c && ltb k 4) (h16s rest g (k + 1)) None)
+
+-- The same, where the last part may be an IPv4address, counted as two groups (ls32).
+abbrev pub h16s_v4 : List ℕ → Option ℕ
+h16s_v4 xs = elim (find 46 xs) [
+    None ↦ h16s xs 0 0
+  | Some _ ↦ elim (rfind 58 xs) [
+        None ↦ cond (ipv4 xs) (Some 2) None
+      | Some i ↦ cond (ipv4 (drop (suc i) xs))
+          (elim (h16s (take i xs) 0 0) [ None ↦ None | Some n ↦ cond (eqb n 0) None (Some (n + 2)) ])
+          None ] ]
+
+-- RFC 3986 3.2.2 IPv6address, its nine alternatives restated: without "::", eight
+-- groups; with one "::", at most seven around it. tests/ipv6_check.py compares the two.
+abbrev pub ipv6 : List ℕ → Bool
+ipv6 xs = elim (find2 xs) [
+    None ↦ elim (h16s_v4 xs) [ None ↦ false | Some n ↦ eqb n 8 ]
+  | Some i ↦ elim (h16s (take i xs) 0 0) [
+        None ↦ false
+      | Some a ↦ elim (h16s_v4 (drop (i + 2) xs)) [ None ↦ false | Some b ↦ leb (a + b) 7 ] ] ]
+
+-- IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ); "v" in either case.
+abbrev pub fut : List ℕ → Bool → Bool → Bool
+fut [] after seen = after && seen
+fut (c ∷ rest) after seen =
+    cond after ((unreserved c || sub_delims c || eqb c 58) && fut rest true true)
+      (cond (eqb c 46) (seen && fut rest true false) (HEXDIG c && fut rest false true))
+
+abbrev pub ipvfuture : List ℕ → Bool
+ipvfuture [] = false
+ipvfuture (c ∷ rest) = (eqb c 118 || eqb c 86) && fut rest false false
+
+-- IP-literal = "[" ( IPv6address / IPvFuture ) "]"; the bytes between the brackets.
+abbrev pub ip_literal : List ℕ → Bool
+ip_literal inner = ipv6 inner || ipvfuture inner
+
+abbrev pub port_rest : List ℕ → Option Bool
+port_rest [] = Some false
+port_rest (c ∷ rest) = cond (eqb c 58 && digits rest) (Some true) None
+
+-- uri-host [ ":" port ], host = IP-literal / IPv4address / reg-name. Some p when valid,
+-- p telling whether a port is present. userinfo is refused (RFC 9110 4.2.4).
+abbrev pub host_parts : List ℕ → Option Bool
+host_parts v = cond (prefix v [ 91 ])
+    (elim (find 93 v) [
+        None ↦ None
+      | Some i ↦ cond (ip_literal (drop 1 (take i v))) (port_rest (drop (suc i) v)) None ])
+    (cond (host_chars v 0 false) (elim (find 58 v) [ None ↦ Some false | Some _ ↦ Some true ]) None)
+
+abbrev pub host_value : List ℕ → Bool
+host_value v = elim (host_parts v) [ None ↦ false | Some _ ↦ true ]
+
+-- RFC 9112 3.2.3: authority-form = uri-host ":" port
+abbrev pub authority_form : List ℕ → Bool
+authority_form t = elim (host_parts t) [ None ↦ false | Some p ↦ p ]
+
+-- RFC 3986 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+abbrev pub scheme_rest : List ℕ → Bool
+scheme_rest [] = true
+scheme_rest (c ∷ rest) = (ALPHA c || DIGIT c || eqb c 43 || eqb c 45 || eqb c 46) && scheme_rest rest
+
+abbrev pub scheme : List ℕ → Bool
+scheme [] = false
+scheme (c ∷ rest) = ALPHA c && scheme_rest rest
+
+-- Length of the authority: up to the first "/" or "?".
+abbrev pub auth_end : List ℕ → ℕ
+auth_end [] = 0
+auth_end (c ∷ rest) = cond (eqb c 47 || eqb c 63) 0 (suc (auth_end rest))
+
+-- hier-part [ "?" query ]: "//" authority path-abempty, or a path without authority.
+abbrev pub hier : List ℕ → Bool
+hier r = cond (prefix r [ 47, 47 ])
+    (host_value (take (auth_end (drop 2 r)) (drop 2 r))
+      && target_chars (drop (auth_end (drop 2 r)) (drop 2 r)) 0)
+    (target_chars r 0)
+
+-- RFC 9112 3.2.2: absolute-form = absolute-URI = scheme ":" hier-part [ "?" query ]
+abbrev pub absolute_form : List ℕ → Bool
+absolute_form t = elim (find 58 t) [ None ↦ false | Some i ↦ scheme (take i t) && hier (drop (suc i) t) ]
+
+-- Every form uses visible ASCII only; stated outright so that lemmas need not
+-- go through each form.
+abbrev pub vis_all : List ℕ → Bool
+vis_all [] = true
+vis_all (c ∷ rest) = leb 33 c && leb c 126 && vis_all rest
+
+-- RFC 9112 3.2: request-target = origin-form / absolute-form / authority-form / asterisk-form
+abbrev pub request_target : List ℕ → Bool
+request_target t = vis_all t && (origin_form t || absolute_form t || authority_form t || asterisk_form t)
+
+-- HTTP-version = HTTP-name "/" DIGIT "." DIGIT; HTTP-name = %s"HTTP"
+abbrev pub http_version : List ℕ → Bool
+http_version v = eqb (length v) 8 && prefix v [ 72, 84, 84, 80, 47 ]
+    && DIGIT (get_or v 5 0) && eqb (get_or v 6 0) 46 && DIGIT (get_or v 7 0)
+
+-- request-line = method SP request-target SP HTTP-version, split at the first two SPs.
+abbrev pub after_method : List ℕ → Bool
+after_method r = elim (find 32 r) [
+    None ↦ false
+  | Some j ↦ request_target (take j r) && http_version (drop (suc j) r) ]
+
+abbrev pub request_line : List ℕ → Bool
+request_line xs = elim (find 32 xs) [
+    None ↦ false
+  | Some i ↦ token (take i xs) && after_method (drop (suc i) xs) ]
+
+-- RFC 9110 5.6.3: OWS = *( SP / HTAB )
+abbrev pub ows_char : ℕ → Bool
+ows_char c = eqb c 32 || eqb c 9
+
+-- RFC 9110 5.5: field-vchar = VCHAR / obs-text
+abbrev pub field_vchar : ℕ → Bool
+field_vchar c = (leb 33 c && leb c 126) || (leb 128 c && leb c 255)
+
+-- Bytes that may follow the colon of a field line: field-vchar, SP and HTAB.
+abbrev pub field_char : ℕ → Bool
+field_char c = field_vchar c || ows_char c
+
+abbrev pub field_chars : List ℕ → Bool
+field_chars [] = true
+field_chars (c ∷ rest) = field_char c && field_chars rest
+
+-- Leading and trailing OWS removed.
+abbrev pub ltrim : List ℕ → List ℕ
+ltrim [] = []
+ltrim (c ∷ rest) = cond (ows_char c) (ltrim rest) (c ∷ rest)
+
+abbrev pub rtrim : List ℕ → List ℕ
+rtrim [] = []
+rtrim (c ∷ rest) = cond (ows_char c && eqb (length (rtrim rest)) 0) [] (c ∷ rtrim rest)
+
+-- RFC 9112 5: field-line = field-name ":" OWS field-value OWS; field-name = token.
+-- The name ends at the first colon, which a token cannot contain.
+abbrev pub field_line : List ℕ → Option (List ℕ × List ℕ)
+field_line l = elim (find 58 l) [
+    None ↦ None
+  | Some i ↦ cond (token (take i l) && field_chars (drop (suc i) l))
+      (Some (take i l, rtrim (ltrim (drop (suc i) l)))) None ]
+
+-- A run of OWS.
+abbrev pub ows_all : List ℕ → Bool
+ows_all [] = true
+ows_all (c ∷ rest) = ows_char c && ows_all rest
+
+-- field-value = *field-content
+-- field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]
+-- So a field-value is empty, or field chars that start and end with a field-vchar.
+abbrev pub starts_vchar : List ℕ → Bool
+starts_vchar [] = true
+starts_vchar (c ∷ _) = field_vchar c
+
+abbrev pub ends_vchar : List ℕ → Bool
+ends_vchar [] = true
+ends_vchar (c ∷ rest) = cond (eqb (length rest) 0) (field_vchar c) (ends_vchar rest)
+
+abbrev pub field_value : List ℕ → Bool
+field_value v = field_chars v && starts_vchar v && ends_vchar v
+
+-- RFC 9112 2.1: HTTP-message head for a request:
+--   request-line CRLF *( field-line CRLF ) CRLF
+-- Lines end in CRLF only: a bare CR or a bare LF is refused (2.2 allows refusing both).
+-- Empty lines before the request line are skipped (2.2). The head must end at its empty line. The result is the request line and the
+-- (name, value) pairs in order.
+abbrev pub scan_head : List ℕ → List ℕ → Bool → Bool → List ℕ → List (List ℕ × List ℕ)
+    → Option (List ℕ × List (List ℕ × List ℕ))
+scan_head [] _ _ _ _ _ = None
+scan_head (b ∷ rest) line cr started rl fs =
+  cond cr
+    (cond (eqb b 10)
+      (cond started
+        (cond (eqb (length line) 0)
+          (cond (eqb (length rest) 0) (Some (rl, fs)) None)
+          (elim (field_line line) [
+              None ↦ None
+            | Some f ↦ scan_head rest [] false true rl (fs ++ [ f ]) ]))
+        (cond (eqb (length line) 0) (scan_head rest [] false false rl fs)
+          (cond (request_line line) (scan_head rest [] false true line fs) None)))
+      None)
+    (cond (eqb b 13) (scan_head rest line true started rl fs)
+      (cond (eqb b 10) None (scan_head rest (line ++ [ b ]) false started rl fs)))
+
+abbrev pub parse_head : List ℕ → Option (List ℕ × List (List ℕ × List ℕ))
+parse_head xs = scan_head xs [] false false [] []
+
+-- A field line as sent, before trimming: (name, OWS, value, OWS).
+abbrev pub Wire : Type 0
+Wire = List ℕ × List ℕ × List ℕ × List ℕ
+
+abbrev pub wire : Wire → List ℕ
+wire f = f.0 ++ (58 ∷ (f.1 ++ (f.2 ++ f.3)))
+
+abbrev pub wire_ok : Wire → Bool
+wire_ok f = token f.0 && ows_all f.1 && field_value f.2 && ows_all f.3
+
+abbrev pub wires_ok : List Wire → Bool
+wires_ok [] = true
+wires_ok (f ∷ fs) = wire_ok f && wires_ok fs
+
+-- *( field-line CRLF ) CRLF
+abbrev pub fields_wire : List Wire → List ℕ
+fields_wire [] = 13 ∷ (10 ∷ [])
+fields_wire (f ∷ fs) = wire f ++ (13 ∷ (10 ∷ fields_wire fs))
+
+abbrev pub named : List Wire → List (List ℕ × List ℕ)
+named [] = []
+named (f ∷ fs) = (f.0, f.2) ∷ named fs
+
+-- Responses. Every one closes the connection until Phase 4 adds persistence.
+-- b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 15\r\nETag: "rattle-1"\r\nLast-Modified: Sun, 20 Dec 2026 00:00:00 GMT\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n'
+abbrev pub r200 : List ℕ
+r200 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 104, 116, 109, 108, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 49, 53, 13, 10, 69, 84, 97, 103, 58, 32, 34, 114, 97, 116, 116, 108, 101, 45, 49, 34, 13, 10, 76, 97, 115, 116, 45, 77, 111, 100, 105, 102, 105, 101, 100, 58, 32, 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84, 13, 10, 65, 99, 99, 101, 112, 116, 45, 82, 97, 110, 103, 101, 115, 58, 32, 98, 121, 116, 101, 115, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'<h1>Rattle</h1>'
+abbrev pub body : List ℕ
+body = [ 60, 104, 49, 62, 82, 97, 116, 116, 108, 101, 60, 47, 104, 49, 62 ]
+-- b'HTTP/1.1 204 No Content\r\nAllow: GET, HEAD, OPTIONS\r\nConnection: close\r\n\r\n'
+abbrev pub r204 : List ℕ
+r204 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 52, 32, 78, 111, 32, 67, 111, 110, 116, 101, 110, 116, 13, 10, 65, 108, 108, 111, 119, 58, 32, 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- Error replies: the head (rXXX closing, oXXX open) and a short text/plain
+-- explanation (tXXX), 9110 15.5 and 15.6.
+-- b'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 85\r\nConnection: close\r\n\r\n'
+abbrev pub r400 : List ℕ
+r400 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 48, 48, 32, 66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 56, 53, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 47\r\nConnection: close\r\n\r\n'
+abbrev pub r404 : List ℕ
+r404 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 48, 52, 32, 78, 111, 116, 32, 70, 111, 117, 110, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 52, 55, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS\r\nContent-Type: text/plain\r\nContent-Length: 63\r\nConnection: close\r\n\r\n'
+abbrev pub r405 : List ℕ
+r405 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 48, 53, 32, 77, 101, 116, 104, 111, 100, 32, 78, 111, 116, 32, 65, 108, 108, 111, 119, 101, 100, 13, 10, 65, 108, 108, 111, 119, 58, 32, 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 51, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\nContent-Length: 75\r\nConnection: close\r\n\r\n'
+abbrev pub r501 : List ℕ
+r501 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 53, 48, 49, 32, 78, 111, 116, 32, 73, 109, 112, 108, 101, 109, 101, 110, 116, 101, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 55, 53, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Type: text/plain\r\nContent-Length: 70\r\nConnection: close\r\n\r\n'
+abbrev pub r505 : List ℕ
+r505 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 53, 48, 53, 32, 72, 84, 84, 80, 32, 86, 101, 114, 115, 105, 111, 110, 32, 78, 111, 116, 32, 83, 117, 112, 112, 111, 114, 116, 101, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 55, 48, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 414 URI Too Long\r\nContent-Type: text/plain\r\nContent-Length: 63\r\nConnection: close\r\n\r\n'
+abbrev pub r414 : List ℕ
+r414 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 52, 32, 85, 82, 73, 32, 84, 111, 111, 32, 76, 111, 110, 103, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 51, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: 63\r\nConnection: close\r\n\r\n'
+abbrev pub r431 : List ℕ
+r431 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 51, 49, 32, 82, 101, 113, 117, 101, 115, 116, 32, 72, 101, 97, 100, 101, 114, 32, 70, 105, 101, 108, 100, 115, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 51, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 413 Content Too Large\r\nContent-Type: text/plain\r\nContent-Length: 56\r\nConnection: close\r\n\r\n'
+abbrev pub r413 : List ℕ
+r413 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 51, 32, 67, 111, 110, 116, 101, 110, 116, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 53, 54, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 421 Misdirected Request\r\nContent-Type: text/plain\r\nContent-Length: 93\r\nConnection: close\r\n\r\n'
+abbrev pub r421 : List ℕ
+r421 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 50, 49, 32, 77, 105, 115, 100, 105, 114, 101, 99, 116, 101, 100, 32, 82, 101, 113, 117, 101, 115, 116, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 57, 51, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 304 Not Modified\r\nETag: "rattle-1"\r\nConnection: close\r\n\r\n'
+abbrev pub r304 : List ℕ
+r304 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 51, 48, 52, 32, 78, 111, 116, 32, 77, 111, 100, 105, 102, 105, 101, 100, 13, 10, 69, 84, 97, 103, 58, 32, 34, 114, 97, 116, 116, 108, 101, 45, 49, 34, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 412 Precondition Failed\r\nContent-Type: text/plain\r\nContent-Length: 71\r\nConnection: close\r\n\r\n'
+abbrev pub r412 : List ℕ
+r412 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 50, 32, 80, 114, 101, 99, 111, 110, 100, 105, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 55, 49, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'Malformed request: it breaks HTTP/1.1 syntax or framing. Do not repeat it unchanged.\n'
+abbrev pub t400 : List ℕ
+t400 = [ 77, 97, 108, 102, 111, 114, 109, 101, 100, 32, 114, 101, 113, 117, 101, 115, 116, 58, 32, 105, 116, 32, 98, 114, 101, 97, 107, 115, 32, 72, 84, 84, 80, 47, 49, 46, 49, 32, 115, 121, 110, 116, 97, 120, 32, 111, 114, 32, 102, 114, 97, 109, 105, 110, 103, 46, 32, 68, 111, 32, 110, 111, 116, 32, 114, 101, 112, 101, 97, 116, 32, 105, 116, 32, 117, 110, 99, 104, 97, 110, 103, 101, 100, 46, 10 ]
+-- b'Not found: this server has only the page at /.\n'
+abbrev pub t404 : List ℕ
+t404 = [ 78, 111, 116, 32, 102, 111, 117, 110, 100, 58, 32, 116, 104, 105, 115, 32, 115, 101, 114, 118, 101, 114, 32, 104, 97, 115, 32, 111, 110, 108, 121, 32, 116, 104, 101, 32, 112, 97, 103, 101, 32, 97, 116, 32, 47, 46, 10 ]
+-- b'Method not allowed: this resource takes GET, HEAD and OPTIONS.\n'
+abbrev pub t405 : List ℕ
+t405 = [ 77, 101, 116, 104, 111, 100, 32, 110, 111, 116, 32, 97, 108, 108, 111, 119, 101, 100, 58, 32, 116, 104, 105, 115, 32, 114, 101, 115, 111, 117, 114, 99, 101, 32, 116, 97, 107, 101, 115, 32, 71, 69, 84, 44, 32, 72, 69, 65, 68, 32, 97, 110, 100, 32, 79, 80, 84, 73, 79, 78, 83, 46, 10 ]
+-- b'Not implemented: this server does not know that method or transfer coding.\n'
+abbrev pub t501 : List ℕ
+t501 = [ 78, 111, 116, 32, 105, 109, 112, 108, 101, 109, 101, 110, 116, 101, 100, 58, 32, 116, 104, 105, 115, 32, 115, 101, 114, 118, 101, 114, 32, 100, 111, 101, 115, 32, 110, 111, 116, 32, 107, 110, 111, 119, 32, 116, 104, 97, 116, 32, 109, 101, 116, 104, 111, 100, 32, 111, 114, 32, 116, 114, 97, 110, 115, 102, 101, 114, 32, 99, 111, 100, 105, 110, 103, 46, 10 ]
+-- b'HTTP version not supported: this server speaks HTTP/1.1 and HTTP/1.0.\n'
+abbrev pub t505 : List ℕ
+t505 = [ 72, 84, 84, 80, 32, 118, 101, 114, 115, 105, 111, 110, 32, 110, 111, 116, 32, 115, 117, 112, 112, 111, 114, 116, 101, 100, 58, 32, 116, 104, 105, 115, 32, 115, 101, 114, 118, 101, 114, 32, 115, 112, 101, 97, 107, 115, 32, 72, 84, 84, 80, 47, 49, 46, 49, 32, 97, 110, 100, 32, 72, 84, 84, 80, 47, 49, 46, 48, 46, 10 ]
+-- b'Request target too long: the request head may take 8192 bytes.\n'
+abbrev pub t414 : List ℕ
+t414 = [ 82, 101, 113, 117, 101, 115, 116, 32, 116, 97, 114, 103, 101, 116, 32, 116, 111, 111, 32, 108, 111, 110, 103, 58, 32, 116, 104, 101, 32, 114, 101, 113, 117, 101, 115, 116, 32, 104, 101, 97, 100, 32, 109, 97, 121, 32, 116, 97, 107, 101, 32, 56, 49, 57, 50, 32, 98, 121, 116, 101, 115, 46, 10 ]
+-- b'Header fields too large: the request head may take 8192 bytes.\n'
+abbrev pub t431 : List ℕ
+t431 = [ 72, 101, 97, 100, 101, 114, 32, 102, 105, 101, 108, 100, 115, 32, 116, 111, 111, 32, 108, 97, 114, 103, 101, 58, 32, 116, 104, 101, 32, 114, 101, 113, 117, 101, 115, 116, 32, 104, 101, 97, 100, 32, 109, 97, 121, 32, 116, 97, 107, 101, 32, 56, 49, 57, 50, 32, 98, 121, 116, 101, 115, 46, 10 ]
+-- b'Content too large: a request body may take 16384 bytes.\n'
+abbrev pub t413 : List ℕ
+t413 = [ 67, 111, 110, 116, 101, 110, 116, 32, 116, 111, 111, 32, 108, 97, 114, 103, 101, 58, 32, 97, 32, 114, 101, 113, 117, 101, 115, 116, 32, 98, 111, 100, 121, 32, 109, 97, 121, 32, 116, 97, 107, 101, 32, 49, 54, 51, 56, 52, 32, 98, 121, 116, 101, 115, 46, 10 ]
+-- b'Misdirected request: this server does not answer for that host or scheme on this connection.\n'
+abbrev pub t421 : List ℕ
+t421 = [ 77, 105, 115, 100, 105, 114, 101, 99, 116, 101, 100, 32, 114, 101, 113, 117, 101, 115, 116, 58, 32, 116, 104, 105, 115, 32, 115, 101, 114, 118, 101, 114, 32, 100, 111, 101, 115, 32, 110, 111, 116, 32, 97, 110, 115, 119, 101, 114, 32, 102, 111, 114, 32, 116, 104, 97, 116, 32, 104, 111, 115, 116, 32, 111, 114, 32, 115, 99, 104, 101, 109, 101, 32, 111, 110, 32, 116, 104, 105, 115, 32, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110, 46, 10 ]
+-- b"Precondition failed: the page does not match the request's conditions.\n"
+abbrev pub t412 : List ℕ
+t412 = [ 80, 114, 101, 99, 111, 110, 100, 105, 116, 105, 111, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32, 116, 104, 101, 32, 112, 97, 103, 101, 32, 100, 111, 101, 115, 32, 110, 111, 116, 32, 109, 97, 116, 99, 104, 32, 116, 104, 101, 32, 114, 101, 113, 117, 101, 115, 116, 39, 115, 32, 99, 111, 110, 100, 105, 116, 105, 111, 110, 115, 46, 10 ]
+-- b'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 47\r\n\r\n'
+abbrev pub o404 : List ℕ
+o404 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 48, 52, 32, 78, 111, 116, 32, 70, 111, 117, 110, 100, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 52, 55, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, OPTIONS\r\nContent-Type: text/plain\r\nContent-Length: 63\r\n\r\n'
+abbrev pub o405 : List ℕ
+o405 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 48, 53, 32, 77, 101, 116, 104, 111, 100, 32, 78, 111, 116, 32, 65, 108, 108, 111, 119, 101, 100, 13, 10, 65, 108, 108, 111, 119, 58, 32, 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 51, 13, 10, 13, 10 ]
+
+-- ---- Range replies (RFC 9110 14.4, 15.3.7, 15.5.17) ----
+
+-- 416 with the page's length (14 in the numbering of reply_bytes).
+-- b'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */15\r\nContent-Type: text/plain\r\nContent-Length: 64\r\nConnection: close\r\n\r\n'
+abbrev pub r416 : List ℕ
+r416 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 54, 32, 82, 97, 110, 103, 101, 32, 78, 111, 116, 32, 83, 97, 116, 105, 115, 102, 105, 97, 98, 108, 101, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 82, 97, 110, 103, 101, 58, 32, 98, 121, 116, 101, 115, 32, 42, 47, 49, 53, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 52, 13, 10, 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */15\r\nContent-Type: text/plain\r\nContent-Length: 64\r\n\r\n'
+abbrev pub o416 : List ℕ
+o416 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 52, 49, 54, 32, 82, 97, 110, 103, 101, 32, 78, 111, 116, 32, 83, 97, 116, 105, 115, 102, 105, 97, 98, 108, 101, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 82, 97, 110, 103, 101, 58, 32, 98, 121, 116, 101, 115, 32, 42, 47, 49, 53, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 112, 108, 97, 105, 110, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 54, 52, 13, 10, 13, 10 ]
+-- b'Range not satisfiable: the page has 15 bytes, numbered 0 to 14.\n'
+abbrev pub t416 : List ℕ
+t416 = [ 82, 97, 110, 103, 101, 32, 110, 111, 116, 32, 115, 97, 116, 105, 115, 102, 105, 97, 98, 108, 101, 58, 32, 116, 104, 101, 32, 112, 97, 103, 101, 32, 104, 97, 115, 32, 49, 53, 32, 98, 121, 116, 101, 115, 44, 32, 110, 117, 109, 98, 101, 114, 101, 100, 32, 48, 32, 116, 111, 32, 49, 52, 46, 10 ]
+
+-- A number below 100 in decimal, without leading zeros.
+abbrev pub dec2 : ℕ → List ℕ
+dec2 n = cond (ltb n 10) [ 48 + n ] [ 48 + n / 10, 48 + n % 10 ]
+
+-- A 206 is numbered k = 16 + 16 * first + last (at most 254), first and last being
+-- positions in the page. Whatever k is, last is at most 14 and first at most last.
+abbrev pub range_last : ℕ → ℕ
+range_last k = min ((k - 16) % 16) 14
+
+abbrev pub range_first : ℕ → ℕ
+range_first k = min ((k - 16) / 16) (range_last k)
+
+abbrev pub part_code : ℕ → ℕ → ℕ
+part_code f l = 16 + (16 * f + l)
+
+-- The bytes first to last of the page: what a 206 carries.
+abbrev pub part_len : ℕ → ℕ → ℕ
+part_len f l = l + 1 - f
+
+abbrev pub part : ℕ → ℕ → List ℕ
+part f l = take (part_len f l) (drop f body)
+
+-- 14.4: Content-Range = range-unit SP ( range-resp / unsatisfied-range ),
+-- range-resp = incl-range "/" ( complete-length / "*" ), incl-range = first-pos "-" last-pos
+-- b'bytes '
+abbrev pub crange : ℕ → ℕ → List ℕ
+crange f l = [ 98, 121, 116, 101, 115, 32 ] ++ (dec2 f ++ (45 ∷ (dec2 l ++ (47 ∷ dec2 (length body)))))
+
+-- b'HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: '
+abbrev pub w206 : List ℕ
+w206 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 54, 32, 80, 97, 114, 116, 105, 97, 108, 32, 67, 111, 110, 116, 101, 110, 116, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 104, 116, 109, 108, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 82, 97, 110, 103, 101, 58, 32 ]
+-- b'Content-Length: '
+abbrev pub w_clen : List ℕ
+w_clen = [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32 ]
+-- b'Connection: close\r\n'
+abbrev pub w_close_line : List ℕ
+w_close_line = [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110, 58, 32, 99, 108, 111, 115, 101, 13, 10 ]
+
+-- b'ETag: "rattle-1"\r\nLast-Modified: Sun, 20 Dec 2026 00:00:00 GMT\r\n'
+abbrev pub w_vals : List ℕ
+w_vals = [ 69, 84, 97, 103, 58, 32, 34, 114, 97, 116, 116, 108, 101, 45, 49, 34, 13, 10, 76, 97, 115, 116, 45, 77, 111, 100, 105, 102, 105, 101, 100, 58, 32, 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84, 13, 10 ]
+
+-- The head of a 206 up to its Connection field (14.4, 15.3.7: the 200's Content-Type).
+abbrev pub p206 : ℕ → ℕ → List ℕ
+p206 f l = w206 ++ (crange f l ++ (13 ∷ (10 ∷ (w_clen ++ (dec2 (part_len f l) ++ (13 ∷ (10 ∷ w_vals)))))))
+
+-- The whole 206, closing the connection or not, with its content or (HEAD) without.
+abbrev pub part_bytes : ℕ → ℕ → Bool → Bool → List ℕ
+part_bytes f l close hd = p206 f l ++ (cond close w_close_line [] ++ (13 ∷ (10 ∷ cond hd [] (part f l))))
+
+-- Method names (case-sensitive, RFC 9110 9.1) and lower-case field names.
+abbrev pub w_GET : List ℕ
+w_GET = [ 71, 69, 84 ]
+abbrev pub w_HEAD : List ℕ
+w_HEAD = [ 72, 69, 65, 68 ]
+abbrev pub w_OPTIONS : List ℕ
+w_OPTIONS = [ 79, 80, 84, 73, 79, 78, 83 ]
+abbrev pub w_POST : List ℕ
+w_POST = [ 80, 79, 83, 84 ]
+abbrev pub w_PUT : List ℕ
+w_PUT = [ 80, 85, 84 ]
+abbrev pub w_DELETE : List ℕ
+w_DELETE = [ 68, 69, 76, 69, 84, 69 ]
+abbrev pub w_CONNECT : List ℕ
+w_CONNECT = [ 67, 79, 78, 78, 69, 67, 84 ]
+abbrev pub w_TRACE : List ℕ
+w_TRACE = [ 84, 82, 65, 67, 69 ]
+abbrev pub w_PATCH : List ℕ
+w_PATCH = [ 80, 65, 84, 67, 72 ]
+abbrev pub w_host : List ℕ
+w_host = [ 104, 111, 115, 116 ]
+abbrev pub w_transfer_encoding : List ℕ
+w_transfer_encoding = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+abbrev pub w_content_length : List ℕ
+w_content_length = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes xs ys = list_eq (λ x y. is_eq (nat_cmp x y)) xs ys
+
+-- RFC 9110 5.1: field names are case-insensitive. The second list is lower case.
+abbrev pub lower : ℕ → ℕ
+lower c = cond (leb 65 c && leb c 90) (c + 32) c
+
+abbrev pub ieq : List ℕ → List ℕ → Bool
+ieq [] [] = true
+ieq [] (_ ∷ _) = false
+ieq (_ ∷ _) [] = false
+ieq (a ∷ xs) (b ∷ ys) = eqb (lower a) b && ieq xs ys
+
+abbrev pub count_named : List (List ℕ × List ℕ) → List ℕ → ℕ
+count_named [] _ = 0
+count_named (f ∷ fs) n = cond (ieq f.0 n) 1 0 + count_named fs n
+
+abbrev pub first_named : List (List ℕ × List ℕ) → List ℕ → Option (List ℕ)
+first_named [] _ = None
+first_named (f ∷ fs) n = cond (ieq f.0 n) (Some f.1) (first_named fs n)
+
+-- The parts of an accepted request line.
+abbrev pub method_of : List ℕ → List ℕ
+method_of rl = elim (find 32 rl) [ None ↦ [] | Some i ↦ take i rl ]
+
+abbrev pub after_of : List ℕ → List ℕ
+after_of rl = elim (find 32 rl) [ None ↦ [] | Some i ↦ drop (suc i) rl ]
+
+abbrev pub target_of : List ℕ → List ℕ
+target_of rl = elim (find 32 (after_of rl)) [ None ↦ [] | Some j ↦ take j (after_of rl) ]
+
+abbrev pub version_of : List ℕ → List ℕ
+version_of rl = elim (find 32 (after_of rl)) [ None ↦ [] | Some j ↦ drop (suc j) (after_of rl) ]
+
+-- The path before any "?" query.
+abbrev pub before_query : List ℕ → List ℕ
+before_query p = elim (find 63 p) [ None ↦ p | Some i ↦ take i p ]
+
+abbrev pub w_http : List ℕ
+w_http = [ 104, 116, 116, 112 ]
+
+abbrev pub w_https : List ℕ
+w_https = [ 104, 116, 116, 112, 115 ]
+
+-- An "http" or "https" target needs a non-empty host (RFC 9110 4.2.1, 4.2.2).
+abbrev pub has_host : List ℕ → Bool
+has_host [] = false
+has_host (c ∷ _) = not (eqb c 58)
+
+-- The path of an absolute-form target that this origin server serves; empty means "/".
+abbrev pub abs_path : List ℕ → List ℕ → Option (List ℕ)
+abs_path s r = cond ((ieq s w_http || ieq s w_https) && prefix r [ 47, 47 ]
+      && has_host (take (auth_end (drop 2 r)) (drop 2 r)))
+    (Some (before_query (drop (auth_end (drop 2 r)) (drop 2 r)))) None
+
+-- What to route on: origin-form gives its path, absolute-form the path of its URI.
+abbrev pub route_path : List ℕ → Option (List ℕ)
+route_path t = cond (origin_form t) (Some (before_query t))
+    (cond (absolute_form t)
+      (elim (find 58 t) [ None ↦ None | Some i ↦ abs_path (take i t) (drop (suc i) t) ]) None)
+
+abbrev pub is_root : List ℕ → Bool
+is_root p = eq_bytes p [ 47 ] || eqb (length p) 0
+
+-- Which reply. 0 GET 200, 1 HEAD 200, 2 OPTIONS 204, 3 400, 4 404, 5 405, 6 501, 7 505,
+-- 8 414, 9 431 (and elsewhere 10 413, 11 421, 12 304, 13 412). CONNECT takes authority-form only (9112 3.2.3), "*" is for OPTIONS only (3.2.4).
+abbrev pub by_method : List ℕ → List ℕ → ℕ
+by_method m t =
+    cond (eq_bytes m w_OPTIONS) (cond (asterisk_form t) 2 (elim (route_path t) [ None ↦ 3 | Some _ ↦ 2 ]))
+      (cond (eq_bytes m w_CONNECT) (cond (authority_form t) 5 3)
+        (elim (route_path t) [
+            None ↦ 3
+          | Some p ↦
+              cond (eq_bytes m w_GET) (cond (is_root p) 0 4)
+                (cond (eq_bytes m w_HEAD) (cond (is_root p) 1 4)
+                  (cond (eq_bytes m w_POST || eq_bytes m w_PUT || eq_bytes m w_DELETE
+                      || eq_bytes m w_TRACE || eq_bytes m w_PATCH) 5 6)) ]))
+
+abbrev pub host_ok : List (List ℕ × List ℕ) → Bool → Bool
+host_ok fs required =
+    elim (first_named fs w_host) [
+        None ↦ not required
+      | Some v ↦ eqb (count_named fs w_host) 1 && host_value v ]
+
+abbrev pub w_chunked : List ℕ
+w_chunked = [ 99, 104, 117, 110, 107, 101, 100 ]
+
+abbrev pub body_max : ℕ
+body_max = 16384
+
+-- Decimal value, saturated once past 99999 (enough to compare with body_max).
+abbrev pub dec_from : ℕ → List ℕ → ℕ
+dec_from acc [] = acc
+dec_from acc (c ∷ rest) = dec_from (cond (leb 100000 acc) acc (acc * 10 + (c - 48))) rest
+
+-- RFC 9110 5.6.1.2: in a list, a recipient ignores empty elements ("a, , b", ", a", "a,").
+-- sep_char: what may separate elements (OWS and ",").
+abbrev pub sep_char : ℕ → Bool
+sep_char c = ows_char c || eqb c 44
+
+abbrev pub seps_all : List ℕ → Bool
+seps_all [] = true
+seps_all (c ∷ rest) = sep_char c && seps_all rest
+
+-- The value without its trailing separators (trailing empty elements).
+abbrev pub ctrim : List ℕ → List ℕ
+ctrim [] = []
+ctrim (c ∷ rest) = cond (sep_char c && eqb (length (ctrim rest)) 0) [] (c ∷ ctrim rest)
+
+-- The last non-empty element, without its OWS.
+abbrev pub last_elem : List ℕ → List ℕ
+last_elem v = elim (rfind 44 (ctrim v)) [ None ↦ ltrim (ctrim v) | Some i ↦ ltrim (drop (suc i) (ctrim v)) ]
+
+-- Whether a non-empty element comes before the last one.
+abbrev pub more_elems : List ℕ → Bool
+more_elems v = elim (rfind 44 (ctrim v)) [ None ↦ false | Some i ↦ not (seps_all (take i (ctrim v))) ]
+
+-- A list whose last non-empty element is "chunked".
+abbrev pub ends_chunked : List ℕ → Bool
+ends_chunked v = ieq (last_elem v) w_chunked
+
+-- RFC 9112 6.3, for a request, with the strict choices of HTTP-PLAN.md.
+-- (0, _) no content; (1, n) n bytes; (2, _) chunked; (3, k) reply k at once.
+abbrev pub framing : List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ
+framing rl fs =
+    cond (not (eqb (count_named fs w_transfer_encoding) 0))
+      (cond (eqb (get_or (version_of rl) 7 0) 48 || not (eqb (count_named fs w_content_length) 0)
+          || not (eqb (count_named fs w_transfer_encoding) 1)) (3, 3)
+        (elim (first_named fs w_transfer_encoding) [
+            None ↦ (3, 3)
+          | Some v ↦ cond (ends_chunked v) (cond (more_elems v) (3, 6) (2, 0)) (3, 3) ]))
+      (cond (eqb (count_named fs w_content_length) 0) (0, 0)
+        (cond (not (eqb (count_named fs w_content_length) 1)) (3, 3)
+          (elim (first_named fs w_content_length) [
+              None ↦ (3, 3)
+            | Some v ↦ cond (digits v && leb 1 (length v))
+                (cond (leb (dec_from 0 v) body_max) (1, dec_from 0 v) (3, 10)) (3, 3) ])))
+
+-- RFC 9112 3.2: an HTTP/1.1 request needs exactly one valid Host. The framing
+-- comes next; an accepted framing leaves the reply to the method and target.
+abbrev pub decide : List ℕ → List (List ℕ × List ℕ) → ℕ
+decide rl fs =
+    cond (not (eqb (get_or (version_of rl) 5 0) 49)) 7
+      (cond (not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))) 3
+        (cond (eqb (framing rl fs).0 3) (framing rl fs).1
+          (by_method (method_of rl) (target_of rl))))
+
+-- Whether decide answers before any content is read.
+abbrev pub early : List ℕ → List (List ℕ × List ℕ) → Bool
+early rl fs =
+    not (eqb (get_or (version_of rl) 5 0) 49)
+    || not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))
+    || eqb (framing rl fs).0 3
+
+abbrev pub reply_of : Option (List ℕ × List (List ℕ × List ℕ)) → ℕ
+reply_of h = elim h [ None ↦ 3 | Some p ↦ decide p.0 p.1 ]
+
+abbrev pub reply_bytes : ℕ → List ℕ
+reply_bytes k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) true false) (cond (eqb k 14) (r416 ++ t416)
+    (cond (eqb k 0) (r200 ++ body) (cond (eqb k 1) r200 (cond (eqb k 2) r204
+      (cond (eqb k 4) (r404 ++ t404) (cond (eqb k 5) (r405 ++ t405) (cond (eqb k 6) (r501 ++ t501)
+        (cond (eqb k 7) (r505 ++ t505) (cond (eqb k 8) (r414 ++ t414) (cond (eqb k 9) (r431 ++ t431)
+          (cond (eqb k 10) (r413 ++ t413) (cond (eqb k 11) (r421 ++ t421) (cond (eqb k 12) r304
+            (cond (eqb k 13) (r412 ++ t412) (r400 ++ t400)))))))))))))))
+
+-- The same heads without their content: the answer to HEAD (9110 9.3.2).
+abbrev pub reply_head : ℕ → List ℕ
+reply_head k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) true true) (cond (eqb k 14) r416
+    (cond (eqb k 0 || eqb k 1) r200 (cond (eqb k 2) r204
+      (cond (eqb k 4) r404 (cond (eqb k 5) r405 (cond (eqb k 6) r501
+        (cond (eqb k 7) r505 (cond (eqb k 8) r414 (cond (eqb k 9) r431
+          (cond (eqb k 10) r413 (cond (eqb k 11) r421 (cond (eqb k 12) r304 (cond (eqb k 13) r412 r400)))))))))))))
+
+abbrev pub reply_for : Bool → ℕ → List ℕ
+reply_for hd k = cond hd (reply_head k) (reply_bytes k)
+
+abbrev pub response : List ℕ → List ℕ
+response head = reply_bytes (reply_of (parse_head head))
+
+-- k empty lines.
+abbrev pub crlfs : ℕ → List ℕ
+crlfs zero = []
+crlfs (suc k) = 13 ∷ (10 ∷ crlfs k)
+
+-- The head ends with its empty line.
+abbrev pub complete : List ℕ → Bool
+complete h = ends_with (λ x y. is_eq (nat_cmp x y)) h [ 13, 10, 13, 10 ]
+
+-- A reader that stopped at its limit before the end of the head: 414 while the
+-- target of a request line is still being read (a token method, SP, then visible
+-- ASCII only: 9112 3), 431 after a valid request line (RFC 6585 5), 400 otherwise.
+abbrev pub limit_code : List ℕ → ℕ
+limit_code h = elim (find 13 h) [
+    None ↦ cond (elim (find 10 h) [ None ↦ true | Some _ ↦ false ]
+        && elim (find 32 h) [ None ↦ false | Some i ↦ token (take i h) && vis_all (drop (suc i) h) ]) 8 3
+  | Some i ↦ cond (request_line (take i h)) 9 3 ]
+
+abbrev pub limit_reply : List ℕ → List ℕ
+limit_reply h = reply_bytes (limit_code h)
+
+abbrev pub response_at : ℕ → List ℕ → List ℕ
+response_at n h = cond (eqb (length h) n && not (complete h)) (limit_reply h) (response h)
+
+-- RFC 9112 7.1. chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ),
+-- chunk-ext-val = token / quoted-string. States: 0 after a whole extension (or none),
+-- 1 after ";", 2 in a name, 3 OWS after a name, 4 after "=", 5 in a token value,
+-- 6 in a quoted string, 7 OWS that needs a ";", 9 after a backslash.
+abbrev pub qdtext : ℕ → Bool
+qdtext c = eqb c 9 || eqb c 32 || eqb c 33 || (leb 35 c && leb c 91) || (leb 93 c && leb c 126) || leb 128 c
+
+abbrev pub ext_end : ℕ → Bool
+ext_end st = eqb st 0 || eqb st 2 || eqb st 5
+
+abbrev pub ext_step : ℕ → ℕ → Option ℕ
+ext_step st c =
+    cond (eqb st 0) (cond (ows_char c) (Some 7) (cond (eqb c 59) (Some 1) None))
+    (cond (eqb st 7) (cond (ows_char c) (Some 7) (cond (eqb c 59) (Some 1) None))
+    (cond (eqb st 1) (cond (ows_char c) (Some 1) (cond (tchar c) (Some 2) None))
+    (cond (eqb st 2) (cond (tchar c) (Some 2) (cond (eqb c 59) (Some 1) (cond (eqb c 61) (Some 4) (cond (ows_char c) (Some 3) None))))
+    (cond (eqb st 3) (cond (ows_char c) (Some 3) (cond (eqb c 59) (Some 1) (cond (eqb c 61) (Some 4) None)))
+    (cond (eqb st 4) (cond (ows_char c) (Some 4) (cond (tchar c) (Some 5) (cond (eqb c 34) (Some 6) None)))
+    (cond (eqb st 5) (cond (tchar c) (Some 5) (cond (eqb c 59) (Some 1) (cond (ows_char c) (Some 7) None)))
+    (cond (eqb st 6) (cond (eqb c 34) (Some 0) (cond (eqb c 92) (Some 9) (cond (qdtext c) (Some 6) None)))
+    (cond (eqb st 9) (cond (eqb c 9 || eqb c 32 || (leb 33 c && leb c 126) || leb 128 c) (Some 6) None)
+      None))))))))
+
+abbrev pub exts : ℕ → List ℕ → Bool
+exts st [] = ext_end st
+exts st (c ∷ rest) = elim (ext_step st c) [ None ↦ false | Some st' ↦ exts st' rest ]
+
+-- Hex value, saturated once past 65535.
+abbrev pub hexval : ℕ → ℕ
+hexval c = cond (DIGIT c) (c - 48) (cond (leb 65 c && leb c 70) (c - 55) (c - 87))
+
+abbrev pub hex_from : ℕ → List ℕ → ℕ
+hex_from acc [] = acc
+hex_from acc (c ∷ rest) = hex_from (cond (leb 65536 acc) acc (acc * 16 + hexval c)) rest
+
+abbrev pub hex_len : List ℕ → ℕ
+hex_len [] = 0
+hex_len (c ∷ rest) = cond (HEXDIG c) (suc (hex_len rest)) 0
+
+-- chunk-size [ chunk-ext ], without its CRLF: the size.
+abbrev pub chunk_line : List ℕ → Option ℕ
+chunk_line l = cond (leb 1 (hex_len l) && exts 0 (drop (hex_len l) l))
+    (Some (hex_from 0 (take (hex_len l) l))) None
+
+-- The chunked scanner: (phase, line, remaining). Phases: 0 size line, 1 data,
+-- 2 CR after data, 3 LF after data, 4 trailer line, 5 done, 6 malformed.
+abbrev pub CState : Type 0
+CState = ℕ × List ℕ × ℕ
+
+abbrev pub bad : CState
+bad = (6, [], 0)
+
+abbrev pub ends_cr : List ℕ → Bool
+ends_cr l = ends_with (λ x y. is_eq (nat_cmp x y)) l [ 13 ]
+
+abbrev pub chop : List ℕ → List ℕ
+chop l = take (length l - 1) l
+
+abbrev pub cstep : CState → ℕ → CState
+cstep s b =
+    cond (eqb s.0 0)
+      (cond (eqb b 10)
+        (cond (ends_cr s.1)
+          (elim (chunk_line (chop s.1)) [ None ↦ bad | Some n ↦ cond (eqb n 0) (4, [], 0) (1, [], n) ]) bad)
+        (0, s.1 ++ [ b ], 0))
+    (cond (eqb s.0 1) (cond (eqb s.2 1) (2, [], 0) (1, [], s.2 - 1))
+    (cond (eqb s.0 2) (cond (eqb b 13) (3, [], 0) bad)
+    (cond (eqb s.0 3) (cond (eqb b 10) (0, [], 0) bad)
+    (cond (eqb s.0 4)
+      (cond (eqb b 10)
+        (cond (ends_cr s.1)
+          (cond (eqb (length s.1) 1) (5, [], 0)
+            (elim (field_line (chop s.1)) [ None ↦ bad | Some _ ↦ (4, [], 0) ])) bad)
+        (4, s.1 ++ [ b ], 0))
+      s))))
+
+abbrev pub cscan : CState → List ℕ → CState
+cscan s [] = s
+cscan s (b ∷ rest) = cscan (cstep s b) rest
+
+abbrev pub cfinal : CState → Bool
+cfinal s = eqb s.0 5 || eqb s.0 6
+
+abbrev pub crlf_byte : ℕ → Bool
+crlf_byte c = eqb c 13 || eqb c 10
+
+abbrev pub all_crlf : List ℕ → Bool
+all_crlf [] = true
+all_crlf (c ∷ rest) = crlf_byte c && all_crlf rest
+
+-- First CRLFCRLF after some byte other than CR or LF: the head and what follows it.
+-- Empty lines before the request line (9112 2.2) do not end the head.
+abbrev pub split_from : List ℕ → List ℕ → Option (List ℕ × List ℕ)
+split_from seen [] = None
+split_from seen (b ∷ rest) =
+    cond (complete (seen ++ [ b ]) && not (all_crlf (seen ++ [ b ])))
+      (Some (seen ++ [ b ], rest)) (split_from (seen ++ [ b ]) rest)
+
+abbrev pub split_head : List ℕ → Option (List ℕ × List ℕ)
+split_head xs = split_from [] xs
+
+-- Whether the reader has read enough. Before the head ends: its limit. After:
+-- an early reply, the declared length, the end of a chunked body, or the body limit.
+abbrev pub stop_after : List ℕ → List ℕ → Bool
+stop_after h b = elim (parse_head h) [
+    None ↦ true
+  | Some p ↦ cond (early p.0 p.1) true
+      (cond (eqb (framing p.0 p.1).0 0) true
+        (cond (eqb (framing p.0 p.1).0 1) (leb (framing p.0 p.1).1 (length b))
+          (cfinal (cscan (0, [], 0) b) || leb body_max (length b)))) ]
+
+abbrev pub head_max : ℕ
+head_max = 8192
+
+-- Bytes no head contains (9112 2.2, 5; 9110 5.5): controls other than HTAB, CR and LF, and DEL.
+abbrev pub ctl_byte : ℕ → Bool
+ctl_byte c = (leb c 31 && not (eqb c 9 || eqb c 10 || eqb c 13)) || eqb c 127
+
+-- Line ends in a head being read: 0 fine, 1 just after CR, 2 dead (a bare LF, a CR not
+-- before LF, or a control byte), after which no valid head can follow (scan_head refuses).
+abbrev pub hstep : ℕ → ℕ → ℕ
+hstep st c = cond (eqb st 2) 2
+    (cond (eqb st 1) (cond (eqb c 10) 0 2)
+      (cond (eqb c 13) 1 (cond (eqb c 10 || ctl_byte c) 2 0)))
+
+abbrev pub hscan : ℕ → List ℕ → ℕ
+hscan st [] = st
+hscan st (c ∷ rest) = hscan (hstep st c) rest
+
+-- A line just ended by CRLF, as scan_head takes it: 0 skipped (an empty line before the
+-- request line, 9112 2.2), 3 accepted, 2 refused (no valid head has this line there).
+abbrev pub lend : Bool → List ℕ → ℕ
+lend st l = cond (eqb (length l) 0) (cond st 3 0)
+    (cond st (elim (field_line l) [ None ↦ 2 | Some _ ↦ 3 ]) (cond (request_line l) 3 2))
+
+-- hstep with the current line: 0 fine, 1 after CR, 2 dead (as hstep, or a refused line),
+-- 3 and 4 as 0 and 1 once the request line is read.
+abbrev pub lstep : ℕ × List ℕ → ℕ → ℕ × List ℕ
+lstep s c = cond (eqb s.0 2) (2, [])
+    (cond (eqb s.0 1 || eqb s.0 4)
+      (cond (eqb c 10) (lend (eqb s.0 4) s.1, []) (2, []))
+      (cond (eqb c 13) (cond (leb 3 s.0) 4 1, s.1)
+        (cond (eqb c 10 || ctl_byte c) (2, []) (s.0, s.1 ++ [ c ]))))
+
+abbrev pub lscan : ℕ × List ℕ → List ℕ → ℕ × List ℕ
+lscan s [] = s
+lscan s (c ∷ rest) = lscan (lstep s c) rest
+
+abbrev pub stop : List ℕ → Bool
+stop xs = elim (split_head xs) [
+    None ↦ leb head_max (length xs) || eqb (lscan (0, []) xs).0 2
+  | Some hb ↦ stop_after hb.0 hb.1 ]
+
+-- The reply once the content is read: cut short is 400, over the limit 413.
+abbrev pub after_body : List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+after_body rl fs b =
+    cond (early rl fs) (decide rl fs)
+      (cond (eqb (framing rl fs).0 1)
+        (cond (ltb (length b) (framing rl fs).1) 3 (decide rl fs))
+        (cond (eqb (framing rl fs).0 2)
+          (cond (eqb (cscan (0, [], 0) b).0 5) (decide rl fs)
+            (cond (eqb (cscan (0, [], 0) b).0 6) 3 (cond (leb body_max (length b)) 10 3)))
+          (decide rl fs)))
+
+-- ---- Which hosts and schemes a server answers for (RFC 9110 7.4, 421) ----
+
+-- The TLS server's names, a fixed setting (HTTP-PLAN.md): its certificate's name,
+-- and localhost for tests. An empty host means the default name (9112 3.3).
+abbrev pub w_site : List ℕ
+w_site = [ 114, 97, 116, 116, 108, 101, 45, 119, 101, 98, 46, 101, 120, 97, 109, 112, 108, 101, 46, 99, 111, 109 ]
+abbrev pub w_localhost : List ℕ
+w_localhost = [ 108, 111, 99, 97, 108, 104, 111, 115, 116 ]
+
+abbrev pub site_host : List ℕ → Bool
+site_host h = eqb (length h) 0 || ieq h w_site || ieq h w_localhost
+
+-- The authority of an absolute-form target "scheme://authority...".
+abbrev pub authority_of : List ℕ → Option (List ℕ)
+authority_of t = elim (find 58 t) [
+    None ↦ None
+  | Some i ↦ cond (prefix (drop (suc i) t) [ 47, 47 ])
+      (Some (take (auth_end (drop 2 (drop (suc i) t))) (drop 2 (drop (suc i) t)))) None ]
+
+-- The host a request names: the target's authority in absolute-form (9112 3.2.2), else Host.
+abbrev pub named_host : List ℕ → List (List ℕ × List ℕ) → Option (List ℕ)
+named_host rl fs = cond (absolute_form (target_of rl)) (authority_of (target_of rl)) (first_named fs w_host)
+
+-- uri-host without its port. An IP literal keeps a colon and matches no name.
+abbrev pub host_name : List ℕ → List ℕ
+host_name a = elim (find 58 a) [ None ↦ a | Some i ↦ take i a ]
+
+-- Plain (tls false): an "https" target, which needs TLS. TLS: a host the certificate does not name.
+abbrev pub misdirected : Bool → List ℕ → List (List ℕ × List ℕ) → Bool
+misdirected tls rl fs = cond tls
+    (elim (named_host rl fs) [ None ↦ false | Some a ↦ not (site_host (host_name a)) ])
+    (absolute_form (target_of rl)
+      && elim (find 58 (target_of rl)) [ None ↦ false | Some i ↦ ieq (take i (target_of rl)) w_https ])
+
+-- A reply the route decided: the request was well formed and read whole.
+abbrev pub routed : ℕ → Bool
+routed k = eqb k 0 || eqb k 1 || eqb k 2 || eqb k 4 || eqb k 5 || eqb k 6
+
+-- after_body, with 421 (11) instead of a routed reply to a misdirected request.
+abbrev pub after_on : Bool → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+after_on tls rl fs b = cond (routed (after_body rl fs b) && misdirected tls rl fs) 11 (after_body rl fs b)
+
+-- ---- Range requests (RFC 9110 14.1, 14.2) ----
+
+abbrev pub w_range : List ℕ
+w_range = [ 114, 97, 110, 103, 101 ]
+abbrev pub w_if_range : List ℕ
+w_if_range = [ 105, 102, 45, 114, 97, 110, 103, 101 ]
+abbrev pub w_bytes : List ℕ
+w_bytes = [ 98, 121, 116, 101, 115 ]
+
+-- 14.1.1: int-range = first-pos "-" [ last-pos ]; first-pos = 1*DIGIT; last-pos = 1*DIGIT
+abbrev pub int_range : List ℕ → Bool
+int_range e = elim (find 45 e) [
+    None ↦ false
+  | Some i ↦ leb 1 i && digits (take i e) && digits (drop (suc i) e) ]
+
+-- suffix-range = "-" suffix-length; suffix-length = 1*DIGIT
+abbrev pub suffix_range : List ℕ → Bool
+suffix_range e = prefix e [ 45 ] && leb 2 (length e) && digits (drop 1 e)
+
+-- other-range = 1*( %x21-2B / %x2D-7E ), VCHAR except ","
+abbrev pub other_char : ℕ → Bool
+other_char c = (leb 33 c && leb c 43) || (leb 45 c && leb c 126)
+
+abbrev pub other_chars : List ℕ → Bool
+other_chars [] = true
+other_chars (c ∷ rest) = other_char c && other_chars rest
+
+abbrev pub other_range : List ℕ → Bool
+other_range e = leb 1 (length e) && other_chars e
+
+-- range-spec = int-range / suffix-range / other-range
+abbrev pub range_spec : List ℕ → Bool
+range_spec e = int_range e || suffix_range e || other_range e
+
+-- range-set = 1#range-spec, that is range-spec *( OWS "," OWS range-spec ), where a
+-- recipient ignores empty elements (5.6.1.2). Read byte by byte: the element so far,
+-- then (non-empty elements counted up to 2, the first one, all of them range-specs).
+abbrev pub RSet : Type 0
+RSet = ℕ × List ℕ × Bool
+
+abbrev pub rs_add : RSet → List ℕ → RSet
+rs_add s cur = cond (eqb (length (rtrim (ltrim cur))) 0) s
+    (cond (leb 2 s.0) 2 (suc s.0), cond (eqb s.0 0) (rtrim (ltrim cur)) s.1, s.2 && range_spec (rtrim (ltrim cur)))
+
+abbrev pub rs_scan : List ℕ → List ℕ → RSet → RSet
+rs_scan [] cur s = rs_add s cur
+rs_scan (c ∷ rest) cur s = cond (eqb c 44) (rs_scan rest [] (rs_add s cur)) (rs_scan rest (cur ++ [ c ]) s)
+
+abbrev pub range_set : List ℕ → RSet
+range_set v = rs_scan v [] (0, [], true)
+
+-- What one byte range asks of the page (14.1.2), as a reply number: 0 none (the Range is
+-- ignored), 14 not satisfiable (416), else the 206 of part_code first last. An int-range is
+-- satisfiable when its first-pos is below the length, a suffix-range when its length is not 0;
+-- last-pos and suffix-length are cut to the page. An int-range with last-pos below first-pos is
+-- invalid: ignored (14.2 allows it), but 416 when first-pos is past the page (14.2 allows a reject).
+-- Numbers saturate past 99999 (dec_from), which changes no outcome (14.1.2: no overflow).
+abbrev pub byte_pick : List ℕ → ℕ
+byte_pick e = cond (int_range e)
+    (elim (find 45 e) [
+        None ↦ 0
+      | Some i ↦ cond (leb (length body) (dec_from 0 (take i e))) 14
+          (cond (eqb (length (drop (suc i) e)) 0) (part_code (dec_from 0 (take i e)) (length body - 1))
+            (cond (ltb (dec_from 0 (drop (suc i) e)) (dec_from 0 (take i e))) 0
+              (part_code (dec_from 0 (take i e)) (min (dec_from 0 (drop (suc i) e)) (length body - 1))))) ])
+    (cond (suffix_range e)
+      (cond (eqb (dec_from 0 (drop 1 e)) 0) 14
+        (part_code (length body - min (dec_from 0 (drop 1 e)) (length body)) (length body - 1)))
+      0)
+
+-- ranges-specifier = range-unit "=" range-set; range-unit = token, compared ignoring case.
+-- Only "bytes" is understood (another unit is ignored, 14.2), and only one range: a set of
+-- two or more is ignored and the whole page sent, which 14.2 allows (no multipart/byteranges).
+abbrev pub ranges_pick : List ℕ → ℕ
+ranges_pick v = elim (find 61 v) [
+    None ↦ 0
+  | Some i ↦ cond (token (take i v) && ieq (take i v) w_bytes && (range_set (drop (suc i) v)).2
+        && eqb (range_set (drop (suc i) v)).0 1)
+      (byte_pick (range_set (drop (suc i) v)).1) 0 ]
+
+-- Bytes that begin with the method HEAD, after any CR and LF.
+abbrev pub skip_crlf : List ℕ → List ℕ
+skip_crlf [] = []
+skip_crlf (c ∷ rest) = cond (crlf_byte c) (skip_crlf rest) (c ∷ rest)
+
+abbrev pub head_like : List ℕ → Bool
+head_like xs = prefix (skip_crlf xs) [ 72, 69, 65, 68, 32 ]
+
+abbrev pub head_m : List ℕ → Bool
+head_m rl = eq_bytes (method_of rl) w_HEAD
+
+-- ---- Persistence (RFC 9112 9.3) ----
+
+-- Responses on a connection that stays open: the same, without "Connection: close".
+-- b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 15\r\nETag: "rattle-1"\r\nLast-Modified: Sun, 20 Dec 2026 00:00:00 GMT\r\nAccept-Ranges: bytes\r\n\r\n'
+abbrev pub o200 : List ℕ
+o200 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 104, 116, 109, 108, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 49, 53, 13, 10, 69, 84, 97, 103, 58, 32, 34, 114, 97, 116, 116, 108, 101, 45, 49, 34, 13, 10, 76, 97, 115, 116, 45, 77, 111, 100, 105, 102, 105, 101, 100, 58, 32, 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84, 13, 10, 65, 99, 99, 101, 112, 116, 45, 82, 97, 110, 103, 101, 115, 58, 32, 98, 121, 116, 101, 115, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 204 No Content\r\nAllow: GET, HEAD, OPTIONS\r\n\r\n'
+abbrev pub o204 : List ℕ
+o204 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 52, 32, 78, 111, 32, 67, 111, 110, 116, 101, 110, 116, 13, 10, 65, 108, 108, 111, 119, 58, 32, 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83, 13, 10, 13, 10 ]
+abbrev pub w_connection : List ℕ
+w_connection = [ 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+abbrev pub w_keep_alive : List ℕ
+w_keep_alive = [ 107, 101, 101, 112, 45, 97, 108, 105, 118, 101 ]
+
+abbrev pub open_bytes : ℕ → List ℕ
+open_bytes k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) false false) (cond (eqb k 14) (o416 ++ t416) (cond (eqb k 0) (o200 ++ body) (cond (eqb k 1) o200 (cond (eqb k 2) o204 (cond (eqb k 4) (o404 ++ t404) (o405 ++ t405))))))
+
+abbrev pub open_head : ℕ → List ℕ
+open_head k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) false true) (cond (eqb k 14) o416 (cond (eqb k 0 || eqb k 1) o200 (cond (eqb k 2) o204 (cond (eqb k 4) o404 o405))))
+
+abbrev pub open_for : Bool → ℕ → List ℕ
+open_for hd k = cond hd (open_head k) (open_bytes k)
+
+-- The replies after which the connection may stay open: the request was well formed and read whole.
+abbrev pub keeps_code : ℕ → Bool
+keeps_code k = eqb k 0 || eqb k 1 || eqb k 2 || eqb k 4 || eqb k 5
+
+-- No Connection field, or exactly one saying keep-alive. Anything else closes (strict side).
+abbrev pub conn_ok : List (List ℕ × List ℕ) → Bool
+conn_ok fs = eqb (count_named fs w_connection) 0
+  || (eqb (count_named fs w_connection) 1
+    && elim (first_named fs w_connection) [ None ↦ false | Some v ↦ ieq v w_keep_alive ])
+
+-- HTTP/1.1 only (9.3): an HTTP/1.0 client gets the close it expects. This and what
+-- follows are the TLS server's (tlsweb).
+abbrev pub keep_with : List ℕ → List (List ℕ × List ℕ) → List ℕ → Bool
+keep_with rl fs b = keeps_code (after_on true rl fs b) && eqb (get_or (version_of rl) 7 0) 49 && conn_ok fs
+
+-- Whether the connection stays open after everything the reader read.
+abbrev pub keep : List ℕ → Bool
+keep xs = elim (split_head xs) [
+    None ↦ false
+  | Some hb ↦ elim (parse_head hb.0) [ None ↦ false | Some p ↦ keep_with p.0 p.1 hb.1 ] ]
+
+abbrev pub cinit : CState
+cinit = (0, [], 0)
+
+-- The reader's state: (phase, declared length, head length, chunked state); in phase 0 the
+-- second field is 1 once a byte other than CR or LF was read, the third lscan's, and the
+-- chunked state's line lscan's current line.
+-- Phases: 0 in the head, 1 Content-Length body, 2 chunked body, 3 nothing more to read.
+abbrev pub RState : Type 0
+RState = ℕ × ℕ × ℕ × CState
+
+-- What the state should be after reading xs, stated from xs alone.
+abbrev pub rstate : List ℕ → RState
+rstate xs = elim (split_head xs) [
+    None ↦ (0, cond (all_crlf xs) 0 1, (lscan (0, []) xs).0, (0, (lscan (0, []) xs).1, 0))
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ (3, 0, 0, cinit)
+      | Some p ↦ cond (early p.0 p.1 || eqb (framing p.0 p.1).0 0) (3, 0, 0, cinit)
+          (cond (eqb (framing p.0 p.1).0 1) (1, (framing p.0 p.1).1, length hb.0, cinit)
+            (2, 0, length hb.0, cscan cinit hb.1)) ] ]
+
+-- The state when the head ends with the last byte of buf.
+abbrev pub enter : List ℕ → RState
+enter buf = elim (parse_head buf) [
+    None ↦ (3, 0, 0, cinit)
+  | Some p ↦ cond (early p.0 p.1 || eqb (framing p.0 p.1).0 0) (3, 0, 0, cinit)
+      (cond (eqb (framing p.0 p.1).0 1) (1, (framing p.0 p.1).1, length buf, cinit) (2, 0, length buf, cinit)) ]
+
+abbrev pub lastb : List ℕ → ℕ
+lastb buf = get_or buf (length buf - 1) 0
+
+-- One step of the reader, buf being everything read, its new byte last.
+abbrev pub rnext : RState → List ℕ → RState
+rnext s buf = cond (eqb s.0 0)
+    (cond (complete buf && (eqb s.1 1 || not (crlf_byte (lastb buf)))) (enter buf)
+      (0, cond (eqb s.1 1 || not (crlf_byte (lastb buf))) 1 0, (lstep (s.2, s.3.1) (lastb buf)).0,
+        (s.3.0, (lstep (s.2, s.3.1) (lastb buf)).1, s.3.2)))
+    (cond (eqb s.0 2) (s.0, s.1, s.2, cstep s.3 (lastb buf)) s)
+
+abbrev pub rstop : RState → ℕ → Bool
+rstop s len = cond (eqb s.0 0) (leb head_max len || eqb s.2 2)
+    (cond (eqb s.0 1) (leb s.1 (len - s.2))
+      (cond (eqb s.0 2) (cfinal s.3 || leb body_max (len - s.2)) true))
+
+-- ---- Dates (RFC 9110 5.6.7, Phase 5) ----
+-- Times are seconds since 1970-01-01 00:00:00 UTC, without leap seconds (as Linux counts).
+
+-- Gregorian leap years, and the lengths of years and months (RFC 5322 3.3 refers to them).
+abbrev pub leap : ℕ → Bool
+leap y = (eqb (y % 4) 0 && not (eqb (y % 100) 0)) || eqb (y % 400) 0
+
+abbrev pub ydays : ℕ → ℕ
+ydays y = cond (leap y) 366 365
+
+abbrev pub mlen : ℕ → ℕ → ℕ
+mlen y m = cond (eqb m 2) (cond (leap y) 29 28) (cond (eqb m 4 || eqb m 6 || eqb m 9 || eqb m 11) 30 31)
+
+-- From day d of year y, whole years forward, at most f of them: the year and the day in it.
+abbrev pub year_walk : ℕ → ℕ → ℕ → ℕ × ℕ
+year_walk zero y d = (y, d)
+year_walk (suc f) y d = cond (ltb d (ydays y)) (y, d) (year_walk f (y + 1) (d - ydays y))
+
+-- The same for months, from month m of year y, at most f of them.
+abbrev pub month_walk : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+month_walk zero y m d = (m, d)
+month_walk (suc f) y m d = cond (ltb d (mlen y m)) (m, d) (month_walk f y (m + 1) (d - mlen y m))
+
+-- Enough years to reach 9999 from 1970 (opaque to tactics, which would unroll it).
+unfoldable pub year_fuel : ℕ
+year_fuel = 8100
+
+-- The latest time an IMF-fixdate can show: 9999-12-31 23:59:59.
+abbrev pub t_max : ℕ
+t_max = 253402300799
+
+-- The calendar date of time t: (year, month, day of month from 1).
+abbrev pub ymd_of : ℕ → ℕ → ℕ × ℕ × ℕ
+ymd_of y d = ((year_walk year_fuel 1970 d).0,
+    (month_walk 11 (year_walk year_fuel 1970 d).0 1 (year_walk year_fuel 1970 d).1).0,
+    (month_walk 11 (year_walk year_fuel 1970 d).0 1 (year_walk year_fuel 1970 d).1).1 + 1)
+
+abbrev pub civil : ℕ → ℕ × ℕ × ℕ
+civil t = ymd_of 1970 (t / 86400)
+
+-- day-name = %s"Mon" / %s"Tue" / %s"Wed" / %s"Thu" / %s"Fri" / %s"Sat" / %s"Sun"; 0 is Sunday.
+abbrev pub day_name : ℕ → List ℕ
+day_name w = cond (eqb w 0) [ 83, 117, 110 ] (cond (eqb w 1) [ 77, 111, 110 ] (cond (eqb w 2) [ 84, 117, 101 ]
+    (cond (eqb w 3) [ 87, 101, 100 ] (cond (eqb w 4) [ 84, 104, 117 ] (cond (eqb w 5) [ 70, 114, 105 ] [ 83, 97, 116 ])))))
+
+-- month = %s"Jan" / %s"Feb" / ... / %s"Dec"; 1 is January.
+abbrev pub month_name : ℕ → List ℕ
+month_name m = cond (eqb m 1) [ 74, 97, 110 ] (cond (eqb m 2) [ 70, 101, 98 ] (cond (eqb m 3) [ 77, 97, 114 ]
+    (cond (eqb m 4) [ 65, 112, 114 ] (cond (eqb m 5) [ 77, 97, 121 ] (cond (eqb m 6) [ 74, 117, 110 ]
+      (cond (eqb m 7) [ 74, 117, 108 ] (cond (eqb m 8) [ 65, 117, 103 ] (cond (eqb m 9) [ 83, 101, 112 ]
+        (cond (eqb m 10) [ 79, 99, 116 ] (cond (eqb m 11) [ 78, 111, 118 ] [ 68, 101, 99 ]))))))))))
+
+-- 2DIGIT and 4DIGIT: the last two or four decimal digits of n.
+abbrev pub two : ℕ → List ℕ
+two n = [ 48 + n / 10 % 10, 48 + n % 10 ]
+
+abbrev pub four : ℕ → List ℕ
+four n = [ 48 + n / 1000 % 10, 48 + n / 100 % 10, 48 + n / 10 % 10, 48 + n % 10 ]
+
+abbrev pub w_GMT : List ℕ
+w_GMT = [ 71, 77, 84 ]
+
+-- IMF-fixdate = day-name "," SP date1 SP time-of-day SP GMT
+-- date1 = day SP month SP year; time-of-day = hour ":" minute ":" second
+abbrev pub date_part : ℕ × ℕ × ℕ → List ℕ
+date_part c = two c.2 ++ (32 ∷ (month_name c.1 ++ (32 ∷ four c.0)))
+
+abbrev pub tod_part : ℕ → List ℕ
+tod_part t = two (t % 86400 / 3600) ++ (58 ∷ (two (t % 3600 / 60) ++ (58 ∷ two (t % 60))))
+
+abbrev pub imf_parts : ℕ → ℕ × ℕ × ℕ → List ℕ
+imf_parts t c = day_name ((t / 86400 + 4) % 7) ++ (44 ∷ (32 ∷ (date_part c ++ (32 ∷ (tod_part t ++ (32 ∷ w_GMT))))))
+
+abbrev pub imf : ℕ → List ℕ
+imf t = imf_parts t (civil t)
+
+-- The time the server states (RFC 9110 6.6.1): the clock, but never before the page's
+-- Last-Modified (8.8.2.1) nor after what an IMF-fixdate can show.
+abbrev pub lm_secs : ℕ
+lm_secs = 1797724800
+
+abbrev pub stamp : ℕ → ℕ
+stamp now = max lm_secs (min now t_max)
+
+-- The clock_gettime answer: tv_sec, a little-endian i64 (before 1970: 0).
+abbrev pub le64 : List ℕ → ℕ
+le64 b = get_or b 0 0 + 256 * (get_or b 1 0 + 256 * (get_or b 2 0 + 256 * (get_or b 3 0
+    + 256 * (get_or b 4 0 + 256 * (get_or b 5 0 + 256 * (get_or b 6 0 + 256 * get_or b 7 0))))))
+
+abbrev pub secs_of : List ℕ → ℕ
+secs_of b = cond (leb 128 (get_or b 7 0)) 0 (le64 b)
+
+-- ---- Parsing an HTTP-date (RFC 9110 5.6.7): IMF-fixdate / rfc850-date / asctime-date ----
+
+abbrev pub dig : List ℕ → ℕ → ℕ
+dig v i = get_or v i 0 - 48
+
+abbrev pub digs : List ℕ → ℕ → ℕ → Bool
+digs v i zero = true
+digs v i (suc n) = DIGIT (get_or v i 0) && digs v (i + 1) n
+
+abbrev pub num2 : List ℕ → ℕ → ℕ
+num2 v i = dig v i * 10 + dig v (i + 1)
+
+abbrev pub num4 : List ℕ → ℕ → ℕ
+num4 v i = num2 v i * 100 + num2 v (i + 2)
+
+abbrev pub at3 : List ℕ → ℕ → List ℕ
+at3 v i = take 3 (drop i v)
+
+-- The month whose name is at3 v i, from 1.
+abbrev pub month_from : List ℕ → ℕ → ℕ → Option ℕ
+month_from v i zero = None
+month_from v i (suc k) = cond (eq_bytes (at3 v i) (month_name (12 - k))) (Some (12 - k)) (month_from v i k)
+
+abbrev pub month_at : List ℕ → ℕ → Option ℕ
+month_at v i = month_from v i 12
+
+abbrev pub day_name_at : List ℕ → ℕ → Bool
+day_name_at v i = eq_bytes (at3 v i) (day_name 0) || eq_bytes (at3 v i) (day_name 1) || eq_bytes (at3 v i) (day_name 2)
+    || eq_bytes (at3 v i) (day_name 3) || eq_bytes (at3 v i) (day_name 4) || eq_bytes (at3 v i) (day_name 5)
+    || eq_bytes (at3 v i) (day_name 6)
+
+-- day-name-l = %s"Monday" / %s"Tuesday" / %s"Wednesday" / %s"Thursday" / %s"Friday" / %s"Saturday" / %s"Sunday"
+abbrev pub long_day : List ℕ → Bool
+long_day n = eq_bytes n [ 77, 111, 110, 100, 97, 121 ] || eq_bytes n [ 84, 117, 101, 115, 100, 97, 121 ]
+    || eq_bytes n [ 87, 101, 100, 110, 101, 115, 100, 97, 121 ] || eq_bytes n [ 84, 104, 117, 114, 115, 100, 97, 121 ]
+    || eq_bytes n [ 70, 114, 105, 100, 97, 121 ] || eq_bytes n [ 83, 97, 116, 117, 114, 100, 97, 121 ]
+    || eq_bytes n [ 83, 117, 110, 100, 97, 121 ]
+
+-- time-of-day = hour ":" minute ":" second, at i: 2DIGIT ":" 2DIGIT ":" 2DIGIT.
+abbrev pub tod_at : List ℕ → ℕ → Bool
+tod_at v i = digs v i 2 && eqb (get_or v (i + 2) 0) 58 && digs v (i + 3) 2 && eqb (get_or v (i + 5) 0) 58 && digs v (i + 6) 2
+
+-- Days from 1970 to the start of year y, n years after y0 (y = y0 + n).
+abbrev pub years_days : ℕ → ℕ → ℕ
+years_days zero y0 = 0
+years_days (suc n) y0 = ydays y0 + years_days n (y0 + 1)
+
+-- Days in the months of year y before month m: k months from month j.
+abbrev pub months_days : ℕ → ℕ → ℕ → ℕ
+months_days zero y j = 0
+months_days (suc k) y j = mlen y j + months_days k y (j + 1)
+
+-- The time of y-m-d h:mi:s, when it is a real date and time after 1970 (second 60 is a
+-- leap second, 00:00:00 - 23:59:60), and the year at most 9999.
+abbrev pub time_of : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+time_of y m d h mi s =
+    cond (ltb y 1970 || leb 10000 y || eqb d 0 || ltb (mlen y m) d || leb 24 h || leb 60 mi || ltb 60 s) None
+      (Some ((years_days (y - 1970) 1970 + months_days (m - 1) y 1 + (d - 1)) * 86400 + h * 3600 + mi * 60 + s))
+
+-- The value of time-of-day at i, given the date.
+abbrev pub time_at : List ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+time_at v i y m d = time_of y m d (num2 v i) (num2 v (i + 3)) (num2 v (i + 6))
+
+-- IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT", 29 bytes.
+abbrev pub imf_ok : List ℕ → Bool
+imf_ok v = eqb (length v) 29 && day_name_at v 0 && eqb (get_or v 3 0) 44 && eqb (get_or v 4 0) 32
+    && digs v 5 2 && eqb (get_or v 7 0) 32 && eqb (get_or v 11 0) 32 && digs v 12 4 && eqb (get_or v 16 0) 32
+    && tod_at v 17 && eqb (get_or v 25 0) 32 && eq_bytes (drop 26 v) w_GMT
+
+abbrev pub imf_date : List ℕ → Option ℕ
+imf_date v = cond (imf_ok v)
+    (elim (month_at v 8) [ None ↦ None | Some m ↦ time_at v 17 (num4 v 12) m (num2 v 5) ]) None
+
+-- rfc850-date: "Sunday, 06-Nov-94 08:49:37 GMT": day-name-l, then 24 bytes from the comma.
+-- A two-digit year is the one in the current century, or the century before if that would
+-- be more than 50 years after the current year (5.6.7).
+abbrev pub year2 : ℕ → ℕ → ℕ
+year2 cur yy = cond (ltb (cur + 50) (cur / 100 * 100 + yy)) (cur / 100 * 100 + yy - 100) (cur / 100 * 100 + yy)
+
+abbrev pub rfc850_at : ℕ → List ℕ → ℕ → Option ℕ
+rfc850_at cur v i = cond (long_day (take i v) && eqb (length v) (i + 24) && eqb (get_or v (i + 1) 0) 32
+      && digs v (i + 2) 2 && eqb (get_or v (i + 4) 0) 45 && eqb (get_or v (i + 8) 0) 45 && digs v (i + 9) 2
+      && eqb (get_or v (i + 11) 0) 32 && tod_at v (i + 12) && eqb (get_or v (i + 20) 0) 32 && eq_bytes (drop (i + 21) v) w_GMT)
+    (elim (month_at v (i + 5)) [ None ↦ None | Some m ↦ time_at v (i + 12) (year2 cur (num2 v (i + 9))) m (num2 v (i + 2)) ])
+    None
+
+abbrev pub rfc850_date : ℕ → List ℕ → Option ℕ
+rfc850_date cur v = elim (find 44 v) [ None ↦ None | Some i ↦ rfc850_at cur v i ]
+
+-- asctime-date: "Sun Nov  6 08:49:37 1994", 24 bytes; the day is 2DIGIT or SP DIGIT.
+abbrev pub asc_day : List ℕ → Option ℕ
+asc_day v = cond (eqb (get_or v 8 0) 32) (cond (DIGIT (get_or v 9 0)) (Some (dig v 9)) None)
+    (cond (digs v 8 2) (Some (num2 v 8)) None)
+
+abbrev pub asctime_date : List ℕ → Option ℕ
+asctime_date v = cond (eqb (length v) 24 && day_name_at v 0 && eqb (get_or v 3 0) 32 && eqb (get_or v 7 0) 32
+      && eqb (get_or v 10 0) 32 && tod_at v 11 && eqb (get_or v 19 0) 32 && digs v 20 4)
+    (elim (month_at v 4) [
+        None ↦ None
+      | Some m ↦ elim (asc_day v) [ None ↦ None | Some d ↦ time_at v 11 (num4 v 20) m d ] ])
+    None
+
+-- HTTP-date = IMF-fixdate / obs-date, as seconds; cur is the current year.
+abbrev pub http_date : ℕ → List ℕ → Option ℕ
+http_date cur v = elim (imf_date v) [
+    Some t ↦ Some t
+  | None ↦ elim (rfc850_date cur v) [ Some t ↦ Some t | None ↦ asctime_date v ] ]
+
+-- ---- Validators (RFC 9110 8.8, Phase 5) ----
+-- Fixed when the server is built (HTTP-PLAN.md): the page never changes while it runs.
+-- The ranges work (If-Range, 13.1.5) uses the same two.
+
+-- ETag: "rattle-1", a strong entity-tag (8.8.3); w_etag_in is its opaque-tag without quotes.
+abbrev pub w_etag_in : List ℕ
+w_etag_in = [ 114, 97, 116, 116, 108, 101, 45, 49 ]
+abbrev pub w_etag : List ℕ
+w_etag = 34 ∷ (w_etag_in ++ [ 34 ])
+
+-- Last-Modified: lm_secs (above) as an IMF-fixdate, "Sun, 20 Dec 2026 00:00:00 GMT".
+abbrev pub w_lm : List ℕ
+w_lm = [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]
+
+-- ---- Conditional requests (RFC 9110 13) ----
+
+abbrev pub w_if_match : List ℕ
+w_if_match = [ 105, 102, 45, 109, 97, 116, 99, 104 ]
+abbrev pub w_if_none_match : List ℕ
+w_if_none_match = [ 105, 102, 45, 110, 111, 110, 101, 45, 109, 97, 116, 99, 104 ]
+abbrev pub w_if_modified_since : List ℕ
+w_if_modified_since = [ 105, 102, 45, 109, 111, 100, 105, 102, 105, 101, 100, 45, 115, 105, 110, 99, 101 ]
+abbrev pub w_if_unmodified_since : List ℕ
+w_if_unmodified_since = [ 105, 102, 45, 117, 110, 109, 111, 100, 105, 102, 105, 101, 100, 45, 115, 105, 110, 99, 101 ]
+
+-- etagc = %x21 / %x23-7E / obs-text
+abbrev pub etagc : ℕ → Bool
+etagc c = eqb c 33 || (leb 35 c && leb c 126) || (leb 128 c && leb c 255)
+
+-- 8.8.3.2: strong comparison needs both tags strong (ours is) and the same opaque-tag;
+-- weak comparison only the same opaque-tag.
+abbrev pub tag_eq : Bool → Bool → List ℕ → Bool
+tag_eq strong weak o = eq_bytes o w_etag_in && (not strong || not weak)
+
+-- A #entity-tag list (5.6.1, 8.8.3): entity-tag = [ weak ] opaque-tag, weak = %s"W/",
+-- opaque-tag = DQUOTE *etagc DQUOTE, elements apart by OWS "," OWS, empty ones ignored.
+-- State: (phase, weak, opaque-tag so far, a tag matched). Phases: 0 before an element,
+-- 1 after "W", 2 after "W/", 3 inside the quotes, 4 after a tag, 9 malformed.
+abbrev pub TState : Type 0
+TState = ℕ × Bool × List ℕ × Bool
+
+abbrev pub tbad : TState
+tbad = (9, false, [], false)
+
+abbrev pub tstep : Bool → TState → ℕ → TState
+tstep strong s c =
+    cond (eqb s.0 0)
+      (cond (ows_char c || eqb c 44) s (cond (eqb c 87) (1, true, [], s.3) (cond (eqb c 34) (3, false, [], s.3) tbad)))
+    (cond (eqb s.0 1) (cond (eqb c 47) (2, true, [], s.3) tbad)
+    (cond (eqb s.0 2) (cond (eqb c 34) (3, true, [], s.3) tbad)
+    (cond (eqb s.0 3)
+      (cond (eqb c 34) (4, false, [], s.3 || tag_eq strong s.1 s.2) (cond (etagc c) (3, s.1, s.2 ++ [ c ], s.3) tbad))
+    (cond (eqb s.0 4) (cond (ows_char c) s (cond (eqb c 44) (0, false, [], s.3) tbad)) tbad))))
+
+abbrev pub tscan : Bool → TState → List ℕ → TState
+tscan strong s [] = s
+tscan strong s (c ∷ rest) = tscan strong (tstep strong s c) rest
+
+-- A well-formed list naming our tag. A malformed list names nothing.
+abbrev pub tags_hit : Bool → List ℕ → Bool
+tags_hit strong v = (eqb (tscan strong (0, false, [], false) v).0 0 || eqb (tscan strong (0, false, [], false) v).0 4)
+    && (tscan strong (0, false, [], false) v).3
+
+-- One field named n is "*" (the page exists) or a list naming our tag. Field lines of one
+-- name make one list (5.3), so any of them may name it.
+abbrev pub any_tag : Bool → List (List ℕ × List ℕ) → List ℕ → Bool
+any_tag strong [] n = false
+any_tag strong (f ∷ fs) n = (ieq f.0 n && (eq_bytes f.1 [ 42 ] || tags_hit strong f.1)) || any_tag strong fs n
+
+abbrev pub has : List (List ℕ × List ℕ) → List ℕ → Bool
+has fs n = not (eqb (count_named fs n) 0)
+
+-- The date in the one field named n, if it is a valid HTTP-date (13.1.3, 13.1.4: a second
+-- field or a list is not one). cur is the current year.
+abbrev pub date_field : ℕ → List (List ℕ × List ℕ) → List ℕ → Option ℕ
+date_field cur fs n = cond (eqb (count_named fs n) 1)
+    (elim (first_named fs n) [ None ↦ None | Some v ↦ http_date cur v ]) None
+
+-- If-Unmodified-Since is false: the page was modified after the date.
+abbrev pub ius_false : ℕ → List (List ℕ × List ℕ) → Bool
+ius_false cur fs = elim (date_field cur fs w_if_unmodified_since) [ None ↦ false | Some t ↦ ltb t lm_secs ]
+
+-- If-Modified-Since is false: the page was not modified after the date.
+abbrev pub ims_false : ℕ → List (List ℕ × List ℕ) → Bool
+ims_false cur fs = elim (date_field cur fs w_if_modified_since) [ None ↦ false | Some t ↦ leb lm_secs t ]
+
+-- RFC 9110 13.2.2, for a GET or HEAD of the page (k, 0 or 1), the only requests that select a
+-- representation here (13.2.1). 12 is 304 (Not Modified), 13 is 412 (Precondition Failed).
+-- 1. If-Match: false gives 412. 2. Else If-Unmodified-Since: false gives 412.
+-- 3. If-None-Match: false gives 304 (GET and HEAD). 4. Else If-Modified-Since: false gives 304.
+-- 5. If-Range: in range_pick, after these steps (reply_on). 6. Else the method is performed: k.
+abbrev pub inm_step : ℕ → List (List ℕ × List ℕ) → ℕ → ℕ
+inm_step cur fs k = cond (has fs w_if_none_match) (cond (any_tag false fs w_if_none_match) 12 k)
+    (cond (ims_false cur fs) 12 k)
+
+abbrev pub precond : ℕ → List (List ℕ × List ℕ) → ℕ → ℕ
+precond cur fs k = cond (has fs w_if_match) (cond (any_tag true fs w_if_match) (inm_step cur fs k) 13)
+    (cond (ius_false cur fs) 13 (inm_step cur fs k))
+
+-- The reply once preconditions are evaluated: only after the request was routed to the page,
+-- so any other status, 421 included, ignores them (13.2.1). cur is the current year.
+abbrev pub final_on : Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+final_on tls cur rl fs b = cond (eqb (after_on tls rl fs b) 0 || eqb (after_on tls rl fs b) 1)
+    (precond cur fs (after_on tls rl fs b)) (after_on tls rl fs b)
+
+-- If-Range (13.1.5, 13.2.1): true without the field; else its one field must be our strong
+-- entity-tag (strong comparison: a weak tag never matches) or an HTTP-date equal to
+-- Last-Modified (strong: the page is fixed at build time). Two fields or another value: false.
+abbrev pub ir_tag : List (List ℕ × List ℕ) → Bool
+ir_tag fs = elim (first_named fs w_if_range) [ None ↦ false | Some v ↦ eq_bytes v w_etag ]
+
+abbrev pub ir_date : ℕ → List (List ℕ × List ℕ) → Bool
+ir_date cur fs = elim (date_field cur fs w_if_range) [ None ↦ false | Some t ↦ eqb t lm_secs ]
+
+abbrev pub if_range_ok : ℕ → List (List ℕ × List ℕ) → Bool
+if_range_ok cur fs = not (has fs w_if_range) || (eqb (count_named fs w_if_range) 1 && (ir_tag fs || ir_date cur fs))
+
+-- One Range field and a true If-Range (or none); else the Range is ignored and the page sent
+-- whole (13.1.5, 14.2). Two Range fields are not a valid request: ignored.
+abbrev pub range_pick : ℕ → List (List ℕ × List ℕ) → ℕ
+range_pick cur fs = cond (eqb (count_named fs w_range) 1 && if_range_ok cur fs)
+    (elim (first_named fs w_range) [ None ↦ 0 | Some v ↦ ranges_pick v ]) 0
+
+-- Range applies to the page served whole to GET (reply 0) only: HEAD, other methods
+-- and other replies ignore it, and so ignore If-Range (14.2, 13.1.5).
+abbrev pub ranged : ℕ → List (List ℕ × List ℕ) → ℕ → ℕ
+ranged cur fs k = cond (eqb k 0) (range_pick cur fs) k
+
+-- The reply number for a request read whole: the preconditions, then the range (13.2.2
+-- step 5 after steps 1 to 4: 412 and 304 win over 206 and 416). The HTTP/1.1 decision as it was
+-- before Req; reply_on below goes through Req, and req-equiv (proofs/Equiv.antt) shows they agree.
+abbrev pub reply_h1 : Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+reply_h1 tls cur rl fs b = ranged cur fs (final_on tls cur rl fs b)
+
+-- ---- The version-neutral request (HTTP2-PLAN.md, D2) ----
+
+-- What a request means, whichever HTTP version carried it: method, request-target (origin-,
+-- absolute-, authority- or asterisk-form, 9112 3.2), the authority it names if any, and its fields.
+-- No content: no reply reads it (a body on GET, HEAD or OPTIONS is ignored, 9110 9.3.1).
+abbrev pub Req : Type 0
+Req = List ℕ × List ℕ × Option (List ℕ) × List (List ℕ × List ℕ)
+
+-- HTTP/1.1: the request line's method and target; the authority is the absolute-form target's,
+-- else the Host field's (9112 3.2.2, 7.2).
+abbrev pub req_of_h1 : List ℕ → List (List ℕ × List ℕ) → Req
+req_of_h1 rl fs = (method_of rl, target_of rl, named_host rl fs, fs)
+
+-- What only HTTP/1.1 decides: version (505), Host (400), framing (400, 413, 501) and the content
+-- read (cut short 400, over the limit 413). Some k when it decides reply k, None when it passes.
+abbrev pub h1_gate : List ℕ → List (List ℕ × List ℕ) → List ℕ → Option ℕ
+h1_gate rl fs b =
+    cond (early rl fs) (Some (decide rl fs))
+      (cond (eqb (framing rl fs).0 1)
+        (cond (ltb (length b) (framing rl fs).1) (Some 3) None)
+        (cond (eqb (framing rl fs).0 2)
+          (cond (eqb (cscan (0, [], 0) b).0 5) None
+            (cond (eqb (cscan (0, [], 0) b).0 6) (Some 3) (Some (cond (leb body_max (length b)) 10 3))))
+          None))
+
+-- misdirected on Req: TLS, a host the certificate does not name; plain, an "https" target.
+abbrev pub misdirected_req : Bool → Req → Bool
+misdirected_req tls r = cond tls
+    (elim r.2 [ None ↦ false | Some a ↦ not (site_host (host_name a)) ])
+    (absolute_form r.1 && elim (find 58 r.1) [ None ↦ false | Some i ↦ ieq (take i r.1) w_https ])
+
+-- 421 (11) instead of a routed reply k to a misdirected request.
+abbrev pub misdirect : Bool → Req → ℕ → ℕ
+misdirect tls r k = cond (routed k && misdirected_req tls r) 11 k
+
+-- The route (methods, targets, 404, 405, 501), then 421.
+abbrev pub after_req : Bool → Req → ℕ
+after_req tls r = misdirect tls r (by_method r.0 r.1)
+
+-- The preconditions, for a GET or HEAD of the page only (13.2.1).
+abbrev pub final_req : Bool → ℕ → Req → ℕ
+final_req tls cur r = cond (eqb (after_req tls r) 0 || eqb (after_req tls r) 1)
+    (precond cur r.3 (after_req tls r)) (after_req tls r)
+
+-- The reply decision on Req: route and 421, preconditions, then Range and If-Range.
+abbrev pub reply_req : Bool → ℕ → Req → ℕ
+reply_req tls cur r = ranged cur r.3 (final_req tls cur r)
+
+-- HTTP/1.1: its own rules first (a 501 for a transfer-coding is routed, so it can still become 421),
+-- then the decision on Req.
+abbrev pub reply_on : Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+reply_on tls cur rl fs b = elim (h1_gate rl fs b) [
+    None ↦ reply_req tls cur (req_of_h1 rl fs)
+  | Some k ↦ misdirect tls (req_of_h1 rl fs) k ]
+
+-- ---- Responses (Phase 3): RFC 9112 2.1, 4, 5, 6.3; RFC 9110 6.4.1, 8.6 ----
+
+-- RFC 9112 4: status-code = 3DIGIT
+abbrev pub status_code : List ℕ → Bool
+status_code c = eqb (length c) 3 && digits c
+
+-- reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+abbrev pub reason_char : ℕ → Bool
+reason_char c = eqb c 9 || eqb c 32 || field_vchar c
+
+abbrev pub reason_chars : List ℕ → Bool
+reason_chars [] = true
+reason_chars (c ∷ rest) = reason_char c && reason_chars rest
+
+-- status-line = HTTP-version SP status-code SP [ reason-phrase ]
+-- HTTP-version is 8 bytes (2.3); [ 1*x ] is *x.
+abbrev pub status_line : List ℕ → Bool
+status_line l = http_version (take 8 l) && eqb (get_or l 8 0) 32 && status_code (take 3 (drop 9 l))
+    && eqb (get_or l 12 0) 32 && reason_chars (drop 13 l)
+
+abbrev pub status_of : List ℕ → List ℕ
+status_of l = take 3 (drop 9 l)
+
+-- 1xx (Informational), 204 (No Content) and 304 (Not Modified) never have content (9110 6.4.1).
+abbrev pub no_body_status : List ℕ → Bool
+no_body_status c = eqb (get_or c 0 0) 49 || eq_bytes c [ 50, 48, 52 ] || eq_bytes c [ 51, 48, 52 ]
+
+-- 2xx (Successful).
+abbrev pub success : List ℕ → Bool
+success c = eqb (get_or c 0 0) 50
+
+-- Exact decimal value of 1*DIGIT.
+abbrev pub dec_val : ℕ → List ℕ → ℕ
+dec_val acc [] = acc
+dec_val acc (c ∷ rest) = dec_val (acc * 10 + (c - 48)) rest
+
+abbrev pub last_named : List (List ℕ × List ℕ) → List ℕ → Option (List ℕ)
+last_named [] _ = None
+last_named (f ∷ fs) n = elim (last_named fs n) [ None ↦ cond (ieq f.0 n) (Some f.1) None | Some v ↦ Some v ]
+
+-- RFC 9112 6.3, applied by the recipient of a response to a request that was HEAD (hd)
+-- or CONNECT (cn). (0, n): the body is the next n bytes; (1, _) tunnel; (2, _) chunked;
+-- (3, _) read until close; (4, _) invalid framing, an unrecoverable error.
+-- 1. HEAD, 1xx, 204, 304: the head ends the message. 2. 2xx to CONNECT: a tunnel.
+-- 3. Transfer-Encoding (overrides Content-Length, 4.): chunked if it is the final coding,
+-- else until close. 5., 6. Content-Length: one field, 1*DIGIT (the strict reading of 9110 8.6),
+-- else invalid. 7. Neither: until close.
+abbrev pub resp_frame : Bool → Bool → List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ
+resp_frame hd cn code fs =
+    cond (hd || no_body_status code) (0, 0)
+      (cond (cn && success code) (1, 0)
+        (cond (not (eqb (count_named fs w_transfer_encoding) 0))
+          (elim (last_named fs w_transfer_encoding) [
+              None ↦ (3, 0)
+            | Some v ↦ cond (ieq v w_chunked || ends_chunked v) (2, 0) (3, 0) ])
+          (cond (eqb (count_named fs w_content_length) 0) (3, 0)
+            (cond (eqb (count_named fs w_content_length) 1)
+              (elim (first_named fs w_content_length) [
+                  None ↦ (4, 0)
+                | Some v ↦ cond (digits v && leb 1 (length v)) (0, dec_val 0 v) (4, 0) ])
+              (4, 0)))))
+
+-- RFC 9112 2.1: HTTP-message = start-line CRLF *( field-line CRLF ) CRLF [ message-body ],
+-- start-line = status-line (4), field-line as for requests (5), CRLF only (2.2).
+-- The result: status line, (name, value) pairs, framing kind, body. A message of
+-- kind 0 is exactly its head and n bytes; kind 3 takes every byte after the head;
+-- chunked and tunnels are not modelled (the server sends neither).
+abbrev pub parse_response : Bool → Bool → List ℕ
+    → Option (List ℕ × List (List ℕ × List ℕ) × ℕ × List ℕ)
+parse_response hd cn xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (find 13 hb.0) [
+        None ↦ None
+      | Some i ↦ cond (status_line (take i hb.0) && prefix (drop i hb.0) [ 13, 10 ])
+          (elim (scan_head (drop (i + 2) hb.0) [] false true (take i hb.0) []) [
+              None ↦ None
+            | Some p ↦
+                cond (eqb (resp_frame hd cn (status_of p.0) p.1).0 0)
+                  (cond (eqb (length hb.1) (resp_frame hd cn (status_of p.0) p.1).1)
+                    (Some (p.0, p.1, 0, hb.1)) None)
+                  (cond (eqb (resp_frame hd cn (status_of p.0) p.1).0 3) (Some (p.0, p.1, 3, hb.1)) None) ])
+          None ] ]
+
+-- A complete response whose length its head fixes: it parses, with framing kind 0,
+-- and the bytes after the head are exactly the body that framing gives.
+abbrev pub resp_okb : Bool → Bool → List ℕ → Bool
+resp_okb hd cn xs = elim (parse_response hd cn xs) [ None ↦ false | Some p ↦ eqb p.2 0 ]
+
+-- The same for a request with method m.
+abbrev pub resp_ok : List ℕ → List ℕ → Bool
+resp_ok m xs = resp_okb (eq_bytes m w_HEAD) (eq_bytes m w_CONNECT) xs
+
+-- The method of the request the server answered, when it could parse it.
+abbrev pub sent_method : List ℕ → Option (List ℕ)
+sent_method xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (parse_head hb.0) [ None ↦ None | Some p ↦ Some (method_of p.0) ] ]
+
+-- m could be the method of the request: it is, or the request did not parse and
+-- m is HEAD exactly when the bytes begin with "HEAD " (after any CR and LF).
+abbrev pub asked : List ℕ → List ℕ → Bool
+asked xs m = elim (sent_method xs) [
+    None ↦ cond (head_like xs) (eq_bytes m w_HEAD) (not (eq_bytes m w_HEAD))
+  | Some m2 ↦ eq_bytes m m2 ]
+
+-- ---- The serializer ----
+
+-- A response: status code, reason phrase, (name, value) fields, content sent.
+abbrev pub Resp : Type 0
+Resp = List ℕ × List ℕ × List (List ℕ × List ℕ) × List ℕ
+
+-- "HTTP/1.1" SP status-code SP reason-phrase CRLF
+abbrev pub w_http11 : List ℕ
+w_http11 = [ 72, 84, 84, 80, 47, 49, 46, 49 ]
+
+abbrev pub status_bytes : List ℕ → List ℕ → List ℕ
+status_bytes code reason = w_http11 ++ (32 ∷ (code ++ (32 ∷ (reason ++ [ 13, 10 ]))))
+
+-- field-name ":" SP field-value CRLF
+abbrev pub field_bytes : List ℕ → List ℕ → List ℕ
+field_bytes n v = n ++ (58 ∷ (32 ∷ (v ++ [ 13, 10 ])))
+
+-- *( field-line CRLF )
+abbrev pub field_lines : List (List ℕ × List ℕ) → List ℕ
+field_lines [] = []
+field_lines (f ∷ fs) = field_bytes f.0 f.1 ++ field_lines fs
+
+-- status-line CRLF *( field-line CRLF ) CRLF [ message-body ]
+abbrev pub render : Resp → List ℕ
+render r = status_bytes r.0 r.1 ++ (field_lines r.2 ++ (13 ∷ (10 ∷ r.3)))
+
+-- Names are tokens and values field-values (9110 5.1, 5.5), so neither holds CR, LF or NUL.
+abbrev pub fields_wf : List (List ℕ × List ℕ) → Bool
+fields_wf [] = true
+fields_wf (f ∷ fs) = token f.0 && field_value f.1 && fields_wf fs
+
+-- How a server frames what it sends (9110 8.6, 9112 6.1, 6.2), n being the length of
+-- the content (for HEAD, of the content a GET would get): never Transfer-Encoding;
+-- no Content-Length with 1xx, 204 or 304 (8.6 allows it in 304 only if equal to the 200's);
+-- else exactly one, equal to n.
+abbrev pub frames_ok : List ℕ → List (List ℕ × List ℕ) → ℕ → Bool
+frames_ok code fs n = eqb (count_named fs w_transfer_encoding) 0
+    && cond (eqb (get_or code 0 0) 49 || eq_bytes code [ 50, 48, 52 ] || eq_bytes code [ 51, 48, 52 ])
+      (eqb (count_named fs w_content_length) 0)
+      (eqb (count_named fs w_content_length) 1
+        && elim (first_named fs w_content_length) [ None ↦ false | Some v ↦ digits v && leb 1 (length v) && eqb (dec_val 0 v) n ])
+
+abbrev pub resp_wf : Resp → ℕ → Bool
+resp_wf r n = status_code r.0 && reason_chars r.1 && fields_wf r.2 && frames_ok r.0 r.2 n
+
+-- ---- The server's responses, as values of Resp ----
+
+abbrev pub f_type : List ℕ × List ℕ
+f_type = ([ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101 ], [ 116, 101, 120, 116, 47, 104, 116, 109, 108 ])
+abbrev pub f_len15 : List ℕ × List ℕ
+f_len15 = ([ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ], [ 49, 53 ])
+abbrev pub f_allow : List ℕ × List ℕ
+f_allow = ([ 65, 108, 108, 111, 119 ], [ 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83 ])
+abbrev pub f_plain : List ℕ × List ℕ
+f_plain = ([ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101 ], [ 116, 101, 120, 116, 47, 112, 108, 97, 105, 110 ])
+abbrev pub f_len : List ℕ → List ℕ × List ℕ
+f_len n = ([ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ], n)
+abbrev pub f_accept : List ℕ × List ℕ
+f_accept = ([ 65, 99, 99, 101, 112, 116, 45, 82, 97, 110, 103, 101, 115 ], w_bytes)
+abbrev pub f_crange : List ℕ → List ℕ × List ℕ
+f_crange v = ([ 67, 111, 110, 116, 101, 110, 116, 45, 82, 97, 110, 103, 101 ], v)
+abbrev pub f_close : List ℕ × List ℕ
+f_close = ([ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ], [ 99, 108, 111, 115, 101 ])
+
+-- The validator fields of the page (8.8.2, 8.8.3), sent with 200 and (ETag) 304.
+abbrev pub f_etag : List ℕ × List ℕ
+f_etag = ([ 69, 84, 97, 103 ], w_etag)
+abbrev pub f_lm : List ℕ × List ℕ
+f_lm = ([ 76, 97, 115, 116, 45, 77, 111, 100, 105, 102, 105, 101, 100 ], w_lm)
+-- The 206 for the bytes f to l, with the validators a 200 would carry (14.4).
+abbrev pub part_resp : ℕ → ℕ → Resp
+part_resp f l = ([ 50, 48, 54 ], [ 80, 97, 114, 116, 105, 97, 108, 32, 67, 111, 110, 116, 101, 110, 116 ],
+    [ f_type, f_crange (crange f l), f_len (dec2 (part_len f l)), f_etag, f_lm ], part f l)
+
+abbrev pub t412_len : List ℕ
+t412_len = [ 55, 49 ]
+
+-- An error: a text/plain explanation, with its length.
+abbrev pub err_resp : List ℕ → List ℕ → List ℕ → List ℕ → Resp
+err_resp code reason n t = (code, reason, [ f_plain, f_len n ], t)
+
+-- Reply k (as reply_bytes numbers them) on a connection that stays open.
+abbrev pub base_resp : ℕ → Resp
+base_resp k = cond (leb 16 k) (part_resp (range_first k) (range_last k)) (cond (eqb k 14)
+    ([ 52, 49, 54 ], [ 82, 97, 110, 103, 101, 32, 78, 111, 116, 32, 83, 97, 116, 105, 115, 102, 105, 97, 98, 108, 101 ],
+      [ f_crange [ 98, 121, 116, 101, 115, 32, 42, 47, 49, 53 ], f_plain, f_len [ 54, 52 ] ], t416)
+    (cond (eqb k 0) ([ 50, 48, 48 ], [ 79, 75 ], [ f_type, f_len15, f_etag, f_lm, f_accept ], body)
+      (cond (eqb k 1) ([ 50, 48, 48 ], [ 79, 75 ], [ f_type, f_len15, f_etag, f_lm, f_accept ], [])
+        (cond (eqb k 2) ([ 50, 48, 52 ], [ 78, 111, 32, 67, 111, 110, 116, 101, 110, 116 ], [ f_allow ], [])
+          (cond (eqb k 4) (err_resp [ 52, 48, 52 ] [ 78, 111, 116, 32, 70, 111, 117, 110, 100 ] [ 52, 55 ] t404)
+            (cond (eqb k 5) ([ 52, 48, 53 ], [ 77, 101, 116, 104, 111, 100, 32, 78, 111, 116, 32, 65, 108, 108, 111, 119, 101, 100 ], [ f_allow, f_plain, f_len [ 54, 51 ] ], t405)
+              (cond (eqb k 6) (err_resp [ 53, 48, 49 ] [ 78, 111, 116, 32, 73, 109, 112, 108, 101, 109, 101, 110, 116, 101, 100 ] [ 55, 53 ] t501)
+                (cond (eqb k 7) (err_resp [ 53, 48, 53 ] [ 72, 84, 84, 80, 32, 86, 101, 114, 115, 105, 111, 110, 32, 78, 111, 116, 32, 83, 117, 112, 112, 111, 114, 116, 101, 100 ] [ 55, 48 ] t505)
+                  (cond (eqb k 8) (err_resp [ 52, 49, 52 ] [ 85, 82, 73, 32, 84, 111, 111, 32, 76, 111, 110, 103 ] [ 54, 51 ] t414)
+                    (cond (eqb k 9) (err_resp [ 52, 51, 49 ] [ 82, 101, 113, 117, 101, 115, 116, 32, 72, 101, 97, 100, 101, 114, 32, 70, 105, 101, 108, 100, 115, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101 ] [ 54, 51 ] t431)
+                      (cond (eqb k 10) (err_resp [ 52, 49, 51 ] [ 67, 111, 110, 116, 101, 110, 116, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101 ] [ 53, 54 ] t413)
+                        (cond (eqb k 11) (err_resp [ 52, 50, 49 ] [ 77, 105, 115, 100, 105, 114, 101, 99, 116, 101, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 57, 51 ] t421)
+                          (cond (eqb k 12) ([ 51, 48, 52 ], [ 78, 111, 116, 32, 77, 111, 100, 105, 102, 105, 101, 100 ], [ f_etag ], [])
+                            (cond (eqb k 13) (err_resp [ 52, 49, 50 ] [ 80, 114, 101, 99, 111, 110, 100, 105, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100 ] t412_len t412)
+                              (err_resp [ 52, 48, 48 ] [ 66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 56, 53 ] t400)))))))))))))))
+
+-- The same, closing the connection: Connection: close last.
+abbrev pub resp_for : ℕ → Bool → Resp
+resp_for k close = ((base_resp k).0, (base_resp k).1, (base_resp k).2 ++ cond close [ f_close ] [], (base_resp k).3)
+
+-- A response without its content: the answer to HEAD keeps the fields (9110 9.3.2).
+abbrev pub bare : Resp → Resp
+bare r = (r.0, r.1, r.2, [])
+
+-- What is sent for reply k: closing or not, for HEAD (hd) or not.
+abbrev pub sent : ℕ → Bool → Bool → Resp
+sent k close hd = cond hd (bare (resp_for k close)) (resp_for k close)
+
+-- The head of reply k before any Connection field: its status line and fields.
+abbrev pub base_head : ℕ → List ℕ
+base_head k = status_bytes (base_resp k).0 (base_resp k).1 ++ field_lines (base_resp k).2
+
+-- The content a GET would get for reply k: for HEAD (1), that of GET (0).
+abbrev pub content_len : ℕ → ℕ
+content_len k = cond (eqb k 1) (length body) (length (base_resp k).3)
+
+-- No CR, LF or NUL (no header injection, 9110 5.5).
+abbrev pub no_ctl : List ℕ → Bool
+no_ctl [] = true
+no_ctl (c ∷ rest) = not (eqb c 0 || eqb c 10 || eqb c 13) && no_ctl rest
+
+abbrev pub fields_clean : List (List ℕ × List ℕ) → Bool
+fields_clean [] = true
+fields_clean (f ∷ fs) = no_ctl f.0 && no_ctl f.1 && fields_clean fs
+
+-- ---- Expect: 100-continue (RFC 9110 10.1.1, Phase 4) ----
+
+abbrev pub w_expect : List ℕ
+w_expect = [ 101, 120, 112, 101, 99, 116 ]
+abbrev pub w_100_continue : List ℕ
+w_100_continue = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
+
+-- An HTTP/1.1 request with one Expect field equal to 100-continue, in any case. An HTTP/1.0
+-- request's expectation is ignored (10.1.1); other values get no 100 (the strict side).
+abbrev pub expects : List ℕ → List (List ℕ × List ℕ) → Bool
+expects rl fs = eqb (get_or (version_of rl) 7 0) 49 && eqb (count_named fs w_expect) 1
+  && elim (first_named fs w_expect) [ None ↦ false | Some v ↦ ieq v w_100_continue ]
+
+-- The head has just ended, no content is read yet, and the client waits for 100 (Continue).
+abbrev pub cont : List ℕ → Bool
+cont xs = elim (split_head xs) [
+    None ↦ false
+  | Some hb ↦ eqb (length hb.1) 0 && elim (parse_head hb.0) [ None ↦ false | Some p ↦ expects p.0 p.1 ] ]
+
+-- b'HTTP/1.1 100 Continue\r\n\r\n'
+abbrev pub r100 : List ℕ
+r100 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 48, 32, 67, 111, 110, 116, 105, 110, 117, 101, 13, 10, 13, 10 ]
+
+
+-- ---- What the servers send (Phase 5): every response with its Date ----
+
+-- RFC 9110 6.6.1: an origin server with a clock sends Date in 2xx, 3xx and 4xx responses
+-- (and may in 5xx): here in every final response, as the first field.
+abbrev pub f_date : List ℕ → List ℕ × List ℕ
+f_date d = ([ 68, 97, 116, 101 ], d)
+
+abbrev pub dated : List ℕ → Resp → Resp
+dated d r = (r.0, r.1, f_date d ∷ r.2, r.3)
+
+-- RFC 9111 5.2.2: the page (200, 206 and their 304) may be stored but is checked with the
+-- origin before each reuse (no-cache); every other reply is never stored (no-store).
+abbrev pub w_cache_control : List ℕ
+w_cache_control = [ 67, 97, 99, 104, 101, 45, 67, 111, 110, 116, 114, 111, 108 ]
+abbrev pub w_no_cache : List ℕ
+w_no_cache = [ 110, 111, 45, 99, 97, 99, 104, 101 ]
+abbrev pub w_no_store : List ℕ
+w_no_store = [ 110, 111, 45, 115, 116, 111, 114, 101 ]
+
+abbrev pub page_reply : ℕ → Bool
+page_reply k = eqb k 0 || eqb k 1 || eqb k 12 || leb 16 k
+
+abbrev pub f_cc : ℕ → List ℕ × List ℕ
+f_cc k = (w_cache_control, cond (page_reply k) w_no_cache w_no_store)
+
+abbrev pub cached : ℕ → Resp → Resp
+cached k r = (r.0, r.1, f_cc k ∷ r.2, r.3)
+
+-- Reply k at time now (the clock's seconds), closing or not, for HEAD or not.
+abbrev pub out : ℕ → ℕ → Bool → Bool → List ℕ
+out now k close hd = render (dated (imf (stamp now)) (cached k (sent k close hd)))
+
+-- The current year, for two-digit years (5.6.7).
+abbrev pub year_now : ℕ → ℕ
+year_now now = (civil (stamp now)).0
+
+-- The reply to everything the reader read at time now, on a TLS connection or not. A request
+-- that did not parse is taken as HEAD when its bytes begin with "HEAD ".
+abbrev pub answer_on : Bool → ℕ → List ℕ → List ℕ
+answer_on tls now xs = elim (split_head xs) [
+    None ↦ out now (cond (leb head_max (length xs)) (limit_code xs) 3) true (head_like xs)
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ out now 3 true (head_like xs)
+      | Some p ↦ out now (reply_on tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) ] ]
+
+-- What the plain web server sends.
+abbrev pub answer : ℕ → List ℕ → List ℕ
+answer now xs = answer_on false now xs
+
+-- What tlsweb sends: open when the connection stays open, else the closing answer.
+abbrev pub served : ℕ → List ℕ → List ℕ
+served now xs = elim (split_head xs) [
+    None ↦ answer_on true now xs
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ answer_on true now xs
+      | Some p ↦ cond (keep_with p.0 p.1 hb.1) (out now (reply_on true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
+          (answer_on true now xs) ] ]

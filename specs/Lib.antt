@@ -1,0 +1,178 @@
+from Rattle.http.specs use answer, stop, secs_of
+from native.List use get_or
+pub from Rattle.http.specs use rstate
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from RattleGenerated.Prelude use ◌≢◌
+from RattleGenerated.Prelude use true, false, length, eqb, ltb, leb, drop, ◌||◌, ◌≤◌, ◌≡◌, ◌<◌
+from Rattle.core.specs.Sequences.Search use ends_with
+from Rattle.core.specs.Sequences.Search use starts_with
+from RattleGenerated.Prelude use ◌&&◌, Bool, List, ℕ, cond, [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+pub from Rattle.std.specs.System.Io use Own, all_calls, Exchange, Reads, WritesOn, GivesUp, StartsWith, bytes_read, decode
+from RattleGenerated.Prelude use Ok, Err, pos, ◌⊎◌
+from Prim.Native.Nat use suc
+from Rattle.std.types use io-Errno
+pub mod Allows
+
+-- The reader stops when the http crate's stop test holds: head limit, early reply,
+-- end of the content, or content limit.
+abbrev pub complete : List ℕ → Bool
+complete xs = stop xs
+
+
+-- A safety cap only: stop holds by 8192 + 16384 bytes.
+abbrev pub limit : Bool → ℕ
+limit _ = 24576
+
+-- The reply is the http crate's answer to everything read, at clock reading t; the same
+-- in both modes.
+abbrev pub output : Bool → ℕ → List ℕ → List ℕ
+output _ t xs = answer t xs
+
+-- The clock (RFC 9110 6.6.1): one clock_gettime(CLOCK_REALTIME) before each reply, into 16
+-- zero bytes. The reading is tv_sec of what the call gave, over those zeros.
+abbrev pub zeros16 : List ℕ
+zeros16 = [ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub clock_bytes : Exchange → List ℕ
+clock_bytes c = get_or c.received 0 [] ++ drop (length (get_or c.received 0 [])) zeros16
+
+abbrev pub Clock : List Exchange → List Exchange → Type 0
+Clock prev now = Appends (syscall "clock_gettime" [ 0 ] []) prev now
+
+abbrev pub Ticked : List Exchange → List Exchange → ℕ → Type 0
+Ticked prev now t = (it : Clock prev now) × (t ≡ secs_of (clock_bytes it.call))
+
+-- Each step is a one-byte read on the same descriptor, before the first terminator.
+pub data Prefix (fd bound : ℕ) (start : List Exchange) : List Exchange → List ℕ → Type 0 where
+  empty : Prefix fd bound start start []
+  more : (prev next : List Exchange) (xs : List ℕ) (b : ℕ)
+    → Prefix fd bound start prev xs
+    → length xs < bound → complete xs ≡ false
+    → (r : Reads fd 1 prev next) → bytes_read r.call ≡ [ b ]
+    → Prefix fd bound start next (xs ++ [ b ])
+
+abbrev pub Reading : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Reading fd bound start next =
+    (prev : List Exchange) × (xs : List ℕ) × Prefix fd bound start prev xs
+    × (length xs < bound) × (complete xs ≡ false) × Reads fd 1 prev next
+
+abbrev pub Ended : ℕ → ℕ → List Exchange → List Exchange → List ℕ → Type 0
+Ended fd bound start next xs =
+    (length xs ≤ bound) ×
+    ((Prefix fd bound start next xs × ((complete xs ≡ true) ⊎ (length xs ≡ bound)))
+     ⊎ ((prev : List Exchange) × Prefix fd bound start prev xs × (length xs < bound) × (complete xs ≡ false) × (r : Reads fd 1 prev next) × (r.call.result ≡ pos 0)))
+
+abbrev pub Failed : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Failed fd bound start next =
+    (prev : List Exchange) × (xs : List ℕ) × Prefix fd bound start prev xs
+    × (length xs < bound) × (complete xs ≡ false) × (r : Reads fd 1 prev next) × (error : io-Errno)
+    × (decode Ok (λ n. Err (record { field-0 = n })) r.call.result ≡ Err error)
+
+abbrev pub Clocking : ℕ → Bool → List Exchange → List Exchange → Type 0
+Clocking fd demo start now =
+  (middle : List Exchange) × (xs : List ℕ) × Ended fd (limit demo) start middle xs × Clock middle now
+
+abbrev pub Writing : ℕ → Bool → List Exchange → List Exchange → Type 0
+Writing fd demo start now =
+  (middle clocked : List Exchange) × (xs : List ℕ) × Ended fd (limit demo) start middle xs
+  × (t : ℕ) × Ticked middle clocked t
+  × (left : List ℕ) × WritesOn fd (output demo t xs) clocked now left
+
+abbrev pub Traffic : ℕ → Bool → List Exchange → List Exchange → Type 0
+Traffic fd demo start now = Reading fd (limit demo) start now ⊎ Clocking fd demo start now ⊎ Writing fd demo start now
+
+abbrev pub Finished : ℕ → Bool → List Exchange → List Exchange → Bool → Type 0
+Finished fd demo start now ok =
+  ((ok ≡ false) × Failed fd (limit demo) start now)
+  ⊎ ((middle clocked : List Exchange) × (xs : List ℕ) × Ended fd (limit demo) start middle xs
+    × (t : ℕ) × Ticked middle clocked t
+    × cond ok (WritesOn fd (output demo t xs) clocked now [])
+        ((error : ℕ) × GivesUp fd (output demo t xs) clocked now error))
+
+-- Lingering close (9112 9.6): after the reply, shut the write side, then read
+-- and discard at most 16 times, so unread bytes do not turn the close into a reset.
+pub data Drain (fd : ℕ) (start : List Exchange) : ℕ → List Exchange → Type 0 where
+  shut : (now : List Exchange) → Appends (syscall "shutdown" [ fd,1 ] []) start now → Drain fd start 0 now
+  drained : (k : ℕ) (prev next : List Exchange) → Drain fd start k prev → Reads fd 4096 prev next
+    → Drain fd start (suc k) next
+
+abbrev pub Draining : ℕ → List Exchange → List Exchange → Type 0
+Draining fd start now = Appends (syscall "shutdown" [ fd,1 ] []) start now
+  ⊎ ((k : ℕ) × (prev : List Exchange) × Drain fd start k prev × (k < 16) × Reads fd 4096 prev now)
+
+abbrev pub Lingered : ℕ → List Exchange → List Exchange → Type 0
+Lingered fd start now = (k : ℕ) × Drain fd start k now × (k ≤ 16)
+
+abbrev pub addr : Bool → List ℕ
+addr demo = cond demo [ 2,0,31,144,0,0,0,0,0,0,0,0,0,0,0,0 ] [ 2,0,31,144,127,0,0,1,0,0,0,0,0,0,0,0 ]
+
+abbrev pub timeout : List ℕ
+timeout = [ 3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub Opened : ℕ → List Exchange → Type 0
+Opened s now = (it : Appends (syscall "socket" [ 2,1,0 ] []) [] now) × (it.call.result ≡ pos s) × (3 ≤ s)
+
+abbrev pub Reused : ℕ → List Exchange → Type 0
+Reused s now = (prev : List Exchange) × Opened s prev
+  × (it : Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Bound : Bool → ℕ → List Exchange → Type 0
+Bound demo s now = (prev : List Exchange) × Reused s prev
+  × (it : Appends (syscall "bind" [ s,1,16 ] [ addr demo ]) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Accepted : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Accepted s fd prev now =
+  (it : Appends (syscall "accept4_no_address" [ s,0,0,0 ] []) prev now)
+  × (it.call.result ≡ pos fd) × (3 ≤ fd) × (fd ≢ s)
+
+abbrev pub Timed : ℕ → List Exchange → List Exchange → Type 0
+Timed fd prev now =
+  (middle : List Exchange)
+  × (rcv : Appends (syscall "setsockopt_rcvtimeo" [ fd,1,20,1,16 ] [ timeout ]) prev middle)
+  × (rcv.call.result ≡ pos 0)
+  × (snd : Appends (syscall "setsockopt_sndtimeo" [ fd,1,21,1,16 ] [ timeout ]) middle now)
+  × (snd.call.result ≡ pos 0)
+
+pub data Ready (demo : Bool) (s : ℕ) : List Exchange → Type 0 where
+  listening : (before now : List Exchange) → Bound demo s before
+    → (it : Appends (syscall "listen" [ s,16 ] []) before now) → it.call.result ≡ pos 0 → Ready demo s now
+  again : (before got configured sent lingered now : List Exchange) (fd : ℕ) (ok : Bool)
+    → Ready demo s before → demo ≡ true → Accepted s fd before got → Timed fd got configured
+    → Finished fd demo configured sent ok → Lingered fd sent lingered
+    → (it : Appends (syscall "close" [ fd ] []) lingered now)
+    → it.call.result ≡ pos 0 → Ready demo s now
+
+-- A predicate on every prefix ending at a modeled application syscall.
+abbrev pub Legal : List Exchange → Type 0
+Legal now =
+  Appends (syscall "socket" [ 2,1,0 ] []) [] now
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Opened s prev
+    × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((s : ℕ) × (demo : Bool) × (prev : List Exchange) × Reused s prev
+    × Appends (syscall "bind" [ s,1,16 ] [ addr demo ]) prev now)
+  ⊎ ((s : ℕ) × (demo : Bool) × (prev : List Exchange) × Bound demo s prev
+    × Appends (syscall "listen" [ s,16 ] []) prev now)
+  ⊎ ((s : ℕ) × (demo : Bool) × (prev : List Exchange) × Ready demo s prev
+    × (Appends (syscall "accept4_no_address" [ s,0,0,0 ] []) prev now
+      ⊎ ((fd : ℕ) × (got : List Exchange) × Accepted s fd prev got
+        × (Appends (syscall "setsockopt_rcvtimeo" [ fd,1,20,1,16 ] [ timeout ]) got now
+          ⊎ ((middle : List Exchange)
+            × (rcv : Appends (syscall "setsockopt_rcvtimeo" [ fd,1,20,1,16 ] [ timeout ]) got middle)
+            × (rcv.call.result ≡ pos 0)
+            × Appends (syscall "setsockopt_sndtimeo" [ fd,1,21,1,16 ] [ timeout ]) middle now)
+          ⊎ ((configured : List Exchange) × Timed fd got configured
+            × (Traffic fd demo configured now
+              ⊎ ((sent : List Exchange) × (ok : Bool) × Finished fd demo configured sent ok
+                × (Draining fd sent now
+                  ⊎ ((lingered : List Exchange) × Lingered fd sent lingered
+                    × Appends (syscall "close" [ fd ] []) lingered now)))))))))
+
+-- A zero status means that the one-shot mode accepted a descriptor, read
+-- a bounded head, exhausted the exact reply bytes, lingered, and closed successfully.
+abbrev pub Exits : ℕ → List Exchange → Type 0
+Exits status now = status ≡ 0 →
+    (s fd : ℕ) × (prev got configured sent lingered : List Exchange)
+    × Ready false s prev × Accepted s fd prev got × Timed fd got configured
+    × Finished fd false configured sent true × Lingered fd sent lingered
+    × (it : Appends (syscall "close" [ fd ] []) lingered now) × (it.call.result ≡ pos 0)

@@ -1,0 +1,115 @@
+# Working on rattle-web
+
+How to change the code and its proofs, alone or with several people (or agents) at once.
+HTTP-PLAN.md is the plan and the progress log; README.md describes the project.
+
+## Setup
+
+- The checker runs in the `rw-dev` Docker container (Bazel and the Rattle compiler under `/build/rattle`).
+  Every script below copies this checkout's files into it, so the container holds whatever ran last.
+- In a new git worktree, run `./setup-worktree.sh` once: it links `upstream/` (the compiler checkout,
+  953 MB, not in git) from the main checkout and makes `logs/` and `out/`.
+
+## The build queue
+
+All scripts that use Docker source `lock.sh` and take turns on one lock (`.git/build.lock`, shared by
+every worktree). A script that has to wait prints `build queue: waiting for another container job`
+and starts when the lock is free. Never run container commands by hand (`docker exec rw-dev ...`)
+outside these scripts: they would bypass the queue and see another worktree's files.
+
+`controls.sh` takes the lock per trial, not for its whole run, so other jobs get turns in between.
+
+## The loop
+
+| Script | What it does |
+|---|---|
+| `./tlsdev.sh` | fast proof trial of the tls crate; ends with "tls passes its trial" |
+| `./tlswebdev.sh` | the same for http + tls + tlsweb |
+| `./dev.sh`, `./webdev.sh` | the same for http, and http + the plain web server |
+| `./tlsverdict.sh`, `./tlswebverdict.sh`, `./verdict.sh` | full verified builds (the verdict); tlswebverdict copies the binary to `out/tlsweb` |
+| `./h2dev.sh`, `./h2verdict.sh` | trial and full verified build of the h2 crate (HTTP/2 and HPACK) |
+| `./garden.sh` | verified build of the HTTP Garden echo server (`garden/`, test only); copies it to `out/garden` (`conformance/garden.md`) |
+| `./controls.sh [--log-dir DIR] FILE` | negative controls: each mutation in FILE must be refused (see below) |
+| `./check.sh` | the end-to-end tests (`smoke.py`, `tests/conformance.py`) |
+| `./release.sh [REV]` | release build of tlsweb with evidence (see "Releasing tlsweb") |
+
+Keep trial output in a file (`./tlsdev.sh > logs/t1.log 2>&1`) and read the `error:` lines; a function
+with unproved goals is reported as "`fn` has goals that its tactic doesn't prove", with each goal and
+its known facts listed.
+
+Before a change is done: the trial passes, the verdict builds, new controls are added to `controls.txt`
+and refused (run just them: put them in a file and pass it to `controls.sh`), and `./check.sh` passes.
+
+## Releasing tlsweb
+
+`./release.sh` (HEAD, refused if the tree is dirty) or `./release.sh REV` builds one committed revision
+from a `git archive` snapshot, never from the working tree. Under the build queue it:
+- builds http, tls, h2, web and tlsweb in the pinned check image, as `check.sh` does, and checks that
+  `tlsweb` and `web` are byte-identical to `tlsweb.verdict` and `web.verdict` (same `rattle_binary` rule);
+- exports both through a temp file and a rename to `out/release/<rev>/` after checking the copy's SHA-256;
+- runs `smoke.py` and `tests/conformance.py` on that `web`, and every `tests/tlsweb_*.py` of the revision
+  (the five known ones must exist) on that `tlsweb`: one container each, no network, the binary mounted
+  read-only, a fresh throwaway P-256 certificate in /certs (an empty writable /certs for
+  `tlsweb_ticketkey`). Real certificates are never mounted;
+- runs the HTTP/2 checks (`tests/tlsweb_h2_run.sh`: curl, idle GOAWAY, `tests/tlsweb_h2cases.py`,
+  nghttp, h2load, h2spec) on that `tlsweb` in the `rattle-h2tools` image, the same way, with the
+  small TCP send buffer of `tests/tlsweb_h2.sh`; h2spec must pass all of at least 146 cases, and a
+  `KNOWN LIMIT` line is recorded but is not a failure;
+- writes `out/release/<rev>/evidence.txt` only if every suite passed and every field is there: git
+  revision, toolchain revision, compiler and image ids, both SHA-256s, each suite's result and counts,
+  and the newest `logs/controls-*/summary.txt` with its counts (a survivor or harness error fails the release).
+  Otherwise it writes `evidence.failed.txt` and exits 1. Suite logs are in `out/release/<rev>/logs/`.
+
+New socket tests: a `tests/tlsweb_*.py` that starts the binary it is given runs on its own with a
+fresh certificate (add it to `empty_certs` in `release.sh` if it makes its own, and to `required` once
+it must never be missing). One that needs a server already running goes in `not_alone` and is called
+from a runner script such as `tests/tlsweb_h2_run.sh`, which takes the binary path.
+
+## Negative controls
+
+`controls.sh` copies this checkout (tracked and untracked sources, not `logs/` or `out/`) to a temp
+snapshot and mutates only the snapshot, running the snapshot's copies of the trial scripts. Editing,
+committing or merging here during a run is safe (`controls.sh` itself included), and Ctrl-C (or a kill) removes the snapshot and stops
+the running trial; the container keeps whatever the trial last copied into it, as with any trial.
+It first runs each needed trial once unmutated and stops (exit 2) if one does not pass, then runs each
+mutant once. Every control ends as exactly one of:
+
+- **refused**: the trial failed with an `error:` diagnostic located in the mutated crate (for
+  `src/main.rt`: `src/`, `specs/`, `proofs/`, which the container calls `web/`). Kind **proof** when it
+  is an unproved goal or a failed tactic ("has goals that ...", "this hole needs", "found no proof",
+  "the goal does not follow") or any other error in a `.antt` proof; kind **compile** when there are
+  only naming and typing errors (a missing field or name, privacy, arity): that contract is guarded by
+  typing alone, or the mutation only broke a name a proof refers to, and the summary lists it.
+- **survived**: the trial passed ("passes its trial").
+- **harness**: anything else: missing source, a mutation that does not apply, lock or Docker failure,
+  timeout (`CONTROLS_TIMEOUT`, default 3600 s per trial), no diagnostic, or diagnostics only in other crates.
+
+Survivors and harness errors fail the run (exit 1); a missing or empty control file, a failed
+baseline or a missing trial script fail the setup (exit 2). Results go to `logs/controls-<time>/`
+(or `--log-dir`): one log per control named by its ID (`L<line>-<hash of the line>`), with the
+source revision (`+dirty` and `source.diff` when the checkout had changes) and the outcome at its
+end (with the trial's exit status); `results.tsv` (one row per control) and `summary.txt` (counts, then every survivor, harness
+error and compile-only refusal). `tests/controls_runner_test.sh` checks the runner with fake
+trials and no Docker (about 2 minutes); run it after changing `controls.sh`.
+
+## AnTT proof notes
+
+- Rewrite: `rw (eq) term`, `rw eq at h`. Results of functions with io: `record { plain = ...; io = ... }`.
+- Branches: `elim k.X.branch [inl b ↦ ... | inr b ↦ ...]`. Always-goals: `own_steps λ _ e. ...`.
+- Typed lets: `let X : T = ... in`. `grind (facts)`; `grind tt` for a trivially true goal.
+- `unfoldable` specs are opaque to tactics unless the proof has `unfolding NAME ...` under its signature
+  (the error message says which line to add).
+- `×` is flat: `(a , b , c)` is one triple; project with `.0 .1 ...`, never field names.
+- Named `requires NAME { ... }` clauses give goals `...-requires-clause-NAME-goal`; unnamed ones next to
+  them become `clause-unnamed-1`. The proof reads them as `k.requires.NAME`, `k.requires.unnamed-1`.
+- A hole `?name` prints the goal and the facts in reach; `let P : ℕ = k in` prints a fact's full type.
+- Implicit arguments of indexed data come parameters first. Constructor names (like `sent`) can't be binders.
+- Keep code comments short (one line, two at most).
+
+## Branches and merging
+
+Each piece of work gets its own branch and worktree. To keep merges easy:
+- Add new controls in a block of their own with a `#` comment, at the end of `controls.txt`.
+- Add one log line to HTTP-PLAN.md and edit only the item you worked on.
+- Commit messages follow Conventional Commits (`perf(tls): ...`), no AI attribution lines.
+- Before merging, run the affected trials, full builds, negative controls and release suites. Record the revision tested.

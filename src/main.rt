@@ -1,0 +1,144 @@
+// One request head per connection, answered by the proved http crate.
+#![targets("x86_64-linux")]
+
+use std::io;
+use std::os::linux;
+
+#[total]
+fn feed(head: &mut Vec<u8>, state: &mut http::RState, byte: u8, limit: usize) -> bool
+    requires { (length head.old < limit) × (state.old ≡ specs.rstate head.old) }
+    ensures {
+        (head.new ≡ head.old ++ [ byte ]) × (length head.new ≤ limit)
+        × (state.new ≡ specs.rstate head.new) × (result ≡ specs.complete head.new)
+    }
+{
+    head.push(byte);
+    http::step(state, head.as_slice())
+}
+
+#[unconfined]
+#[never_panics]
+fn receive(fd: u32, bound: usize) -> Option<Vec<u8>>
+    always io { specs.Own (specs.Reading fd bound io.old) io.log }
+    ensures io {
+      elim result [
+        Some head ↦ specs.Ended fd bound io.old io.new head
+        | None ↦ specs.Failed fd bound io.old io.new ]
+    }
+{
+    let mut head = Vec::new();
+    let mut state = http::reader();
+    while head.len() < bound {
+        let mut byte = [0u8; 1];
+        match io::read(fd, &mut byte) {
+            Err(_) => return None,
+            Ok(n) => {
+                if n == 0 { return Some(head); }
+                if feed(&mut head, &mut state, byte[0], bound) { return Some(head); }
+            }
+        }
+    }
+    Some(head)
+}
+
+// Read the wall clock for the reply's Date.
+#[unconfined]
+#[never_panics]
+fn tick() -> u64
+    always io { specs.Own (specs.Clock io.old) io.log }
+    ensures io { specs.Ticked io.old io.new result }
+{
+    let mut clock = [0u8; 16];
+    linux::clock_gettime(0, &mut clock);
+    http::secs_of(&clock)
+}
+
+#[unconfined]
+#[never_panics]
+fn transmit(fd: u32, now: u64, head: &[u8], demo: bool) -> io::Result<()>
+    always io { specs.Own (λ calls. (left : List ℕ) × specs.WritesOn fd (specs.output demo now head.now) io.old calls left) io.log }
+    ensures io {
+      elim result [
+        Ok _ ↦ specs.WritesOn fd (specs.output demo now head.now) io.old io.new []
+        | Err error ↦ specs.GivesUp fd (specs.output demo now head.now) io.old io.new error ]
+    }
+{
+    let bytes = http::answer(now, head);
+    io::write_all(fd, bytes.as_slice())
+}
+
+#[unconfined]
+#[never_panics]
+fn transaction(fd: u32, demo: bool) -> bool
+    always io { specs.Own (specs.Traffic fd demo io.old) io.log }
+    ensures io { specs.Finished fd demo io.old io.new result }
+{
+    let bound: usize = 24576;
+    match receive(fd, bound) {
+        None => return false,
+        Some(head) => {
+            let now = tick();
+            match transmit(fd, now, head.as_slice(), demo) {
+                Ok(()) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+// Half-close, then discard what the client still sends: up to 16 reads, each
+// ending at EOF, an error or the receive timeout.
+#[unconfined]
+#[never_panics]
+fn linger(fd: u32)
+    always io { specs.Own (specs.Draining fd io.old) io.log }
+    ensures io { specs.Lingered fd io.old io.new }
+{
+    linux::shutdown(fd, 1);
+    let mut sink = [0u8; 4096];
+    let mut done: usize = 0;
+    while done < 16 {
+        match io::read(fd, &mut sink) {
+            Err(_) => return,
+            Ok(n) => { if n == 0 { return; } }
+        }
+        done += 1;
+    }
+}
+
+// Linux x86-64 sockaddr_in. Port 8080 in network byte order.
+#[total]
+fn address(demo: bool) -> [u8; 16]
+    ensures { result ≡ specs.addr demo }
+{
+    if demo { return [2,0,31,144,0,0,0,0,0,0,0,0,0,0,0,0]; }
+    [2,0,31,144,127,0,0,1,0,0,0,0,0,0,0,0]
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Legal io.log }
+    ensures io { specs.Exits result (specs.all_calls io.log) }
+{
+    let demo = std::env::var_bytes(b"RATTLE_DOCKER_DEMO").is_some();
+    let raw = linux::socket(2, 1, 0);
+    if raw < 3 || raw > 0x7fff_ffff { return 1; }
+    let server = raw as u32;
+    if linux::setsockopt_reuseaddr(server, 1, 2, Some(&[1,0,0,0]), 4) != 0 { return 2; }
+    if linux::bind(server, Some(&address(demo)), 16) != 0 { return 3; }
+    if linux::listen(server, 16) != 0 { return 4; }
+    let timeout = [3u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+    loop {
+        let incoming = linux::accept4_no_address(server, 0, 0, 0);
+        if incoming < 3 || incoming > 0x7fff_ffff { return 5; }
+        let fd = incoming as u32;
+        if fd == server { return 6; }
+        if linux::setsockopt_rcvtimeo(fd, 1, 20, Some(&timeout), 16) != 0 { return 7; }
+        if linux::setsockopt_sndtimeo(fd, 1, 21, Some(&timeout), 16) != 0 { return 8; }
+        let ok = transaction(fd, demo);
+        linger(fd);
+        // No owning file object exists for this descriptor. Never retry close.
+        if unsafe { linux::close(fd) } != 0 { return 9; }
+        if !demo { return if ok { 0 } else { 10 }; }
+    }
+}

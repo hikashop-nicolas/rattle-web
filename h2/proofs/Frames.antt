@@ -1,0 +1,356 @@
+-- Frame theorems: round trip, unambiguity, and the error each rule of §4 and §6 maps to.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, replicate, length-append, length-replicate, take-append, drop-append, take-length, drop-length, drop_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.h2.specs use
+    frame_parse, frame_check, frame_bytes, head9, be4, b2, b3, b4, u31, f_len, f_type, f_flags, f_sid, payload, out6,
+    flag, pad_field, prio_field, pad_len, body_of, body_start, body_len, Fr, render, render_all, fr_ok, all_ok,
+    frame_of, after, data_frame, headers_frame, continuation_frame, rst_frame, our_settings, settings_ack,
+    ping_ack, goaway_frame, window_frame, check_settings
+
+-- ---- Numbers ----
+
+-- The 24-bit length written by head9 reads back.
+pub len3 : (n : ℕ) → n < 16777216 → n / 65536 % 256 * 65536 + (n / 256 % 256 * 256 + n % 256) ≡ n
+len3 n h = omega
+
+-- The 32-bit word written by be4 reads back.
+pub word4 : (v : ℕ) → v < 4294967296
+    → v / 16777216 % 256 * 16777216 + (v / 65536 % 256 * 65536 + (v / 256 % 256 * 256 + v % 256)) ≡ v
+word4 v h = omega
+
+pub b4-be4 : (v : ℕ) (rest : List ℕ) → v < 4294967296 → b4 (be4 v ++ rest) 0 ≡ v
+b4-be4 v rest h = word4 v h
+
+pub u31-be4 : (v : ℕ) (rest : List ℕ) → v < 2147483648 → u31 (be4 v ++ rest) 0 ≡ v
+u31-be4 v rest h = ap (λ x. x % 2147483648) (word4 v omega) ∙ omega
+
+-- ---- Round trip ----
+
+pub bytes-length : (t fl s : ℕ) (p : List ℕ) → length (frame_bytes t fl s p) ≡ 9 + length p
+bytes-length t fl s p = omega
+
+-- Every header field reads back, and the payload starts at byte 9.
+pub frame-fields : (t fl s : ℕ) (p rest : List ℕ) → length p < 16777216 → s < 2147483648
+    → (f_type (frame_bytes t fl s p ++ rest) ≡ t) × (f_flags (frame_bytes t fl s p ++ rest) ≡ fl)
+    × (f_sid (frame_bytes t fl s p ++ rest) ≡ s) × (f_len (frame_bytes t fl s p ++ rest) ≡ length p)
+    × (drop 9 (frame_bytes t fl s p ++ rest) ≡ p ++ rest)
+frame-fields t fl s p rest hn hs =
+    (refl, refl, ap (λ x. x % 2147483648) (word4 s omega) ∙ omega, len3 (length p) hn, refl)
+
+pub payload-rt : (t fl s : ℕ) (p rest : List ℕ) → length p < 16777216 → s < 2147483648
+    → payload (frame_bytes t fl s p ++ rest) ≡ p
+payload-rt t fl s p rest hn hs =
+    let f = frame-fields t fl s p rest hn hs in
+    let z : length p - length p ≡ 0 = omega in
+    rw (f.3, f.4, take-append (length p) p rest, take-length p, z) (append-nil p)
+
+pub after-rt : (t fl s : ℕ) (p rest : List ℕ) → length p < 16777216 → s < 2147483648
+    → after (frame_bytes t fl s p ++ rest) ≡ rest
+after-rt t fl s p rest hn hs =
+    let f = frame-fields t fl s p rest hn hs in
+    let d : drop (9 + length p) (frame_bytes t fl s p ++ rest)
+        ≡ drop (9 + length p) (frame_bytes t fl s p) ++ drop (9 + length p - length (frame_bytes t fl s p)) rest =
+      drop-append (9 + length p) (frame_bytes t fl s p) rest in
+    let d1 : drop (9 + length p) (frame_bytes t fl s p) ≡ [] =
+      drop_of_length-le (frame_bytes t fl s p) (omega (bytes-length t fl s p)) in
+    let d2 : 9 + length p - length (frame_bytes t fl s p) ≡ 0 = omega (bytes-length t fl s p) in
+    ap (λ k. drop (9 + k) (frame_bytes t fl s p ++ rest)) f.3 ∙ d ∙ rw (d1, d2) refl
+
+pub frame_of-rt : (t fl s : ℕ) (p rest : List ℕ) → length p < 16777216 → s < 2147483648
+    → frame_of (frame_bytes t fl s p ++ rest) ≡ (t, fl, s, p)
+frame_of-rt t fl s p rest hn hs =
+    let f = frame-fields t fl s p rest hn hs in
+    rw (f.0, f.1, f.2, payload-rt t fl s p rest hn hs) refl
+
+-- frame-roundtrip: the parser reads back what the renderer wrote, with the verdict of frame_check.
+pub frame-roundtrip : (t fl s : ℕ) (p rest : List ℕ) → length p ≤ 16384 → s < 2147483648
+    → frame_parse (frame_bytes t fl s p ++ rest)
+        ≡ Some ((frame_check t fl s p).0, (frame_check t fl s p).1, t, fl, s, length p)
+frame-roundtrip t fl s p rest hn hs =
+    let f = frame-fields t fl s p rest omega hs in
+    let pl = payload-rt t fl s p rest omega hs in
+    let len : length (frame_bytes t fl s p ++ rest) ≡ 9 + length p + length rest =
+      omega (length-append (frame_bytes t fl s p) rest, bytes-length t fl s p) in
+    grind (f.0, f.1, f.2, f.3, pl, len)
+
+-- ---- Unambiguity: a byte string is the rendering of at most one list of frames ----
+
+pub render-nonempty : (f : Fr) (rest : List ℕ) → render f ++ rest ≢ []
+render-nonempty f rest e = omega (ap length e)
+
+pub render-unique : (fs gs : List Fr) → all_ok fs ≡ true → all_ok gs ≡ true → render_all fs ≡ render_all gs → fs ≡ gs
+render-unique [] [] _ _ _ = refl
+render-unique [] (g ∷ gs) _ _ e = absurd (render-nonempty g (render_all gs) (sym e))
+render-unique (f ∷ fs) [] _ _ e = absurd (render-nonempty f (render_all fs) e)
+render-unique (f ∷ fs) (g ∷ gs) hf hg e =
+    let okf : fr_ok f ≡ true = grind (hf) in
+    let okg : fr_ok g ≡ true = grind (hg) in
+    let hfs : all_ok fs ≡ true = grind (hf) in
+    let hgs : all_ok gs ≡ true = grind (hg) in
+    let ef : f ≡ g = sym (frame_of-rt f.0 f.1 f.2 f.3 (render_all fs) (grind (okf)) (grind (okf)))
+        ∙ ap frame_of e ∙ frame_of-rt g.0 g.1 g.2 g.3 (render_all gs) (grind (okg)) (grind (okg)) in
+    let er : render_all fs ≡ render_all gs = sym (after-rt f.0 f.1 f.2 f.3 (render_all fs) (grind (okf)) (grind (okf)))
+        ∙ ap after e ∙ after-rt g.0 g.1 g.2 g.3 (render_all gs) (grind (okg)) (grind (okg)) in
+    rw (ef, render-unique fs gs hfs hgs er) refl
+
+-- ---- The error each rule maps to (§4.2, §5.4, §6, §8.4); kinds: 0 accept, 1 ignore, 2 stream, 3 connection ----
+
+-- §4.2: longer than SETTINGS_MAX_FRAME_SIZE (16384): connection FRAME_SIZE_ERROR, from the header alone.
+pub err-oversize : (m : List ℕ) → 9 ≤ length m → 16384 < f_len m
+    → frame_parse m ≡ Some (3, 6, f_type m, f_flags m, f_sid m, f_len m)
+err-oversize m h1 h2 = grind
+
+-- §6.1 DATA.
+pub err-data-stream0 : (fl : ℕ) (p : List ℕ) → frame_check 0 fl 0 p ≡ (3, 1)
+err-data-stream0 fl p = refl
+
+pub err-data-no-pad-length : (fl s : ℕ) → 0 < s → flag fl 8 ≡ true → frame_check 0 fl s [] ≡ (3, 6)
+err-data-no-pad-length fl s h1 h2 = grind
+
+pub err-data-pad : (fl s : ℕ) (p : List ℕ) → 0 < s → flag fl 8 ≡ true → 0 < length p → length p ≤ get_or p 0 0
+    → frame_check 0 fl s p ≡ (3, 1)
+err-data-pad fl s p h1 h2 h3 h4 = grind
+
+-- §6.2 HEADERS.
+pub err-headers-stream0 : (fl : ℕ) (p : List ℕ) → frame_check 1 fl 0 p ≡ (3, 1)
+err-headers-stream0 fl p = refl
+
+pub err-headers-short : (fl s : ℕ) (p : List ℕ) → 0 < s → length p < pad_field fl + prio_field 1 fl
+    → frame_check 1 fl s p ≡ (3, 6)
+err-headers-short fl s p h1 h2 = grind
+
+pub err-headers-pad : (fl s : ℕ) (p : List ℕ) → 0 < s → pad_field fl + prio_field 1 fl ≤ length p
+    → length p - (pad_field fl + prio_field 1 fl) < pad_len fl p → frame_check 1 fl s p ≡ (3, 1)
+err-headers-pad fl s p h1 h2 h3 = grind
+
+pub err-headers-self : (fl s : ℕ) (p : List ℕ) → 0 < s → flag fl 32 ≡ true
+    → pad_field fl + 5 + pad_len fl p ≤ length p → u31 p (pad_field fl) ≡ s → frame_check 1 fl s p ≡ (3, 1)
+err-headers-self fl s p h1 h2 h3 h4 = grind
+
+-- §6.3 PRIORITY: the two stream errors.
+pub err-priority-stream0 : (fl : ℕ) (p : List ℕ) → frame_check 2 fl 0 p ≡ (3, 1)
+err-priority-stream0 fl p = refl
+
+pub err-priority-size : (fl s : ℕ) (p : List ℕ) → 0 < s → length p ≢ 5 → frame_check 2 fl s p ≡ (2, 6)
+err-priority-size fl s p h1 h2 = grind
+
+pub err-priority-self : (fl s : ℕ) (p : List ℕ) → 0 < s → length p ≡ 5 → u31 p 0 ≡ s → frame_check 2 fl s p ≡ (2, 1)
+err-priority-self fl s p h1 h2 h3 = grind
+
+-- §6.4 RST_STREAM.
+pub err-rst-stream0 : (fl : ℕ) (p : List ℕ) → frame_check 3 fl 0 p ≡ (3, 1)
+err-rst-stream0 fl p = refl
+
+pub err-rst-size : (fl s : ℕ) (p : List ℕ) → 0 < s → length p ≢ 4 → frame_check 3 fl s p ≡ (3, 6)
+err-rst-size fl s p h1 h2 = grind
+
+-- §6.5 SETTINGS.
+pub err-settings-stream : (fl s : ℕ) (p : List ℕ) → 0 < s → frame_check 4 fl s p ≡ (3, 1)
+err-settings-stream fl s p h = grind
+
+pub err-settings-ack-size : (p : List ℕ) → 0 < length p → frame_check 4 1 0 p ≡ (3, 6)
+err-settings-ack-size p h = grind
+
+pub err-settings-size : (p : List ℕ) → length p % 6 ≢ 0 → frame_check 4 0 0 p ≡ (3, 6)
+err-settings-size p h = grind
+
+-- §6.5.2: one entry with a bad value.
+pub err-enable-push : (v : ℕ) → 1 < v → v < 4294967296 → frame_check 4 0 0 ((0 ∷ 2 ∷ []) ++ be4 v) ≡ (3, 1)
+unfolding check_settings
+err-enable-push v h1 h2 = let r = word4 v h2 in grind (r)
+
+pub err-initial-window : (v : ℕ) → 2147483647 < v → v < 4294967296 → frame_check 4 0 0 ((0 ∷ 4 ∷ []) ++ be4 v) ≡ (3, 3)
+unfolding check_settings
+err-initial-window v h1 h2 = let r = word4 v h2 in grind (r)
+
+pub err-max-frame : (v : ℕ) → (v < 16384) ⊎ (16777215 < v) → v < 4294967296 → frame_check 4 0 0 ((0 ∷ 5 ∷ []) ++ be4 v) ≡ (3, 1)
+unfolding check_settings
+err-max-frame v h1 h2 = let r = word4 v h2 in grind (r)
+
+-- §8.4 PUSH_PROMISE from a client.
+pub err-push-promise : (fl s : ℕ) (p : List ℕ) → frame_check 5 fl s p ≡ (3, 1)
+err-push-promise fl s p = refl
+
+-- §6.7 PING.
+pub err-ping-stream : (fl s : ℕ) (p : List ℕ) → 0 < s → frame_check 6 fl s p ≡ (3, 1)
+err-ping-stream fl s p h = grind
+
+pub err-ping-size : (fl : ℕ) (p : List ℕ) → length p ≢ 8 → frame_check 6 fl 0 p ≡ (3, 6)
+err-ping-size fl p h = grind
+
+-- §6.8 GOAWAY.
+pub err-goaway-stream : (fl s : ℕ) (p : List ℕ) → 0 < s → frame_check 7 fl s p ≡ (3, 1)
+err-goaway-stream fl s p h = grind
+
+pub err-goaway-size : (fl : ℕ) (p : List ℕ) → length p < 8 → frame_check 7 fl 0 p ≡ (3, 6)
+err-goaway-size fl p h = grind
+
+-- §6.9 WINDOW_UPDATE.
+pub err-window-size : (fl s : ℕ) (p : List ℕ) → length p ≢ 4 → frame_check 8 fl s p ≡ (3, 6)
+err-window-size fl s p h = grind
+
+pub err-window-zero-conn : (fl : ℕ) (p : List ℕ) → length p ≡ 4 → u31 p 0 ≡ 0 → frame_check 8 fl 0 p ≡ (3, 1)
+err-window-zero-conn fl p h1 h2 = grind
+
+pub err-window-zero-stream : (fl s : ℕ) (p : List ℕ) → 0 < s → length p ≡ 4 → u31 p 0 ≡ 0 → frame_check 8 fl s p ≡ (2, 1)
+err-window-zero-stream fl s p h1 h2 h3 = grind
+
+-- §6.10 CONTINUATION.
+pub err-continuation-stream0 : (fl : ℕ) (p : List ℕ) → frame_check 9 fl 0 p ≡ (3, 1)
+err-continuation-stream0 fl p = refl
+
+-- §4.1, §5.5: "Implementations MUST ignore and discard frames of unknown types."
+pub unknown-ignored : (t fl s : ℕ) (p : List ℕ) → 9 < t → frame_check t fl s p ≡ (1, 0)
+unknown-ignored t fl s p h = grind
+
+-- ---- The frames we send are accepted by the same rules (the parser is the client's view of them) ----
+
+pub sent-data : (s : ℕ) (e : Bool) (body rest : List ℕ) → 0 < s → s < 2147483648 → length body ≤ 16384
+    → frame_parse (data_frame s e body ++ rest) ≡ Some (0, 0, 0, cond e 1 0, s, length body)
+sent-data s e body rest h1 h2 h3 = let r = frame-roundtrip 0 (cond e 1 0) s body rest h3 h2 in grind (r)
+
+pub sent-headers : (s : ℕ) (e : Bool) (block rest : List ℕ) → 0 < s → s < 2147483648 → length block ≤ 16384
+    → frame_parse (headers_frame s e block ++ rest) ≡ Some (0, 0, 1, 4 + cond e 1 0, s, length block)
+sent-headers s e block rest h1 h2 h3 = let r = frame-roundtrip 1 (4 + cond e 1 0) s block rest h3 h2 in grind (r)
+
+pub sent-continuation : (s : ℕ) (e : Bool) (frag rest : List ℕ) → 0 < s → s < 2147483648 → length frag ≤ 16384
+    → frame_parse (continuation_frame s e frag ++ rest) ≡ Some (0, 0, 9, cond e 4 0, s, length frag)
+sent-continuation s e frag rest h1 h2 h3 = let r = frame-roundtrip 9 (cond e 4 0) s frag rest h3 h2 in grind (r)
+
+pub sent-rst : (s code : ℕ) (rest : List ℕ) → 0 < s → s < 2147483648
+    → frame_parse (rst_frame s code ++ rest) ≡ Some (0, 0, 3, 0, s, 4)
+sent-rst s code rest h1 h2 = let r = frame-roundtrip 3 0 s (be4 code) rest omega h2 in grind (r)
+
+pub sent-settings : (rest : List ℕ) → frame_parse (our_settings ++ rest) ≡ Some (0, 0, 4, 0, 0, 12)
+unfolding check_settings
+sent-settings rest = frame-roundtrip 4 0 0 (0 ∷ 3 ∷ 0 ∷ 0 ∷ 0 ∷ 100 ∷ 0 ∷ 6 ∷ 0 ∷ 0 ∷ 32 ∷ 0 ∷ []) rest omega omega
+
+pub sent-settings-ack : (rest : List ℕ) → frame_parse (settings_ack ++ rest) ≡ Some (0, 0, 4, 1, 0, 0)
+unfolding check_settings
+sent-settings-ack rest = frame-roundtrip 4 1 0 [] rest omega omega
+
+pub sent-ping-ack : (o rest : List ℕ) → length o ≡ 8 → frame_parse (ping_ack o ++ rest) ≡ Some (0, 0, 6, 1, 0, 8)
+sent-ping-ack o rest h = let r = frame-roundtrip 6 1 0 o rest omega omega in grind (r)
+
+pub sent-goaway : (last code : ℕ) (rest : List ℕ) → frame_parse (goaway_frame last code ++ rest) ≡ Some (0, 0, 7, 0, 0, 8)
+sent-goaway last code rest = frame-roundtrip 7 0 0 (be4 last ++ be4 code) rest omega omega
+
+pub sent-window : (s inc : ℕ) (rest : List ℕ) → s < 2147483648 → 0 < inc → inc < 2147483648
+    → frame_parse (window_frame s inc ++ rest) ≡ Some (0, 0, 8, 0, s, 4)
+sent-window s inc rest h1 h2 h3 =
+    let r = frame-roundtrip 8 0 s (be4 inc) rest omega h1 in
+    let u = u31-be4 inc [] h3 in
+    grind (r, u, append-nil (be4 inc))
+
+-- ---- Padding (§6.1, §6.2): what the body reads as, padded or not ----
+
+pub body-plain : (t fl : ℕ) (p : List ℕ) → flag fl 8 ≡ false → flag fl 32 ≡ false → body_of t fl p ≡ p
+body-plain t fl p h1 h2 = grind (h1, h2, take-length p)
+
+-- A padded DATA frame: Pad Length k, the data, k zero octets. Accepted, and its body is the data.
+abbrev pub data_padded : ℕ → ℕ → List ℕ → ℕ → List ℕ
+data_padded s fl body k = frame_bytes 0 fl s ((k ∷ body) ++ replicate k 0)
+
+pub padded-data : (s fl k : ℕ) (body rest : List ℕ) → 0 < s → s < 2147483648 → flag fl 8 ≡ true
+    → 1 + length body + k ≤ 16384
+    → (frame_parse (data_padded s fl body k ++ rest) ≡ Some (0, 0, 0, fl, s, 1 + length body + k))
+    × (body_of 0 fl ((k ∷ body) ++ replicate k 0) ≡ body)
+padded-data s fl k body rest h1 h2 h3 h4 =
+    let lp : length ((k ∷ body) ++ replicate k 0) ≡ 1 + length body + k =
+      omega (length-append body (replicate k 0), length-replicate {A = ℕ} k 0) in
+    let r = frame-roundtrip 0 fl s ((k ∷ body) ++ replicate k 0) rest (omega (lp, h4)) h2 in
+    let z : length body - length body ≡ 0 = omega in
+    let tb : take (length body) (body ++ replicate k 0) ≡ body =
+      rw (take-append (length body) body (replicate k 0), take-length body, z) (append-nil body) in
+    (grind (r, lp, h1, h3), grind (lp, h3, tb))
+
+-- ---- Known bytes ----
+
+-- A SETTINGS ACK.
+pub vec-settings-ack : frame_parse (0 ∷ 0 ∷ 0 ∷ 4 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []) ≡ Some (0, 0, 4, 1, 0, 0)
+unfolding check_settings
+vec-settings-ack = refl
+
+-- The reserved bit is ignored: stream 0x80000000 reads as 0.
+pub vec-reserved : frame_parse (0 ∷ 0 ∷ 0 ∷ 4 ∷ 1 ∷ 128 ∷ 0 ∷ 0 ∷ 0 ∷ []) ≡ Some (0, 0, 4, 1, 0, 0)
+unfolding check_settings
+vec-reserved = refl
+
+-- Our SETTINGS, byte for byte.
+pub vec-our-settings : our_settings ≡ (0 ∷ 0 ∷ 12 ∷ 4 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 3 ∷ 0 ∷ 0 ∷ 0 ∷ 100 ∷ 0 ∷ 6 ∷ 0 ∷ 0 ∷ 32 ∷ 0 ∷ [])
+vec-our-settings = refl
+
+-- h2spec 6.7: a PING of 7 bytes is a connection FRAME_SIZE_ERROR.
+pub vec-ping-7 : frame_parse (0 ∷ 0 ∷ 7 ∷ 6 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 2 ∷ 3 ∷ 4 ∷ 5 ∷ 6 ∷ 7 ∷ []) ≡ Some (3, 6, 6, 0, 0, 7)
+vec-ping-7 = refl
+
+-- h2spec 6.1: DATA on stream 0 is a connection PROTOCOL_ERROR.
+pub vec-data-stream0 : frame_parse (0 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 65 ∷ []) ≡ Some (3, 1, 0, 1, 0, 1)
+vec-data-stream0 = refl
+
+-- h2spec 6.1: Pad Length 6 in a 6-byte payload is a connection PROTOCOL_ERROR.
+pub vec-data-pad : frame_parse (0 ∷ 0 ∷ 6 ∷ 0 ∷ 8 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 6 ∷ 65 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []) ≡ Some (3, 1, 0, 8, 1, 6)
+vec-data-pad = refl
+
+-- An unknown type (0x20) is ignored.
+pub vec-unknown : frame_parse (0 ∷ 0 ∷ 2 ∷ 32 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 2 ∷ []) ≡ Some (1, 0, 32, 0, 1, 2)
+vec-unknown = refl
+
+-- 16385 bytes announced: refused from the header, before the payload.
+pub vec-oversize : frame_parse (0 ∷ 64 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ []) ≡ Some (3, 6, 0, 0, 1, 16385)
+vec-oversize = refl
+
+-- An incomplete PING waits for more bytes.
+pub vec-partial : frame_parse (0 ∷ 0 ∷ 8 ∷ 6 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 2 ∷ []) ≡ None
+vec-partial = refl
+
+-- h2spec 6.9: WINDOW_UPDATE of 0 on a stream is a stream PROTOCOL_ERROR.
+pub vec-window-zero : frame_parse (0 ∷ 0 ∷ 4 ∷ 8 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []) ≡ Some (2, 1, 8, 0, 1, 4)
+vec-window-zero = refl
+
+-- h2spec 6.5.3: SETTINGS_INITIAL_WINDOW_SIZE 2^31 is a connection FLOW_CONTROL_ERROR.
+pub vec-settings-window : frame_parse (0 ∷ 0 ∷ 6 ∷ 4 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 4 ∷ 128 ∷ 0 ∷ 0 ∷ 0 ∷ []) ≡ Some (3, 3, 4, 0, 0, 6)
+unfolding check_settings
+vec-settings-window = refl
+
+-- ---- Round trip and splitting, for frames the receiver accepts ----
+
+pub frame-roundtrip-ok : (f : Fr) (rest : List ℕ) → fr_ok f ≡ true → frame_check f.0 f.1 f.2 f.3 ≡ (0, 0)
+    → (frame_parse (render f ++ rest) ≡ Some (0, 0, f.0, f.1, f.2, length f.3))
+    × (frame_of (render f ++ rest) ≡ f) × (after (render f ++ rest) ≡ rest)
+frame-roundtrip-ok f rest ok acc =
+    let r = frame-roundtrip f.0 f.1 f.2 f.3 rest (grind (ok)) (grind (ok)) in
+    (grind (r, acc), frame_of-rt f.0 f.1 f.2 f.3 rest (grind (ok)) (grind (ok)), after-rt f.0 f.1 f.2 f.3 rest (grind (ok)) (grind (ok)))
+
+abbrev pub all_accepted : List Fr → Bool
+all_accepted [] = true
+all_accepted (f ∷ fs) = eqb (frame_check f.0 f.1 f.2 f.3).0 0 && eqb (frame_check f.0 f.1 f.2 f.3).1 0 && all_accepted fs
+
+abbrev pub then_cons : Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → Fr → Option (List Fr) → Option (List Fr)
+then_cons (Some v) f (Some fs) = cond (eqb v.0 0) (Some (f ∷ fs)) None
+then_cons (Some v) f None = None
+then_cons None f r = None
+
+-- Reading frames one after the other with the parser, as the engine will: n frames at most, all accepted.
+unfoldable pub split : ℕ → List ℕ → Option (List Fr)
+split zero m = cond (eqb (length m) 0) (Some []) None
+split (suc n) m = cond (eqb (length m) 0) (Some []) (then_cons (frame_parse m) (frame_of m) (split n (after m)))
+
+-- The parser splits a rendered list of accepted frames back into exactly that list.
+pub split-render : (fs : List Fr) → all_ok fs ≡ true → all_accepted fs ≡ true → split (length fs) (render_all fs) ≡ Some fs
+unfolding split
+split-render [] _ _ = refl
+split-render (f ∷ fs) ok acc =
+    let okf : fr_ok f ≡ true = grind (ok) in
+    let a : frame_check f.0 f.1 f.2 f.3 ≡ (0, 0) = grind (acc) in
+    let r = frame-roundtrip-ok f (render_all fs) okf a in
+    let rec = split-render fs (grind (ok)) (grind (acc)) in
+    let ne : eqb (length (render f ++ render_all fs)) 0 ≡ false =
+      let l : length (render f ++ render_all fs) ≡ 9 + length f.3 + length (render_all fs) =
+        omega (length-append (render f) (render_all fs), bytes-length f.0 f.1 f.2 f.3) in grind (l) in
+    rw (ne, r.0, r.1, r.2, rec) refl

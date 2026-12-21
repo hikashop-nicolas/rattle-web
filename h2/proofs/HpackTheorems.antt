@@ -1,0 +1,509 @@
+-- HPACK theorems: the table stays bounded, Huffman round trip, our encoder round trip.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, get_elem?, replicate
+from Rattle.core.specs.Lemmas.Auto use with_lists, with_elements
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.h2.specs.Hpack use
+    Field, Rep, Decoded, tsize, esize, fit, tadd, MAX_TABLE, entry, hix2, hix, hl3, hl2, hlit, hsize, hrep,
+    fcons, hnext, hblock, hdecode, hstr, hname
+from Rattle.h2.crate.proofs.Hpack use tsize-fit, hcont-pos, leq-sound, hblock-pos, hblock-zero, hencode-nil, hencode-cons, static-length
+from Rattle.h2.specs.Hpack use hcode, hlen, hfind, hfind_from, HUFF, msb, hrun, hcons, hpre, hfin, hpad_ok, hdec, henc, hbits, hpad, octets, bits_of
+from Rattle.h2.crate.proofs.HpackHuffman use all_below, all_below-at, hpre-nil, hbits-nil, hbits-cons, msb-zero, length-msb
+from native.List use length-append, length-replicate
+from native.Nat use pow-succ', pow-suc, div-div-eq-div-mul, div-eq_of_lt, one-le-pow, mod-add-div, div-lt_iff_lt-mul
+from native.List use get_or-append, get_or-append_right, take_left, drop_left
+from Rattle.h2.specs.Hpack use hcont, icont, ienc, hint, hlit_enc, hstr2, hraw, hwith, STATIC, leq, sfind_from, nfind_from, henc_field, hencode
+
+-- ---- hpack-bounded ----
+
+-- A table within its maximum, the maximum within what we advertise (SETTINGS_HEADER_TABLE_SIZE).
+abbrev pub tok : List Field → ℕ → Bool
+tok t x = leb (tsize t) x && leb x MAX_TABLE
+
+abbrev pub rok : Option Rep → Bool
+rok None = true
+rok (Some r) = tok r.3 r.4
+
+abbrev pub dok : Option Decoded → Bool
+dok None = true
+dok (Some d) = tok d.1 d.2
+
+pub rok-hix2 : (t : List Field) (x j : ℕ) (o : Option Field) → tok t x ≡ true → rok (hix2 t x j o) ≡ true
+rok-hix2 t x j None h = refl
+rok-hix2 t x j (Some e) h = h
+
+pub rok-hix : (t : List Field) (x : ℕ) (p : Option (ℕ × ℕ)) → tok t x ≡ true → rok (hix t x p) ≡ true
+rok-hix t x None h = refl
+rok-hix t x (Some p) h = rok-hix2 t x p.1 (entry t p.0) h
+
+pub rok-hl3 : (inc : Bool) (t : List Field) (x : ℕ) (n : List ℕ) (o : Option (List ℕ × ℕ))
+    → tok t x ≡ true → rok (hl3 inc t x n o) ≡ true
+rok-hl3 inc t x n None h = refl
+rok-hl3 true t x n (Some p) h = grind (h, tsize-fit x ((n, p.0) ∷ t))
+rok-hl3 false t x n (Some p) h = h
+
+pub rok-hl2 : (inc : Bool) (m : List ℕ) (t : List Field) (x : ℕ) (o : Option (List ℕ × ℕ))
+    → tok t x ≡ true → rok (hl2 inc m t x o) ≡ true
+rok-hl2 inc m t x None h = refl
+rok-hl2 inc m t x (Some p) h = rok-hl3 inc t x p.0 (hstr m p.1) h
+
+pub rok-hlit : (inc : Bool) (m : List ℕ) (t : List Field) (x : ℕ) (o : Option (ℕ × ℕ))
+    → tok t x ≡ true → rok (hlit inc m t x o) ≡ true
+rok-hlit inc m t x None h = refl
+rok-hlit inc m t x (Some p) h = rok-hl2 inc m t x (cond (eqb p.0 0) (hstr m p.1) (hname (entry t p.0) p.1)) h
+
+pub rok-hsize : (t : List Field) (o : Option (ℕ × ℕ)) → rok (hsize t o) ≡ true
+rok-hsize t None = refl
+rok-hsize t (Some p) = grind (tsize-fit p.0 t)
+
+pub rok-hrep : (m : List ℕ) (i : ℕ) (t : List Field) (x : ℕ) (st : Bool) → tok t x ≡ true → rok (hrep m i t x st) ≡ true
+rok-hrep m i t x st h = grind (rok-hix t x (Rattle.h2.specs.Hpack.hint 127 m i) h,
+    rok-hlit true m t x (Rattle.h2.specs.Hpack.hint 63 m i) h, rok-hlit false m t x (Rattle.h2.specs.Hpack.hint 15 m i) h,
+    rok-hsize t (Rattle.h2.specs.Hpack.hint 31 m i))
+
+pub dok-hnext : (go : ℕ → List Field → ℕ → Bool → Option Decoded) (st : Bool) (r : Option Rep) → rok r ≡ true
+    → ((i : ℕ) (t : List Field) (x : ℕ) (s : Bool) → tok t x ≡ true → dok (go i t x s) ≡ true)
+    → dok (hnext go st r) ≡ true
+dok-hnext go st None h ih = refl
+dok-hnext go st (Some r) h ih =
+    let a = ih r.2 r.3 r.4 true h in
+    let b = ih r.2 r.3 r.4 st h in
+    let c : dok (fcons r.1 (go r.2 r.3 r.4 true)) ≡ true = grind (a) in
+    grind (b, c)
+
+pub hblock-ok : (k : ℕ) (m : List ℕ) (i : ℕ) (t : List Field) (x : ℕ) (st : Bool) → tok t x ≡ true
+    → dok (hblock k m i t x st) ≡ true
+unfolding hblock
+hblock-ok zero m i t x st h = grind (h)
+hblock-ok (suc k) m i t x st h =
+    grind (h, dok-hnext (hblock k m) st (hrep m i t x st) (rok-hrep m i t x st h) (λ i2 t2 x2 s2 h2. hblock-ok k m i2 t2 x2 s2 h2))
+
+-- The dynamic table never grows past its maximum, nor the maximum past what we advertised.
+pub hpack-bounded : (m : List ℕ) (t : List Field) (x : ℕ) (d : Decoded) → tsize t ≤ x → x ≤ MAX_TABLE
+    → hdecode m t x ≡ Some d → (tsize d.1 ≤ d.2) × (d.2 ≤ MAX_TABLE)
+hpack-bounded m t x d h1 h2 e =
+    let ok = hblock-ok (length m) m 0 t x false (grind (h1, h2)) in
+    let ok2 : tok d.1 d.2 ≡ true = sym (ap dok e) ∙ ok in
+    (grind (ok2), grind (ok2))
+
+-- ---- huffman-roundtrip ----
+
+-- Octets (each below 256: no EOS).
+unfoldable pub bytes : List ℕ → Bool
+bytes [] = true
+bytes (c ∷ s) = ltb c 256 && bytes s
+
+unfoldable pub bitsok : List ℕ → Bool
+bitsok [] = true
+bitsok (b ∷ bs) = ltb b 2 && bitsok bs
+
+-- Per symbol: a code of 1 to 30 bits whose value fits, that is the symbol's, and no shorter start of
+-- it is a code.
+abbrev pub sym_ok : ℕ → Bool
+sym_ok c = ltb 0 (hlen c) && ltb (hcode c) (2 ^ hlen c) && eqb (hfind (hcode c) (hlen c)) c
+    && all_below (hlen c - 1) (λ j. eqb (hfind (hcode c / 2 ^ (hlen c - (j + 1))) (j + 1)) 257)
+
+pub sym-check : all_below 256 sym_ok ≡ true
+unfolding all_below hfind_from
+sym-check = refl
+
+-- Ones of the EOS start (padding up to 7 bits) are no code.
+pub ones-check : all_below 7 (λ j. eqb (hfind (2 ^ (j + 1) - 1) (j + 1)) 257) ≡ true
+unfolding all_below hfind_from
+ones-check = refl
+
+pub half : (x r : ℕ) → 2 * (x / 2 ^ (r + 1)) + x / 2 ^ r % 2 ≡ x / 2 ^ r
+half x r =
+    let a = div-div-eq-div-mul x (2 ^ r) 2 in
+    let b = pow-succ' 2 r in
+    let c : x / 2 ^ (r + 1) ≡ x / 2 ^ r / 2 = grind (a, b) in
+    let y = x / 2 ^ r in
+    let d : 2 * (y / 2) + y % 2 ≡ y = omega in
+    grind (c, d)
+
+-- Reading a code bit by bit: no shorter start of it is a code, so the symbol comes at its last bit.
+pub hrun-walk : (r x n c : ℕ) (rest : List ℕ) → 0 < r → r ≤ n
+    → ((k : ℕ) → n - r < k → k < n → hfind (x / 2 ^ (n - k)) k ≡ 257)
+    → hfind x n ≡ c → c < 256
+    → hrun (msb r x ++ rest) (x / 2 ^ r) (n - r) ≡ hcons c (hrun rest 0 0)
+unfolding hrun msb
+hrun-walk zero x n c rest h0 hn pre hc lt = absurd (omega (h0))
+hrun-walk (suc zero) x n c rest h0 hn pre hc lt =
+    let e : 2 * (x / 2 ^ 1) + x / 2 ^ 0 % 2 ≡ x = grind (half x 0) in
+    let l : n - 1 + 1 ≡ n = omega (hn) in
+    grind (with_lists, e, l, hc, lt)
+hrun-walk (suc (suc r)) x n c rest h0 hn pre hc lt =
+    let e = half x (suc r) in
+    let q : n - suc (suc r) + 1 ≡ n - suc r = omega (hn) in
+    let p : hfind (x / 2 ^ (suc r)) (n - suc r) ≡ 257 =
+      let k = n - suc r in
+      let nk : n - k ≡ suc r = omega (hn) in
+      grind (pre k (omega (hn)) (omega (hn)), nk) in
+    let ih = hrun-walk (suc r) x n c rest (omega) (omega (hn)) (λ k a b. pre k (omega (a, hn)) b) hc lt in
+    grind (with_lists, e, q, p, ih)
+
+pub hrun-sym : (c : ℕ) (rest : List ℕ) → c < 256 → hrun (msb (hlen c) (hcode c) ++ rest) 0 0 ≡ hcons c (hrun rest 0 0)
+hrun-sym c rest lt =
+    let ok = all_below-at 256 sym_ok c sym-check lt in
+    let n = hlen c in
+    let x = hcode c in
+    let f : ℕ → Bool = λ j. eqb (hfind (x / 2 ^ (n - (j + 1))) (j + 1)) 257 in
+    let h0 : 0 < n = grind (ok) in
+    let hx : x < 2 ^ n = grind (ok) in
+    let hf : hfind x n ≡ c = grind (ok) in
+    let all : all_below (n - 1) f ≡ true = grind (ok) in
+    let pre : (k : ℕ) → n - n < k → k < n → hfind (x / 2 ^ (n - k)) k ≡ 257 =
+      λ k a b.
+        let e : k - 1 + 1 ≡ k = omega (a) in
+        grind (all_below-at (n - 1) f (k - 1) all (omega (a, b)), e) in
+    let w = hrun-walk n x n c rest h0 (omega) pre hf lt in
+    let z : x / 2 ^ n ≡ 0 = div-eq_of_lt hx in
+    let nn : n - n ≡ 0 = omega in
+    grind (w, z, nn)
+
+pub hcons-hpre : (c : ℕ) (s : List ℕ) (r : Option (List ℕ × ℕ × ℕ)) → hcons c (hpre s r) ≡ hpre (c ∷ s) r
+hcons-hpre c s None = refl
+hcons-hpre c s (Some r) = refl
+
+pub hrun-hbits : (s p : List ℕ) → bytes s ≡ true → hrun (hbits s ++ p) 0 0 ≡ hpre s (hrun p 0 0)
+unfolding bytes
+hrun-hbits [] p h = grind (hbits-nil, hpre-nil (hrun p 0 0))
+hrun-hbits (c ∷ s) p h =
+    let a = append_assoc (msb (hlen c) (hcode c)) (hbits s) p in
+    let w = hrun-sym c (hbits s ++ p) (grind (h)) in
+    let ih = hrun-hbits s p (grind (h)) in
+    grind (hbits-cons c s, a, w, ih, hcons-hpre c s (hrun p 0 0))
+
+-- Padding: up to 7 ones, the start of EOS, read without emitting anything.
+pub hrun-ones : (k l : ℕ) → k + l ≤ 7 → hrun (replicate k 1) (2 ^ l - 1) l ≡ Some ([], 2 ^ (k + l) - 1, k + l)
+unfolding hrun replicate
+hrun-ones zero l h = grind
+hrun-ones (suc k) l h =
+    let p1 = one-le-pow l 2 (omega) in
+    let ps = pow-succ' 2 l in
+    let e : 2 * (2 ^ l - 1) + 1 ≡ 2 ^ (l + 1) - 1 = grind (p1, ps) in
+    let o : hfind (2 ^ (l + 1) - 1) (l + 1) ≡ 257 = grind (all_below-at 7 (λ j. eqb (hfind (2 ^ (j + 1) - 1) (j + 1)) 257) l ones-check (omega (h))) in
+    let ih = hrun-ones k (l + 1) (omega (h)) in
+    let kl : k + (l + 1) ≡ suc k + l = omega in
+    grind (e, o, ih, kl)
+
+-- ---- Octets and bits ----
+
+pub msb8-bits : (b0 b1 b2 b3 b4 b5 b6 b7 : ℕ) → b0 < 2 → b1 < 2 → b2 < 2 → b3 < 2 → b4 < 2 → b5 < 2 → b6 < 2 → b7 < 2
+    → msb 8 (128 * b0 + 64 * b1 + 32 * b2 + 16 * b3 + 8 * b4 + 4 * b5 + 2 * b6 + b7) ≡ b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ []
+unfolding msb
+msb8-bits b0 b1 b2 b3 b4 b5 b6 b7 h0 h1 h2 h3 h4 h5 h6 h7 = grind
+
+pub bits-octets : (bs : List ℕ) → bitsok bs ≡ true → length bs % 8 ≡ 0 → bits_of (octets bs) ≡ bs
+unfolding octets bits_of bitsok
+bits-octets [] h l = refl
+bits-octets (b0 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ b2 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ b2 ∷ b3 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ []) h l = absurd (omega (l))
+bits-octets (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ bs) h l =
+    let m = msb8-bits b0 b1 b2 b3 b4 b5 b6 b7 (grind (h)) (grind (h)) (grind (h)) (grind (h)) (grind (h)) (grind (h)) (grind (h)) (grind (h)) in
+    let ih = bits-octets bs (grind (h)) (omega (l)) in
+    grind (with_lists, m, ih)
+
+pub bitsok-append : (a b : List ℕ) → bitsok (a ++ b) ≡ (bitsok a && bitsok b)
+unfolding bitsok
+bitsok-append [] b = grind (with_lists)
+bitsok-append (x ∷ a) b = grind (with_lists, bitsok-append a b)
+
+pub bitsok-msb : (n x : ℕ) → bitsok (msb n x) ≡ true
+unfolding bitsok msb
+bitsok-msb zero x = refl
+bitsok-msb (suc n) x =
+    let b : x / 2 ^ n % 2 < 2 = omega in
+    grind (b, bitsok-msb n x)
+
+pub bitsok-ones : (k : ℕ) → bitsok (replicate k 1) ≡ true
+unfolding bitsok replicate
+bitsok-ones zero = refl
+bitsok-ones (suc k) = grind (bitsok-ones k)
+
+pub bitsok-hbits : (s : List ℕ) → bitsok (hbits s) ≡ true
+unfolding bitsok hbits
+bitsok-hbits [] = grind (hbits-nil)
+bitsok-hbits (c ∷ s) = grind (hbits-cons c s, bitsok-append (msb (hlen c) (hcode c)) (hbits s), bitsok-msb (hlen c) (hcode c), bitsok-hbits s)
+
+pub length-hpad : (bs : List ℕ) → length (hpad bs) % 8 ≡ 0
+length-hpad bs =
+    let a = length-append bs (replicate {A = ℕ} ((8 - length bs % 8) % 8) 1) in
+    let b = length-replicate {A = ℕ} ((8 - length bs % 8) % 8) 1 in
+    grind (a, b)
+
+-- Decoding what we encode gives the octets back (RFC 7541 §5.2, Appendix B).
+pub huffman-roundtrip : (s : List ℕ) → bytes s ≡ true → hdec (henc s) ≡ Some s
+huffman-roundtrip s h =
+    let k = (8 - length (hbits s) % 8) % 8 in
+    let ok : bitsok (hpad (hbits s)) ≡ true = grind (bitsok-append (hbits s) (replicate {A = ℕ} k 1), bitsok-hbits s, bitsok-ones k) in
+    let b = bits-octets (hpad (hbits s)) ok (length-hpad (hbits s)) in
+    let r = hrun-hbits s (replicate {A = ℕ} k 1) h in
+    let o = hrun-ones k 0 (omega) in
+    let z : 2 ^ 0 - 1 ≡ 0 = refl in
+    let k7 : k ≤ 7 = omega in
+    let p : hpad_ok (2 ^ (k + 0) - 1) (k + 0) ≡ true = grind (k7) in
+    grind (b, r, o, z, p, append-nil s)
+
+-- ---- Our encoder's round trip: positions inside a block ----
+
+pub at-mid : (p l q : List ℕ) (d : ℕ) → d < length l → get_or (p ++ (l ++ q)) (length p + d) 0 ≡ get_or l d 0
+at-mid p l q d h =
+    let a = get_or-append_right p (l ++ q) 0 (length p + d) (omega) in
+    let b = get_or-append l q 0 d h in
+    let c : length p + d - length p ≡ d = omega in
+    grind (a, b, c)
+
+pub len-mid : (p l q : List ℕ) → length (p ++ (l ++ q)) ≡ length p + length l + length q
+len-mid p l q = grind (length-append p (l ++ q), length-append l q)
+
+pub shift-mid : (p : List ℕ) (b : ℕ) (l q : List ℕ) → p ++ ((b ∷ l) ++ q) ≡ (p ++ [ b ]) ++ (l ++ q)
+shift-mid p b l q = grind (with_lists, append_assoc p [ b ] (l ++ q))
+
+pub icont-small : (k y : ℕ) → y < 128 → icont (suc k) y ≡ [ y ]
+unfolding icont
+icont-small k y h = grind (h)
+
+pub icont-big : (k y : ℕ) → 128 ≤ y → icont (suc k) y ≡ (y % 128 + 128) ∷ icont k (y / 128)
+unfolding icont
+icont-big k y h = grind (h)
+
+pub hcont-one : (k y v w : ℕ) (p q : List ℕ) → y < 128 → v + y * w < 4294967296
+    → hcont (suc k) (p ++ ([ y ] ++ q)) (length p) v w ≡ Some (v + y * w, length p + 1)
+unfolding hcont
+hcont-one k y v w p q lt hv =
+    let b = at-mid p [ y ] q 0 (omega) in
+    let ln = len-mid p [ y ] q in
+    let ymod : y % 128 ≡ y = omega in
+    grind (lt, b, ln, ymod, hv)
+
+-- The continuation octets of icont read back by hcont (value v so far, weight w).
+pub hcont-icont : (k y v w : ℕ) (p q : List ℕ) → 0 < k → y < 128 ^ k → v + y * w < 4294967296
+    → hcont k (p ++ (icont k y ++ q)) (length p) v w ≡ Some (v + y * w, length p + length (icont k y))
+hcont-icont zero y v w p q h0 hy hv = absurd (omega (h0))
+hcont-icont (suc zero) y v w p q h0 hy hv =
+    let lt : y < 128 = grind (hy) in
+    grind (icont-small 0 y lt, hcont-one 0 y v w p q lt hv)
+hcont-icont (suc (suc k)) y v w p q h0 hy hv =
+    let cases : (y < 128) ⊎ (128 ≤ y) = omega in
+    elim cases [
+      inl lt ↦ grind (icont-small (suc k) y lt, hcont-one (suc k) y v w p q lt hv)
+    | inr ge ↦
+        let y2 = y / 128 in
+        let b = y % 128 + 128 in
+        let l2 = icont (suc k) y2 in
+        let ic = icont-big (suc k) y ge in
+        let ps = pow-suc 128 (suc k) in
+        let hy2 : y2 < 128 ^ suc k = (div-lt_iff_lt-mul {k = 128} {x = y} {y = 128 ^ suc k} (omega)).1 (grind (hy, ps)) in
+        let dm = mod-add-div y 128 in
+        let mul : y * w ≡ y % 128 * w + y2 * (w * 128) = grind (dm) in
+        let ih = hcont-icont (suc k) y2 (v + y % 128 * w) (w * 128) (p ++ [ b ]) q (omega) hy2 (grind (hv, mul)) in
+        let sh = shift-mid p b l2 q in
+        let lp : length (p ++ [ b ]) ≡ length p + 1 = grind (length-append p [ b ]) in
+        let at = at-mid p (b ∷ l2) q 0 (omega) in
+        let ln = len-mid p (b ∷ l2) q in
+        let bm : b % 128 ≡ y % 128 = omega in
+        let unf : hcont (suc (suc k)) (p ++ ((b ∷ l2) ++ q)) (length p) v w
+            ≡ hcont (suc k) (p ++ ((b ∷ l2) ++ q)) (length p + 1) (v + y % 128 * w) (w * 128) = grind (hcont-pos (suc (suc k)) (p ++ ((b ∷ l2) ++ q)) (length p) v w (omega), at, ln, bm, ge, hv, mul) in
+        grind (ic, unf, sh, lp, ih, mul)
+    ]
+
+-- An integer with an N-bit prefix (mask) under the bits top, read back.
+pub hint-ienc : (top mask v : ℕ) (p q : List ℕ) → ((x : ℕ) → x ≤ mask → (top + x) % (mask + 1) ≡ x)
+    → top + mask < 256 → 0 < mask → v < 268435456
+    → hint mask (p ++ (ienc top mask v ++ q)) (length p) ≡ Some (v, length p + length (ienc top mask v))
+hint-ienc top mask v p q hm ht h0 hv =
+    let cases : (v < mask) ⊎ (mask ≤ v) = omega in
+    elim cases [
+      inl lt ↦
+        let e : ienc top mask v ≡ [ top + v ] = grind (lt) in
+        let at = at-mid p [ top + v ] q 0 (omega) in
+        let ln = len-mid p [ top + v ] q in
+        let md = hm v (omega (lt)) in
+        grind (e, at, ln, md, lt)
+    | inr ge ↦
+        let y = v - mask in
+        let b = top + mask in
+        let l2 = icont 5 y in
+        let e : ienc top mask v ≡ b ∷ l2 = grind (ge) in
+        let at = at-mid p (b ∷ l2) q 0 (omega) in
+        let ln = len-mid p (b ∷ l2) q in
+        let md = hm mask (omega) in
+        let sh = shift-mid p b l2 q in
+        let lp : length (p ++ [ b ]) ≡ length p + 1 = grind (length-append p [ b ]) in
+        let hy : y < 128 ^ 5 = grind (hv) in
+        let hc = hcont-icont 5 y mask 1 (p ++ [ b ]) q (omega) hy (omega (hv, ht)) in
+        let vv : mask + y * 1 ≡ v = omega (ge) in
+        grind (e, at, ln, md, sh, lp, hc, vv, ge, h0)
+    ]
+
+pub ienc-pos : (top mask v : ℕ) → 0 < length (ienc top mask v)
+ienc-pos top mask v = grind
+
+pub ienc-head : (top mask v : ℕ) → get_or (ienc top mask v) 0 0 ≡ top + cond (ltb v mask) v mask
+ienc-head top mask v = grind
+
+-- A Huffman string literal, read back.
+pub hstr-lit : (s p q : List ℕ) → bytes s ≡ true → length (henc s) < 268435456
+    → hstr (p ++ (hlit_enc s ++ q)) (length p) ≡ Some (s, length p + length (hlit_enc s))
+hstr-lit s p q hb hl =
+    let L = length (henc s) in
+    let ie = ienc 128 127 L in
+    let m = p ++ (hlit_enc s ++ q) in
+    let sp : m ≡ p ++ (ie ++ (henc s ++ q)) = grind (append_assoc ie (henc s) q) in
+    let hi = hint-ienc 128 127 L p (henc s ++ q) (λ x h. omega (h)) (omega) (omega) hl in
+    let at = at-mid p ie (henc s ++ q) 0 (ienc-pos 128 127 L) in
+    let hd = ienc-head 128 127 L in
+    let first : leb 128 (get_or m (length p) 0) ≡ true = grind (sp, at, hd) in
+    let ln = len-mid p ie (henc s ++ q) in
+    let l2 = length-append (henc s) q in
+    let a2 = append_assoc p ie (henc s ++ q) in
+    let lpi = length-append p ie in
+    let dr = drop_left (p ++ ie) (henc s ++ q) in
+    let tk = take_left (henc s) q in
+    let rt = huffman-roundtrip s hb in
+    let lh = length-append ie (henc s) in
+    grind (sp, hi, first, ln, l2, a2, lpi, dr, tk, rt, lh)
+
+-- ---- Our encoder's round trip: fields and blocks ----
+
+pub bcase : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bcase true = inl refl
+bcase false = inr refl
+
+pub sfind-sound : (l : List Field) (k : ℕ) (e : Field) → 0 < sfind_from l k e → 0 < k
+    → (k ≤ sfind_from l k e) × (sfind_from l k e < k + length l) × (get_or l (sfind_from l k e - k) ([], []) ≡ e)
+unfolding sfind_from
+sfind-sound [] k e h hk = absurd (grind (h))
+sfind-sound (f ∷ fs) k e h hk =
+    elim (bcase (leq f.0 e.0 && leq f.1 e.1)) [
+      inl y ↦
+        let a = leq-sound f.0 e.0 (grind (y)) in
+        let b = leq-sound f.1 e.1 (grind (y)) in
+        grind (y, a, b)
+    | inr n ↦
+        let r = sfind_from fs (k + 1) e in
+        let ih = sfind-sound fs (k + 1) e (grind (h, n)) (omega) in
+        let d : r - k ≡ suc (r - (k + 1)) = omega (ih.0) in
+        grind (n, ih.0, ih.1, ih.2, d)
+    ]
+
+pub nfind-sound : (l : List Field) (k : ℕ) (n : List ℕ) → 0 < nfind_from l k n → 0 < k
+    → (k ≤ nfind_from l k n) × (nfind_from l k n < k + length l) × ((get_or l (nfind_from l k n - k) ([], [])).0 ≡ n)
+unfolding nfind_from
+nfind-sound [] k n h hk = absurd (grind (h))
+nfind-sound (f ∷ fs) k n h hk =
+    elim (bcase (leq f.0 n)) [
+      inl y ↦ grind (y, leq-sound f.0 n y)
+    | inr nf ↦
+        let r = nfind_from fs (k + 1) n in
+        let ih = nfind-sound fs (k + 1) n (grind (h, nf)) (omega) in
+        let d : r - k ≡ suc (r - (k + 1)) = omega (ih.0) in
+        grind (nf, ih.0, ih.1, ih.2, d)
+    ]
+
+-- Fields our encoder can send: octets, and literals short enough for a 28-bit length.
+abbrev pub fok : Field → Bool
+fok e = bytes e.0 && bytes e.1 && ltb (length (henc e.0)) 268435456 && ltb (length (henc e.1)) 268435456
+
+unfoldable pub fsok : List Field → Bool
+fsok [] = true
+fsok (e ∷ fs) = fok e && fsok fs
+
+pub henc_field-pos : (e : Field) → 0 < length (henc_field e)
+henc_field-pos e = grind (ienc-pos 128 127 (sfind_from STATIC 1 e), length-append (ienc 0 15 (nfind_from STATIC 1 e.0)) (hlit_enc e.1),
+    ienc-pos 0 15 (nfind_from STATIC 1 e.0))
+
+-- One field as we encode it decodes back to itself, the table untouched.
+pub hrep-field : (e : Field) (p q : List ℕ) (t : List Field) (x : ℕ) (st : Bool) → fok e ≡ true
+    → hrep (p ++ (henc_field e ++ q)) (length p) t x st ≡ Some (true, e, length p + length (henc_field e), t, x)
+hrep-field e p q t x st h =
+    let k = sfind_from STATIC 1 e in
+    let n = nfind_from STATIC 1 e.0 in
+    let m = p ++ (henc_field e ++ q) in
+    let c1 : (0 < k) ⊎ (k ≡ 0) = omega in
+    elim c1 [
+      inl kp ↦
+        let sd = sfind-sound STATIC 1 e kp (omega) in
+        let he : henc_field e ≡ ienc 128 127 k = grind (kp) in
+        let hi = hint-ienc 128 127 k p q (λ y hy. omega (hy)) (omega) (omega) (grind (sd.1, static-length)) in
+        let at = at-mid p (ienc 128 127 k) q 0 (ienc-pos 128 127 k) in
+        let hd = ienc-head 128 127 k in
+        let en : entry t k ≡ Some e = grind (sd.0, sd.1, sd.2, static-length) in
+        grind (he, hi, at, hd, en)
+    | inr k0 ↦
+        let c2 : (0 < n) ⊎ (n ≡ 0) = omega in
+        elim c2 [
+          inl np ↦
+            let sd = nfind-sound STATIC 1 e.0 np (omega) in
+            let ie = ienc 0 15 n in
+            let he : henc_field e ≡ ie ++ hlit_enc e.1 = grind (k0, np) in
+            let sp : m ≡ p ++ (ie ++ (hlit_enc e.1 ++ q)) = grind (he, append_assoc ie (hlit_enc e.1) q) in
+            let hi = hint-ienc 0 15 n p (hlit_enc e.1 ++ q) (λ y hy. omega (hy)) (omega) (omega) (grind (sd.1, static-length)) in
+            let at = at-mid p ie (hlit_enc e.1 ++ q) 0 (ienc-pos 0 15 n) in
+            let hd = ienc-head 0 15 n in
+            let en : entry t n ≡ Some (get_or STATIC (n - 1) ([], [])) = grind (sd.0, sd.1, static-length) in
+            let sp2 : m ≡ (p ++ ie) ++ (hlit_enc e.1 ++ q) = grind (sp, append_assoc p ie (hlit_enc e.1 ++ q)) in
+            let lp = length-append p ie in
+            let hs = hstr-lit e.1 (p ++ ie) q (grind (h)) (grind (h)) in
+            let ln : length (henc_field e) ≡ length ie + length (hlit_enc e.1) = grind (he, length-append ie (hlit_enc e.1)) in
+            grind (sp, hi, at, hd, en, sd.2, sp2, lp, hs, ln, np)
+        | inr n0 ↦
+            let l0 = hlit_enc e.0 in
+            let l1 = hlit_enc e.1 in
+            let he : henc_field e ≡ 0 ∷ (l0 ++ l1) = grind (k0, n0) in
+            let sp : m ≡ p ++ (ienc 0 15 0 ++ (l0 ++ (l1 ++ q))) = grind (he, append_assoc l0 l1 q) in
+            let hi = hint-ienc 0 15 0 p (l0 ++ (l1 ++ q)) (λ y hy. omega (hy)) (omega) (omega) (omega) in
+            let at = at-mid p [ 0 ] (l0 ++ (l1 ++ q)) 0 (omega) in
+            let p1 = p ++ [ 0 ] in
+            let sp1 : m ≡ p1 ++ (l0 ++ (l1 ++ q)) = grind (sp, append_assoc p [ 0 ] (l0 ++ (l1 ++ q))) in
+            let lp1 = length-append p [ 0 ] in
+            let hs0 = hstr-lit e.0 p1 (l1 ++ q) (grind (h)) (grind (h)) in
+            let sp2 : m ≡ (p1 ++ l0) ++ (l1 ++ q) = grind (sp1, append_assoc p1 l0 (l1 ++ q)) in
+            let lp2 = length-append p1 l0 in
+            let hs1 = hstr-lit e.1 (p1 ++ l0) q (grind (h)) (grind (h)) in
+            let ln : length (henc_field e) ≡ 1 + length l0 + length l1 = grind (he, length-append l0 l1) in
+            grind (sp, hi, at, sp1, lp1, hs0, sp2, lp2, hs1, ln)
+        ]
+    ]
+
+pub hblock-enc : (fs : List Field) (k : ℕ) (p : List ℕ) (t : List Field) (x : ℕ) (st : Bool) → fsok fs ≡ true
+    → length (hencode fs) ≤ k → hblock k (p ++ hencode fs) (length p) t x st ≡ Some (fs, t, x)
+unfolding fsok
+hblock-enc [] k p t x st h hk =
+    let c : (k ≡ 0) ⊎ (0 < k) = omega in
+    elim c [
+      inl z ↦ grind (z, hencode-nil, hblock-zero (p ++ []) (length p) t x st, append-nil p)
+    | inr pos ↦ grind (hencode-nil, hblock-pos k (p ++ []) (length p) t x st pos, append-nil p)
+    ]
+hblock-enc (e ∷ fs) k p t x st h hk =
+    let he = hencode-cons e fs in
+    let lf = henc_field-pos e in
+    let lh = length-append (henc_field e) (hencode fs) in
+    let pos : 0 < k = grind (he, lf, lh, hk) in
+    let m = p ++ (henc_field e ++ hencode fs) in
+    let bp = hblock-pos k m (length p) t x st pos in
+    let ln = len-mid p (henc_field e) (hencode fs) in
+    let r = hrep-field e p (hencode fs) t x st (grind (h)) in
+    let p2 = p ++ henc_field e in
+    let sp : m ≡ p2 ++ hencode fs = sym (append_assoc p (henc_field e) (hencode fs)) in
+    let l2 = length-append p (henc_field e) in
+    let ih = hblock-enc fs (k - 1) p2 t x true (grind (h)) (grind (he, lf, lh, hk)) in
+    grind (he, bp, ln, lf, r, sp, l2, ih)
+
+-- Decoding the block our encoder makes gives back the fields, with the dynamic table and its maximum
+-- unchanged (D4: we never index).
+pub hpack-encode-roundtrip : (fs : List Field) (t : List Field) (x : ℕ) → fsok fs ≡ true
+    → hdecode (hencode fs) t x ≡ Some (fs, t, x)
+hpack-encode-roundtrip fs t x h =
+    let b = hblock-enc fs (length (hencode fs)) [] t x false h (omega) in
+    grind (with_lists, b)

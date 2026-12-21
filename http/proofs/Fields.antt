@@ -1,0 +1,170 @@
+-- Field lines: what the parser returns cannot carry CR, LF or NUL, and every
+-- line of the form field-name ":" OWS field-value OWS yields that name and value.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from std.Path use ap, sym, ◌∙◌
+from native.List use length-append
+from std.List use append-nil, append_assoc
+from Rattle.http.specs use
+    tchar, tchars, token, find, field_char, field_vchar, field_chars, ows_char, ows_all,
+    ltrim, rtrim, starts_vchar, ends_vchar, field_value, field_line
+from Rattle.http.crate.proofs.Grammar use tchars-avoid, find-after-at, find-split-at, take-at, drop-at, rtrim-snoc-ows, rtrim-snoc-keep
+
+pub field_chars-avoid : (c : ℕ) (xs : List ℕ) → field_char c ≡ false → field_chars xs ≡ true → find c xs ≡ None
+field_chars-avoid c [] _ _ = refl
+field_chars-avoid c (x ∷ r) hc h =
+    let hr : field_chars r ≡ true = grind in
+    grind (field_chars-avoid c r hc hr)
+
+pub field_chars-append : (xs ys : List ℕ) → field_chars (xs ++ ys) ≡ (field_chars xs && field_chars ys)
+field_chars-append [] ys = grind
+field_chars-append (x ∷ r) ys = grind (field_chars-append r ys)
+
+pub ows-field_chars : (o : List ℕ) → ows_all o ≡ true → field_chars o ≡ true
+ows-field_chars [] _ = refl
+ows-field_chars (x ∷ r) h = let hr : ows_all r ≡ true = grind in grind (ows-field_chars r hr)
+
+pub ltrim-field_chars : (xs : List ℕ) → field_chars xs ≡ true → field_chars (ltrim xs) ≡ true
+ltrim-field_chars [] h = h
+ltrim-field_chars (x ∷ r) h = let hr : field_chars r ≡ true = grind in grind (ltrim-field_chars r hr)
+
+pub rtrim-field_chars : (xs : List ℕ) → field_chars xs ≡ true → field_chars (rtrim xs) ≡ true
+rtrim-field_chars [] h = h
+rtrim-field_chars (x ∷ r) h = let hr : field_chars r ≡ true = grind in grind (rtrim-field_chars r hr)
+
+-- Values and names never contain CR, LF or NUL: no header injection through parsing.
+pub field_line-safe : (l n v : List ℕ) → field_line l ≡ Some (n, v)
+    → (token n ≡ true) × (field_chars v ≡ true)
+field_line-safe l n v e = go (find 58 l) refl e
+  where
+    go : (o : Option ℕ) → find 58 l ≡ o → field_line l ≡ Some (n, v)
+        → (token n ≡ true) × (field_chars v ≡ true)
+    go None f e = absurd (grind)
+    go (Some i) f e =
+      let ok : (token (take i l) && field_chars (drop (suc i) l)) ≡ true = grind in
+      let same : ◌≡◌ {A = Option (List ℕ × List ℕ)} (Some (take i l, rtrim (ltrim (drop (suc i) l)))) (Some (n, v)) = grind in
+      let hn : take i l ≡ n = cc (same) in
+      let hv : rtrim (ltrim (drop (suc i) l)) ≡ v = cc (same) in
+      let rest : field_chars (drop (suc i) l) ≡ true = grind in
+      (rw (← hn) (grind), rw (← hv) (rtrim-field_chars (ltrim (drop (suc i) l)) (ltrim-field_chars (drop (suc i) l) rest)))
+
+pub field_line-no-ctl : (l n v : List ℕ) → field_line l ≡ Some (n, v)
+    → (find 13 v ≡ None) × (find 10 v ≡ None) × (find 0 v ≡ None)
+      × (find 13 n ≡ None) × (find 10 n ≡ None) × (find 0 n ≡ None)
+field_line-no-ctl l n v e =
+    let safe = field_line-safe l n v e in
+    let tn : tchars n ≡ true = grind (safe.0) in
+    (field_chars-avoid 13 v refl safe.1, field_chars-avoid 10 v refl safe.1, field_chars-avoid 0 v refl safe.1,
+     tchars-avoid 13 n refl tn, tchars-avoid 10 n refl tn, tchars-avoid 0 n refl tn)
+
+-- Trimming lemmas.
+pub ltrim-ows : (o w : List ℕ) → ows_all o ≡ true → ltrim (o ++ w) ≡ ltrim w
+ltrim-ows [] w _ = refl
+ltrim-ows (x ∷ r) w h = let hr : ows_all r ≡ true = grind in grind (ltrim-ows r w hr)
+
+pub ltrim-all-ows : (o : List ℕ) → ows_all o ≡ true → ltrim o ≡ []
+ltrim-all-ows [] _ = refl
+ltrim-all-ows (x ∷ r) h = let hr : ows_all r ≡ true = grind in grind (ltrim-all-ows r hr)
+
+pub rtrim-ows : (o xs : List ℕ) → ows_all o ≡ true → rtrim (xs ++ o) ≡ rtrim xs
+rtrim-ows [] xs _ = rw (append-nil xs) refl
+rtrim-ows (x ∷ r) xs h =
+    let hr : ows_all r ≡ true = grind in
+    let hx : ows_char x ≡ true = grind in
+    let shape : xs ++ (x ∷ r) ≡ (xs ++ [ x ]) ++ r = sym (append_assoc xs [ x ] r) in
+    rw (shape, rtrim-ows r (xs ++ [ x ]) hr, rtrim-snoc-ows xs x hx) refl
+
+pub rtrim-ends : (v : List ℕ) → ends_vchar v ≡ true → rtrim v ≡ v
+rtrim-ends [] _ = refl
+rtrim-ends (x ∷ []) h = grind
+rtrim-ends (x ∷ (y ∷ s)) h =
+    let tail : ends_vchar (y ∷ s) ≡ true = grind in
+    grind (rtrim-ends (y ∷ s) tail)
+
+-- Completeness: field-name ":" OWS field-value OWS gives back the name and value.
+pub field_line-complete : (n o1 v o2 : List ℕ)
+    → token n ≡ true → ows_all o1 ≡ true → field_value v ≡ true → ows_all o2 ≡ true
+    → field_line (n ++ (58 ∷ (o1 ++ (v ++ o2)))) ≡ Some (n, v)
+field_line-complete n o1 v o2 hn h1 hv h2 =
+    let nn : find 58 n ≡ None = tchars-avoid 58 n refl (grind) in
+    let chars : field_chars (o1 ++ (v ++ o2)) ≡ true =
+      grind (field_chars-append o1 (v ++ o2), field_chars-append v o2, ows-field_chars o1 h1, ows-field_chars o2 h2) in
+    let value : rtrim (ltrim (o1 ++ (v ++ o2))) ≡ v = rw (ltrim-ows o1 (v ++ o2) h1) (trimmed v refl) in
+    rw (find-after-at 58 n _ nn, take-at n _ 58, drop-at n _ 58) (grind (chars, value))
+  where
+    trimmed : (w : List ℕ) → w ≡ v → rtrim (ltrim (w ++ o2)) ≡ v
+    trimmed [] e = rw (ltrim-all-ows o2 h2) (grind)
+    trimmed (c ∷ r) e =
+      let start : ows_char c ≡ false = grind in
+      let kept : ltrim ((c ∷ r) ++ o2) ≡ (c ∷ r) ++ o2 = grind in
+      let ends : ends_vchar (c ∷ r) ≡ true = grind in
+      rw (kept, rtrim-ows o2 (c ∷ r) h2, rtrim-ends (c ∷ r) ends) e
+
+-- Soundness: every accepted field line is field-name ":" OWS field-value OWS.
+pub ltrim-split : (r : List ℕ) → (o : List ℕ) × (r ≡ o ++ ltrim r) × (ows_all o ≡ true)
+ltrim-split [] = ([], refl, refl)
+ltrim-split (x ∷ r) = let rec = ltrim-split r in go (ows_char x) refl rec.0 rec.1 rec.2
+  where
+    go : (b : Bool) → ows_char x ≡ b → (o' : List ℕ) → r ≡ o' ++ ltrim r → ows_all o' ≡ true
+        → (o : List ℕ) × (x ∷ r ≡ o ++ ltrim (x ∷ r)) × (ows_all o ≡ true)
+    go true e o' split h = (x ∷ o', grind (split), grind (h))
+    go false e o' split h = ([], grind, refl)
+
+pub rtrim-split : (r : List ℕ) → (o : List ℕ) × (r ≡ rtrim r ++ o) × (ows_all o ≡ true)
+rtrim-split [] = ([], refl, refl)
+rtrim-split (x ∷ r) =
+    let rec = rtrim-split r in
+    go (ows_char x && eqb (length (rtrim r)) 0) refl rec.0 rec.1 rec.2
+  where
+    go : (b : Bool) → (ows_char x && eqb (length (rtrim r)) 0) ≡ b
+        → (o' : List ℕ) → r ≡ rtrim r ++ o' → ows_all o' ≡ true
+        → (o : List ℕ) × (x ∷ r ≡ rtrim (x ∷ r) ++ o) × (ows_all o ≡ true)
+    go true e o' split h =
+      let empty : rtrim r ≡ [] = grind (length-append) in
+      (x ∷ o', grind (split, empty), grind)
+    go false e o' split h = (o', grind (split), h)
+
+pub ltrim-start : (r : List ℕ) → field_chars r ≡ true → starts_vchar (ltrim r) ≡ true
+ltrim-start [] _ = refl
+ltrim-start (x ∷ r) h = let hr : field_chars r ≡ true = grind in grind (ltrim-start r hr)
+
+pub rtrim-start : (w : List ℕ) → starts_vchar w ≡ true → starts_vchar (rtrim w) ≡ true
+rtrim-start [] h = h
+rtrim-start (x ∷ r) h = grind
+
+pub rtrim-end : (w : List ℕ) → field_chars w ≡ true → ends_vchar (rtrim w) ≡ true
+rtrim-end [] _ = refl
+rtrim-end (x ∷ r) h = let hr : field_chars r ≡ true = grind in grind (rtrim-end r hr)
+
+pub trimmed-value : (r : List ℕ) → field_chars r ≡ true → field_value (rtrim (ltrim r)) ≡ true
+trimmed-value r h =
+    let chars : field_chars (rtrim (ltrim r)) ≡ true = rtrim-field_chars (ltrim r) (ltrim-field_chars r h) in
+    let start : starts_vchar (rtrim (ltrim r)) ≡ true = rtrim-start (ltrim r) (ltrim-start r h) in
+    let end : ends_vchar (rtrim (ltrim r)) ≡ true = rtrim-end (ltrim r) (ltrim-field_chars r h) in
+    grind (chars, start, end)
+
+pub field_line-sound : (l n v : List ℕ) → field_line l ≡ Some (n, v)
+    → (o1 : List ℕ) × (o2 : List ℕ) × (l ≡ n ++ (58 ∷ (o1 ++ (v ++ o2))))
+      × (token n ≡ true) × (ows_all o1 ≡ true) × (field_value v ≡ true) × (ows_all o2 ≡ true)
+field_line-sound l n v e = go (find 58 l) refl e
+  where
+    go : (o : Option ℕ) → find 58 l ≡ o → field_line l ≡ Some (n, v)
+        → (o1 : List ℕ) × (o2 : List ℕ) × (l ≡ n ++ (58 ∷ (o1 ++ (v ++ o2))))
+          × (token n ≡ true) × (ows_all o1 ≡ true) × (field_value v ≡ true) × (ows_all o2 ≡ true)
+    go None f e = absurd (grind)
+    go (Some i) f e =
+      let r = drop (suc i) l in
+      let ok : (token (take i l) && field_chars r) ≡ true = grind in
+      let same : ◌≡◌ {A = Option (List ℕ × List ℕ)} (Some (take i l, rtrim (ltrim r))) (Some (n, v)) = grind in
+      let hn : take i l ≡ n = cc (same) in
+      let hv : rtrim (ltrim r) ≡ v = cc (same) in
+      let chars : field_chars r ≡ true = grind in
+      let left = ltrim-split r in
+      let right = rtrim-split (ltrim r) in
+      let rest : r ≡ left.0 ++ (v ++ right.0) =
+        left.1 ∙ ap (λ z. left.0 ++ z) (right.1 ∙ ap (λ z. z ++ right.0) hv) in
+      let whole : l ≡ n ++ (58 ∷ (left.0 ++ (v ++ right.0))) =
+        find-split-at 58 l i f ∙ ap (λ z. z ++ (58 ∷ r)) hn ∙ ap (λ z. n ++ (58 ∷ z)) rest in
+      (left.0, right.0, whole, rw (← hn) (grind), left.2, rw (← hv) (trimmed-value r chars), right.2)

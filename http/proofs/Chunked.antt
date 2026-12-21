@@ -1,0 +1,508 @@
+-- RFC 9112 7.1: chunked-body = *chunk last-chunk trailer-section CRLF, with
+--   chunk = chunk-size [ chunk-ext ] CRLF chunk-data CRLF, last-chunk = 1*("0") [ chunk-ext ] CRLF,
+--   trailer-section = *( field-line CRLF ).
+-- The scanner finishes on exactly such bodies.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl
+from std.Path use ap, sym, subst, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append
+from Rattle.http.specs use
+    HEXDIG, hexval, ows_char, tchar, find, exts, ext_step, ext_end, hex_from, hex_len, chunk_line, CState,
+    cstep, cscan, cinit, ends_cr, chop, field_line, Wire, wire, wire_ok, wires_ok, fields_wire, field_char,
+    token, ows_all, field_value
+from Rattle.http.crate.proofs.Head use find-append-none, find-cons-none, wire-avoid
+from Rattle.http.crate.proofs.Fields use field_line-complete, field_line-sound
+
+-- A chunk as sent: size digits, extensions, data.
+abbrev pub Chunk : Type 0
+Chunk = List ℕ × List ℕ × List ℕ
+
+abbrev pub hexdigs : List ℕ → Bool
+hexdigs [] = true
+hexdigs (c ∷ rest) = HEXDIG c && hexdigs rest
+
+abbrev pub zeros : List ℕ → Bool
+zeros [] = true
+zeros (c ∷ rest) = eqb c 48 && zeros rest
+
+-- The size names the data's length, which is not zero (a zero size is last-chunk).
+abbrev pub chunk_ok : Chunk → Bool
+chunk_ok c = leb 1 (length c.0) && hexdigs c.0 && exts 0 c.1
+    && eqb (hex_from 0 c.0) (length c.2) && leb 1 (length c.2)
+
+abbrev pub chunks_ok : List Chunk → Bool
+chunks_ok [] = true
+chunks_ok (c ∷ cs) = chunk_ok c && chunks_ok cs
+
+abbrev pub chunk_wire : Chunk → List ℕ
+chunk_wire c = c.0 ++ (c.1 ++ (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ []))))))
+
+abbrev pub chunks_wire : List Chunk → List ℕ
+chunks_wire [] = []
+chunks_wire (c ∷ cs) = chunk_wire c ++ chunks_wire cs
+
+-- chunks, then last-chunk (zeros z, extensions e), then the trailer fields and CRLF.
+abbrev pub chunked_wire : List Chunk → List ℕ → List ℕ → List Wire → List ℕ
+chunked_wire cs z e ts = chunks_wire cs ++ (z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts))))
+
+abbrev pub chunked_ok : List Chunk → List ℕ → List ℕ → List Wire → Bool
+chunked_ok cs z e ts = chunks_ok cs && leb 1 (length z) && zeros z && exts 0 e && wires_ok ts
+
+-- The decoded content.
+abbrev pub content : List Chunk → List ℕ
+content [] = []
+content (c ∷ cs) = c.2 ++ content cs
+
+pub drop-len : (l r : List ℕ) → drop (length l) (l ++ r) ≡ r
+drop-len [] r = refl
+drop-len (x ∷ l) r = drop-len l r
+
+pub take-len : (l r : List ℕ) → take (length l) (l ++ r) ≡ l
+take-len [] r = grind
+take-len (x ∷ l) r = grind (take-len l r)
+
+pub ends-cr-snoc : (l : List ℕ) → ends_cr (l ++ [ 13 ]) ≡ true
+ends-cr-snoc l = grind (length-append, drop-len l [ 13 ])
+
+pub chop-snoc : (l : List ℕ) (x : ℕ) → chop (l ++ [ x ]) ≡ l
+chop-snoc l x = grind (length-append, take-len l [ x ])
+
+pub step-crlf : (c st : ℕ) → eqb c 10 || eqb c 13 ≡ true → ext_step st c ≡ None
+step-crlf c st hc = grind
+
+-- No extension contains CR or LF, and none starts with a hex digit.
+pub exts-avoid : (c : ℕ) → eqb c 10 || eqb c 13 ≡ true → (st : ℕ) (xs : List ℕ) → exts st xs ≡ true → find c xs ≡ None
+exts-avoid c hc st [] _ = refl
+exts-avoid c hc st (x ∷ r) h = go (ext_step st x) refl (λ st'. exts-avoid c hc st' r)
+  where
+    go : (o : Option ℕ) → ext_step st x ≡ o → ((st' : ℕ) → exts st' r ≡ true → find c r ≡ None) → find c (x ∷ r) ≡ None
+    go None e _ = absurd (grind (h, e))
+    go (Some st') e k =
+      let hr : exts st' r ≡ true = grind (h, e) in
+      let hx : eqb x c ≡ false = grind (e, step-crlf c st hc) in
+      find-cons-none c x r hx (k st' hr)
+
+pub exts-head : (y : ℕ) (r : List ℕ) → exts 0 (y ∷ r) ≡ true → HEXDIG y ≡ false
+exts-head y r h = grind
+
+pub hexdigs-avoid : (c : ℕ) → HEXDIG c ≡ false → (xs : List ℕ) → hexdigs xs ≡ true → find c xs ≡ None
+hexdigs-avoid c hc [] _ = refl
+hexdigs-avoid c hc (x ∷ r) h = grind (hexdigs-avoid c hc r (grind))
+
+pub hex_len-append : (sz ext : List ℕ) → hexdigs sz ≡ true → exts 0 ext ≡ true → hex_len (sz ++ ext) ≡ length sz
+hex_len-append [] [] _ _ = refl
+hex_len-append [] (y ∷ r) _ he = grind (exts-head y r he)
+hex_len-append (x ∷ r) ext hs he = grind (hex_len-append r ext (grind) he)
+
+pub chunk_line-wire : (sz ext : List ℕ) → leb 1 (length sz) ≡ true → hexdigs sz ≡ true → exts 0 ext ≡ true
+    → chunk_line (sz ++ ext) ≡ Some (hex_from 0 sz)
+chunk_line-wire sz ext h1 hs he =
+    let len = hex_len-append sz ext hs he in
+    grind (len, take-len sz ext, drop-len sz ext, h1, he)
+
+pub hex-zeros : (z : List ℕ) → zeros z ≡ true → hex_from 0 z ≡ 0
+hex-zeros [] _ = refl
+hex-zeros (x ∷ r) h = grind (hex-zeros r (grind))
+
+pub zeros-hex : (z : List ℕ) → zeros z ≡ true → hexdigs z ≡ true
+zeros-hex [] _ = refl
+zeros-hex (x ∷ r) h = grind (zeros-hex r (grind))
+
+-- Bytes of a line before its CRLF go to the line buffer.
+pub line0 : (l xs rest : List ℕ) → find 10 xs ≡ None → cscan (0, l, 0) (xs ++ rest) ≡ cscan (0, l ++ xs, 0) rest
+line0 l [] rest _ = rw (append-nil l) refl
+line0 l (x ∷ r) rest h =
+    let hr : find 10 r ≡ None = grind in
+    let step : cstep (0, l, 0) x ≡ (0, l ++ [ x ], 0) = grind in
+    grind (step, line0 (l ++ [ x ]) r rest hr, append_assoc l [ x ] r)
+
+pub line4 : (l xs rest : List ℕ) → find 10 xs ≡ None → cscan (4, l, 0) (xs ++ rest) ≡ cscan (4, l ++ xs, 0) rest
+line4 l [] rest _ = rw (append-nil l) refl
+line4 l (x ∷ r) rest h =
+    let hr : find 10 r ≡ None = grind in
+    let step : cstep (4, l, 0) x ≡ (4, l ++ [ x ], 0) = grind in
+    grind (step, line4 (l ++ [ x ]) r rest hr, append_assoc l [ x ] r)
+
+-- chunk-data: exactly the declared number of bytes, whatever they are.
+pub data-run : (d rest : List ℕ) → leb 1 (length d) ≡ true → cscan (1, [], length d) (d ++ rest) ≡ cscan (2, [], 0) rest
+data-run [] rest h = absurd (grind)
+data-run (x ∷ []) rest _ = refl
+data-run (x ∷ (y ∷ r)) rest _ = grind (data-run (y ∷ r) rest (grind))
+
+-- A size line: the line, then CR LF, is read as its size.
+pub size-line : (l rest : List ℕ) → find 10 l ≡ None
+    → cscan (0, [], 0) (l ++ (13 ∷ (10 ∷ rest)))
+      ≡ cscan (elim (chunk_line l) [ None ↦ (6, [], 0) | Some n ↦ cond (eqb n 0) (4, [], 0) (1, [], n) ]) rest
+size-line l rest h =
+    let run = line0 [] l (13 ∷ (10 ∷ rest)) h in
+    grind (run, ends-cr-snoc l, chop-snoc l 13)
+
+pub chunk-run : (c : Chunk) (rest : List ℕ) → chunk_ok c ≡ true
+    → cscan (0, [], 0) (chunk_wire c ++ rest) ≡ cscan (0, [], 0) rest
+chunk-run c rest ok =
+    let h1 : leb 1 (length c.0) ≡ true = grind in
+    let hs : hexdigs c.0 ≡ true = grind in
+    let he : exts 0 c.1 ≡ true = grind in
+    let n10 : find 10 (c.0 ++ c.1) ≡ None =
+      find-append-none 10 c.0 c.1 (hexdigs-avoid 10 refl c.0 hs) (exts-avoid 10 refl 0 c.1 he) in
+    let size : chunk_line (c.0 ++ c.1) ≡ Some (length c.2) = chunk_line-wire c.0 c.1 h1 hs he ∙ grind in
+    let shape : chunk_wire c ++ rest ≡ (c.0 ++ c.1) ++ (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ rest))))) =
+      append_assoc c.0 (c.1 ++ (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ [])))))) rest
+      ∙ ap (λ w. c.0 ++ w) (append_assoc c.1 (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ []))))) rest
+          ∙ ap (λ w. c.1 ++ (13 ∷ (10 ∷ w))) (append_assoc c.2 (13 ∷ (10 ∷ [])) rest))
+      ∙ sym (append_assoc c.0 c.1 (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ rest)))))) in
+    let line = size-line (c.0 ++ c.1) (c.2 ++ (13 ∷ (10 ∷ rest))) n10 in
+    let body = data-run c.2 (13 ∷ (10 ∷ rest)) (grind) in
+    rw (shape) (line ∙ grind (size, body))
+
+pub chunks-run : (cs : List Chunk) (rest : List ℕ) → chunks_ok cs ≡ true
+    → cscan (0, [], 0) (chunks_wire cs ++ rest) ≡ cscan (0, [], 0) rest
+chunks-run [] rest _ = refl
+chunks-run (c ∷ cs) rest ok =
+    rw (append_assoc (chunk_wire c) (chunks_wire cs) rest)
+      (chunk-run c (chunks_wire cs ++ rest) (grind) ∙ chunks-run cs rest (grind))
+
+pub trailer-run : (ts : List Wire) → wires_ok ts ≡ true → cscan (4, [], 0) (fields_wire ts) ≡ (5, [], 0)
+trailer-run [] _ = refl
+trailer-run (f ∷ fs) ok =
+    let hf : wire_ok f ≡ true = grind in
+    let n10 : find 10 (wire f) ≡ None = wire-avoid 10 refl refl refl f hf in
+    let parsed : field_line (wire f) ≡ Some (f.0, f.2) = field_line-complete f.0 f.1 f.2 f.3 (grind) (grind) (grind) (grind) in
+    let long : eqb (length (wire f ++ [ 13 ])) 1 ≡ false = grind (length-append) in
+    let run = line4 [] (wire f) (13 ∷ (10 ∷ fields_wire fs)) n10 in
+    run ∙ grind (ends-cr-snoc (wire f), chop-snoc (wire f) 13, parsed, long, trailer-run fs (grind))
+
+-- Completeness: the scanner finishes on every well-formed chunked body.
+pub chunked-complete : (cs : List Chunk) (z e : List ℕ) (ts : List Wire) → chunked_ok cs z e ts ≡ true
+    → cscan cinit (chunked_wire cs z e ts) ≡ (5, [], 0)
+chunked-complete cs z e ts ok =
+    let hz : zeros z ≡ true = grind in
+    let he : exts 0 e ≡ true = grind in
+    let n10 : find 10 (z ++ e) ≡ None =
+      find-append-none 10 z e (hexdigs-avoid 10 refl z (zeros-hex z hz)) (exts-avoid 10 refl 0 e he) in
+    let size : chunk_line (z ++ e) ≡ Some 0 = chunk_line-wire z e (grind) (zeros-hex z hz) he ∙ ap Some (hex-zeros z hz) in
+    let shape : z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts))) ≡ (z ++ e) ++ (13 ∷ (10 ∷ fields_wire ts)) = sym (append_assoc z e _) in
+    let last = size-line (z ++ e) (fields_wire ts) n10 in
+    chunks-run cs _ (grind) ∙ rw (shape) (last ∙ grind (size, trailer-run ts (grind)))
+
+-- Soundness. A finished scan is a well-formed chunked body, then whatever bytes
+-- follow it (the reader stops at the first finished state, so there are none).
+abbrev pub Done : List ℕ → Type 0
+Done xs = (cs : List Chunk) × (z : List ℕ) × (e : List ℕ) × (ts : List Wire) × (extra : List ℕ)
+    × (chunked_ok cs z e ts ≡ true) × (xs ≡ chunked_wire cs z e ts ++ extra)
+
+pub bad-stays : (xs : List ℕ) → cscan (6, [], 0) xs ≡ (6, [], 0)
+bad-stays [] = refl
+bad-stays (x ∷ r) = bad-stays r
+
+pub done-stays : (xs : List ℕ) → cscan (5, [], 0) xs ≡ (5, [], 0)
+done-stays [] = refl
+done-stays (x ∷ r) = done-stays r
+
+pub take-drop : (k : ℕ) (l : List ℕ) → take k l ++ drop k l ≡ l
+take-drop zero l = grind
+take-drop (suc k) [] = grind
+take-drop (suc k) (x ∷ r) = grind (take-drop k r)
+
+pub hexdigs-take : (l : List ℕ) → hexdigs (take (hex_len l) l) ≡ true
+hexdigs-take [] = grind
+hexdigs-take (x ∷ r) = go (HEXDIG x) refl (hexdigs-take r)
+  where
+    go : (c : Bool) → HEXDIG x ≡ c → hexdigs (take (hex_len r) r) ≡ true → hexdigs (take (hex_len (x ∷ r)) (x ∷ r)) ≡ true
+    go true c k = grind (k)
+    go false c _ = grind
+
+pub len-take-hex : (l : List ℕ) → length (take (hex_len l) l) ≡ hex_len l
+len-take-hex [] = grind
+len-take-hex (x ∷ r) = go (HEXDIG x) refl (len-take-hex r)
+  where
+    go : (c : Bool) → HEXDIG x ≡ c → length (take (hex_len r) r) ≡ hex_len r → length (take (hex_len (x ∷ r)) (x ∷ r)) ≡ hex_len (x ∷ r)
+    go true c k = grind (k)
+    go false c _ = grind
+
+pub chunk_line-sound : (l : List ℕ) (n : ℕ) → chunk_line l ≡ Some n
+    → (sz : List ℕ) × (ext : List ℕ) × (l ≡ sz ++ ext) × (leb 1 (length sz) ≡ true)
+      × (hexdigs sz ≡ true) × (exts 0 ext ≡ true) × (hex_from 0 sz ≡ n)
+chunk_line-sound l n e =
+    (take (hex_len l) l, drop (hex_len l) l, sym (take-drop (hex_len l) l),
+     grind (len-take-hex l, e), hexdigs-take l, grind (e), grind (e))
+
+pub hex-pos : (acc : ℕ) (xs : List ℕ) → leb 1 acc ≡ true → leb 1 (hex_from acc xs) ≡ true
+hex-pos acc [] h = h
+hex-pos acc (x ∷ r) h = hex-pos (cond (leb 65536 acc) acc (acc * 16 + hexval x)) r (grind)
+
+pub zeros-of-hex : (xs : List ℕ) → hexdigs xs ≡ true → hex_from 0 xs ≡ 0 → zeros xs ≡ true
+zeros-of-hex [] _ _ = refl
+zeros-of-hex (x ∷ r) hs h0 = go (leb 1 (hexval x)) refl (zeros-of-hex r (grind))
+  where
+    go : (c : Bool) → leb 1 (hexval x) ≡ c → (hex_from 0 r ≡ 0 → zeros r ≡ true) → zeros (x ∷ r) ≡ true
+    go true c _ = absurd (grind (hex-pos (hexval x) r c, h0))
+    go false c k = grind (k (grind (h0, c)), hs, c)
+
+pub cr-split : (l : List ℕ) → ends_cr l ≡ true → l ≡ chop l ++ [ 13 ]
+cr-split [] h = absurd (grind)
+cr-split (x ∷ []) h = grind
+cr-split (x ∷ (y ∷ r)) h = grind (cr-split (y ∷ r) (grind (h)))
+
+abbrev pub TrailerOut : List ℕ → List ℕ → Type 0
+TrailerOut l rest = (ts : List Wire) × (extra : List ℕ) × (wires_ok ts ≡ true) × (l ++ rest ≡ fields_wire ts ++ extra)
+
+-- A trailer line ended by LF: done when it is the empty line, else one field more.
+trailer-lf : (l r : List ℕ) → find 10 l ≡ None → (cscan (cstep (4, l, 0) 10) r).0 ≡ 5
+    → ((cscan (4, [], 0) r).0 ≡ 5 → TrailerOut [] r)
+    → TrailerOut l (10 ∷ r)
+trailer-lf l r n h k = go (ends_cr l) refl
+  where
+    go : (c : Bool) → ends_cr l ≡ c → TrailerOut l (10 ∷ r)
+    go false c = absurd (grind (h, c, bad-stays r))
+    go true c =
+      let shape : l ≡ chop l ++ [ 13 ] = cr-split l c in
+      go1 (eqb (length l) 1) refl shape
+      where
+        go1 : (d : Bool) → eqb (length l) 1 ≡ d → l ≡ chop l ++ [ 13 ] → TrailerOut l (10 ∷ r)
+        go1 true d shape =
+          let one : l ≡ [ 13 ] = grind (shape, d, length-append) in
+          ([], r, refl, grind (one))
+        go1 false d shape = go2 (field_line (chop l)) refl shape
+          where
+            go2 : (o : Option (List ℕ × List ℕ)) → field_line (chop l) ≡ o → l ≡ chop l ++ [ 13 ] → TrailerOut l (10 ∷ r)
+            go2 None e shape = absurd (grind (h, c, d, e, bad-stays r))
+            go2 (Some p) e shape =
+              let fl = field_line-sound (chop l) p.0 p.1 e in
+              let next : (cscan (4, [], 0) r).0 ≡ 5 = grind (h, c, d, e) in
+              let out = k next in
+              let f : Wire = (p.0, fl.0, p.1, fl.1) in
+              let wf : wire f ≡ chop l = sym fl.2 in
+              let ok : wire_ok f ≡ true = grind (fl.3, fl.4, fl.5, fl.6) in
+              let bytes : l ++ (10 ∷ r) ≡ fields_wire (f ∷ out.0) ++ out.1 =
+                ap (λ w. w ++ (10 ∷ r)) shape
+                ∙ append_assoc (chop l) [ 13 ] (10 ∷ r)
+                ∙ ap (λ w. w ++ (13 ∷ (10 ∷ r))) (sym wf)
+                ∙ ap (λ w. wire f ++ (13 ∷ (10 ∷ w))) out.3
+                ∙ sym (append_assoc (wire f) (13 ∷ (10 ∷ fields_wire out.0)) out.1) in
+              (f ∷ out.0, out.1, grind (ok, out.2), bytes)
+
+pub trailer-sound : (rest l : List ℕ) → find 10 l ≡ None → (cscan (4, l, 0) rest).0 ≡ 5 → TrailerOut l rest
+trailer-sound [] l _ h = absurd (grind (h))
+trailer-sound (b ∷ r) l n h = go (eqb b 10) refl (λ l'. trailer-sound r l')
+  where
+    go : (c : Bool) → eqb b 10 ≡ c → ((l' : List ℕ) → find 10 l' ≡ None → (cscan (4, l', 0) r).0 ≡ 5 → TrailerOut l' r)
+      → TrailerOut l (b ∷ r)
+    go true c k =
+      let is : b ≡ 10 = grind (c) in
+      subst (λ x. TrailerOut l (x ∷ r)) (sym is)
+        (trailer-lf l r n (grind (h, is)) (k [] refl))
+    go false c k =
+      let n' : find 10 (l ++ [ b ]) ≡ None = find-append-none 10 l [ b ] n (grind (c)) in
+      let out = k (l ++ [ b ]) n' (grind (h, c)) in
+      (out.0, out.1, out.2, sym (append_assoc l [ b ] r) ∙ out.3)
+
+-- chunk-data: n bytes, then CRLF, then a size line.
+abbrev pub DataOut : ℕ → List ℕ → Type 0
+DataOut n rest = (d : List ℕ) × (r' : List ℕ) × (length d ≡ n) × (rest ≡ d ++ (13 ∷ (10 ∷ r')))
+    × ((cscan (0, [], 0) r').0 ≡ 5)
+
+pub data-sound : (rest : List ℕ) (n : ℕ) → leb 1 n ≡ true → (cscan (1, [], n) rest).0 ≡ 5 → DataOut n rest
+data-sound [] n _ h = absurd (grind (h))
+data-sound (b ∷ r) n p h = go (eqb n 1) refl (data-sound r (n - 1))
+  where
+    go : (c : Bool) → eqb n 1 ≡ c → (leb 1 (n - 1) ≡ true → (cscan (1, [], n - 1) r).0 ≡ 5 → DataOut (n - 1) r)
+      → DataOut n (b ∷ r)
+    go true c _ = tail r refl
+      where
+        tail : (q : List ℕ) → r ≡ q → DataOut n (b ∷ r)
+        tail [] e = absurd (grind (h, c, e))
+        tail (x ∷ []) e = absurd (grind (h, c, e, bad-stays []))
+        tail (x ∷ (y ∷ q)) e =
+          let hx : x ≡ 13 = grind (h, c, e, bad-stays (y ∷ q)) in
+          let hy : y ≡ 10 = grind (h, c, e, hx, bad-stays q) in
+          ([ b ], q, grind (c), grind (e, hx, hy), grind (h, c, e, hx, hy))
+    go false c k =
+      let out = k (grind (p, c)) (grind (h, c, p)) in
+      (b ∷ out.0, out.1, grind (out.2, p), ap (λ w. b ∷ w) out.3, out.4)
+
+pub line-shape : (sz ext d : List ℕ) → ((sz ++ ext) ++ [ 13 ]) ++ (10 ∷ d) ≡ sz ++ (ext ++ (13 ∷ (10 ∷ d)))
+line-shape sz ext d = append_assoc (sz ++ ext) [ 13 ] (10 ∷ d) ∙ append_assoc sz ext (13 ∷ (10 ∷ d))
+
+pub tail-shape : (sz ext f x : List ℕ) → (sz ++ (ext ++ (13 ∷ (10 ∷ f)))) ++ x ≡ sz ++ (ext ++ (13 ∷ (10 ∷ (f ++ x))))
+tail-shape sz ext f x = append_assoc sz _ x ∙ ap (λ w. sz ++ w) (append_assoc ext (13 ∷ (10 ∷ f)) x)
+
+pub chunk-shape : (c : Chunk) (r' : List ℕ)
+    → c.0 ++ (c.1 ++ (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ r')))))) ≡ chunk_wire c ++ r'
+chunk-shape c r' = sym (tail-shape c.0 c.1 (c.2 ++ (13 ∷ (10 ∷ []))) r' ∙ ap (λ w. c.0 ++ (c.1 ++ (13 ∷ (10 ∷ w)))) (append_assoc c.2 (13 ∷ (10 ∷ [])) r'))
+
+pub cons-shape : (c : Chunk) (cs : List Chunk) (z e : List ℕ) (ts : List Wire) (x : List ℕ)
+    → chunk_wire c ++ (chunked_wire cs z e ts ++ x) ≡ chunked_wire (c ∷ cs) z e ts ++ x
+cons-shape c cs z e ts x =
+    ap (λ w. chunk_wire c ++ w) (append_assoc (chunks_wire cs) _ x)
+    ∙ sym (append_assoc (chunk_wire c) (chunks_wire cs) _)
+    ∙ sym (append_assoc (chunk_wire c ++ chunks_wire cs) _ x)
+
+-- A size line ended by LF: last-chunk then trailers, or a chunk then more.
+size-lf : (k : ℕ) (l r : List ℕ) → length r ≤ k → (cscan (cstep (0, l, 0) 10) r).0 ≡ 5
+    → ((r' : List ℕ) → length r' ≤ k → (cscan (0, [], 0) r').0 ≡ 5 → Done r')
+    → Done (l ++ (10 ∷ r))
+size-lf k l r hk h rec = go (ends_cr l) refl
+  where
+    go : (c : Bool) → ends_cr l ≡ c → Done (l ++ (10 ∷ r))
+    go false c = absurd (grind (h, c, bad-stays r))
+    go true c = go1 (chunk_line (chop l)) refl (cr-split l c)
+      where
+        go1 : (o : Option ℕ) → chunk_line (chop l) ≡ o → l ≡ chop l ++ [ 13 ] → Done (l ++ (10 ∷ r))
+        go1 None e _ = absurd (grind (h, c, e, bad-stays r))
+        go1 (Some m) e shape =
+          let cl = chunk_line-sound (chop l) m e in
+          let whole : l ≡ (cl.0 ++ cl.1) ++ [ 13 ] = shape ∙ ap (λ w. w ++ [ 13 ]) cl.2 in
+          go2 (eqb m 0) refl cl.0 cl.1 whole cl.3 cl.4 cl.5 cl.6
+          where
+            go2 : (d : Bool) → eqb m 0 ≡ d → (sz ext : List ℕ) → l ≡ (sz ++ ext) ++ [ 13 ]
+              → leb 1 (length sz) ≡ true → hexdigs sz ≡ true → exts 0 ext ≡ true → hex_from 0 sz ≡ m
+              → Done (l ++ (10 ∷ r))
+            go2 true d sz ext whole h1 hs hx hv =
+              let t = trailer-sound r [] refl (grind (h, c, e, d)) in
+              let z0 : hex_from 0 sz ≡ 0 = hv ∙ grind (d) in
+              let ok : chunked_ok [] sz ext t.0 ≡ true = grind (h1, zeros-of-hex sz hs z0, hx, t.2) in
+              let bytes : l ++ (10 ∷ r) ≡ chunked_wire [] sz ext t.0 ++ t.1 =
+                ap (λ w. w ++ (10 ∷ r)) whole ∙ line-shape sz ext r
+                ∙ ap (λ w. sz ++ (ext ++ (13 ∷ (10 ∷ w)))) t.3
+                ∙ sym (tail-shape sz ext (fields_wire t.0) t.1) in
+              ([], sz, ext, t.0, t.1, ok, bytes)
+            go2 false d sz ext whole h1 hs hx hv =
+              let pos : leb 1 m ≡ true = grind (d) in
+              let dt = data-sound r m pos (grind (h, c, e, d)) in
+              let shorter : length dt.1 ≤ k = grind (hk, dt.3, length-append) in
+              let more = rec dt.1 shorter dt.4 in
+              let ch : Chunk = (sz, ext, dt.0) in
+              let cok : chunk_ok ch ≡ true = grind (h1, hs, hx, hv, dt.2, pos) in
+              let ok : chunked_ok (ch ∷ more.0) more.1 more.2 more.3 ≡ true = grind (cok, more.5) in
+              let bytes : l ++ (10 ∷ r) ≡ chunked_wire (ch ∷ more.0) more.1 more.2 more.3 ++ more.4 =
+                ap (λ w. w ++ (10 ∷ r)) whole ∙ line-shape sz ext r
+                ∙ ap (λ w. sz ++ (ext ++ (13 ∷ (10 ∷ w)))) dt.3
+                ∙ chunk-shape ch dt.1
+                ∙ ap (λ w. chunk_wire ch ++ w) more.6
+                ∙ cons-shape ch more.0 more.1 more.2 more.3 more.4 in
+              (ch ∷ more.0, more.1, more.2, more.3, more.4, ok, bytes)
+
+pub size-sound : (k : ℕ) (rest l : List ℕ) → length rest ≤ k → find 10 l ≡ None
+    → (cscan (0, l, 0) rest).0 ≡ 5 → Done (l ++ rest)
+size-sound zero [] l _ _ h = absurd (grind (h))
+size-sound zero (b ∷ r) l hk _ _ = absurd (grind (hk))
+size-sound (suc k) [] l _ _ h = absurd (grind (h))
+size-sound (suc k) (b ∷ r) l hk n h = go (eqb b 10) refl (λ r' l'. size-sound k r' l')
+  where
+    go : (c : Bool) → eqb b 10 ≡ c
+      → ((r' l' : List ℕ) → length r' ≤ k → find 10 l' ≡ None → (cscan (0, l', 0) r').0 ≡ 5 → Done (l' ++ r'))
+      → Done (l ++ (b ∷ r))
+    go true c rec =
+      let is : b ≡ 10 = grind (c) in
+      subst (λ x. Done (l ++ (x ∷ r))) (sym is)
+        (size-lf k l r (grind (hk)) (grind (h, is)) (λ r' hr' h'. rec r' [] hr' refl h'))
+    go false c rec =
+      let n' : find 10 (l ++ [ b ]) ≡ None = find-append-none 10 l [ b ] n (grind (c)) in
+      subst Done (append_assoc l [ b ] r) (rec r (l ++ [ b ]) (grind (hk)) n' (grind (h, c)))
+
+-- Soundness: a finished scan is a well-formed chunked body, then what follows it.
+pub chunked-sound : (b : List ℕ) → (cscan cinit b).0 ≡ 5 → Done b
+chunked-sound b h = size-sound (length b) b [] (grind) refl h
+
+-- No early finish: on a well-formed body, every state before the last byte is
+-- neither finished nor malformed, so the reader stops exactly at the body's end.
+abbrev pub live : CState → Bool
+live s = not (eqb s.0 5 || eqb s.0 6)
+
+-- The state before each byte of xs is live.
+abbrev pub live_run : CState → List ℕ → Bool
+live_run s [] = true
+live_run s (b ∷ r) = live s && live_run (cstep s b) r
+
+pub live-append : (s : CState) (xs ys : List ℕ) → live_run s (xs ++ ys) ≡ (live_run s xs && live_run (cscan s xs) ys)
+live-append s [] ys = grind
+live-append s (x ∷ r) ys = grind (live-append (cstep s x) r ys)
+
+pub line0-live : (l xs : List ℕ) → find 10 xs ≡ None → live_run (0, l, 0) xs ≡ true
+line0-live l [] _ = refl
+line0-live l (x ∷ r) h = grind (line0-live (l ++ [ x ]) r (grind))
+
+pub line4-live : (l xs : List ℕ) → find 10 xs ≡ None → live_run (4, l, 0) xs ≡ true
+line4-live l [] _ = refl
+line4-live l (x ∷ r) h = grind (line4-live (l ++ [ x ]) r (grind))
+
+pub data-live : (d : List ℕ) → leb 1 (length d) ≡ true → live_run (1, [], length d) d ≡ true
+data-live [] h = absurd (grind)
+data-live (x ∷ []) _ = refl
+data-live (x ∷ (y ∷ r)) _ = grind (data-live (y ∷ r) (grind))
+
+-- A line, then CR LF, from a phase-0 or phase-4 start: all live.
+pub crlf-live0 : (l : List ℕ) → find 10 l ≡ None → live_run (0, [], 0) (l ++ (13 ∷ (10 ∷ []))) ≡ true
+crlf-live0 l h = grind (live-append (0, [], 0) l (13 ∷ (10 ∷ [])), line0-live [] l h, line0 [] l [] h, append-nil l)
+
+pub crlf-live4 : (l : List ℕ) → find 10 l ≡ None → live_run (4, [], 0) (l ++ (13 ∷ (10 ∷ []))) ≡ true
+crlf-live4 l h = grind (live-append (4, [], 0) l (13 ∷ (10 ∷ [])), line4-live [] l h, line4 [] l [] h, append-nil l)
+
+pub chunk-live : (c : Chunk) → chunk_ok c ≡ true → live_run (0, [], 0) (chunk_wire c) ≡ true
+chunk-live c ok =
+    let h1 : leb 1 (length c.0) ≡ true = grind in
+    let hs : hexdigs c.0 ≡ true = grind in
+    let he : exts 0 c.1 ≡ true = grind in
+    let n10 : find 10 (c.0 ++ c.1) ≡ None =
+      find-append-none 10 c.0 c.1 (hexdigs-avoid 10 refl c.0 hs) (exts-avoid 10 refl 0 c.1 he) in
+    let size : chunk_line (c.0 ++ c.1) ≡ Some (length c.2) = chunk_line-wire c.0 c.1 h1 hs he ∙ grind in
+    let line : (c.0 ++ c.1) ++ (13 ∷ (10 ∷ [])) ≡ c.0 ++ (c.1 ++ (13 ∷ (10 ∷ []))) = append_assoc c.0 c.1 _ in
+    let shape : chunk_wire c ≡ ((c.0 ++ c.1) ++ (13 ∷ (10 ∷ []))) ++ (c.2 ++ (13 ∷ (10 ∷ []))) =
+      sym (append_assoc (c.0 ++ c.1) (13 ∷ (10 ∷ [])) (c.2 ++ (13 ∷ (10 ∷ [])))
+        ∙ append_assoc c.0 c.1 (13 ∷ (10 ∷ (c.2 ++ (13 ∷ (10 ∷ [])))))) in
+    let first = crlf-live0 (c.0 ++ c.1) n10 in
+    let after : cscan (0, [], 0) ((c.0 ++ c.1) ++ (13 ∷ (10 ∷ []))) ≡ (1, [], length c.2) =
+      size-line (c.0 ++ c.1) [] n10 ∙ grind (size) in
+    let body = data-live c.2 (grind) in
+    let ends : cscan (1, [], length c.2) c.2 ≡ (2, [], 0) =
+      sym (ap (λ w. cscan (1, [], length c.2) w) (append-nil c.2)) ∙ data-run c.2 [] (grind) in
+    let rest : live_run (1, [], length c.2) (c.2 ++ (13 ∷ (10 ∷ []))) ≡ true =
+      grind (live-append (1, [], length c.2) c.2 (13 ∷ (10 ∷ [])), body, ends) in
+    rw (shape) (grind (live-append (0, [], 0) ((c.0 ++ c.1) ++ (13 ∷ (10 ∷ []))) (c.2 ++ (13 ∷ (10 ∷ []))), first, after, rest))
+
+pub chunks-live : (cs : List Chunk) → chunks_ok cs ≡ true → live_run (0, [], 0) (chunks_wire cs) ≡ true
+chunks-live [] _ = refl
+chunks-live (c ∷ cs) ok =
+    let after : cscan (0, [], 0) (chunk_wire c) ≡ (0, [], 0) =
+      sym (ap (λ w. cscan (0, [], 0) w) (append-nil (chunk_wire c))) ∙ chunk-run c [] (grind) in
+    grind (live-append (0, [], 0) (chunk_wire c) (chunks_wire cs), chunk-live c (grind), after, chunks-live cs (grind))
+
+pub chunks-end : (cs : List Chunk) → chunks_ok cs ≡ true → cscan (0, [], 0) (chunks_wire cs) ≡ (0, [], 0)
+chunks-end cs ok = sym (ap (λ w. cscan (0, [], 0) w) (append-nil (chunks_wire cs))) ∙ chunks-run cs [] ok
+
+pub trailer-live : (ts : List Wire) → wires_ok ts ≡ true → live_run (4, [], 0) (fields_wire ts) ≡ true
+trailer-live [] _ = refl
+trailer-live (f ∷ fs) ok =
+    let hf : wire_ok f ≡ true = grind in
+    let n10 : find 10 (wire f) ≡ None = wire-avoid 10 refl refl refl f hf in
+    let parsed : field_line (wire f) ≡ Some (f.0, f.2) = field_line-complete f.0 f.1 f.2 f.3 (grind) (grind) (grind) (grind) in
+    let long : eqb (length (wire f ++ [ 13 ])) 1 ≡ false = grind (length-append) in
+    let after : cscan (4, [], 0) (wire f ++ (13 ∷ (10 ∷ []))) ≡ (4, [], 0) =
+      line4 [] (wire f) (13 ∷ (10 ∷ [])) n10 ∙ grind (ends-cr-snoc (wire f), chop-snoc (wire f) 13, parsed, long) in
+    let shape : fields_wire (f ∷ fs) ≡ (wire f ++ (13 ∷ (10 ∷ []))) ++ fields_wire fs =
+      sym (append_assoc (wire f) (13 ∷ (10 ∷ [])) (fields_wire fs)) in
+    rw (shape) (grind (live-append (4, [], 0) (wire f ++ (13 ∷ (10 ∷ []))) (fields_wire fs),
+      crlf-live4 (wire f) n10, after, trailer-live fs (grind)))
+
+-- No early finish: every proper prefix of a well-formed chunked body leaves the
+-- scanner neither finished nor malformed.
+pub chunked-no-early : (cs : List Chunk) (z e : List ℕ) (ts : List Wire) → chunked_ok cs z e ts ≡ true
+    → live_run cinit (chunked_wire cs z e ts) ≡ true
+chunked-no-early cs z e ts ok =
+    let hz : zeros z ≡ true = grind in
+    let he : exts 0 e ≡ true = grind in
+    let n10 : find 10 (z ++ e) ≡ None =
+      find-append-none 10 z e (hexdigs-avoid 10 refl z (zeros-hex z hz)) (exts-avoid 10 refl 0 e he) in
+    let size : chunk_line (z ++ e) ≡ Some 0 = chunk_line-wire z e (grind) (zeros-hex z hz) he ∙ ap Some (hex-zeros z hz) in
+    let last : cscan (0, [], 0) ((z ++ e) ++ (13 ∷ (10 ∷ []))) ≡ (4, [], 0) = size-line (z ++ e) [] n10 ∙ grind (size) in
+    let tail : z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts))) ≡ ((z ++ e) ++ (13 ∷ (10 ∷ []))) ++ fields_wire ts =
+      sym (append_assoc z e _) ∙ sym (append_assoc (z ++ e) (13 ∷ (10 ∷ [])) (fields_wire ts)) in
+    let rest : live_run (0, [], 0) (z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts)))) ≡ true =
+      rw (tail) (grind (live-append (0, [], 0) ((z ++ e) ++ (13 ∷ (10 ∷ []))) (fields_wire ts),
+        crlf-live0 (z ++ e) n10, last, trailer-live ts (grind))) in
+    grind (live-append (0, [], 0) (chunks_wire cs) (z ++ (e ++ (13 ∷ (10 ∷ fields_wire ts)))),
+      chunks-live cs (grind), chunks-end cs (grind), rest)

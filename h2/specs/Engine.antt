@@ -1,0 +1,478 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.h2.specs use
+    frame_parse, payload, flag, body_of, body_start, body_len, be4, b2, b4, u31, Fr, render, render_all, strm, conn, accept,
+    MAX_STREAMS, MAX_LIST, MAX_FRAME, NO_ERROR, PROTOCOL_ERROR, FLOW_CONTROL_ERROR, STREAM_CLOSED, REFUSED_STREAM,
+    ENHANCE_YOUR_CALM, DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION,
+    END_STREAM, END_HEADERS, ACK
+
+-- The HTTP/2 connection engine of a server that never pushes (RFC 9113 §3.4, §5, §6), as a pure
+-- function: a state and the bytes received give the bytes to send, an event and the next state.
+-- Part 1: frames and streams. Header blocks are opaque bytes here; HPACK decodes them (part 2).
+
+-- ---- Limits (D3) ----
+
+-- A window w is held as w + 2^31, so that it stays a natural when §6.9.2 makes it negative.
+abbrev pub BIAS : ℕ
+BIAS = 2147483648
+
+-- §6.9.1: "A sender MUST NOT allow a flow-control window to exceed 2^31-1 octets."
+abbrev pub MAX_WINDOW : ℕ
+MAX_WINDOW = 2147483647
+
+-- §6.9.2: every window starts at 65535 until SETTINGS_INITIAL_WINDOW_SIZE says otherwise.
+abbrev pub INIT_WINDOW : ℕ
+INIT_WINDOW = 65535
+
+-- A header block (HEADERS and its CONTINUATIONs) holds at most the list size we advertise.
+abbrev pub MAX_BLOCK : ℕ
+MAX_BLOCK = MAX_LIST
+
+-- Flood counters, per connection (CVE-2023-44487 rapid reset, PING, SETTINGS and empty frame floods).
+abbrev pub MAX_RESETS : ℕ
+MAX_RESETS = 1000
+
+abbrev pub MAX_PINGS : ℕ
+MAX_PINGS = 1000
+
+abbrev pub MAX_SETTINGS : ℕ
+MAX_SETTINGS = 1000
+
+abbrev pub MAX_EMPTY : ℕ
+MAX_EMPTY = 1000
+
+-- ---- The problems the engine detects, and the error each one is (§5.4, §7) ----
+
+-- §3.4: the client preface is wrong.
+abbrev pub P_PREFACE : ℕ
+P_PREFACE = 1
+
+-- §3.4: "the first frame sent by the client MUST be a SETTINGS frame" (without ACK).
+abbrev pub P_FIRST : ℕ
+P_FIRST = 2
+
+-- §6.2, §6.10: a field block is open and the frame is not a CONTINUATION on its stream.
+abbrev pub P_INBLOCK : ℕ
+P_INBLOCK = 3
+
+-- §6.10: a CONTINUATION with no field block open.
+abbrev pub P_STRAY : ℕ
+P_STRAY = 4
+
+-- §5.1: an idle stream gets a frame other than HEADERS or PRIORITY.
+abbrev pub P_IDLE : ℕ
+P_IDLE = 5
+
+-- §5.1.1: "Streams initiated by a client MUST use odd-numbered stream identifiers."
+abbrev pub P_EVEN : ℕ
+P_EVEN = 6
+
+-- §5.1: HEADERS on a half-closed (remote) or closed stream (connection error: HPACK stays in step).
+abbrev pub P_HCLOSED : ℕ
+P_HCLOSED = 7
+
+-- §5.1: DATA on a half-closed (remote) or closed stream.
+abbrev pub P_DCLOSED : ℕ
+P_DCLOSED = 8
+
+-- §5.1.2: a new stream past SETTINGS_MAX_CONCURRENT_STREAMS.
+abbrev pub P_REFUSED : ℕ
+P_REFUSED = 9
+
+-- A field block longer than MAX_BLOCK (the 2024 CONTINUATION flood).
+abbrev pub P_BIGBLOCK : ℕ
+P_BIGBLOCK = 10
+
+-- §6.9.1: a WINDOW_UPDATE takes the connection window past 2^31-1.
+abbrev pub P_CWINDOW : ℕ
+P_CWINDOW = 11
+
+-- §6.9.1: a WINDOW_UPDATE takes a stream window past 2^31-1.
+abbrev pub P_SWINDOW : ℕ
+P_SWINDOW = 12
+
+-- §6.9.2: a SETTINGS_INITIAL_WINDOW_SIZE change takes a stream window out of range.
+abbrev pub P_INITIAL : ℕ
+P_INITIAL = 13
+
+abbrev pub P_RESETS : ℕ
+P_RESETS = 14
+
+abbrev pub P_PINGS : ℕ
+P_PINGS = 15
+
+abbrev pub P_SETTINGS : ℕ
+P_SETTINGS = 16
+
+abbrev pub P_EMPTY : ℕ
+P_EMPTY = 17
+
+-- The table: (kind, code), kinds as in frame_check (2 stream error, 3 connection error).
+abbrev pub err_of : ℕ → ℕ × ℕ
+err_of p = cond (eqb p P_PREFACE) (conn PROTOCOL_ERROR)
+    (cond (eqb p P_FIRST) (conn PROTOCOL_ERROR)
+    (cond (eqb p P_INBLOCK) (conn PROTOCOL_ERROR)
+    (cond (eqb p P_STRAY) (conn PROTOCOL_ERROR)
+    (cond (eqb p P_IDLE) (conn PROTOCOL_ERROR)
+    (cond (eqb p P_EVEN) (conn PROTOCOL_ERROR)
+    (cond (eqb p P_HCLOSED) (conn STREAM_CLOSED)
+    (cond (eqb p P_DCLOSED) (strm STREAM_CLOSED)
+    (cond (eqb p P_REFUSED) (strm REFUSED_STREAM)
+    (cond (eqb p P_BIGBLOCK) (conn ENHANCE_YOUR_CALM)
+    (cond (eqb p P_CWINDOW) (conn FLOW_CONTROL_ERROR)
+    (cond (eqb p P_SWINDOW) (strm FLOW_CONTROL_ERROR)
+    (cond (eqb p P_INITIAL) (conn FLOW_CONTROL_ERROR)
+    (cond (eqb p P_RESETS) (conn ENHANCE_YOUR_CALM)
+    (cond (eqb p P_PINGS) (conn ENHANCE_YOUR_CALM)
+    (cond (eqb p P_SETTINGS) (conn ENHANCE_YOUR_CALM)
+    (cond (eqb p P_EMPTY) (conn ENHANCE_YOUR_CALM) accept))))))))))))))))
+
+-- ---- State ----
+
+-- A stream the client opened and that is not closed: (id, state, send window + BIAS).
+-- States (§5.1, no push): 1 open, 2 half-closed (remote), 3 half-closed (local). Closed streams are dropped.
+abbrev pub Strm : Type 0
+Strm = ℕ × ℕ × ℕ
+
+abbrev pub look : ℕ → List Strm → ℕ × ℕ
+look s [] = (0, 0)
+look s (x ∷ r) = cond (eqb x.0 s) (x.1, x.2) (look s r)
+
+-- The entry of stream s becomes (s, a, w); a = 0 drops it.
+abbrev pub put : ℕ → ℕ → ℕ → List Strm → List Strm
+put s a w [] = []
+put s a w (x ∷ r) = cond (eqb x.0 s) (cond (eqb a 0) [] ((s, a, w) ∷ [])) (x ∷ []) ++ put s a w r
+
+-- The connection: 0 ph (0 before the preface, 1 until the client's SETTINGS, 2 running, 3 closed),
+-- 1 hs (stream of the open field block, 0 none), 2 he (its END_STREAM), 3 ht (its event kind),
+-- 4 last (highest client stream id seen), 5 csw (connection send window + BIAS), 6 init (the client's
+-- SETTINGS_INITIAL_WINDOW_SIZE), 7 acked (our SETTINGS acknowledged), 8 the flood counters
+-- (resets, pings, settings, empty frames), 9 the streams, 10 the field block so far.
+abbrev pub St : Type 0
+St = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × (ℕ × ℕ × ℕ × ℕ) × List Strm × List ℕ
+
+abbrev pub start : St
+start = (0, 0, 0, 0, 0, BIAS + INIT_WINDOW, INIT_WINDOW, 0, (0, 0, 0, 0), [], [])
+
+-- What the caller learns: (kind, stream, END_STREAM, start, length). Kinds: 0 nothing, 1 a request's
+-- field block is complete (in the state's field 10), 2 a trailer block, 3 a block to decode and drop
+-- (refused stream), 4 DATA (its data at [start, start + length) of the frame payload), 5 the client
+-- reset the stream, 6 the client sent GOAWAY.
+abbrev pub Ev : Type 0
+Ev = ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub none : Ev
+none = (0, 0, 0, 0, 0)
+
+-- A frame handler's answer: (kind, code, frames to send, event, state); kind 0 means no error.
+abbrev pub Hr : Type 0
+Hr = ℕ × ℕ × List Fr × Ev × St
+
+abbrev pub ret : St → List Fr → Ev → Hr
+ret st fs e = (0, 0, fs, e, st)
+
+-- Every problem goes through the table; the state is left as it was.
+abbrev pub badf : St → ℕ → List Fr → Hr
+badf st p fs = ((err_of p).0, (err_of p).1, fs, none, st)
+
+abbrev pub bad : St → ℕ → Hr
+bad st p = badf st p []
+
+-- ---- Frames we send ----
+
+abbrev pub f_wu : ℕ → ℕ → Fr
+f_wu s n = (WINDOW_UPDATE, 0, s, be4 n)
+
+abbrev pub f_rst : ℕ → ℕ → Fr
+f_rst s c = (RST_STREAM, 0, s, be4 c)
+
+abbrev pub f_goaway : ℕ → ℕ → Fr
+f_goaway last c = (GOAWAY, 0, 0, be4 last ++ be4 c)
+
+abbrev pub f_settings : Fr
+f_settings = (SETTINGS, 0, 0, (0 ∷ 3 ∷ []) ++ be4 MAX_STREAMS ++ (0 ∷ 6 ∷ []) ++ be4 MAX_LIST)
+
+abbrev pub f_ack : Fr
+f_ack = (SETTINGS, ACK, 0, [])
+
+abbrev pub f_pong : List ℕ → Fr
+f_pong o = (PING, ACK, 0, o)
+
+-- ---- DATA (§6.1, §5.2) ----
+
+-- window-replenished: what a DATA frame takes from the connection window (its whole payload, padding
+-- included, §6.9) is given back at once, also when the stream is closed; the stream's share too, unless
+-- the stream has ended. So our receive windows stay at 65535 and a frame never exceeds them.
+abbrev pub cwu : List ℕ → List Fr
+cwu p = cond (ltb 0 (length p)) (f_wu 0 (length p) ∷ []) []
+
+abbrev pub swu : ℕ → ℕ → List ℕ → List Fr
+swu fl s p = cond (ltb 0 (length p) && not (flag fl END_STREAM)) (f_wu s (length p) ∷ []) []
+
+-- §5.1: END_STREAM moves open to half-closed (remote) and half-closed (local) to closed.
+abbrev pub ended : ℕ → ℕ
+ended a = cond (eqb a 1) 2 0
+
+-- An empty frame that does not end anything counts toward the flood limit.
+abbrev pub empty_data : ℕ → List ℕ → Bool
+empty_data fl p = eqb (body_len DATA fl p) 0 && not (flag fl END_STREAM)
+
+abbrev pub data_st : St → ℕ → ℕ → List ℕ → St
+data_st st fl s p = (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7,
+    (st.8.0, st.8.1, st.8.2, cond (empty_data fl p) (st.8.3 + 1) st.8.3),
+    put s (cond (flag fl END_STREAM) (ended (look s st.9).0) (look s st.9).0) (look s st.9).1 st.9, st.10)
+
+abbrev pub on_data : St → ℕ → ℕ → List ℕ → Hr
+on_data st fl s p = cond (ltb st.4 s) (bad st P_IDLE)
+    (cond (eqb (look s st.9).0 0 || eqb (look s st.9).0 2) (badf st P_DCLOSED (cwu p))
+    (cond (empty_data fl p && leb MAX_EMPTY st.8.3) (bad st P_EMPTY)
+    (ret (data_st st fl s p) (cwu p ++ swu fl s p)
+      (4, s, cond (flag fl END_STREAM) 1 0, body_start DATA fl, body_len DATA fl p))))
+
+-- ---- Field blocks: HEADERS then CONTINUATION (§4.3, §6.2, §6.10) ----
+
+abbrev pub empty_block : ℕ → List ℕ → Bool
+empty_block fl frag = eqb (length frag) 0 && not (flag fl END_HEADERS)
+
+-- A block that starts (HEADERS) or goes on (CONTINUATION), of event kind k; st already holds the new
+-- streams and highest id. emp: this frame is empty and ends nothing (the flood counter).
+-- HPACK HOOK (part 2): when END_HEADERS completes a block, the event names it and field 10 holds it;
+-- the decoder turns it into a field list there, for every kind (3 too, to keep the table in step).
+abbrev pub block : St → ℕ → ℕ → ℕ → ℕ → List ℕ → Bool → Hr
+block st fl s e k frag emp = cond (flag fl END_HEADERS)
+    ((cond (eqb k 3) (err_of P_REFUSED) accept).0, (cond (eqb k 3) (err_of P_REFUSED) accept).1, [], (k, s, e, 0, 0),
+      (st.0, 0, 0, 0, st.4, st.5, st.6, st.7, (st.8.0, st.8.1, st.8.2, cond emp (st.8.3 + 1) st.8.3), st.9, frag))
+    (ret (st.0, s, e, k, st.4, st.5, st.6, st.7, (st.8.0, st.8.1, st.8.2, cond emp (st.8.3 + 1) st.8.3), st.9, frag) [] none)
+
+abbrev pub with_tl : St → ℕ → List Strm → St
+with_tl st l t = (st.0, st.1, st.2, st.3, l, st.5, st.6, st.7, st.8, t, st.10)
+
+-- The frame layer refuses an INITIAL_WINDOW_SIZE above 2^31-1, so clamp never changes a value; it
+-- keeps the code's sums in range.
+abbrev pub clamp : ℕ → ℕ
+clamp v = cond (ltb MAX_WINDOW v) MAX_WINDOW v
+
+abbrev pub new_window : ℕ → ℕ
+new_window init = BIAS + clamp init
+
+abbrev pub endf : ℕ → ℕ
+endf fl = cond (flag fl END_STREAM) 1 0
+
+-- §5.1.1: a new stream id is above every id seen; ids below it that were never used are closed.
+-- §5.1.2: past MAX_STREAMS the stream is refused (REFUSED_STREAM, so the client may retry), but its block
+-- is still read and decoded.
+abbrev pub hdr_new : St → ℕ → ℕ → List ℕ → Hr
+hdr_new st fl s frag = cond (leb MAX_STREAMS (length st.9))
+    (block (with_tl st s st.9) fl s (endf fl) 3 frag (empty_block fl frag))
+    (block (with_tl st s (st.9 ++ ((s, cond (flag fl END_STREAM) 2 1, new_window st.6) ∷ []))) fl s (endf fl) 1 frag
+      (empty_block fl frag))
+
+-- A second HEADERS on an open stream carries trailers (§8.1).
+abbrev pub hdr_trail : St → ℕ → ℕ → List ℕ → Hr
+hdr_trail st fl s frag = block
+    (with_tl st st.4 (put s (cond (flag fl END_STREAM) (ended (look s st.9).0) (look s st.9).0) (look s st.9).1 st.9))
+    fl s (endf fl) 2 frag (empty_block fl frag)
+
+abbrev pub on_headers : St → ℕ → ℕ → List ℕ → Hr
+on_headers st fl s p = cond (eqb (s % 2) 0) (bad st P_EVEN)
+    (cond (ltb MAX_BLOCK (length (body_of HEADERS fl p))) (bad st P_BIGBLOCK)
+    (cond (empty_block fl (body_of HEADERS fl p) && leb MAX_EMPTY st.8.3) (bad st P_EMPTY)
+    (cond (ltb st.4 s) (hdr_new st fl s (body_of HEADERS fl p))
+    (cond (eqb (look s st.9).0 1 || eqb (look s st.9).0 3) (hdr_trail st fl s (body_of HEADERS fl p))
+      (bad st P_HCLOSED)))))
+
+-- The block's stream is st.1; dispatch has already refused a CONTINUATION on another stream.
+abbrev pub on_cont : St → ℕ → List ℕ → Hr
+on_cont st fl p = cond (eqb st.1 0) (bad st P_STRAY)
+    (cond (ltb MAX_BLOCK (length st.10) || ltb (MAX_BLOCK - length st.10) (length p)) (bad st P_BIGBLOCK)
+    (cond (empty_block fl p && leb MAX_EMPTY st.8.3) (bad st P_EMPTY)
+      (block st fl st.1 st.2 st.3 (st.10 ++ p) (empty_block fl p))))
+
+-- ---- RST_STREAM (§6.4), SETTINGS (§6.5), PING (§6.7), GOAWAY (§6.8), WINDOW_UPDATE (§6.9) ----
+
+abbrev pub on_rst : St → ℕ → Hr
+on_rst st s = cond (ltb st.4 s) (bad st P_IDLE)
+    (cond (leb MAX_RESETS st.8.0) (bad st P_RESETS)
+    (cond (eqb (look s st.9).0 0)
+      (ret (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7, (st.8.0 + 1, st.8.1, st.8.2, st.8.3), st.9, st.10) [] none)
+      (ret (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7, (st.8.0 + 1, st.8.1, st.8.2, st.8.3), put s 0 0 st.9, st.10) []
+        (5, s, 0, 0, 0))))
+
+-- The last SETTINGS_INITIAL_WINDOW_SIZE (id 4) of the k entries from byte i, else cur.
+unfoldable pub init_of : ℕ → List ℕ → ℕ → ℕ → ℕ
+init_of zero p i cur = cur
+init_of (suc k) p i cur = init_of k p (i + 6) (cond (eqb (b2 p i) 4) (b4 p (i + 2)) cur)
+
+-- §6.9.2: a change of SETTINGS_INITIAL_WINDOW_SIZE moves every stream window by new - old; past
+-- 2^31-1 it is a FLOW_CONTROL_ERROR. Values are applied once per frame, from the last entry.
+abbrev pub shift_one : ℕ → ℕ → ℕ → Bool
+shift_one nw ow w = leb w (BIAS + MAX_WINDOW) && leb ow (w + nw) && leb (w + nw - ow) (BIAS + MAX_WINDOW)
+
+abbrev pub shift_ok : ℕ → ℕ → List Strm → Bool
+shift_ok nw ow [] = true
+shift_ok nw ow (x ∷ r) = shift_one nw ow x.2 && shift_ok nw ow r
+
+abbrev pub shifted : ℕ → ℕ → List Strm → List Strm
+shifted nw ow [] = []
+shifted nw ow (x ∷ r) = (x.0, x.1, x.2 + nw - ow) ∷ shifted nw ow r
+
+abbrev pub shift : ℕ → ℕ → List Strm → Option (List Strm)
+shift nw ow t = cond (shift_ok nw ow t) (Some (shifted nw ow t)) None
+
+abbrev pub on_settings : St → ℕ → List ℕ → Hr
+on_settings st fl p = cond (flag fl ACK)
+    (ret (st.0, st.1, st.2, st.3, st.4, st.5, st.6, 1, st.8, st.9, st.10) [] none)
+    (cond (leb MAX_SETTINGS st.8.2) (bad st P_SETTINGS)
+    (cond (shift_ok (clamp (init_of (length p / 6) p 0 st.6)) st.6 st.9)
+      (ret (st.0, st.1, st.2, st.3, st.4, st.5, clamp (init_of (length p / 6) p 0 st.6), st.7, (st.8.0, st.8.1, st.8.2 + 1, st.8.3),
+          shifted (clamp (init_of (length p / 6) p 0 st.6)) st.6 st.9, st.10) (f_ack ∷ []) none)
+      (bad st P_INITIAL)))
+
+-- §6.7: a PING gets an ACK with the same payload; an ACK is ours coming back (we send none) and is dropped.
+abbrev pub on_ping : St → ℕ → List ℕ → Hr
+on_ping st fl p = cond (flag fl ACK) (ret st [] none)
+    (cond (leb MAX_PINGS st.8.1) (bad st P_PINGS)
+      (ret (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7, (st.8.0, st.8.1 + 1, st.8.2, st.8.3), st.9, st.10) (f_pong p ∷ []) none))
+
+-- A window plus an increment, refused past 2^31-1 (written so that no sum overflows).
+abbrev pub over : ℕ → ℕ → Bool
+over w inc = ltb (BIAS + MAX_WINDOW) w || ltb (BIAS + MAX_WINDOW - w) inc
+
+abbrev pub on_window : St → ℕ → List ℕ → Hr
+on_window st s p = cond (eqb s 0)
+    (cond (over st.5 (u31 p 0)) (bad st P_CWINDOW)
+      (ret (st.0, st.1, st.2, st.3, st.4, st.5 + u31 p 0, st.6, st.7, st.8, st.9, st.10) [] none))
+    (cond (ltb st.4 s) (bad st P_IDLE)
+    (cond (eqb (look s st.9).0 0) (ret st [] none)
+    (cond (over (look s st.9).1 (u31 p 0)) (bad st P_SWINDOW)
+      (ret (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7, st.8, put s (look s st.9).0 ((look s st.9).1 + u31 p 0) st.9, st.10) [] none))))
+
+-- ---- One received frame ----
+
+-- A frame the frame layer did not refuse (kind 0 accept, 1 ignore, 2 stream error), with payload p.
+-- Order: the field block rule (§4.3), the first-frame rule (§3.4), then the frame's own rules.
+abbrev pub dispatch : St → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → Hr
+dispatch st k c t fl s p = cond (not (eqb st.1 0) && not (eqb t CONTINUATION && eqb s st.1)) (bad st P_INBLOCK)
+    (cond (eqb st.0 1 && not (eqb t SETTINGS && not (flag fl ACK))) (bad st P_FIRST)
+    (cond (eqb k 1) (ret st [] none)
+    (cond (eqb k 2) (cond (ltb st.4 s) (3, c, [], none, st) (2, c, [], none, st))
+    (cond (eqb t DATA) (on_data st fl s p)
+    (cond (eqb t HEADERS) (on_headers st fl s p)
+    (cond (eqb t RST_STREAM) (on_rst st s)
+    (cond (eqb t SETTINGS) (on_settings st fl p)
+    (cond (eqb t PING) (on_ping st fl p)
+    (cond (eqb t GOAWAY) (ret st [] (6, 0, 0, 0, 0))
+    (cond (eqb t WINDOW_UPDATE) (on_window st s p)
+    (cond (eqb t CONTINUATION) (on_cont st fl p) (ret st [] none))))))))))))
+
+-- What recv gives: (bytes used, frames to send, event, next state). 0 bytes used: wait for more,
+-- or stop when the state is closed.
+abbrev pub Out : Type 0
+Out = ℕ × List Fr × Ev × St
+
+abbrev pub with_ph : ℕ → St → St
+with_ph ph st = (ph, st.1, st.2, st.3, st.4, st.5, st.6, st.7, st.8, st.9, st.10)
+
+abbrev pub drop_strm : ℕ → St → St
+drop_strm s st = (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7, st.8, put s 0 0 st.9, st.10)
+
+-- §5.4.1: a connection error sends GOAWAY with the highest stream id seen, then nothing more is read.
+-- §5.4.2: a stream error sends RST_STREAM and closes the stream; the connection goes on.
+abbrev pub settle : ℕ → ℕ → Hr → Out
+settle n s h = cond (eqb h.0 3) (n, f_goaway h.4.4 h.1 ∷ [], none, with_ph 3 h.4)
+    (cond (eqb h.0 2) (n, h.2 ++ (f_rst s h.1 ∷ []), h.3, drop_strm s (with_ph 2 h.4))
+      (n, h.2, h.3, with_ph 2 h.4))
+
+-- The same on bytes (the code's form; Engine proofs show the two agree).
+abbrev pub settle_b : ℕ → ℕ → ℕ × ℕ × List ℕ × Ev × St → ℕ × List ℕ × Ev × St
+settle_b n s h = cond (eqb h.0 3) (n, render (f_goaway h.4.4 h.1), none, with_ph 3 h.4)
+    (cond (eqb h.0 2) (n, h.2 ++ render (f_rst s h.1), h.3, drop_strm s (with_ph 2 h.4))
+      (n, h.2, h.3, with_ph 2 h.4))
+
+abbrev pub on_parsed : St → List ℕ → Option (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → Out
+on_parsed st m None = (0, [], none, st)
+on_parsed st m (Some v) = cond (eqb v.0 3) (settle (9 + v.5) v.4 (v.0, v.1, [], none, st))
+    (settle (9 + v.5) v.4 (dispatch st v.0 v.1 v.2 v.3 v.4 (payload m)))
+
+-- §3.4: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", read as six 32-bit words.
+abbrev pub preface_ok : List ℕ → Bool
+preface_ok m = eqb (b4 m 0) 1347569952 && eqb (b4 m 4) 706758740 && eqb (b4 m 8) 1414541106
+    && eqb (b4 m 12) 774901002 && eqb (b4 m 16) 218780493 && eqb (b4 m 20) 218762506
+
+-- §3.4: "the server connection preface consists of a potentially empty SETTINGS frame that MUST be
+-- the first frame the server sends"; we send ours once the client's preface is in.
+abbrev pub recv : St → List ℕ → Out
+recv st m = cond (eqb st.0 3) (0, [], none, st)
+    (cond (eqb st.0 0)
+      (cond (ltb (length m) 24) (0, [], none, st)
+        (cond (preface_ok m) (24, f_settings ∷ [], none, with_ph 1 st)
+          (24, f_settings ∷ f_goaway st.4 (err_of P_PREFACE).1 ∷ [], none, with_ph 3 st)))
+      (on_parsed st m (frame_parse m)))
+
+-- ---- What the reply side (part 2) calls ----
+
+-- The bytes of DATA that may go on stream s now: at most want, a frame, and both send windows.
+abbrev pub avail : ℕ → ℕ
+avail w = cond (ltb BIAS w) (w - BIAS) 0
+
+abbrev pub smaller : ℕ → ℕ → ℕ
+smaller a b = cond (ltb a b) a b
+
+-- Only open and half-closed (remote) streams send.
+abbrev pub sendable : ℕ → Bool
+sendable a = eqb a 1 || eqb a 2
+
+abbrev pub grant_n : St → ℕ → ℕ → ℕ
+grant_n st s want = cond (sendable (look s st.9).0)
+    (smaller (smaller want MAX_FRAME) (smaller (avail st.5) (avail (look s st.9).1))) 0
+
+abbrev pub grant : St → ℕ → ℕ → ℕ × St
+grant st s want = (grant_n st s want,
+    (st.0, st.1, st.2, st.3, st.4, st.5 - grant_n st s want, st.6, st.7, st.8, put s (look s st.9).0 ((look s st.9).1 - grant_n st s want) st.9, st.10))
+
+-- We sent END_STREAM on s: open becomes half-closed (local), half-closed (remote) becomes closed.
+abbrev pub finish : St → ℕ → St
+finish st s = (st.0, st.1, st.2, st.3, st.4, st.5, st.6, st.7, st.8,
+    put s (cond (eqb (look s st.9).0 1) 3 (cond (eqb (look s st.9).0 2) 0 (look s st.9).0)) (look s st.9).1 st.9, st.10)
+
+-- A graceful end (the idle deadline): GOAWAY NO_ERROR with the highest stream id seen.
+abbrev pub shutdown : St → List Fr × St
+shutdown st = (f_goaway st.4 NO_ERROR ∷ [], with_ph 3 st)
+
+-- Frames as bytes, for the code's contracts.
+abbrev pub hbytes : Hr → ℕ × ℕ × List ℕ × Ev × St
+hbytes h = (h.0, h.1, render_all h.2, h.3, h.4)
+
+abbrev pub obytes : Out → ℕ × List ℕ × Ev × St
+obytes o = (o.0, render_all o.1, o.2, o.3)
+
+-- ---- What the theorems claim (proofs/Engine.antt) ----
+
+abbrev pub wins_ok : List Strm → Bool
+wins_ok [] = true
+wins_ok (x ∷ r) = leb x.2 (BIAS + MAX_WINDOW) && wins_ok r
+
+abbrev pub ids_le : ℕ → List Strm → Bool
+ids_le l [] = true
+ids_le l (x ∷ r) = leb x.0 l && ids_le l r
+
+-- bounded-state: a connection's state stays below fixed sizes, whatever it receives: at most
+-- MAX_STREAMS streams, a field block of at most MAX_BLOCK bytes, flood counters at most their limits,
+-- windows at most 2^31-1; and every stream and open block is at or below the highest id seen.
+abbrev pub bounded : St → Bool
+bounded st = leb st.0 3 && leb (length st.9) MAX_STREAMS && leb (length st.10) MAX_BLOCK
+    && leb st.8.0 MAX_RESETS && leb st.8.1 MAX_PINGS && leb st.8.2 MAX_SETTINGS && leb st.8.3 MAX_EMPTY
+    && leb st.5 (BIAS + MAX_WINDOW) && wins_ok st.9 && leb st.1 st.4 && ids_le st.4 st.9
+
+-- no-idle-frames: what we send on a stream other than 0 goes to a stream id at or below the highest
+-- the client used, and (part 1) is only RST_STREAM, SETTINGS, PING, GOAWAY or WINDOW_UPDATE: no DATA,
+-- HEADERS or PUSH_PROMISE.
+abbrev pub calm_fr : ℕ → Fr → Bool
+calm_fr l f = (eqb f.2 0 || leb f.2 l)
+    && (eqb f.0 RST_STREAM || eqb f.0 SETTINGS || eqb f.0 PING || eqb f.0 GOAWAY || eqb f.0 WINDOW_UPDATE)
+
+abbrev pub calm : ℕ → List Fr → Bool
+calm l [] = true
+calm l (f ∷ fs) = calm_fr l f && calm l fs

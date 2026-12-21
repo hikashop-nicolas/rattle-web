@@ -1,0 +1,87 @@
+-- field-value as RFC 9110 5.5 writes it, and the proof that the recognizer in
+-- specs/ (field_value) accepts exactly that language.
+--   field-value   = *field-content
+--   field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, refl
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append
+from Rattle.http.specs use field_vchar, field_chars, starts_vchar, ends_vchar, field_value
+from Rattle.http.crate.proofs.Fields use field_chars-append
+
+pub data FieldContent : List ℕ → Type 0 where
+  one : (c : ℕ) → field_vchar c ≡ true → FieldContent [ c ]
+  many : (a : ℕ) (mid : List ℕ) (b : ℕ) → field_vchar a ≡ true → 0 < length mid
+    → field_chars mid ≡ true → field_vchar b ≡ true → FieldContent (a ∷ (mid ++ [ b ]))
+
+pub data FieldValue : List ℕ → Type 0 where
+  none : FieldValue []
+  more : (x y : List ℕ) → FieldContent x → FieldValue y → FieldValue (x ++ y)
+
+pub ends-snoc : (xs : List ℕ) (b : ℕ) → ends_vchar (xs ++ [ b ]) ≡ field_vchar b
+ends-snoc [] b = grind
+ends-snoc (x ∷ r) b = grind (ends-snoc r b, length-append)
+
+pub ends-append : (x y : List ℕ) → 0 < length y → ends_vchar (x ++ y) ≡ ends_vchar y
+ends-append [] y _ = refl
+ends-append (a ∷ r) y h = grind (ends-append r y h, length-append)
+
+content-value : (x : List ℕ) → FieldContent x → field_value x ≡ true
+content-value _ (one c h) = grind
+content-value _ (many a mid b ha hm hc hb) =
+    let chars : field_chars (mid ++ [ b ]) ≡ true = grind (field_chars-append mid [ b ]) in
+    let ends : ends_vchar (a ∷ (mid ++ [ b ])) ≡ true = grind (ends-snoc mid b, length-append) in
+    grind (chars, ends)
+
+content-nonempty : (x : List ℕ) → FieldContent x → 0 < length x
+content-nonempty _ (one c h) = grind
+content-nonempty _ (many a mid b ha hm hc hb) = grind
+
+-- The grammar's language is contained in the recognizer's.
+pub abnf-to-value : (v : List ℕ) → FieldValue v → field_value v ≡ true
+abnf-to-value _ none = refl
+abnf-to-value _ (more x y c rest) =
+    let hx = content-value x c in
+    let hy = abnf-to-value y rest in
+    let nx = content-nonempty x c in
+    let chars : field_chars (x ++ y) ≡ true = grind (field_chars-append x y, hx, hy) in
+    let starts : starts_vchar (x ++ y) ≡ true = start x y nx hx in
+    let ends : ends_vchar (x ++ y) ≡ true = end x y hx hy in
+    grind (chars, starts, ends)
+  where
+    start : (p q : List ℕ) → 0 < length p → field_value p ≡ true → starts_vchar (p ++ q) ≡ true
+    start [] q n _ = absurd (grind)
+    start (a ∷ r) q _ h = grind
+    end : (p q : List ℕ) → field_value p ≡ true → field_value q ≡ true → ends_vchar (p ++ q) ≡ true
+    end p [] hp _ = rw (append-nil p) (grind (hp))
+    end p (b ∷ r) _ hq = rw (ends-append p (b ∷ r) (grind)) (grind (hq))
+
+-- Last element view.
+pub snoc-view : (a : ℕ) (r : List ℕ) → (mid : List ℕ) × (b : ℕ) × (a ∷ r ≡ mid ++ [ b ])
+snoc-view a [] = ([], a, refl)
+snoc-view a (c ∷ r) = let v = snoc-view c r in (a ∷ v.0, v.1, ap (λ z. a ∷ z) v.2)
+
+-- And the recognizer's language is contained in the grammar's.
+pub value-to-abnf : (v : List ℕ) → field_value v ≡ true → FieldValue v
+value-to-abnf [] _ = none
+value-to-abnf (a ∷ []) h = subst FieldValue (append-nil [ a ]) (more [ a ] [] (one a (grind)) none)
+value-to-abnf (a ∷ (c ∷ r)) h =
+    let view = snoc-view c r in
+    let ha : field_vchar a ≡ true = grind in
+    let shape : a ∷ (c ∷ r) ≡ a ∷ (view.0 ++ [ view.1 ]) = ap (λ z. a ∷ z) view.2 in
+    let whole : field_value (a ∷ (view.0 ++ [ view.1 ])) ≡ true = subst (λ z. field_value z ≡ true) shape h in
+    let hb : field_vchar view.1 ≡ true = rw (← ends-snoc (a ∷ view.0) view.1) (grind (whole)) in
+    let hm : field_chars view.0 ≡ true = grind (whole, field_chars-append view.0 [ view.1 ]) in
+    subst FieldValue (sym shape) (inner view.0 view.1 ha hb hm)
+  where
+    inner : (mid : List ℕ) (b : ℕ) → field_vchar a ≡ true → field_vchar b ≡ true → field_chars mid ≡ true
+        → FieldValue (a ∷ (mid ++ [ b ]))
+    inner [] b ha hb _ =
+      subst FieldValue (ap (λ z. a ∷ z) (append-nil [ b ]))
+        (more [ a ] ([ b ] ++ []) (one a ha) (more [ b ] [] (one b hb) none))
+    inner (m ∷ ms) b ha hb hm =
+      subst FieldValue (append-nil (a ∷ ((m ∷ ms) ++ [ b ])))
+        (more (a ∷ ((m ∷ ms) ++ [ b ])) [] (many a (m ∷ ms) b ha (grind) hm hb) none)

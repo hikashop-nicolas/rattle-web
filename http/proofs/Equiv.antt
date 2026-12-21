@@ -1,0 +1,101 @@
+-- HTTP2-PLAN.md D2: the HTTP/1.1 decision through Req (reply_on) equals the decision
+-- before Req (reply_h1), so HTTP/1.1 clients get the same replies.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, not, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, refl, ltb, leb, length
+from native.List use get_or
+from Rattle.http.specs use
+    h1_gate, after_body, after_on, final_on, reply_on, reply_h1, reply_req, req_of_h1, after_req, final_req, misdirect,
+    misdirected_req, misdirected, by_method, method_of, target_of, version_of, decide, early, framing, host_ok, cscan,
+    body_max, ranged, precond, routed, Req
+
+-- When HTTP/1.1's own rules pass, decide is the route's reply.
+pub decide-late : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → early rl fs ≡ false
+    → decide rl fs ≡ by_method (method_of rl) (target_of rl)
+decide-late rl fs h = grind (h)
+
+-- An early framing reply is 400, 413 or 501: never the page.
+pub framing-np : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (framing rl fs).0 3 ≡ true
+    → (eqb (framing rl fs).1 0 || eqb (framing rl fs).1 1) ≡ false
+framing-np rl fs h = grind (h)
+
+pub early-np-c : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (v h f : Bool)
+    → not (eqb (get_or (version_of rl) 5 0) 49) ≡ v → not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48))) ≡ h
+    → eqb (framing rl fs).0 3 ≡ f → early rl fs ≡ true → (eqb (decide rl fs) 0 || eqb (decide rl fs) 1) ≡ false
+early-np-c rl fs true _ _ ev _ _ _ = grind (ev)
+early-np-c rl fs false true _ ev eh _ _ = grind (ev, eh)
+early-np-c rl fs false false true ev eh ef _ = grind (ev, eh, ef, framing-np rl fs ef)
+early-np-c rl fs false false false ev eh ef e = absurd (grind (ev, eh, ef, e))
+
+-- What HTTP/1.1's rules decide early is 505, 400, 413 or 501: never the page.
+pub early-np : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → early rl fs ≡ true
+    → (eqb (decide rl fs) 0 || eqb (decide rl fs) 1) ≡ false
+early-np rl fs e = early-np-c rl fs _ _ _ refl refl refl e
+
+-- after_body is HTTP/1.1's verdict when it has one, else the route's reply.
+pub gate-c : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) (e f1 f2 : Bool)
+    → early rl fs ≡ e → eqb (framing rl fs).0 1 ≡ f1 → eqb (framing rl fs).0 2 ≡ f2
+    → after_body rl fs b ≡ elim (h1_gate rl fs b) [ None ↦ by_method (method_of rl) (target_of rl) | Some k ↦ k ]
+gate-c rl fs b true _ _ he _ _ = grind (he)
+gate-c rl fs b false true _ he h1 _ = grind (he, h1, decide-late rl fs he)
+gate-c rl fs b false false true he h1 h2 = grind (he, h1, h2, decide-late rl fs he)
+gate-c rl fs b false false false he h1 h2 = grind (he, h1, h2, decide-late rl fs he)
+
+pub gate-split : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → after_body rl fs b ≡ elim (h1_gate rl fs b) [ None ↦ by_method (method_of rl) (target_of rl) | Some k ↦ k ]
+gate-split rl fs b = gate-c rl fs b _ _ _ refl refl refl
+
+-- HTTP/1.1's verdict is never the page.
+pub gate-np-c : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) (e f1 f2 : Bool) (k : ℕ)
+    → early rl fs ≡ e → eqb (framing rl fs).0 1 ≡ f1 → eqb (framing rl fs).0 2 ≡ f2
+    → h1_gate rl fs b ≡ Some k → (eqb k 0 || eqb k 1) ≡ false
+gate-np-c rl fs b true _ _ k he _ _ g = grind (he, g, early-np rl fs he)
+gate-np-c rl fs b false true _ k he h1 _ g = grind (he, h1, g)
+gate-np-c rl fs b false false true k he h1 h2 g = grind (he, h1, h2, g)
+gate-np-c rl fs b false false false k he h1 h2 g = absurd (grind (he, h1, h2, g))
+
+pub gate-np : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) (k : ℕ)
+    → h1_gate rl fs b ≡ Some k → (eqb k 0 || eqb k 1) ≡ false
+gate-np rl fs b k g = gate-np-c rl fs b _ _ _ k refl refl refl g
+
+-- misdirected is misdirected_req on req_of_h1.
+pub misdirected-req : (tls : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ))
+    → misdirected_req tls (req_of_h1 rl fs) ≡ misdirected tls rl fs
+misdirected-req tls rl fs = refl
+
+-- after_on, through Req.
+pub after_on-o : (tls : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) (o : Option ℕ) → h1_gate rl fs b ≡ o
+    → after_on tls rl fs b ≡ elim o [ None ↦ after_req tls (req_of_h1 rl fs) | Some k ↦ misdirect tls (req_of_h1 rl fs) k ]
+after_on-o tls rl fs b None g =
+    let s : after_body rl fs b ≡ by_method (method_of rl) (target_of rl) = grind (g, gate-split rl fs b) in
+    grind (s)
+after_on-o tls rl fs b (Some k) g =
+    let s : after_body rl fs b ≡ k = grind (g, gate-split rl fs b) in
+    grind (s)
+
+pub after_on-split : (tls : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → after_on tls rl fs b ≡ elim (h1_gate rl fs b) [ None ↦ after_req tls (req_of_h1 rl fs) | Some k ↦ misdirect tls (req_of_h1 rl fs) k ]
+after_on-split tls rl fs b = after_on-o tls rl fs b _ refl
+
+-- 421 for a reply that is not the page is not the page either.
+pub misdirect-np : (tls : Bool) (r : Req) (k : ℕ) (c : Bool) → (routed k && misdirected_req tls r) ≡ c
+    → (eqb k 0 || eqb k 1) ≡ false → (eqb (misdirect tls r k) 0 || eqb (misdirect tls r k) 1) ≡ false
+misdirect-np tls r k true h _ = grind (h)
+misdirect-np tls r k false h n = grind (h, n)
+
+pub equiv-o : (tls : Bool) (cur : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) (o : Option ℕ) → h1_gate rl fs b ≡ o
+    → reply_on tls cur rl fs b ≡ reply_h1 tls cur rl fs b
+equiv-o tls cur rl fs b None g =
+    let a : after_on tls rl fs b ≡ after_req tls (req_of_h1 rl fs) = grind (g, after_on-split tls rl fs b) in
+    grind (g, a)
+equiv-o tls cur rl fs b (Some k) g =
+    let r = req_of_h1 rl fs in
+    let a : after_on tls rl fs b ≡ misdirect tls r k = grind (g, after_on-split tls rl fs b) in
+    let n = misdirect-np tls r k _ refl (gate-np rl fs b k g) in
+    grind (g, a, n)
+
+-- Theorem (H2): the HTTP/1.1 reply through Req is the reply before Req, for every request,
+-- clock and connection; so both servers send the same bytes as before.
+pub req-equiv : (tls : Bool) (cur : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → reply_on tls cur rl fs b ≡ reply_h1 tls cur rl fs b
+req-equiv tls cur rl fs b = equiv-o tls cur rl fs b _ refl

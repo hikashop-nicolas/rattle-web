@@ -1,0 +1,195 @@
+-- RFC 9110 2.2 (S-001): every field the server sends matches the ABNF of that field, on top
+-- of the message grammar render-ok proves. Each recognizer accepts only what its ABNF accepts.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, not, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, ◌%◌, ◌/◌, refl
+from std.Path use ap, sym, ◌∙◌
+from std.List use append_assoc
+from Rattle.http.specs use
+    DIGIT, digits, token, ltrim, rtrim, find, prefix, eq_bytes, etagc, day_name, day_name_at, month_name, two, four,
+    w_GMT, date_part, tod_part, imf_parts, imf, civil, stamp, f_date, f_lm, f_type, f_len15, f_etag, f_allow, f_accept,
+    f_close, f_crange, part_resp, resp_for, base_resp, range_first, range_last, sent, bare, dated, Resp, status_code,
+    reason_chars, fields_wf, resp_wf, content_len, field_value, out, render, status_line, r100, f_cc, cached, page_reply
+from Rattle.http.crate.proofs.Ranges use upto, upto-at
+from Rattle.http.crate.proofs.Render use imf-value, cc-wf
+from Rattle.http.crate.proofs.Response use resp-wf
+
+-- ---- HTTP-date as sent: IMF-fixdate (5.6.7) ----
+
+-- month = %s"Jan" / %s"Feb" / ... / %s"Dec"
+abbrev pub is_mon : List ℕ → Bool
+is_mon n = eq_bytes n (month_name 1) || eq_bytes n (month_name 2) || eq_bytes n (month_name 3)
+    || eq_bytes n (month_name 4) || eq_bytes n (month_name 5) || eq_bytes n (month_name 6)
+    || eq_bytes n (month_name 7) || eq_bytes n (month_name 8) || eq_bytes n (month_name 9)
+    || eq_bytes n (month_name 10) || eq_bytes n (month_name 11) || eq_bytes n (month_name 12)
+
+-- A pattern: 0 a DIGIT, 1 a day-name, 2 a month, any other number that byte.
+abbrev pub mpat : List ℕ → List ℕ → Bool
+mpat [] v = eqb (length v) 0
+mpat (p ∷ ps) [] = false
+mpat (p ∷ ps) (x ∷ r) = cond (eqb p 0) (DIGIT x && mpat ps r)
+    (cond (eqb p 1) (day_name_at (x ∷ take 2 r) 0 && mpat ps (drop 2 r))
+      (cond (eqb p 2) (is_mon (x ∷ take 2 r) && mpat ps (drop 2 r)) (eqb x p && mpat ps r)))
+
+-- IMF-fixdate = day-name "," SP day SP month SP year SP hour ":" minute ":" second SP "GMT",
+-- day, hour, minute, second = 2DIGIT, year = 4DIGIT.
+abbrev pub imf_pat : List ℕ
+imf_pat = [ 1, 44, 32, 0, 0, 32, 2, 32, 0, 0, 0, 0, 32, 0, 0, 58, 0, 0, 58, 0, 0, 32, 71, 77, 84 ]
+
+abbrev pub imf_gram : List ℕ → Bool
+imf_gram v = mpat imf_pat v
+
+pub mp-day : (w : ℕ) (ps r : List ℕ) → mpat (1 ∷ ps) (day_name w ++ r) ≡ mpat ps r
+mp-day w ps r = grind
+
+pub mp-mon : (m : ℕ) (ps r : List ℕ) → mpat (2 ∷ ps) (month_name m ++ r) ≡ mpat ps r
+mp-mon m ps r = grind
+
+pub mp-dig : (n : ℕ) (ps r : List ℕ) → mpat (0 ∷ ps) ((48 + n % 10) ∷ r) ≡ mpat ps r
+mp-dig n ps r = grind
+
+pub mp-lit : (c : ℕ) (ps r : List ℕ) → leb 3 c ≡ true → mpat (c ∷ ps) (c ∷ r) ≡ mpat ps r
+mp-lit c ps r h = grind (h)
+
+-- Every date the server writes (Date, from the clock) is an IMF-fixdate.
+pub imf-gram : (t : ℕ) (c : ℕ × ℕ × ℕ) → imf_gram (imf_parts t c) ≡ true
+imf-gram t c =
+    let w = (t / 86400 + 4) % 7 in
+    let m = month_name c.1 in
+    let f = four c.0 in
+    let r1 = 32 ∷ (tod_part t ++ (32 ∷ w_GMT)) in
+    let r0 = 44 ∷ (32 ∷ (date_part c ++ r1)) in
+    let ps2 : List ℕ = [ 32, 0, 0, 0, 0, 32, 0, 0, 58, 0, 0, 58, 0, 0, 32, 71, 77, 84 ] in
+    let pm = 2 ∷ ps2 in
+    let e1 : mpat (1 ∷ (44 ∷ (32 ∷ (0 ∷ (0 ∷ (32 ∷ pm)))))) (day_name w ++ r0) ≡ mpat (44 ∷ (32 ∷ (0 ∷ (0 ∷ (32 ∷ pm))))) r0 =
+      mp-day w (44 ∷ (32 ∷ (0 ∷ (0 ∷ (32 ∷ pm))))) r0 in
+    let e2 : mpat (44 ∷ (32 ∷ (0 ∷ (0 ∷ (32 ∷ pm))))) r0 ≡ mpat pm ((m ++ (32 ∷ f)) ++ r1) =
+      grind (mp-dig (c.2 / 10) (0 ∷ (32 ∷ pm)) ((48 + c.2 % 10) ∷ (32 ∷ ((m ++ (32 ∷ f)) ++ r1))),
+        mp-dig c.2 (32 ∷ pm) (32 ∷ ((m ++ (32 ∷ f)) ++ r1))) in
+    let e3 : (m ++ (32 ∷ f)) ++ r1 ≡ m ++ (32 ∷ (f ++ r1)) = append_assoc m (32 ∷ f) r1 in
+    let e4 : mpat pm (m ++ (32 ∷ (f ++ r1))) ≡ mpat ps2 (32 ∷ (f ++ r1)) = mp-mon c.1 ps2 (32 ∷ (f ++ r1)) in
+    let e5 : mpat ps2 (32 ∷ (f ++ r1)) ≡ true =
+      grind (mp-dig (c.0 / 1000), mp-dig (c.0 / 100), mp-dig (c.0 / 10), mp-dig c.0,
+        mp-dig (t % 86400 / 3600 / 10), mp-dig (t % 86400 / 3600), mp-dig (t % 3600 / 60 / 10), mp-dig (t % 3600 / 60),
+        mp-dig (t % 60 / 10), mp-dig (t % 60)) in
+    e1 ∙ e2 ∙ ap (mpat pm) e3 ∙ e4 ∙ e5
+
+-- ---- The other fields: values the server sends, checked by computation ----
+
+abbrev pub digits1 : List ℕ → Bool
+digits1 v = leb 1 (length v) && digits v
+
+-- media-type = type "/" subtype parameters, here without parameters.
+abbrev pub media_type : List ℕ → Bool
+media_type v = elim (find 47 v) [ None ↦ false | Some i ↦ token (take i v) && token (drop (suc i) v) ]
+
+abbrev pub etagcs : List ℕ → Bool
+etagcs [] = true
+etagcs (c ∷ rest) = etagc c && etagcs rest
+
+-- entity-tag = [ weak ] opaque-tag, opaque-tag = DQUOTE *etagc DQUOTE; here strong.
+abbrev pub etag_gram : List ℕ → Bool
+etag_gram v = leb 2 (length v) && prefix v [ 34 ] && eq_bytes (drop (length v - 1) v) [ 34 ]
+    && etagcs (take (length v - 2) (drop 1 v))
+
+-- 1#token (Allow = #method, Accept-Ranges = 1#range-unit, Connection = 1#connection-option):
+-- tokens apart by OWS "," OWS, no empty element (5.6.1).
+abbrev pub tl_scan : List ℕ → List ℕ → Bool
+tl_scan [] cur = token (rtrim (ltrim cur))
+tl_scan (c ∷ rest) cur = cond (eqb c 44) (token (rtrim (ltrim cur)) && tl_scan rest []) (tl_scan rest (cur ++ [ c ]))
+
+abbrev pub tlist : List ℕ → Bool
+tlist v = tl_scan v []
+
+-- Content-Range = range-unit SP ( range-resp / unsatisfied-range ), range-unit "bytes",
+-- range-resp = first-pos "-" last-pos "/" complete-length, unsatisfied-range = "*/" complete-length.
+abbrev pub cr_resp : List ℕ → Bool
+cr_resp r = elim (find 45 r) [
+    None ↦ false
+  | Some i ↦ digits1 (take i r) && elim (find 47 (drop (suc i) r)) [
+        None ↦ false
+      | Some j ↦ digits1 (take j (drop (suc i) r)) && digits1 (drop (suc j) (drop (suc i) r)) ] ]
+
+abbrev pub crange_gram : List ℕ → Bool
+crange_gram v = prefix v [ 98, 121, 116, 101, 115, 32 ]
+    && cond (prefix (drop 6 v) [ 42, 47 ]) (digits1 (drop 8 v)) (cr_resp (drop 6 v))
+
+-- Cache-Control = #cache-directive, cache-directive = token [ "=" ( token / quoted-string ) ]
+-- (RFC 9111 5.2); here directives without an argument, so no quoted-string form (5.2.2.*).
+
+-- The grammar of each field the server sends, by name; any other name fails.
+abbrev pub field_gram : List ℕ × List ℕ → Bool
+field_gram f = cond (eq_bytes f.0 (f_date []).0) (imf_gram f.1)
+    (cond (eq_bytes f.0 f_lm.0) (imf_gram f.1)
+    (cond (eq_bytes f.0 f_type.0) (media_type f.1)
+    (cond (eq_bytes f.0 f_len15.0) (digits1 f.1)
+    (cond (eq_bytes f.0 f_etag.0) (etag_gram f.1)
+    (cond (eq_bytes f.0 f_allow.0) (tlist f.1)
+    (cond (eq_bytes f.0 f_accept.0) (tlist f.1)
+    (cond (eq_bytes f.0 f_close.0) (tlist f.1)
+    (cond (eq_bytes f.0 (f_crange []).0) (crange_gram f.1)
+    (cond (eq_bytes f.0 (f_cc 0).0) (tlist f.1) false)))))))))
+
+abbrev pub fields_gram : List (List ℕ × List ℕ) → Bool
+fields_gram [] = true
+fields_gram (f ∷ fs) = field_gram f && fields_gram fs
+
+-- Replies 0 to 15, closing or not.
+pub low-gram : upto (λ k. fields_gram (resp_for k true).2 && fields_gram (resp_for k false).2) 15 ≡ true
+low-gram = refl
+
+-- The 120 206 replies, closing or not.
+abbrev pub pgram : ℕ → ℕ → Bool
+pgram f l = fields_gram (part_resp f l).2 && fields_gram ((part_resp f l).2 ++ [ f_close ])
+
+pub all-pgram : upto (λ l. upto (λ f. cond (leb f l) (pgram f l) true) l) 14 ≡ true
+all-pgram = refl
+
+pub pgram-k : (k : ℕ) → pgram (range_first k) (range_last k) ≡ true
+pgram-k k =
+    let f = range_first k in
+    let l = range_last k in
+    let hl : leb l 14 ≡ true = grind in
+    let hf : leb f l ≡ true = grind in
+    let a : upto (λ g. cond (leb g l) (pgram g l) true) l ≡ true =
+      upto-at (λ m. upto (λ g. cond (leb g m) (pgram g m) true) m) 14 l all-pgram hl in
+    let b : cond (leb f l) (pgram f l) true ≡ true = upto-at (λ g. cond (leb g l) (pgram g l) true) l f a hf in
+    grind (b, hf)
+
+pub resp-gram : (k : ℕ) (c : Bool) → fields_gram (resp_for k c).2 ≡ true
+resp-gram k c = go (leb 16 k) c refl
+  where
+    lo : leb 16 k ≡ false → (fields_gram (resp_for k true).2 && fields_gram (resp_for k false).2) ≡ true
+    lo e = upto-at (λ j. fields_gram (resp_for j true).2 && fields_gram (resp_for j false).2) 15 k low-gram (grind (e))
+    go : (b c2 : Bool) → leb 16 k ≡ b → fields_gram (resp_for k c2).2 ≡ true
+    go true true e = grind (e, pgram-k k)
+    go true false e = grind (e, pgram-k k)
+    go false true e = grind (lo e)
+    go false false e = grind (lo e)
+
+-- Cache-Control as sent: no-cache or no-store, a single token.
+pub cc-gram : (k : ℕ) → field_gram (f_cc k) ≡ true
+cc-gram k = go (page_reply k) refl
+  where
+    go : (b : Bool) → page_reply k ≡ b → field_gram (f_cc k) ≡ true
+    go true e = grind (e)
+    go false e = grind (e)
+
+-- ---- S-001 ----
+
+abbrev pub resp_gram : Resp → Bool
+resp_gram r = status_code r.0 && reason_chars r.1 && fields_wf r.2 && fields_gram r.2
+
+-- Every final response the servers send is out now k close hd (answer_on, served): its status
+-- line, its fields and each field value match their ABNF, and render-ok parses it whole.
+pub out-gram : (now k : ℕ) (c hd : Bool) → resp_gram (dated (imf (stamp now)) (cached k (sent k c hd))) ≡ true
+out-gram now k c hd = go hd
+  where
+    go : (h : Bool) → resp_gram (dated (imf (stamp now)) (cached k (sent k c h))) ≡ true
+    go true = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k)
+    go false = grind (resp-wf k c, resp-gram k c, imf-gram (stamp now) (civil (stamp now)), imf-value (stamp now), cc-wf k, cc-gram k)
+
+-- The interim 100 (Continue) is a status-line and an empty line, no field.
+pub r100-gram : (status_line (take 21 r100) && eq_bytes (drop 21 r100) [ 13, 10, 13, 10 ]) ≡ true
+r100-gram = refl

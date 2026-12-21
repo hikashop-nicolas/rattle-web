@@ -1,0 +1,176 @@
+#!/bin/bash
+# Fixture tests for controls.sh: fake trial scripts in a throwaway git repo, no Docker.
+# Usage: tests/controls_runner_test.sh   (prints one line per check, exits nonzero on a failure)
+set -uo pipefail
+src="$(cd "$(dirname "$0")/.." && pwd)"
+top="$(mktemp -d "${TMPDIR:-/tmp}/controls-test.XXXXXX")"
+[[ -n "${KEEP:-}" ]] && echo "keeping $top" || trap 'rm -rf "$top"' EXIT
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+# A repo with the real runner and lock.sh, and a fake dev.sh whose output depends on lib.rt.
+make_repo() {
+    local r="$top/$1"; mkdir -p "$r/http/src" "$r/tmp" "$r/state"
+    cp "$src/controls.sh" "$src/lock.sh" "$r/"
+    mkdir -p "$r/src"; printf 'fn base\n' > "$r/http/src/lib.rt"; printf 'fn base\n' > "$r/src/main.rt"
+    cat > "$r/dev.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+source ./lock.sh
+c=$(cat http/src/lib.rt src/main.rt)
+echo "$PWD" >> "$FIXTURE_STATE/trial-dirs"
+case "$c" in
+  *SLOW*) touch "$FIXTURE_STATE/started"; sleep 3; c="$(cat http/src/lib.rt) GOAL" ;;
+  *SLEEP*) touch "$FIXTURE_STATE/started"; sleep 30; echo "http passes its trial."; exit 0 ;;
+esac
+case "$c" in
+  *GOAL*) printf 'error: `f` has goals that its tactic doesn'"'"'t prove\n    --> http/src/lib.rt:1:1\n\nfound 1 error\n'; exit 1 ;;
+  *PROOFEQ*) printf 'error: expected type `a ≡ b`, but this has type `a ≡ a`\n   --> http/proofs/Lib.antt:4:9\n'; exit 1 ;;
+  *WEBPROOF*) printf 'error: `grind` found no proof.\n   --> web/proofs/Lib.antt:201:7\n'; exit 1 ;;
+  *TACTIC*) printf 'error: change the statement — `grind`: the goal does not follow.\n   --> http/proofs/Lib.antt:7:2\n'; exit 1 ;;
+  *FIELD*) printf 'error: record `k` has no field `call-2`\n   --> http/proofs/Lib.antt:8:3\n'; exit 1 ;;
+  *TYPE*) printf 'error: record `R` has no field `x`\n   --> http/src/lib.rt:3:5\n'; exit 1 ;;
+  *ELSEWHERE*) printf 'error: `g` has goals that its tactic doesn'"'"'t prove\n   --> tls/src/lib.rt:9:1\n'; exit 1 ;;
+  *NOOUT*) echo "Error response from daemon: No such container: rw-dev" >&2; exit 1 ;;
+  *UNAVAIL*) echo unavailable >&2; exit 125 ;;
+  *EXIT0*) echo "nothing to say"; exit 0 ;;
+  *BROKEN*) echo "unavailable" >&2; exit 125 ;;
+esac
+echo "http passes its trial. Only a build checks the rest, and gives a verdict."
+EOF
+    cp "$r/dev.sh" "$r/h2dev.sh"   # h2/ sources are absent: h2 controls cannot apply
+    cp "$r/dev.sh" "$r/webdev.sh"
+    chmod +x "$r/dev.sh" "$r/h2dev.sh" "$r/webdev.sh" "$r/controls.sh"
+    printf 'tmp/\nstate/\nlogs/\n' > "$r/.gitignore"
+    (cd "$r" && git init -q && git add -A && git -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -qm "test: fixture")
+}
+run() {  # run REPO ARGS...: sets rc, output in $r/out.txt
+    local r="$top/$1"; shift
+    (cd "$r" && TMPDIR="$r/tmp" FIXTURE_STATE="$r/state" CONTROLS_LOCK="${LOCK:-$r/state/lock}" \
+        ./controls.sh --log-dir "$r/logs/run" "$@") > "$r/out.txt" 2>&1
+    rc=$?
+}
+outcome() { awk -F'\t' -v t="$2" 'NR > 1 && index($1, "L" t "-") == 1 { print $2 "/" $3 }' "$top/$1/logs/run/results.tsv"; }
+pristine() { [[ "$(cat "$top/$1/http/src/lib.rt")" == "fn base" && -z "$(git -C "$top/$1" status --porcelain -- http)" ]]; }
+notmp() { [[ -z "$(ls -A "$top/$1/tmp")" ]]; }
+
+# 1. The review's fixture: a trial that cannot run is never a refusal.
+mkdir -p "$top/review/http/src"
+cp "$src/controls.sh" "$top/review/"
+echo original > "$top/review/http/src/lib.rt"; echo 'original ||| changed' > "$top/review/controls.txt"
+printf '#!/bin/bash\necho unavailable >&2\nexit 125\n' > "$top/review/dev.sh"; chmod +x "$top/review/dev.sh"
+(cd "$top/review" && bash controls.sh) > /dev/null 2>&1; rc=$?
+check "review fixture (no git, trial unavailable) fails the run" '[[ $rc -ne 0 ]]'
+make_repo unavail
+printf 'fn base\nBROKEN\n' > "$top/unavail/http/src/lib.rt"; git -C "$top/unavail" commit -qam "test: broken"
+echo "BROKEN ||| BROKEN2" > "$top/unavail/controls.txt"
+run unavail controls.txt
+check "trial that fails unmutated is a setup failure (exit 2)" '[[ $rc -eq 2 ]] && grep -q "does not pass unmutated" "$top/unavail/out.txt"'
+
+# 2. Each classification, in one run.
+make_repo cls
+cat > "$top/cls/ctl.txt" <<'EOF'
+# one of each
+fn base ||| fn base GOAL
+fn base ||| fn base PROOFEQ
+fn base ||| fn base TYPE
+fn base ||| fn base SURVIVE
+fn base ||| fn base ELSEWHERE
+fn base ||| fn base NOOUT
+fn base ||| fn base EXIT0
+fn base ||| fn base UNAVAIL
+not there ||| anything
+h2: x ||| y
+web: fn base ||| fn base WEBPROOF
+fn base ||| fn base TACTIC
+fn base ||| fn base FIELD
+EOF
+run cls ctl.txt
+check "mixed run exits 1" '[[ $rc -eq 1 ]]'
+check "goal failure is refused/proof" '[[ $(outcome cls 2) == refused/proof ]]'
+check "failed equation in a proof file is refused/proof" '[[ $(outcome cls 3) == refused/proof ]]'
+check "type error in the source is refused/compile" '[[ $(outcome cls 4) == refused/compile ]]'
+check "passing trial is survived" '[[ $(outcome cls 5) == survived/- ]]'
+check "diagnostic in another crate is a harness error" '[[ $(outcome cls 6) == harness/- ]]'
+check "Docker failure without diagnostics is a harness error" '[[ $(outcome cls 7) == harness/- ]]'
+check "exit 0 without the pass line is a harness error" '[[ $(outcome cls 8) == harness/- ]]'
+check "unavailable checker (exit 125) is a harness error" '[[ $(outcome cls 9) == harness/- ]]'
+check "mutation that does not apply is a harness error" '[[ $(outcome cls 10) == harness/- ]]'
+check "missing source file for a prefix is a harness error" '[[ $(outcome cls 11) == harness/- ]]'
+check "web/ diagnostic for src/main.rt is refused/proof" '[[ $(outcome cls 12) == refused/proof ]]'
+check "failed tactic in a proof file is refused/proof" '[[ $(outcome cls 13) == refused/proof ]]'
+check "missing name in a proof file is refused/compile" '[[ $(outcome cls 14) == refused/compile ]]'
+check "summary lists compile-only refusals and survivors" 'grep -q "^compile-only: L4-" "$top/cls/logs/run/summary.txt" && grep -q "^survived: L5-" "$top/cls/logs/run/summary.txt"'
+check "one log per control, with revision and outcome" '[[ $(ls "$top/cls/logs/run"/L*.log | wc -l) -eq 13 ]] && grep -q "^status: 1$" "$top/cls/logs/run/L2-"*.log && grep -q "^revision: [0-9a-f]\{40\}+dirty" "$top/cls/logs/run/L2-"*.log'
+check "each mutant runs its trial once (3 baselines + 11 trials)" '[[ $(wc -l < "$top/cls/state/trial-dirs") -eq 14 ]]'
+check "trials run in the snapshot, not the checkout" '! grep -qx "$top/cls" "$top/cls/state/trial-dirs"'
+check "checkout untouched, snapshot removed" 'pristine cls && notmp cls'
+
+# 3. All refused: success.
+make_repo good
+printf 'fn base ||| fn base GOAL\nfn base ||| fn base TYPE\n' > "$top/good/ctl.txt"
+run good ctl.txt
+check "all refused exits 0" '[[ $rc -eq 0 ]] && grep -q "^refused: 2" "$top/good/logs/run/summary.txt"'
+
+# 4. Empty and missing control files, missing trial script, unusable lock.
+make_repo empty
+printf '# only a comment\n\n' > "$top/empty/ctl.txt"
+run empty ctl.txt
+check "control file with no controls fails (exit 2)" '[[ $rc -eq 2 ]]'
+run empty nosuch.txt
+check "missing control file fails (exit 2)" '[[ $rc -eq 2 ]]'
+printf 'web: fn base ||| fn base GOAL\n' > "$top/empty/ctl3.txt"
+rm "$top/empty/webdev.sh"
+run empty ctl3.txt
+check "missing trial script fails the setup (exit 2)" '[[ $rc -eq 2 ]] && grep -q "webdev.sh does not pass unmutated" "$top/empty/out.txt"'
+printf 'fn base ||| fn base GOAL\n' > "$top/empty/ctl2.txt"
+LOCK="$top/empty/no/such/dir/lock" run empty ctl2.txt
+check "unusable build lock fails the setup (exit 2)" '[[ $rc -eq 2 ]]'
+
+# 5. Timeout.
+make_repo slow
+printf 'fn base ||| fn base SLEEP\n' > "$top/slow/ctl.txt"
+CONTROLS_TIMEOUT=8 run slow ctl.txt
+check "trial over the time limit is a harness error" '[[ $rc -eq 1 && $(outcome slow 1) == harness/- ]] && grep -q timeout "$top/slow/logs/run/results.tsv"'
+
+# 6. Interruption: the checkout and temp dir are left clean, the trial is stopped.
+make_repo intr
+printf 'fn base ||| fn base SLEEP\n' > "$top/intr/ctl.txt"
+(cd "$top/intr" && TMPDIR="$top/intr/tmp" FIXTURE_STATE="$top/intr/state" CONTROLS_LOCK="$top/intr/state/lock" \
+    exec ./controls.sh --log-dir "$top/intr/logs/run" ctl.txt) > "$top/intr/out.txt" 2>&1 &
+pid=$!
+for _ in $(seq 100); do [[ -e "$top/intr/state/started" ]] && break; sleep 0.1; done
+kill -TERM "$pid"; wait "$pid"; rc=$?
+sleep 3
+check "interrupt (TERM) exits 130" '[[ $rc -eq 130 ]]'
+check "interrupt leaves the checkout untouched and no snapshot" 'pristine intr && notmp intr'
+check "interrupt stops the running trial" '! pgrep -f "$top/intr/tmp" > /dev/null'
+
+# 7. Editing the checkout during a run is safe.
+make_repo edit
+printf 'fn base ||| fn base SLOW\n' > "$top/edit/ctl.txt"
+(cd "$top/edit" && TMPDIR="$top/edit/tmp" FIXTURE_STATE="$top/edit/state" CONTROLS_LOCK="$top/edit/state/lock" \
+    exec ./controls.sh --log-dir "$top/edit/logs/run" ctl.txt) > "$top/edit/out.txt" 2>&1 &
+pid=$!
+for _ in $(seq 100); do [[ -e "$top/edit/state/started" ]] && break; sleep 0.1; done
+printf 'fn base\nfn edited during the run\n' > "$top/edit/http/src/lib.rt"
+wait "$pid"; rc=$?
+check "edit during a run: the run still judges the snapshot" '[[ $rc -eq 0 && $(outcome edit 1) == refused/proof ]]'
+check "edit during a run: the edit is kept" 'grep -q "edited during the run" "$top/edit/http/src/lib.rt"'
+
+# 8. Rewriting controls.sh in place during a run (an edit, a merge) does not disturb the run.
+make_repo self
+printf 'fn base ||| fn base SLOW\n' > "$top/self/ctl.txt"
+(cd "$top/self" && TMPDIR="$top/self/tmp" FIXTURE_STATE="$top/self/state" CONTROLS_LOCK="$top/self/state/lock" \
+    exec ./controls.sh --log-dir "$top/self/logs/run" ctl.txt) > "$top/self/out.txt" 2>&1 &
+pid=$!
+for _ in $(seq 100); do [[ -e "$top/self/state/started" ]] && break; sleep 0.1; done
+python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); open(p, "w").write("#!/bin/bash\n# " + "x" * 300 + "\n" + s.split("\n", 1)[1])' "$top/self/controls.sh"
+wait "$pid"; rc=$?
+check "rewriting controls.sh during a run is safe" '[[ $rc -eq 0 && $(outcome self 1) == refused/proof ]] && grep -q "^refused: 1" "$top/self/out.txt"'
+
+[[ $fails -eq 0 ]] && echo "all controls runner tests pass" || echo "$fails controls runner test(s) failed"
+exit $((fails > 0))

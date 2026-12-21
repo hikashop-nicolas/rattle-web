@@ -1,0 +1,292 @@
+-- The reader's O(1) state is the spec state of everything read, at every byte,
+-- and its stop test is the spec's.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌||◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, refl
+from std.Path use ap, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append, get_or
+from Rattle.http.crate.proofs.Grammar use tchars-avoid
+from Rattle.http.crate.proofs.Fields use field_chars-avoid, ows-field_chars, field_line-sound
+from Rattle.http.crate.proofs.Head use request_line-avoid, find-append-none, find-cons-none
+from Rattle.http.specs use
+    complete, split_from, split_head, cscan, cstep, cinit, CState, RState, rstate, rnext, rstop,
+    enter, lastb, chop, all_crlf, crlf_byte, stop, stop_after, parse_head, early, framing, head_max, body_max, cfinal, hscan, hstep, lscan, lstep, lend,
+    ctl_byte, find, scan_head, field_line, request_line, tchar, tchars, field_char, field_chars
+
+pub cscan-snoc : (s : CState) (xs : List ℕ) (b : ℕ) → cscan s (xs ++ [ b ]) ≡ cstep (cscan s xs) b
+cscan-snoc s [] b = refl
+cscan-snoc s (x ∷ r) b = cscan-snoc (cstep s x) r b
+
+pub hscan-snoc : (s : ℕ) (xs : List ℕ) (b : ℕ) → hscan s (xs ++ [ b ]) ≡ hstep (hscan s xs) b
+hscan-snoc s [] b = refl
+hscan-snoc s (x ∷ r) b = hscan-snoc (hstep s x) r b
+
+pub lscan-snoc : (s : ℕ × List ℕ) (xs : List ℕ) (b : ℕ) → lscan s (xs ++ [ b ]) ≡ lstep (lscan s xs) b
+lscan-snoc s [] b = refl
+lscan-snoc s (x ∷ r) b = lscan-snoc (lstep s x) r b
+
+pub lastb-snoc : (xs : List ℕ) (b : ℕ) → lastb (xs ++ [ b ]) ≡ b
+lastb-snoc [] b = refl
+lastb-snoc (x ∷ r) b = grind (lastb-snoc r b, length-append)
+
+pub all_crlf-snoc : (xs : List ℕ) (b : ℕ) → all_crlf (xs ++ [ b ]) ≡ (all_crlf xs && crlf_byte b)
+all_crlf-snoc [] b = grind
+all_crlf-snoc (x ∷ r) b = grind (all_crlf-snoc r b)
+
+pub split-none-snoc : (seen xs : List ℕ) (b : ℕ) → split_from seen xs ≡ None
+    → split_from seen (xs ++ [ b ]) ≡ cond (complete ((seen ++ xs) ++ [ b ]) && not (all_crlf ((seen ++ xs) ++ [ b ])))
+        (Some ((seen ++ xs) ++ [ b ], [])) None
+split-none-snoc seen [] b _ = grind (append-nil seen)
+split-none-snoc seen (x ∷ r) b h =
+    let n : split_from (seen ++ [ x ]) r ≡ None = grind in
+    let e = split-none-snoc (seen ++ [ x ]) r b n in
+    let assoc : (seen ++ [ x ]) ++ r ≡ seen ++ (x ∷ r) = append_assoc seen [ x ] r in
+    grind (e, assoc)
+
+pub split-some-snoc : (seen xs h r : List ℕ) (b : ℕ) → split_from seen xs ≡ Some (h, r)
+    → split_from seen (xs ++ [ b ]) ≡ Some (h, r ++ [ b ])
+split-some-snoc seen [] h r b e = absurd (grind)
+split-some-snoc seen (x ∷ rest) h r b e =
+    go (complete (seen ++ [ x ])) refl (λ e'. split-some-snoc (seen ++ [ x ]) rest h r b e')
+  where
+    go : (c : Bool) → complete (seen ++ [ x ]) ≡ c
+      → (split_from (seen ++ [ x ]) rest ≡ Some (h, r) → split_from (seen ++ [ x ]) (rest ++ [ b ]) ≡ Some (h, r ++ [ b ]))
+      → split_from seen ((x ∷ rest) ++ [ b ]) ≡ Some (h, r ++ [ b ])
+    go true c k = grind (e)
+    go false c k = grind (k (grind (e)))
+
+pub split-append : (seen xs h r : List ℕ) → split_from seen xs ≡ Some (h, r) → seen ++ xs ≡ h ++ r
+split-append seen [] h r e = absurd (grind)
+split-append seen (x ∷ rest) h r e =
+    go (complete (seen ++ [ x ])) refl (λ e'. split-append (seen ++ [ x ]) rest h r e')
+  where
+    go : (c : Bool) → complete (seen ++ [ x ]) ≡ c
+      → (split_from (seen ++ [ x ]) rest ≡ Some (h, r) → (seen ++ [ x ]) ++ rest ≡ h ++ r)
+      → seen ++ (x ∷ rest) ≡ h ++ r
+    go true c k = grind (e, append_assoc seen [ x ] rest)
+    go false c k = sym (append_assoc seen [ x ] rest) ∙ k (grind (e))
+
+-- One step of the reader, from the state of xs, gives the state of xs ++ [ b ].
+pub reader-step : (xs : List ℕ) (b : ℕ) → rnext (rstate xs) (xs ++ [ b ]) ≡ rstate (xs ++ [ b ])
+reader-step xs b = go (split_head xs) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → rnext (rstate xs) (xs ++ [ b ]) ≡ rstate (xs ++ [ b ])
+    go None e = grind (split-none-snoc [] xs b e, all_crlf-snoc xs b, lastb-snoc xs b, lscan-snoc (0, []) xs b)
+    go (Some hr) e = grind (split-some-snoc [] xs hr.0 hr.1 b e, cscan-snoc cinit hr.1 b, lastb-snoc xs b)
+
+-- The state's stop test is the spec's.
+pub reader-stop : (xs : List ℕ) → rstop (rstate xs) (length xs) ≡ stop xs
+reader-stop xs = go (split_head xs) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → rstop (rstate xs) (length xs) ≡ stop xs
+    go None e = grind (e)
+    go (Some hr) e =
+      let whole : xs ≡ hr.0 ++ hr.1 = split-append [] xs hr.0 hr.1 e in
+      let len : length xs - length hr.0 ≡ length hr.1 = grind (whole, length-append) in
+      grind (e, len)
+
+pub reader-start : rstate [] ≡ (0, 0, 0, cinit)
+reader-start = refl
+
+pub snoc-view : (buf : List ℕ) → 1 ≤ length buf → buf ≡ chop buf ++ [ lastb buf ]
+snoc-view [] h = absurd (grind)
+snoc-view (x ∷ []) _ = grind
+snoc-view (x ∷ (y ∷ r)) _ = grind (snoc-view (y ∷ r) (grind))
+
+-- A head the reader stops early can never parse, whatever follows (scan_head refuses it).
+pub find-snoc-some : (c b : ℕ) (xs : List ℕ) (j : ℕ) → find c xs ≡ Some j → find c (xs ++ [ b ]) ≡ Some j
+find-snoc-some c b [] j h = absurd (grind)
+find-snoc-some c b (x ∷ r) j h = go (find c r) refl (λ k e. find-snoc-some c b r k e)
+  where
+    go : (o : Option ℕ) → find c r ≡ o → ((k : ℕ) → find c r ≡ Some k → find c (r ++ [ b ]) ≡ Some k)
+      → find c ((x ∷ r) ++ [ b ]) ≡ Some j
+    go None e rec = grind (e, h)
+    go (Some k) e rec = grind (e, h, rec k e)
+
+pub find-snoc-self : (c : ℕ) (xs : List ℕ) → (j : ℕ) × (find c (xs ++ [ c ]) ≡ Some j)
+find-snoc-self c [] = (0, grind)
+find-snoc-self c (x ∷ r) = (cond (eqb x c) 0 (1 + (find-snoc-self c r).0), grind ((find-snoc-self c r).1))
+
+pub field_line-avoid : (c : ℕ) → tchar c ≡ false → field_char c ≡ false → eqb c 58 ≡ false
+    → (l n v : List ℕ) → field_line l ≡ Some (n, v) → find c l ≡ None
+field_line-avoid c ht hf h58 l n v e =
+    let p = field_line-sound l n v e in
+    let nn : find c n ≡ None = tchars-avoid c n ht (grind (p.3)) in
+    let n1 : find c p.0 ≡ None = field_chars-avoid c p.0 hf (ows-field_chars p.0 p.4) in
+    let nv : find c v ≡ None = field_chars-avoid c v hf (grind (p.5)) in
+    let n2 : find c p.1 ≡ None = field_chars-avoid c p.1 hf (ows-field_chars p.1 p.6) in
+    rw (p.2) (find-append-none c n _ nn (find-cons-none c 58 _ (grind)
+      (find-append-none c p.0 _ n1 (find-append-none c v p.1 nv n2))))
+
+-- A line holding a control byte is never accepted.
+pub ctl-field : (c : ℕ) → ctl_byte c ≡ true → (l : List ℕ) (j : ℕ) → find c l ≡ Some j → field_line l ≡ None
+ctl-field c hc l j h = go (field_line l) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → field_line l ≡ o → field_line l ≡ None
+    go None e = e
+    go (Some f) e = absurd (grind (h, field_line-avoid c (grind (hc)) (grind (hc)) (grind (hc)) l f.0 f.1 (grind (e))))
+
+pub ctl-request : (c : ℕ) → ctl_byte c ≡ true → (l : List ℕ) (j : ℕ) → find c l ≡ Some j → request_line l ≡ false
+ctl-request c hc l j h = go (request_line l) refl
+  where
+    go : (o : Bool) → request_line l ≡ o → request_line l ≡ false
+    go false e = e
+    go true e = absurd (grind (h, request_line-avoid c (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc))
+      (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc)) (grind (hc)) l e))
+
+pub poisoned : (c : ℕ) → ctl_byte c ≡ true → (zs line : List ℕ) (j : ℕ) → find c line ≡ Some j
+    → (cr st : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → scan_head zs line cr st rl fs ≡ None
+poisoned c hc [] line j h cr st rl fs = grind
+poisoned c hc (b ∷ rest) [] j h cr st rl fs = absurd (grind (h))
+poisoned c hc (b ∷ rest) (y ∷ ly) j h true true rl fs =
+    grind (ctl-field c hc (y ∷ ly) j h)
+poisoned c hc (b ∷ rest) (y ∷ ly) j h true false rl fs =
+    grind (ctl-request c hc (y ∷ ly) j h)
+poisoned c hc (b ∷ rest) (y ∷ ly) j h false st rl fs =
+    grind (poisoned c hc rest (y ∷ ly) j h true st rl fs,
+      poisoned c hc rest ((y ∷ ly) ++ [ b ]) j (find-snoc-some c b (y ∷ ly) j h) false st rl fs)
+
+-- The byte after a CRLF: every way on reads from an empty line, with nothing to cut short.
+pub after-lf : (r ys line : List ℕ) (st : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ))
+    → hscan 0 r ≡ 2
+    → ((s : Bool) (l : List ℕ) (f : List (List ℕ × List ℕ)) → scan_head (r ++ ys) [] false s l f ≡ None)
+    → scan_head (10 ∷ (r ++ ys)) line true st rl fs ≡ None
+after-lf [] ys line st rl fs h ih = absurd (grind (h))
+after-lf (y ∷ r) ys [] true rl fs h ih = grind (length-append)
+after-lf (y ∷ r) ys (a ∷ la) true rl fs h ih = go (field_line (a ∷ la)) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → field_line (a ∷ la) ≡ o
+      → scan_head (10 ∷ ((y ∷ r) ++ ys)) (a ∷ la) true true rl fs ≡ None
+    go None e = grind (e)
+    go (Some f) e = grind (e, ih true rl (fs ++ [ f ]))
+after-lf (y ∷ r) ys [] false rl fs h ih = grind (ih false rl fs)
+after-lf (y ∷ r) ys (a ∷ la) false rl fs h ih = go (request_line (a ∷ la)) refl
+  where
+    go : (o : Bool) → request_line (a ∷ la) ≡ o
+      → scan_head (10 ∷ ((y ∷ r) ++ ys)) (a ∷ la) true false rl fs ≡ None
+    go false e = grind (e)
+    go true e = grind (e, ih true (a ∷ la) fs)
+
+-- Line ends tracked by hscan from a state where cr says whether the last byte was CR.
+pub dead-scan : (cr : Bool) (xs ys line : List ℕ) (st : Bool) (rl : List ℕ) (fs : List (List ℕ × List ℕ))
+    → hscan (cond cr 1 0) xs ≡ 2 → scan_head (xs ++ ys) line cr st rl fs ≡ None
+dead-scan cr [] ys line st rl fs h = absurd (grind (h))
+dead-scan true (x ∷ r) ys line st rl fs h =
+    go (eqb x 10) refl (λ hr s l f. dead-scan false r ys [] s l f (grind (hr)))
+  where
+    go : (b : Bool) → eqb x 10 ≡ b
+      → (hscan 0 r ≡ 2 → (s : Bool) (l : List ℕ) (f : List (List ℕ × List ℕ)) → scan_head (r ++ ys) [] false s l f ≡ None)
+      → scan_head ((x ∷ r) ++ ys) line true st rl fs ≡ None
+    go false e ih = grind (e)
+    go true e ih =
+      let x10 : x ≡ 10 = grind (e) in
+      let hr : hscan 0 r ≡ 2 = grind (h, e) in
+      rw (x10) (after-lf r ys line st rl fs hr (ih hr))
+dead-scan false (x ∷ r) ys line st rl fs h =
+    go (eqb x 13) refl (eqb x 10) refl (ctl_byte x) refl
+      (λ k. dead-scan true r ys line st rl fs (grind (k)))
+      (λ k. dead-scan false r ys (line ++ [ x ]) st rl fs (grind (k)))
+  where
+    go : (a : Bool) → eqb x 13 ≡ a → (b : Bool) → eqb x 10 ≡ b → (c : Bool) → ctl_byte x ≡ c
+      → (hscan 1 r ≡ 2 → scan_head (r ++ ys) line true st rl fs ≡ None)
+      → (hscan 0 r ≡ 2 → scan_head (r ++ ys) (line ++ [ x ]) false st rl fs ≡ None)
+      → scan_head ((x ∷ r) ++ ys) line false st rl fs ≡ None
+    go true e13 _ _ _ _ k1 k0 = grind (e13, k1 (grind (h, e13)))
+    go false e13 true e10 _ _ k1 k0 = grind (e13, e10)
+    go false e13 false e10 true ec k1 k0 =
+      let w = find-snoc-self x line in
+      grind (e13, e10, poisoned x ec (r ++ ys) (line ++ [ x ]) w.0 w.1 false st rl fs)
+    go false e13 false e10 false ec k1 k0 =
+      grind (e13, e10, k0 (grind (h, e13, e10, ec)))
+
+-- What the reader refuses early would never parse, whatever came after.
+pub head-dead : (xs ys : List ℕ) → hscan 0 xs ≡ 2 → parse_head (xs ++ ys) ≡ None
+head-dead xs ys h = dead-scan false xs ys [] false [] [] (grind (h))
+
+-- A line ended by CRLF that lend refuses, or that a later dead state follows: no parse.
+pub line-end : (st : Bool) (line r ys rl : List ℕ) (fs : List (List ℕ × List ℕ))
+    → (lscan (lend st line, []) r).0 ≡ 2
+    → ((s : Bool) (l : List ℕ) (f : List (List ℕ × List ℕ)) → (lscan (cond s 3 0, []) r).0 ≡ 2
+        → scan_head (r ++ ys) [] false s l f ≡ None)
+    → scan_head (10 ∷ (r ++ ys)) line true st rl fs ≡ None
+line-end true [] [] ys rl fs h ih = absurd (grind (h))
+line-end true [] (y ∷ r) ys rl fs h ih = grind (length-append)
+line-end true (a ∷ la) r ys rl fs h ih = go (field_line (a ∷ la)) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → field_line (a ∷ la) ≡ o
+      → scan_head (10 ∷ (r ++ ys)) (a ∷ la) true true rl fs ≡ None
+    go None e = grind (e)
+    go (Some f) e = grind (e, ih true rl (fs ++ [ f ]) (grind (h, e)))
+line-end false [] r ys rl fs h ih = grind (ih false rl fs (grind (h)))
+line-end false (a ∷ la) r ys rl fs h ih = go (request_line (a ∷ la)) refl
+  where
+    go : (o : Bool) → request_line (a ∷ la) ≡ o
+      → scan_head (10 ∷ (r ++ ys)) (a ∷ la) true false rl fs ≡ None
+    go false e = grind (e)
+    go true e = grind (e, ih true (a ∷ la) fs (grind (h, e)))
+
+-- lscan from the state that matches scan_head's (cr, started): once dead, no parse.
+pub dead-lines : (cr st : Bool) (xs ys line rl : List ℕ) (fs : List (List ℕ × List ℕ))
+    → (lscan (cond st (cond cr 4 3) (cond cr 1 0), line) xs).0 ≡ 2 → scan_head (xs ++ ys) line cr st rl fs ≡ None
+dead-lines true true [] ys line rl fs h = absurd (grind (h))
+dead-lines true false [] ys line rl fs h = absurd (grind (h))
+dead-lines false true [] ys line rl fs h = absurd (grind (h))
+dead-lines false false [] ys line rl fs h = absurd (grind (h))
+dead-lines true true (x ∷ r) ys line rl fs h =
+    go (eqb x 10) refl (λ hh. line-end true line r ys rl fs hh (λ s l f h2. dead-lines false s r ys [] l f h2))
+  where
+    go : (b : Bool) → eqb x 10 ≡ b
+      → ((lscan (lend true line, []) r).0 ≡ 2 → scan_head (10 ∷ (r ++ ys)) line true true rl fs ≡ None)
+      → scan_head ((x ∷ r) ++ ys) line true true rl fs ≡ None
+    go false e k = grind (e)
+    go true e k = let x10 : x ≡ 10 = grind (e) in rw (x10) (k (grind (h, e)))
+dead-lines true false (x ∷ r) ys line rl fs h =
+    go (eqb x 10) refl (λ hh. line-end false line r ys rl fs hh (λ s l f h2. dead-lines false s r ys [] l f h2))
+  where
+    go : (b : Bool) → eqb x 10 ≡ b
+      → ((lscan (lend false line, []) r).0 ≡ 2 → scan_head (10 ∷ (r ++ ys)) line true false rl fs ≡ None)
+      → scan_head ((x ∷ r) ++ ys) line true false rl fs ≡ None
+    go false e k = grind (e)
+    go true e k = let x10 : x ≡ 10 = grind (e) in rw (x10) (k (grind (h, e)))
+dead-lines false true (x ∷ r) ys line rl fs h =
+    go (eqb x 13) refl (eqb x 10) refl (ctl_byte x) refl
+      (λ k. dead-lines true true r ys line rl fs k)
+      (λ k. dead-lines false true r ys (line ++ [ x ]) rl fs k)
+  where
+    go : (a : Bool) → eqb x 13 ≡ a → (b : Bool) → eqb x 10 ≡ b → (c : Bool) → ctl_byte x ≡ c
+      → ((lscan (4, line) r).0 ≡ 2 → scan_head (r ++ ys) line true true rl fs ≡ None)
+      → ((lscan (3, line ++ [ x ]) r).0 ≡ 2 → scan_head (r ++ ys) (line ++ [ x ]) false true rl fs ≡ None)
+      → scan_head ((x ∷ r) ++ ys) line false true rl fs ≡ None
+    go true e13 _ _ _ _ k1 k0 = grind (e13, k1 (grind (h, e13)))
+    go false e13 true e10 _ _ k1 k0 = grind (e13, e10)
+    go false e13 false e10 true ec k1 k0 =
+      let w = find-snoc-self x line in
+      grind (e13, e10, poisoned x ec (r ++ ys) (line ++ [ x ]) w.0 w.1 false true rl fs)
+    go false e13 false e10 false ec k1 k0 = grind (e13, e10, k0 (grind (h, e13, e10, ec)))
+dead-lines false false (x ∷ r) ys line rl fs h =
+    go (eqb x 13) refl (eqb x 10) refl (ctl_byte x) refl
+      (λ k. dead-lines true false r ys line rl fs k)
+      (λ k. dead-lines false false r ys (line ++ [ x ]) rl fs k)
+  where
+    go : (a : Bool) → eqb x 13 ≡ a → (b : Bool) → eqb x 10 ≡ b → (c : Bool) → ctl_byte x ≡ c
+      → ((lscan (1, line) r).0 ≡ 2 → scan_head (r ++ ys) line true false rl fs ≡ None)
+      → ((lscan (0, line ++ [ x ]) r).0 ≡ 2 → scan_head (r ++ ys) (line ++ [ x ]) false false rl fs ≡ None)
+      → scan_head ((x ∷ r) ++ ys) line false false rl fs ≡ None
+    go true e13 _ _ _ _ k1 k0 = grind (e13, k1 (grind (h, e13)))
+    go false e13 true e10 _ _ k1 k0 = grind (e13, e10)
+    go false e13 false e10 true ec k1 k0 =
+      let w = find-snoc-self x line in
+      grind (e13, e10, poisoned x ec (r ++ ys) (line ++ [ x ]) w.0 w.1 false false rl fs)
+    go false e13 false e10 false ec k1 k0 = grind (e13, e10, k0 (grind (h, e13, e10, ec)))
+
+-- What the reader refuses at a line's end would never parse, whatever came after.
+pub line-dead : (xs ys : List ℕ) → (lscan (0, []) xs).0 ≡ 2 → parse_head (xs ++ ys) ≡ None
+line-dead xs ys h = dead-lines false false xs ys [] [] [] h
+
+-- The early 400: a reader that stops before the head ends and below its limit stopped
+-- on a head that no continuation makes parse.
+pub early-refusal : (xs ys : List ℕ) → split_head xs ≡ None → stop xs ≡ true
+    → leb head_max (length xs) ≡ false → parse_head (xs ++ ys) ≡ None
+early-refusal xs ys hs hst hl = line-dead xs ys (grind (hs, hst, hl))
