@@ -17,7 +17,7 @@ It builds on two branches that are not merged yet, and starts once both are:
   HTTP/2 credits on consumption), the 64 MiB `stream_max`, the body deadline of D15. The FastCGI
   handler is the second streaming handler, after the test sink.
 
-Decisions marked *(owner)* are still open and listed under "Open decisions (for the owner)"; the others were settled with the owner on 2026-12-21.
+Every decision was settled with the owner on 2026-12-21.
 
 ## What a request to PHP looks like, in short
 
@@ -54,7 +54,7 @@ Decisions marked *(owner)* are still open and listed under "Open decisions (for 
   tlsweb and in FPM, as the rig does (`/srv/wordpress`, `/srv/joomla`). A translation
   (`php SOCKET FPM_ROOT`) is a later option.
 - **D3. PHP runs beneath the site's root only.** A request that a `location` routes (MAPPINGS-PLAN.md
-  M2) is always served as files, never by PHP, even in a PHP site *(owner)*. Locations are where a site
+  M2) is always served as files, never by PHP, even in a PHP site (decided 2026-12-21). Locations are where a site
   puts folders it did not write; keeping them static is the safe default. Per-location `php` fits
   later as a location option (MAPPINGS-PLAN.md M5).
 - **D4. `front PREFIX SCRIPT`: the front controller.** In a PHP site, at most 16 per block. `PREFIX`
@@ -70,6 +70,8 @@ Decisions marked *(owner)* are still open and listed under "Open decisions (for 
   `static /wp-content/uploads`, Joomla `static /images`. The default is "no static prefix", since
   the server cannot know where a CMS lets users upload; `docs/config.md` says to list every upload
   folder, and that FPM should also set `security.limit_extensions = .php` (it is PHP-FPM's default).
+  Under a `static` prefix every file is served as usual (images, PDFs, archives: no list of allowed
+  extensions), except script-like ones (D7), which are 404. Decided 2026-12-21.
 - **D6. `index` takes 1 to 4 names**, tried in order (nginx `index index.php index.html`). In a PHP
   site the default is `index.php index.html`, else `index.html` as today. An index name ending in `.php`
   sends the directory request to PHP. HOSTS-PLAN.md H1's "at most once" stays.
@@ -165,8 +167,14 @@ Decisions marked *(owner)* are still open and listed under "Open decisions (for 
 
 - **D13. PHP is a streaming handler** (BODIES-PLAN.md D11). Dispatch runs on the head, before any
   content, so the handler is known in time. A declared length over the cap is 413 before content,
-  without connecting to FPM. Cap: `stream_max` (64 MiB) *(owner: or a `body_max SIZE` line per site;
-  the rig needs 8 MiB, PHP's `post_max_size` refuses above it anyway)*.
+  without connecting to FPM. Cap (decided 2026-12-21): none by default, as Caddy: php.ini's
+  `post_max_size` and `upload_max_filesize` decide, and memory does not depend on the size since the
+  body is streamed (lengths up to 2^63 - 1; the rate floor of BODIES-PLAN.md D15 still ends a stalled
+  upload). D31's optional `body_max SIZE` line in a site block sets one, so a site can refuse a
+  too-large upload with 413 before any byte is sent or an FPM worker is taken.
+- **D31. `body_max SIZE`.** In a PHP site block, at most once: a decimal number of bytes with an
+  optional `k`, `m` or `g` suffix (powers of 1024), at least 1. Applies to requests dispatch sends
+  to PHP; files keep `body_max` 16384 of BODIES-PLAN.md D1.
 - **D14. Unknown lengths get 411** (decided 2026-12-21). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
   ignores a body without it, so a chunked HTTP/1.1 body, or HTTP/2 DATA without `content-length` and
   without END_STREAM on HEADERS, cannot be streamed. Default: 411 Length Required before content, on
@@ -205,7 +213,7 @@ Decisions marked *(owner)* are still open and listed under "Open decisions (for 
   not know (decided 2026-12-21).
 - **D20. Fields.** PHP's fields are passed in order, names as received over HTTP/1.1 and lowercased
   over HTTP/2, with these dropped: `Status` (consumed), `Connection`, `Keep-Alive`, `Proxy-Connection`,
-  `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Content-Length` *(owner)*, `Date` and `Server`
+  `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Date` and `Server`
   (the server's own), `Strict-Transport-Security` (the server sends its own once,
   `tlsweb-sts-once`), and `X-Accel-*` (nginx's internal fields, which nginx hides too). Then the
   server adds `Date` and HSTS, nothing else: no `Cache-Control` or `nosniff`, which PHP decides. Each
@@ -215,18 +223,22 @@ Decisions marked *(owner)* are still open and listed under "Open decisions (for 
   HTTP/2 the encoded block can still exceed the peer's 16384-byte frame: the h2 crate gains sending
   CONTINUATION frames (P5; it already receives them), rather than a second, lower limit for HTTP/2.
 - **D22. Framing.** The body is STDOUT after the header block, as it comes:
-  - HTTP/1.1 client: `Transfer-Encoding: chunked`, one chunk per TLS record (at most 16384 bytes of
+  - With PHP's `Content-Length` (D32): that length, on both versions, and no chunking.
+  - Else, HTTP/1.1 client: `Transfer-Encoding: chunked`, one chunk per TLS record (at most 16384 bytes of
     plaintext a record, chunk size and CRLFs included), the last chunk only after D24's normal end;
     keep-alive as today.
-  - HTTP/1.0 client: no framing field, `Connection: close`, the body ends at close_notify.
+  - Else, HTTP/1.0 client: no framing field, `Connection: close`, the body ends at close_notify.
   - HTTP/2: DATA frames within the stream's and the connection's send windows, END_STREAM only after
     D24's normal end.
   - HEAD, 204 and 304: the head only; the body bytes are read and dropped. PHP sees
     `REQUEST_METHOD=HEAD` and decides its own fields.
 
-  PHP's `Content-Length` is dropped *(owner)*: framing is the server's (FCGI-PLAN.md O-3), and a
-  wrong one would desynchronise a kept connection. The cost is no download size for PHP-served files;
-  the alternative is to keep it and abort when the body does not match it exactly.
+- **D32. PHP's `Content-Length` is kept and enforced** (decided 2026-12-21, as nginx and Caddy), so
+  downloads served by PHP show their size. One field, one value of 1*DIGIT (RFC 9110 8.6), else 502.
+  The reply then frames with it: no chunking over HTTP/1.1 (keep-alive as today), the field passed
+  over HTTP/2. If STDOUT gives more bytes than it says, or END_REQUEST comes with fewer, the reply is
+  cut (D24), never padded or trimmed into looking complete. HEAD, 204 and 304 pass it unchecked
+  (it describes the GET's body; RFC 9110 8.6).
 - **D23. Backpressure on output.** FPM's socket is read only when what was read before has gone to
   the client: HTTP/1.1 when no record waits in the write buffer, HTTP/2 when the serve layer `want`s
   bytes for that stream (as file pieces, STATIC-PLAN.md D7). A slow client stops FPM (whose output
@@ -301,6 +313,7 @@ I/O (`tlsweb/specs/Lib.antt`, `tlsweb/proofs/`):
 | `connect-configured` | every `connect` is to the `php` path of the site the request was picked for |
 | `script-checked` | headline 3: the `SCRIPT_FILENAME` of every request sent is root ++ `/` ++ the path of an `openat2` beneath that site's root, with today's `how`, whose `fstat` said regular file, earlier in the same move (D10 says what this leaves to trust) |
 | `stdin-exact`, `no-truncated-body` | the STDIN records written to an upstream, joined, are a prefix of the request's content (`feed-content`); the empty STDIN record is written once, only after End, so never after Abort |
+| `reply-length` | with PHP's `Content-Length`, the reply ends normally only when the body sent has exactly that length |
 | `reply-exact`, `no-truncated-reply` | the body sent (chunks joined, DATA joined) is STDOUT after the header block; the last chunk, END_STREAM and (for a close-delimited HTTP/1.0 body) close_notify come only after END_REQUEST with REQUEST_COMPLETE; HEAD, 204 and 304 send none |
 | `upstream-closed` | every upstream descriptor is closed exactly once, on every way the request or the client connection ends (timeouts, EOF, errors, RST_STREAM, GOAWAY): unlike files (STATIC-PLAN.md D5) an upstream outlives a move, so this proof is at every end |
 | `php-bounded` | D29's bound on the slot, and at most 64 upstreams |
@@ -324,13 +337,13 @@ FCGI-PLAN.md, and D10.
   - params: a script that prints `$_SERVER` as JSON, each value of D11 checked, `HTTP_PROXY` absent,
     duplicate fields merged, HTTP/2 cookie crumbs joined, `:authority` as `HTTP_HOST`;
   - bodies: 0, 1, 16383, 16384, 16385 bytes, 1 MiB, 8 MiB (SHA-256 echoed by PHP); chunked: 411;
-    over the cap: 413 without FPM seeing a request; `Expect: 100-continue` with FPM down: 502 and no
+    over a site's `body_max`: 413 without FPM seeing a request; a 100 MiB body with no `body_max` reaches PHP; `Expect: 100-continue` with FPM down: 502 and no
     100; a client cut mid-body: PHP never logs a complete request; a script that answers without
     reading a 4 MiB body;
   - backpressure: PHP reading STDIN slowly (the client's sends stall, the server's memory stays flat),
     a client reading a 32 MiB PHP output slowly (FPM's writes stall);
   - replies: Status, absolute and local Location, three `Set-Cookie`, every D20 field set by PHP and
-    dropped, a 16384-byte block (ok) and 16385 (502), a long block over HTTP/2 (CONTINUATION), 204,
+    dropped, PHP's `Content-Length` (exact: kept-alive; too short or too long: cut; two values: 502), a 16384-byte block (ok) and 16385 (502), a long block over HTTP/2 (CONTINUATION), 204,
     304, HEAD;
   - failures: no socket (502), FPM stopped (502), a script killed by `request_terminate_timeout`
     before and after output (502; cut reply: no last chunk, RST_STREAM), a script sleeping 61 s (504),
@@ -343,8 +356,8 @@ FCGI-PLAN.md, and D10.
   as D4 to D6), `./rig.sh slot tlsweb slot/php.conf`, `./compare.py --proto both nginx-a slot`
   without `--host-as`. Goal: 0 differences on all 158 requests over both protocols, except the
   differences already listed as by design (Cache-Control, `nosniff` and `charset` on files, the
-  server's own pages, no Last-Modified on 304) and the two "to decide" (dot segments, a directory
-  without index); `slot@h1` against `slot@h2`: 0. A new legitimate difference gets a rule in
+  server's own pages, no Last-Modified on 304) and the two the owner chose (dot segments and a directory
+  without index, both 404); `slot@h1` against `slot@h2`: 0. A new legitimate difference gets a rule in
   `compare.py` and a line in its README, as the README asks.
 - Benchmarks: the owner runs them on the demos box, one round per build: a WordPress home page and a
   REST GET through tlsweb and through nginx, HTTP/1.1 and HTTP/2, and a 64 MiB upload. Never on the Mac.
@@ -357,7 +370,7 @@ controller on 403; the front controller for a missing `.php`; a location routed 
 script-like rule dropped for `.php~`; `SCRIPT_FILENAME` from the raw (encoded) path; `HTTP_HOST`
 before the 421 check; `HTTPS` off; the empty STDIN record written on Abort; a STDIN record of 16385
 bytes; credit given before the upstream buffer is empty; `Transfer-Encoding` or `Strict-Transport-Security`
-from PHP passed; a 1xx status accepted; the last chunk without END_REQUEST; an upstream not closed on
+from PHP passed; a reply ended normally one byte short of PHP's `Content-Length`; a 1xx status accepted; the last chunk without END_REQUEST; an upstream not closed on
 RST_STREAM; `connect` to a path other than the site's; the 60 s timeout raised; the per-process cap
 raised past the descriptor bound.
 
@@ -383,38 +396,20 @@ only (D7); 411 for bodies of unknown length (D14); `server_port` line, default 4
 PHP's reason phrase when it gives a valid one, else the table (D19); STDERR dropped, PHP logs through
 php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 503 (D28).
 
+## Decisions settled with the owner, second round (2026-12-21)
+
+- PHP never runs in `location` folders (D3).
+- `static PREFIX` for upload folders (D5).
+- No server cap on PHP bodies by default, optional `body_max` (D13, D31).
+- PHP's `Content-Length` kept and enforced (D32).
+- A directory without an index stays 404, as Caddy (RFC 9110 15.5.4 allows 404 to hide what exists).
+- Dot segments stay 404. Relative references such as `url(../../img/x.jpg)` in a stylesheet are
+  resolved by the browser against the stylesheet's URL (RFC 3986 5.2) before it sends the request, so
+  the server receives `/img/x.jpg`: that use is not affected. Only hand-made requests carry `..`.
+
 ## Open decisions (for the owner)
 
-1. **PHP in `location` folders (D3).** A `location /prefix /folder` serves another folder under a
-   URL prefix. Default: whatever lies there is served as files, and a `.php` there is a 404 (never
-   run, never shown). The alternative is a `php` option per location, for a second PHP application
-   kept outside the root (`location /shop /srv/shop`); it then needs its own `SCRIPT_FILENAME` and
-   `DOCUMENT_ROOT`, the folder mounted in FPM too, and its own `front` lines.
-2. **Upload folders listed by hand (`static`, D5).** PHP receives an upload in `upload_tmp_dir`
-   (outside the site), and the CMS then moves it with `move_uploaded_file` into a folder inside the
-   site, so the server can send it: WordPress into `/wp-content/uploads/YYYY/MM/`, Joomla into
-   `/images/`. The danger is a `.php` landing there (a plugin's bug, a bad extension check) and then
-   being run by asking for its URL: the classic way a CMS site is taken over. `static` tells the
-   server never to run PHP under those folders. The server cannot learn where a CMS moves files, so
-   they are listed in the config (as nginx hardening guides do). Default: none until listed.
-3. **Body cap for PHP (D13).** PHP enforces `post_max_size` and `upload_max_filesize`, but only
-   after reading: past the limit it still receives the whole body, then drops it. The server's cap
-   refuses a too-large declared length with 413 before a byte is uploaded or an FPM worker is taken.
-   Memory does not depend on it (bodies are streamed). nginx caps at 1 MiB by default
-   (`client_max_body_size`), Caddy has no cap by default. Options: the constant `stream_max`
-   (64 MiB) from body-streaming; no server cap for PHP (php.ini decides, as Caddy); a `body_max`
-   line per site. Proposed: no server cap for PHP by default, with an optional `body_max` line.
-4. **PHP's `Content-Length` (D20, D22).** nginx passes it to the client and frames the reply with it;
-   a short body ends in a cut connection. Caddy's FastCGI client reads it into the response, and Go's
-   server enforces it the same way. Proposed: do as both, keep it and cut the reply (D24) when the
-   body does not match it exactly, so downloads show their size; HTTP/2 sends it as a field too.
-5. **Dot segments and a directory without an index.** RFC 9110 4.2.3 and RFC 3986 6.2.2.3 treat
-   removing `.` and `..` as normalisation for comparing URIs; no RFC requires a server to accept or
-   refuse them. nginx and Caddy (which cleans the path before joining it to the root) serve
-   `/wp-includes/../readme.html` as `readme.html`; we answer 404, simpler to prove and browsers never
-   send them. A directory without an index: RFC 9110 15.5.4 lets a server answer 404 instead of 403 to
-   hide that a resource exists; Caddy answers 404 (without `browse`), nginx 403. Proposed: keep both
-   404.
+None.
 
 ## Progress
 
@@ -423,3 +418,4 @@ php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 
 - 2026-12-21: owner's answers: D1, D2, D7, D14, D28 as drafted; `server_port` line (D30); PHP's
   reason phrase when valid (D19); STDERR dropped (D25). Still open: PHP in locations, upload folders,
   body cap, PHP's Content-Length, dot segments and directories without an index.
+- 2026-12-21: second round: all settled (D3, D5, D13 with D31, D32, both 404s); no open decision left.
