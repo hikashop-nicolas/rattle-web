@@ -55,7 +55,9 @@ while IFS=$'\t' read -r id name event st concl url started; do
         while IFS=$'\t' read -r jid jname jst jc _; do
             [[ "$jc" == failure || "$jc" == timed_out ]] || continue
             echo "--- $jname: end of the failed steps' log"
-            gh run view "$id" -R "$repo" --job "$jid" --log-failed 2>/dev/null | cut -f3- | sed 's/^[0-9T:.-]*Z //' | tail -40
+            # The failed step: from its "Run" group to its first error line.
+            gh run view "$id" -R "$repo" --job "$jid" --log-failed 2>/dev/null | cut -f3- \
+                | perl -pe 's/^\xef\xbb\xbf//; s/\e\[[0-9;]*m//g; s/^[0-9T:.-]*Z //' | awk '/^##\[group\]Run / { n = 0 } { b[n++] = $0 } /^##\[error\]/ { for (i = 0; i < n; i++) print b[i]; exit }' | tail -40
         done <<<"$jobs"
     fi
     if [[ "$name" == "Negative controls" && "$st" == completed ]]; then

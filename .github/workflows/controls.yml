@@ -91,6 +91,7 @@ jobs:
           SLICE: ${{ matrix.shard }}/${{ needs.plan.outputs.n }}
           CONTROL_LINES: ${{ needs.plan.outputs.lines }}
         run: |
+          mkdir -p logs; echo "$SLICE ${CONTROL_LINES:-all}" > "logs/shard-${{ matrix.shard }}.slice"
           args=(--log-dir "logs/shard-${{ matrix.shard }}" --slice "$SLICE")
           [[ -z "$CONTROL_LINES" ]] || args+=(--lines "$CONTROL_LINES")
           ./controls.sh "${args[@]}"
@@ -99,7 +100,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: controls-shard-${{ matrix.shard }}
-          path: logs/shard-${{ matrix.shard }}/
+          # Two paths keep shard-K/ as a folder in the artifact (it is the merge's key).
+          path: |
+            logs/shard-${{ matrix.shard }}/
+            logs/shard-${{ matrix.shard }}.slice
           if-no-files-found: warn
           retention-days: 30
 
@@ -121,7 +125,10 @@ jobs:
         env:
           N: ${{ needs.plan.outputs.n }}
         run: |
-          dirs=(); for i in $(seq 1 "$N"); do dirs+=("shards/controls-shard-$i"); done
+          # One artifact downloads flat into shards/, several into shards/<artifact>/: find shard-K/.
+          dirs=(); for i in $(seq 1 "$N"); do
+            d="$(find shards -type d -name "shard-$i" | head -1)"; dirs+=("${d:-shards/missing/shard-$i}")
+          done
           set +e; tools/controls-merge.sh --expect "$N" --out merged "${dirs[@]}"; rc=$?; set -e
           { echo '### Negative controls'; echo '```'; cat merged/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc

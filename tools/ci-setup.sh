@@ -23,7 +23,7 @@ case "${1:-}" in
         ;;
     restore)
         tc_images . --no-h2
-        zstd -dc "$2" | docker run "${tc_flags[@]}" -i -w /build "$CHECK_IMAGE" tar -xf - -C /build
+        zstd -dc "$2" | docker run "${tc_flags[@]}" -i -w /build "$CHECK_IMAGE" tar --warning=no-timestamp -xf - -C /build
         docker run "${tc_flags[@]}" "$CHECK_IMAGE" test -f /build/.ready
         echo "build volume restored from $2 ($(du -h "$2" | cut -f1))"
         ;;
