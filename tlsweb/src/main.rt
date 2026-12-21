@@ -94,7 +94,8 @@ fn slurp(path: &[u8], gone: &mut bool) -> Option<Vec<u8>>
     None
 }
 
-// The P-256 key dk, then the ticket secret: the ticket key file's 32 bytes, or dk again with no file.
+// The P-256 key dk, then the current and previous ticket secrets: the ticket key file's 64 bytes (current, previous),
+// its 32 bytes twice, or dk twice with no file (RFC 9325 3.4).
 #[never_panics]
 fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     always io { specs.Own (specs.Slurping specs.tk_path io.old) io.log }
@@ -103,16 +104,20 @@ fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     let mut gone = false;
     match slurp(b"/certs/ticketkey\0", &mut gone) {
         Some(b) => {
+            let ts = tls::secret_bytes(b.as_slice());
+            if b.len() == 64 {
+                return Some(tls::join_secrets(dk.as_slice(), ts.as_slice()));
+            }
             if b.len() != 32 {
                 return None;
             }
-            Some(tls::join_secrets(dk.as_slice(), tls::secret_bytes(b.as_slice()).as_slice()))
+            Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(ts.as_slice(), ts.as_slice()).as_slice()))
         }
         None => {
             if !gone {
                 return None;
             }
-            Some(tls::join_secrets(dk.as_slice(), dk.as_slice()))
+            Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(dk.as_slice(), dk.as_slice()).as_slice()))
         }
     }
 }
@@ -1100,7 +1105,7 @@ fn main() -> u8
         None => return 25,
         Some(d) => d,
     };
-    // The P-256 key, then the ticket secret (session tickets stay valid when the certificate key changes).
+    // The P-256 key, then the ticket secrets (session tickets stay valid when the certificate key changes).
     let d = match with_tickets(dk) {
         None => return 26,
         Some(s) => s,

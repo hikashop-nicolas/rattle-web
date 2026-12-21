@@ -1316,7 +1316,7 @@ abbrev pub L_TICKET : List ℕ
 L_TICKET = 116 ∷ 105 ∷ 99 ∷ 107 ∷ 101 ∷ 116 ∷ []
 
 -- The ticket key (AES-128), from the ticket secret ts: every copy of the server has the same one.
--- ts is the ticket key file's 32 bytes, or the P-256 key d when there is no such file.
+-- ts comes from the ticket key file (current key, then the previous one), or is the P-256 key d with no file.
 abbrev pub tk_of : List ℕ → List ℕ
 tk_of ts = expand_label ts L_TKEY [] 16
 
@@ -1391,6 +1391,15 @@ tk_psk (Some p) t = cond (leb (tval p) t && leb t (tval p + LIFE)) (Some (take 3
 abbrev pub psk_in : List ℕ → List ℕ → ℕ → ℕ → Option (List ℕ)
 psk_in d m q t = cond (eqb (b2 m (q + 2)) 68) (tk_psk (tk_open d m q) t) None
 
+-- RFC 9325 3.4: ts holds the current ticket secret, then the previous one. A ticket opens under the current one,
+-- else under the previous one; under neither, it is not ours (full handshake).
+abbrev pub or_psk : Option (List ℕ) → Option (List ℕ) → Option (List ℕ)
+or_psk None b = b
+or_psk (Some p) b = Some p
+
+abbrev pub psk_two : List ℕ → List ℕ → ℕ → ℕ → Option (List ℕ)
+psk_two ts m q t = or_psk (psk_in (take 32 ts) m q t) (psk_in (drop 32 ts) m q t)
+
 -- 4.2.11.2: the binder is the Finished value of binder_key over the ClientHello up to the binders list.
 abbrev pub binder : List ℕ → List ℕ → List ℕ
 binder psk tr = verify_data (derive_secret (early_secret psk) L_RES_BINDER (sha256 [])) (sha256 tr)
@@ -1446,10 +1455,10 @@ hello_psk rr ch chain d pos q None = hello_full rr ch chain d pos
 hello_psk rr ch chain d pos q (Some psk) = cond (binder_ok ch q psk) (hello_res rr ch psk pos) None
 
 -- No pre_shared_key: full handshake. A badly framed one, or not last: stop.
--- d signs a full handshake; tickets open under the ticket secret ts.
+-- d signs a full handshake; tickets open under the ticket secrets ts (current, previous).
 abbrev pub hello_q : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → ℕ → Option ℕ → Option (List ℕ × List ℕ × List ℕ)
 hello_q rr ch chain d ts pos t None = hello_full rr ch chain d pos
-hello_q rr ch chain d ts pos t (Some q) = cond (psk_wf ch q) (hello_psk rr ch chain d pos q (cond (modes_ok ch) (psk_in ts ch q t) None)) None
+hello_q rr ch chain d ts pos t (Some q) = cond (psk_wf ch q) (hello_psk rr ch chain d pos q (cond (modes_ok ch) (psk_two ts ch q t) None)) None
 
 abbrev pub hello_at : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → Option ℕ → Option (List ℕ × List ℕ × List ℕ)
 hello_at rr ch chain d ts t None = None
@@ -1460,9 +1469,9 @@ abbrev pub hello_by : List ℕ → List ℕ → List (List ℕ) → List ℕ →
 hello_by rr rec chain d ts t = cond (rec_in rr rec) (hello_at rr (drop 5 rec) chain d ts t (ch_parse (drop 5 rec))) None
 
 -- Our reply to the first record at time t, the transcript through the server Finished, and what we keep.
--- sk: the P-256 key d (32 bytes), then the ticket secret ts (32 bytes).
+-- sk: the P-256 key d, then the current and the previous ticket secrets ts (32 bytes each).
 abbrev pub hello_of : List ℕ → List ℕ → List (List ℕ) → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
-hello_of rr rec chain sk t = cond (eqb (length sk) 64) (hello_by rr rec chain (take 32 sk) (drop 32 sk) t) None
+hello_of rr rec chain sk t = cond (eqb (length sk) 96) (hello_by rr rec chain (take 32 sk) (drop 32 sk) t) None
 
 -- A well-formed ClientHello whose ALPN lists no protocol we speak gets no_application_protocol (RFC 7301 3.2).
 -- Every other refusal closes the connection without an alert, as before.
@@ -1484,9 +1493,9 @@ abbrev pub keys_by : List ℕ → List ℕ → List ℕ → List ℕ → ℕ →
 keys_by rr t4 crec d t = cond (eqb (length rr) 129 && eqb (length d) 32 && ltb (length t4) 2147483648)
     (fin_of (get_or rr 128 0) (take 32 (drop 64 rr)) (take 32 (drop 96 rr)) t4 (take 5 crec) (drop 5 crec) d t) None
 
--- sk as hello_of takes it: the ticket secret is its last 32 bytes.
+-- sk as hello_of takes it: new tickets are sealed under the current ticket secret, bytes 32 to 63 (RFC 9325 3.4).
 abbrev pub keys_of : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
-keys_of rr t4 crec sk t = cond (eqb (length sk) 64) (keys_by rr t4 crec (drop 32 sk) t) None
+keys_of rr t4 crec sk t = cond (eqb (length sk) 96) (keys_by rr t4 crec (take 32 (drop 32 sk)) t) None
 
 abbrev pub opt3_vals : {A : Type 0} → (A → ℕ) → Option (List A × List A × List ℕ) → Option (List ℕ × List ℕ × List ℕ)
 opt3_vals f None = None
