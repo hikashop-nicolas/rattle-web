@@ -48,6 +48,8 @@ rattle.conf: root: the folder cannot be opened
 - A folder: its index file with a trailing slash, a 301 to the slashed path without one, 404 without
   an index (no listings).
 - Missing: 404. Not a regular file (a FIFO, a device): 403. Unreadable: 403.
-- Content-Type by extension, with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
+- Content-Type by extension (html, htm, css, js, mjs, json, svg, png, jpg, jpeg, gif, webp, ico, txt,
+  pdf, woff2, wasm; anything else application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
   size and modification time, so 304, 206 and 416 work per file; HSTS on every reply.
-- HTTP/1.1 only for now: over HTTP/2 the server still answers its built-in page (STATIC-PLAN.md, D7 and S5).
+- The same over HTTP/1.1 and HTTP/2. A file that changes while it is sent is cut short: over HTTP/1.1
+  the connection closes, over HTTP/2 the stream is reset and the connection lives on.
