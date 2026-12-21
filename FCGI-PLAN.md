@@ -21,28 +21,28 @@ The web server opens a connection to the application (PHP-FPM) and sends *record
 | Feature | Why |
 |---|---|
 | Multiplexing (several request ids on one connection, §3.3, FCGI_MPXS_CONNS) | PHP-FPM does not multiplex (it answers FCGI_MPXS_CONNS 0). One request per connection keeps the engine's state to one stream. |
-| FCGI_KEEP_CONN and connection reuse (§5.1, §3.5) | First version: the application closes after END_REQUEST. Reuse is a later, measured optimization (D3). |
+| FCGI_KEEP_CONN and connection reuse (§5.1, §3.5) | The application closes after END_REQUEST. Reuse is a later, measured optimization (D3). |
 | Authorizer and Filter roles (§6.3, §6.4), the FCGI_DATA stream | WordPress and Joomla run as Responders. |
 | The application side (§2: starting applications, FCGI_LISTENSOCK_FILENO, FCGI_WEB_SERVER_ADDRS) | We are the web server; PHP-FPM manages its own processes. |
 | NPH scripts, CGI `Script-URI` and `PATH_TRANSLATED` | Not used by PHP-FPM applications. |
 
-## Decisions (proposed defaults; **owner** marks the ones that need an answer)
+## Decisions (all settled with the owner on 2026-12-21)
 
 - **D1. Folder and crate.** `fcgi/` with `src/`, `specs/`, `proofs/`, as `h2/`; it depends on `std` only, not on `http`, so it can be proved and tested alone. `fcgidev.sh` and `fcgiverdict.sh` mirror the h2 scripts. The test program is a separate binary package `fcgiprobe/`.
 - **D2. One request id, 1, per connection, Responder role, flags 0** (no FCGI_KEEP_CONN). Management records (request id 0) are not expected during a request and are a protocol error there.
-- **D3. No connection reuse (owner).** A connection per request costs a connect on a Unix socket (microseconds). Reuse needs FCGI_KEEP_CONN, a pool, and a proof that a reply never bleeds into the next request. Proposed: later, only if measured on the benchmark box.
+- **D3. No connection reuse (decided 2026-12-21).** A connection per request costs a connect on a Unix socket (microseconds), and nginx also opens one per request by default. Reuse needs FCGI_KEEP_CONN, a pool, and a proof that a reply never bleeds into the next request: later, only if the benchmark box shows connect time matters.
 - **D4. Padding.** Every record we send is padded to a multiple of 8 bytes, as §3.3 recommends; padding we receive is skipped unread, whatever its bytes.
 - **D5. Chunking.** PARAMS and STDIN are cut into records of at most 65528 bytes (the largest multiple of 8 below 65536), each nonempty, then the empty record that ends the stream.
-- **D6. Limits (owner for the values).** All spec constants with negative controls:
-  - total STDOUT 16 MiB (a reply larger than that is refused; a CMS file download goes through the static-file path, not PHP),
+- **D6. Limits (decided 2026-12-21).** All spec constants with negative controls:
+  - no total for STDOUT: the engine hands over each record as it comes, so the caller streams the body and holds nothing but the header block. CMS downloads that need an access check (shop downloads, backups, exports) go through PHP, so a cap would break them; timeouts (D7) bound a stalled reply instead.
   - CGI header block 16384 bytes (nginx's default `fastcgi_buffer_size` is 4 or 8 KiB; WordPress plugins send long CSP and Set-Cookie lines),
   - total STDERR 65536 bytes,
   - one record's content: 65535 (the header's limit).
   A limit hit is an error event; the caller closes the connection (and may send ABORT_REQUEST) and answers 502.
-- **D7. Stalls and timeouts belong to the caller.** The engine has no clock; the caller decides how long to wait for bytes, and on a timeout sends `abort_bytes` (ABORT_REQUEST) or just closes. Proposed defaults for the integration (owner): 60 s for the whole reply, 10 s between reads.
-- **D8. Header fields to `HTTP_*`** (RFC 3875 §4.1.18): name upper-cased, `-` to `_`, prefix `HTTP_`. Dropped: `Proxy` (httpoxy, CVE-2016-5385, checked on the converted name, so no case or spelling slips through), `Content-Type` and `Content-Length` (sent as `CONTENT_TYPE`, `CONTENT_LENGTH`), and any name containing `_` (nginx and Apache drop them too: `X_Forwarded_For` would otherwise collide with `X-Forwarded-For`). `Authorization` is forwarded (owner): RFC 3875 lets a server withhold it, but WordPress application passwords and Joomla's API token need it, and nginx forwards it.
-- **D9. Duplicate request fields** are merged by the caller before the params are built (owner): fields joined with `, `, and `Cookie` (split into crumbs by HTTP/2, RFC 9113 §8.2.3) joined with `; `. The builder sends each field it is given, in order, and nothing else.
-- **D10. The CGI reply.** Lines end in LF or CR LF; the header block ends at the first empty line; a bare CR, a NUL, an obs-fold or a line that is not `token ":" value` refuses the block (502). `Status: NNN reason` gives the status; with no Status, a `Location` that is an absolute URI gives 302 (§6.2.3) and anything else 200. A local redirect (`Location: /path` with no Status, §6.2.2) is reported as such; proposed for the integration (owner): send it as a 302 to the client, as nginx does, rather than re-running the request inside the server.
+- **D7. Stalls and timeouts belong to the caller (decided 2026-12-21).** The engine has no clock; the caller decides how long to wait, and on a timeout sends ABORT_REQUEST or just closes. For the integration, as nginx does: about 5 s to connect (FPM down or full gives 502 fast), 60 s between reads (then 504), and no total timeout: PHP's `max_execution_time` and FPM's `request_terminate_timeout` bound a script, and slow admin work (imports, backups) must not be cut.
+- **D8. Header fields to `HTTP_*`** (RFC 3875 §4.1.18): name upper-cased, `-` to `_`, prefix `HTTP_`. Dropped: `Proxy` (httpoxy, CVE-2016-5385, checked on the converted name, so no case or spelling slips through), `Content-Type` and `Content-Length` (sent as `CONTENT_TYPE`, `CONTENT_LENGTH`), and any name containing `_` (nginx and Apache drop them too: `X_Forwarded_For` would otherwise collide with `X-Forwarded-For`). `Authorization` is forwarded (decided 2026-12-21): RFC 3875 lets a server withhold it, but WordPress application passwords and Joomla's API token need it, and nginx forwards it.
+- **D9. Duplicate request fields are merged by the library (decided 2026-12-21).** After the D8 conversion, fields with the same CGI name become one param: values joined in order with `, ` (RFC 9110 §5.3), `HTTP_COOKIE` with `; ` (cookie crumbs, RFC 9113 §8.2.3). Proved: no two params share a name (`merged-uniq`), and each holds exactly the joined values of the fields with its name (`merged-values`). Sending duplicates would let PHP keep only the last one, so a second header could hide the first.
+- **D10. The CGI reply.** Lines end in LF or CR LF; the header block ends at the first empty line; a bare CR, a NUL, an obs-fold or a line that is not `token ":" value` refuses the block (502). `Status: NNN reason` gives the status; with no Status, a `Location` that is an absolute URI gives 302 (§6.2.3) and anything else 200. A local redirect (`Location: /path` with no Status, §6.2.2) is reported as such; decided for the integration (2026-12-21): send it to the client as a 302 rather than re-running the request inside the server (no loop to guard). PHP never produces it anyway: `header("Location: /x")` adds `Status: 302` itself.
 
 ## Proof strategy
 
@@ -57,7 +57,8 @@ As for `h2/`: one spec definition per rule, the specification's text quoted abov
 | `request-order` | The request is BEGIN_REQUEST, nonempty PARAMS records, the empty PARAMS, nonempty STDIN records, the empty STDIN, nothing else; the PARAMS contents joined are the params, the STDIN contents joined are the body. |
 | `own-id` | Every event the engine delivers (STDOUT, STDERR, END_REQUEST) comes from a record for request id 1. |
 | `ends-at-end` | After END_REQUEST the engine is done and consumes nothing more; a reply ends exactly at its END_REQUEST record. |
-| `bounded` | The STDOUT and STDERR totals never exceed their limits; a record that would pass a limit is refused before its bytes are delivered. |
+| `bounded` | The STDERR total never exceeds its limit; a record that would pass it is refused before its bytes are delivered. STDOUT has no total (D6). |
+| `merged-uniq`, `merged-values` | After merging (D9) no two HTTP_* params share a name, and each holds the values of the fields with its name, joined in order. |
 | `httpoxy` | No parameter named `HTTP_PROXY` is ever sent, whatever the request. |
 | `params-exact` | The params are exactly the meta-variables of the description and the converted fields it keeps; the name of each is the RFC 3875 §4.1.18 conversion. |
 | `split-exact` | The header block and the body joined are the STDOUT stream; the block ends at the first empty line, and none comes before it. |
@@ -122,7 +123,7 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 | C-010 | §4.1.17 | SERVER_SOFTWARE set | Proved |
 | C-011 | §4.1.18 | HTTP_* from header fields: upper case, `-` to `_` | Proved |
 | C-012 | §4.1.18 | Content-Type and Content-Length not repeated as HTTP_* | Proved |
-| C-013 | §4.1.18 | Duplicate fields merged into one | Caller (D9) |
+| C-013 | §4.1.18 | Duplicate fields merged into one | Proved, Tested |
 | C-014 | httpoxy | No HTTP_PROXY, whatever the request | Proved |
 | C-015 | D8 | Field names with `_` dropped | Proved |
 | C-016 | §4.1.1, §4.1.6, §4.1.9 to §4.1.11 | AUTH_TYPE, PATH_TRANSLATED, REMOTE_HOST, REMOTE_IDENT, REMOTE_USER | Excluded (optional, not set) |
@@ -149,10 +150,11 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 
 Why this shape: no TCP port on the host, no network, nothing left behind (`--rm`), and the probe uses the same build queue and container as the trials. FPM's documented behaviours seen there: a logged warning or fatal error arrives on STDERR with `fastcgi.logging`, a missing script is `Status: 404` with "Primary script unknown" on STDERR, `request_terminate_timeout` closes the connection without END_REQUEST (the probe sees EOF or a reset).
 
-Run: `./fcgiprobe.sh && python3 tests/fcgi_fpm.py out/fcgiprobe` (52 checks).
+Run: `./fcgiprobe.sh && python3 tests/fcgi_fpm.py out/fcgiprobe` (53 checks).
 
 ## Progress
 
 - 2026-12-21: plan drafted; F1 records proved (round trip, inside, extends, unique).
 - 2026-12-21: F2 to F4 proved (request order, reply engine and its limits, CGI params with httpoxy, reply split, header fields, status and redirects); `./fcgiverdict.sh` passes.
 - 2026-12-21: F5 harness: 52 of 52 PHP-FPM checks pass. F6: 36 `fcgi*` controls in `controls.txt`, `release.sh` builds `//fcgi:fcgi`.
+- 2026-12-21: decisions settled with the owner. D6: no STDOUT total (streamed); D9: duplicates merged in the library and proved. 53 of 53 PHP-FPM checks pass, 41 `fcgi*` controls refused.

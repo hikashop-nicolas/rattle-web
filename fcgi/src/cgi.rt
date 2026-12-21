@@ -74,16 +74,71 @@ pub fn keep(n: &[u8]) -> bool
     !(s == b"HTTP_PROXY" || s == b"HTTP_CONTENT_TYPE" || s == b"HTTP_CONTENT_LENGTH")
 }
 
+// D9: the separator between two values of one field.
 #[total]
-fn fields(out: &mut Vec<u8>, fs: &[(Vec<u8>, Vec<u8>)])
-    ensures { out.new ≡ out.old ++ G.enc (G.hdrs fs.now) }
+fn sep(out: &mut Vec<u8>, n: &[u8])
+    ensures { out.new ≡ out.old ++ G.sep n.now }
 {
+    if n == b"HTTP_COOKIE" {
+        out.extend_from_copies(b"; ");
+    } else {
+        out.extend_from_copies(b", ");
+    }
+}
+
+// acc with the pair (n, v) added: joined to the pair named n if there is one, else at the end.
+#[total]
+fn put_field(acc: &[(Vec<u8>, Vec<u8>)], n: &[u8], v: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ G.put_field acc.now (n.now, v.now) }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut found = false;
+    for q in acc {
+        let k = crate::copy(q.0.as_slice(), 0, q.0.len());
+        let mut j = crate::copy(q.1.as_slice(), 0, q.1.len());
+        if !found && q.0.as_slice() == n {
+            sep(&mut j, q.0.as_slice());
+            j.extend_from_copies(v);
+            found = true;
+        }
+        out.push((k, j));
+    }
+    if !found {
+        out.push((crate::copy(n, 0, n.len()), crate::copy(v, 0, v.len())));
+    }
+    out
+}
+
+// The HTTP_* pairs of the request fields fs, duplicates merged (D8, D9).
+#[total]
+pub fn heads(fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ G.merge [] (G.hdrs fs.now) }
+{
+    let mut acc: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for f in fs {
         if keep(f.0.as_slice()) {
             let x = cgi_name(f.0.as_slice());
-            nv_render(out, x.as_slice(), f.1.as_slice());
+            acc = put_field(acc.as_slice(), x.as_slice(), f.1.as_slice());
         }
     }
+    acc
+}
+
+#[total]
+fn render(out: &mut Vec<u8>, ps: &[(Vec<u8>, Vec<u8>)])
+    ensures { out.new ≡ out.old ++ G.enc ps.now }
+{
+    for p in ps {
+        nv_render(out, p.0.as_slice(), p.1.as_slice());
+    }
+}
+
+#[total]
+fn fields(out: &mut Vec<u8>, fs: &[(Vec<u8>, Vec<u8>)])
+    ensures { out.new ≡ out.old ++ G.enc (G.merge [] (G.hdrs fs.now)) }
+{
+    let hs = heads(fs);
+    render(out, hs.as_slice());
 }
 
 // HTTPS=on over TLS.

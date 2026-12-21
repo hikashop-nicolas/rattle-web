@@ -238,6 +238,14 @@ def cases(fpm):
           (env.get("HTTP_PROXY"), env.get("getenv_proxy")))
     check("env: no HTTP_X_SPOOF from a name with _", "HTTP_X_SPOOF" not in env)
     check("env: no HTTP_CONTENT_TYPE", "HTTP_CONTENT_TYPE" not in env and "CONTENT_TYPE" not in env)
+    # D9: duplicate fields arrive merged, cookies joined with "; ".
+    r = fpm.run(job("env.php", headers=[("Accept", "a"), ("Cookie", "x=1"), ("accept", "b"), ("Cookie", "y=2")]))
+    try:
+        env = json.loads(r.get("body", b"{}"))
+    except ValueError:
+        env = {}
+    check("env: duplicate Accept merged", env.get("HTTP_ACCEPT") == "a, b", env.get("HTTP_ACCEPT"))
+    check("env: duplicate Cookie merged with ; ", env.get("HTTP_COOKIE") == "x=1; y=2", env.get("HTTP_COOKIE"))
     r = fpm.run(job("env.php", https=False))
     try:
         env = json.loads(r.get("body", b"{}"))
@@ -264,11 +272,10 @@ def cases(fpm):
     r = fpm.run(job("big.php"))
     check("big: 1 MiB body", r.get("body") == b"x" * 1048576, len(r.get("body", b"")))
 
-    # Over MAX_OUT (16 MiB): refused with reason 5 before the bytes are delivered (D6).
+    # Over 16 MiB: no STDOUT limit (D6), the whole reply arrives and END_REQUEST ends it.
     r = fpm.run(job("huge.php"), timeout=120)
-    check("huge: refused over 16 MiB (reason 5)", (s(r, "result"), s(r, "reason")) == ("fail", "5"),
-          (s(r, "result"), s(r, "reason")))
-    check("huge: stopped at the limit", int(s(r, "stdout_len") or 0) <= 16777216, s(r, "stdout_len"))
+    check("huge: a reply over 16 MiB is read to END_REQUEST", s(r, "result") == "end"
+          and int(s(r, "stdout_len") or 0) > 16777216, (s(r, "result"), s(r, "reason"), s(r, "stdout_len")))
 
     # A header block over 16384 bytes: no split (C-025).
     r = fpm.run(job("bighead.php"))

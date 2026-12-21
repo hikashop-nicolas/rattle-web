@@ -37,26 +37,23 @@ abort = render_all ((ABORT_REQUEST, RID, []) ∷ [])
 
 -- ---- Receiving ----
 
--- D6: limits on what the application may send back.
-abbrev pub MAX_OUT : ℕ
-MAX_OUT = 16777216
-
+-- D6: STDERR is held and logged, so it has a limit; STDOUT is passed on as it comes and has none.
 abbrev pub MAX_ERR : ℕ
 MAX_ERR = 65536
 
--- The state: (phase, STDOUT total, STDERR total, STDOUT ended, STDERR ended).
+-- The state: (phase, STDERR total, STDOUT ended, STDERR ended).
 -- Phases: 0 reading, 1 done (END_REQUEST read), 2 failed.
 abbrev pub St : Type 0
-St = ℕ × ℕ × ℕ × ℕ × ℕ
+St = ℕ × ℕ × ℕ × ℕ
 
 abbrev pub init : St
-init = (0, 0, 0, 0, 0)
+init = (0, 0, 0, 0)
 
 -- Events (kind, a, b): 0 more bytes needed; 1 STDOUT data of a bytes, at byte 8 of the record
 -- (a = 0 ends the stream); 2 the same for STDERR; 3 END_REQUEST with appStatus a and
 -- protocolStatus b; 4 failure with reason a; 5 nothing more to read (done or failed).
--- Reasons: 1 version, 2 request id, 3 record type, 4 END_REQUEST size, 5 STDOUT over MAX_OUT,
--- 6 STDERR over MAX_ERR, 7 data after the end of its stream.
+-- Reasons: 1 version, 2 request id, 3 record type, 4 END_REQUEST size, 5 not used (was a STDOUT
+-- limit, dropped in D6), 6 STDERR over MAX_ERR, 7 data after the end of its stream.
 abbrev pub Ev : Type 0
 Ev = ℕ × ℕ × ℕ
 
@@ -65,23 +62,21 @@ abbrev pub Step : Type 0
 Step = ℕ × Ev × St
 
 abbrev pub fail : St → ℕ → Step
-fail s r = (0, (4, r, 0), (2, s.1, s.2, s.3, s.4))
+fail s r = (0, (4, r, 0), (2, s.1, s.2, s.3))
 
 -- §5.3: STDOUT is a byte stream ended by an empty record; nothing may follow its end.
 abbrev pub on_out : St → List ℕ → ℕ → Step
-on_out s m n = cond (eqb s.3 1) (fail s 7)
-    (cond (ltb MAX_OUT (s.1 + n)) (fail s 5)
-    (r_size m, (1, n, 0), (0, s.1 + n, s.2, cond (eqb n 0) 1 0, s.4)))
+on_out s m n = cond (eqb s.2 1) (fail s 7) (r_size m, (1, n, 0), (0, s.1, cond (eqb n 0) 1 0, s.3))
 
 abbrev pub on_err : St → List ℕ → ℕ → Step
-on_err s m n = cond (eqb s.4 1) (fail s 7)
-    (cond (ltb MAX_ERR (s.2 + n)) (fail s 6)
-    (r_size m, (2, n, 0), (0, s.1, s.2 + n, s.3, cond (eqb n 0) 1 0)))
+on_err s m n = cond (eqb s.3 1) (fail s 7)
+    (cond (ltb MAX_ERR (s.1 + n)) (fail s 6)
+    (r_size m, (2, n, 0), (0, s.1 + n, s.2, cond (eqb n 0) 1 0)))
 
 -- §5.5: FCGI_EndRequestBody is 8 bytes; it ends the request.
 abbrev pub on_end : St → List ℕ → ℕ → Step
 on_end s m n = cond (not (eqb n 8)) (fail s 4)
-    (r_size m, (3, app_status (content m), protocol_status (content m)), (1, s.1, s.2, s.3, s.4))
+    (r_size m, (3, app_status (content m), protocol_status (content m)), (1, s.1, s.2, s.3))
 
 -- D2: only records for our request id; §6.2: a Responder sends STDOUT, STDERR and END_REQUEST.
 abbrev pub on_rec : St → List ℕ → ℕ → ℕ → ℕ → Step

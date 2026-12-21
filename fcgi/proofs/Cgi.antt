@@ -9,6 +9,8 @@ from text.TextBytes use bytes
 from native.List use length-append, take-append-drop
 from Rattle.fcgi.specs use nv_list, nv_bytes, nv_len, values_reply, values_query, render, GET_VALUES_RESULT
 from Rattle.fcgi.crate.proofs.Records use nv-roundtrip, nv-item-rt, nv_list-fuel, rec-roundtrip
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.fcgi.specs.Cgi use put_field, merge, uniq, lookup, gather, jn, sep
 from Rattle.fcgi.specs.Cgi use Pair, enc, metas, hdrs, pairs, params, keep, cgi_name, ups, up, has_us, dropped, eq_bytes, named, scan, blank_at, split, lim, MAX_HEAD, head_of,
     HSt, hstep, hrun, hinit, fields_of, tchar, vbyte, kind_of, emit, hmode, hname, hvalue, ws
 
@@ -27,9 +29,81 @@ hdrs-no-proxy (f ∷ fs) = grind (hdrs-no-proxy fs)
 pub metas-no-proxy : (d : List (List ℕ)) (h : Bool) → named (bytes "HTTP_PROXY") (metas d h) ≡ false
 metas-no-proxy d h = grind (named-append)
 
+-- ---- D9: duplicate fields merged ----
+
+pub eqb-true : (a b : List ℕ) → eq_bytes a b ≡ true → a ≡ b
+eqb-true a b h = (same_bytes a b).0 h
+
+pub eqb-self : (a : List ℕ) → eq_bytes a a ≡ true
+eqb-self a = (same_bytes a a).1 refl
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases b = grind
+
+pub eqb-flip : (a b : List ℕ) → eq_bytes a b ≡ false → eq_bytes b a ≡ false
+eqb-flip a b h = elim (bool-cases (eq_bytes b a)) [
+    inl t ↦ let e = eqb-true b a t in absurd (grind (subst (λ y. eq_bytes a y ≡ false) e h, eqb-self a))
+  | inr t ↦ t ]
+
+pub named-put : (x : List ℕ) (qs : List Pair) (p : Pair) → named x (put_field qs p) ≡ (named x qs || eq_bytes p.0 x)
+named-put x [] p = grind
+named-put x (q ∷ qs) p = elim (bool-cases (eq_bytes q.0 p.0)) [
+    inl t ↦ let f : eq_bytes q.0 x ≡ eq_bytes p.0 x = ap (λ y. eq_bytes y x) (eqb-true q.0 p.0 t) in grind (t, f)
+  | inr t ↦ grind (t, named-put x qs p) ]
+
+pub named-merge : (x : List ℕ) (acc ps : List Pair) → named x (merge acc ps) ≡ (named x acc || named x ps)
+named-merge x acc [] = grind
+named-merge x acc (p ∷ ps) = grind (named-merge x (put_field acc p) ps, named-put x acc p)
+
+pub uniq-put : (qs : List Pair) (p : Pair) → uniq qs ≡ true → uniq (put_field qs p) ≡ true
+uniq-put [] p _ = refl
+uniq-put (q ∷ qs) p u = elim (bool-cases (eq_bytes q.0 p.0)) [
+    inl t ↦ grind (t, u)
+  | inr t ↦ grind (t, u, named-put q.0 qs p, eqb-flip q.0 p.0 t, uniq-put qs p (grind (u))) ]
+
+pub uniq-merge : (acc ps : List Pair) → uniq acc ≡ true → uniq (merge acc ps) ≡ true
+uniq-merge acc [] u = u
+uniq-merge acc (p ∷ ps) u = uniq-merge (put_field acc p) ps (uniq-put acc p u)
+
+-- merged-uniq: no two HTTP_* params share a name.
+pub merged-uniq : (fs : List Pair) → uniq (merge [] (hdrs fs)) ≡ true
+merged-uniq fs = uniq-merge [] (hdrs fs) refl
+
+pub lookup-put : (x : List ℕ) (qs : List Pair) (p : Pair)
+    → lookup x (put_field qs p) ≡ cond (eq_bytes p.0 x) (jn x (lookup x qs) p.1) (lookup x qs)
+lookup-put x [] p = grind
+lookup-put x (q ∷ qs) p = elim (bool-cases (eq_bytes q.0 p.0)) [
+    inl t ↦
+      let f : eq_bytes q.0 x ≡ eq_bytes p.0 x = ap (λ y. eq_bytes y x) (eqb-true q.0 p.0 t) in
+      elim (bool-cases (eq_bytes q.0 x)) [
+          inl u ↦ let sx : sep q.0 ≡ sep x = ap sep (eqb-true q.0 x u) in grind (t, f, u, sx)
+        | inr u ↦ grind (t, f, u) ]
+  | inr t ↦
+      elim (bool-cases (eq_bytes q.0 x)) [
+          inl u ↦
+            let pf : eq_bytes p.0 x ≡ false = elim (bool-cases (eq_bytes p.0 x)) [
+                inl v ↦ absurd (grind (t, subst (λ y. eq_bytes q.0 y ≡ true) (sym (eqb-true p.0 x v)) u))
+              | inr v ↦ v ] in
+            grind (t, u, pf)
+        | inr u ↦ grind (t, u, lookup-put x qs p) ] ]
+
+pub lookup-merge : (x : List ℕ) (acc ps : List Pair) → lookup x (merge acc ps) ≡ gather x (lookup x acc) ps
+lookup-merge x acc [] = refl
+lookup-merge x acc (p ∷ ps) = lookup-merge x (put_field acc p) ps ∙ ap (λ o. gather x o ps) (lookup-put x acc p)
+
+-- merged-values: the param named x holds the values of every kept field named x, joined in order.
+pub merged-values : (x : List ℕ) (fs : List Pair) → lookup x (merge [] (hdrs fs)) ≡ gather x None (hdrs fs)
+merged-values x fs = lookup-merge x [] (hdrs fs)
+
 -- httpoxy: whatever the description and the fields, no param is named HTTP_PROXY.
 pub httpoxy : (d : List (List ℕ)) (h : Bool) (fs : List Pair) → named (bytes "HTTP_PROXY") (pairs d h fs) ≡ false
-httpoxy d h fs = grind (named-append (bytes "HTTP_PROXY") (metas d h) (hdrs fs), metas-no-proxy d h, hdrs-no-proxy fs)
+httpoxy d h fs = grind (named-append (bytes "HTTP_PROXY") (metas d h) (merge [] (hdrs fs)), metas-no-proxy d h,
+    named-merge (bytes "HTTP_PROXY") [] (hdrs fs), hdrs-no-proxy fs)
+
+pub vec-merge : merge [] (hdrs ((bytes "Accept", bytes "a") ∷ (bytes "Cookie", bytes "x=1") ∷ (bytes "accept", bytes "b")
+        ∷ (bytes "Cookie", bytes "y=2") ∷ []))
+    ≡ (bytes "HTTP_ACCEPT", bytes "a, b") ∷ (bytes "HTTP_COOKIE", bytes "x=1; y=2") ∷ []
+vec-merge = refl
 
 -- params-exact: each field gives its own param, or none, in order; nothing else comes from fields.
 pub hdrs-append : (fs gs : List Pair) → hdrs (fs ++ gs) ≡ hdrs fs ++ hdrs gs

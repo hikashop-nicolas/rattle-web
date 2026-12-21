@@ -96,9 +96,22 @@ abbrev pub hdrs : List Pair → List Pair
 hdrs [] = []
 hdrs (f ∷ fs) = cond (keep f.0) ((cgi_name f.0, f.1) ∷ hdrs fs) (hdrs fs)
 
+-- D9: fields with the same CGI name become one, values joined in order (RFC 9110 §5.3), with "; "
+-- for cookies (RFC 9113 §8.2.3, RFC 6265 §5.4).
+abbrev pub sep : List ℕ → List ℕ
+sep n = cond (eq_bytes n (bytes "HTTP_COOKIE")) (bytes "; ") (bytes ", ")
+
+abbrev pub put_field : List Pair → Pair → List Pair
+put_field [] p = p ∷ []
+put_field (q ∷ qs) p = cond (eq_bytes q.0 p.0) ((q.0, q.1 ++ sep q.0 ++ p.1) ∷ qs) (q ∷ put_field qs p)
+
+abbrev pub merge : List Pair → List Pair → List Pair
+merge acc [] = acc
+merge acc (p ∷ ps) = merge (put_field acc p) ps
+
 -- All the params of a request: the description d, whether it came over TLS, its fields fs.
 abbrev pub pairs : List (List ℕ) → Bool → List Pair → List Pair
-pairs d https fs = metas d https ++ hdrs fs
+pairs d https fs = metas d https ++ merge [] (hdrs fs)
 
 abbrev pub params : List (List ℕ) → Bool → List Pair → List ℕ
 params d https fs = enc (pairs d https fs)
@@ -107,6 +120,25 @@ params d https fs = enc (pairs d https fs)
 abbrev pub named : List ℕ → List Pair → Bool
 named x [] = false
 named x (p ∷ ps) = eq_bytes p.0 x || named x ps
+
+-- No two pairs share a name.
+abbrev pub uniq : List Pair → Bool
+uniq [] = true
+uniq (p ∷ ps) = not (named p.0 ps) && uniq ps
+
+-- The value of the first pair named x.
+abbrev pub lookup : List ℕ → List Pair → Option (List ℕ)
+lookup x [] = None
+lookup x (p ∷ ps) = cond (eq_bytes p.0 x) (Some p.1) (lookup x ps)
+
+-- The values named x in ps, joined in order after o.
+abbrev pub jn : List ℕ → Option (List ℕ) → List ℕ → Option (List ℕ)
+jn x None v = Some v
+jn x (Some a) v = Some (a ++ sep x ++ v)
+
+abbrev pub gather : List ℕ → Option (List ℕ) → List Pair → Option (List ℕ)
+gather x o [] = o
+gather x o (p ∷ ps) = gather x (cond (eq_bytes p.0 x) (jn x o p.1) o) ps
 
 -- ---- The CGI reply (RFC 3875 §6) ----
 
