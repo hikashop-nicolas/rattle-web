@@ -1,6 +1,9 @@
 // HTTP/1.1 message syntax (RFC 9110, RFC 9112), proved against the ABNF in specs/.
 #![targets("x86_64-linux")]
 
+// A site of static files: config and request paths (STATIC-PLAN.md).
+pub mod site;
+
 #[total]
 pub fn is_tchar(c: u8) -> bool
     ensures { result ≡ specs.tchar c }
@@ -395,6 +398,7 @@ fn parts(rl: &[u8]) -> (&[u8], &[u8], &[u8])
 }
 
 ghost { from native.List use get_or };
+ghost { use Rattle.http.specs.Site as SiteS };
 
 #[total]
 fn byte_at(v: &[u8], i: usize) -> u8
@@ -453,7 +457,7 @@ fn reads(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
 // ---- The response serializer (RFC 9112 4, 5, 2.1) ----
 
 #[total]
-fn put(out: &mut Vec<u8>, s: &[u8])
+pub fn put(out: &mut Vec<u8>, s: &[u8])
     ensures { out.new ≡ out.old ++ s.now }
 {
     let mut rest = s;
@@ -465,7 +469,7 @@ fn put(out: &mut Vec<u8>, s: &[u8])
 
 /// status-line CRLF: "HTTP/1.1" SP status-code SP reason-phrase CRLF.
 #[total]
-fn put_status(out: &mut Vec<u8>, code: &[u8], reason: &[u8])
+pub fn put_status(out: &mut Vec<u8>, code: &[u8], reason: &[u8])
     ensures { out.new ≡ out.old ++ specs.status_bytes code.now reason.now }
 {
     put(out, b"HTTP/1.1 ");
@@ -478,7 +482,7 @@ fn put_status(out: &mut Vec<u8>, code: &[u8], reason: &[u8])
 
 /// field-line CRLF: field-name ":" SP field-value CRLF.
 #[total]
-fn put_field(out: &mut Vec<u8>, name: &[u8], value: &[u8])
+pub fn put_field(out: &mut Vec<u8>, name: &[u8], value: &[u8])
     ensures { out.new ≡ out.old ++ specs.field_bytes name.now value.now }
 {
     put(out, name);
@@ -673,7 +677,7 @@ fn find2(s: &[u8]) -> Option<usize>
 }
 
 #[total]
-fn all_digits(s: &[u8]) -> bool
+pub fn all_digits(s: &[u8]) -> bool
     ensures { result ≡ specs.digits s.now }
 {
     let mut rest = s;
@@ -1739,6 +1743,54 @@ pub fn reply(now: u64, xs: &[u8]) -> (Vec<u8>, bool)
     }
 }
 
+/// A request a site of files answers (STATIC-PLAN.md): GET or HEAD, routed as the built-in page would be,
+/// as (path, HEAD, the connection stays open, fields).
+#[total]
+pub fn site_req(xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(Vec<u8>, Vec<u8>)>)>
+    ensures { result ≡ SiteS.site_req xs.now }
+{
+    match split_head(xs) {
+        None => None,
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => None,
+            Some((rl, fields)) => {
+                let k = after_on(true, rl.as_slice(), fields.as_slice(), b);
+                if k != 0 && k != 1 && k != 4 {
+                    return None;
+                }
+                let keep = keeps_code(k) && byte_at(parts(rl.as_slice()).2, 7) == b'1' && conn_ok(fields.as_slice());
+                match route_path(parts(rl.as_slice()).1) {
+                    None => None,
+                    Some(q) => {
+                        let mut v: Vec<u8> = Vec::new();
+                        put(&mut v, q);
+                        Some((v, head_m(rl.as_slice()), keep, fields))
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// HTTP/2 (STATIC-PLAN.md D7): the path of a request a site answers, as site_req decides it.
+#[total]
+pub fn site_route(m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
+    ensures { result ≡ SiteS.site_route (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let k = after_req(true, m, t, a, fields);
+    if k != 0 && k != 1 && k != 4 {
+        return None;
+    }
+    match route_path(t) {
+        None => None,
+        Some(q) => {
+            let mut v: Vec<u8> = Vec::new();
+            put(&mut v, q);
+            Some(v)
+        }
+    }
+}
+
 // ---- Expect: 100-continue (RFC 9110 10.1.1) ----
 
 #[total]
@@ -2142,7 +2194,7 @@ pub fn http_date(cur: u64, v: &[u8]) -> Option<u64>
 // ---- Conditional requests (RFC 9110 13) ----
 
 #[total]
-fn etagc(c: u8) -> bool
+pub fn etagc(c: u8) -> bool
     ensures { result ≡ specs.etagc c }
 {
     c == 33 || (c >= 35 && c <= 126) || c >= 128
@@ -2159,7 +2211,7 @@ fn tag_eq(strong: bool, weak: bool, o: &[u8]) -> bool
 
 /// One step of the #entity-tag scanner.
 #[total]
-fn tstep(strong: bool, st: u8, weak: bool, cur: Vec<u8>, hit: bool, c: u8) -> (u8, bool, Vec<u8>, bool)
+pub fn tstep(strong: bool, st: u8, weak: bool, cur: Vec<u8>, hit: bool, c: u8) -> (u8, bool, Vec<u8>, bool)
     ensures { result ≡ specs.tstep strong (st, weak, cur, hit) c }
 {
     if st == 0 {
@@ -2216,14 +2268,14 @@ fn any_tag(strong: bool, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
 }
 
 #[total]
-fn has(fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
+pub fn has(fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
     ensures { result ≡ specs.has fields.now n.now }
 {
     count_named(fields, n) != 0
 }
 
 #[total]
-fn date_field(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> Option<u64>
+pub fn date_field(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> Option<u64>
     requires { cur ≤ 100000 }
     ensures { result ≡ specs.date_field cur fields.now n.now }
 {
@@ -2337,7 +2389,7 @@ fn part_code(f: usize, l: usize) -> u8
 }
 
 #[total]
-fn is_int_range(e: &[u8]) -> bool
+pub fn is_int_range(e: &[u8]) -> bool
     ensures { result ≡ specs.int_range e.now }
 {
     match find_byte(e, b'-') {
@@ -2347,7 +2399,7 @@ fn is_int_range(e: &[u8]) -> bool
 }
 
 #[total]
-fn is_suffix_range(e: &[u8]) -> bool
+pub fn is_suffix_range(e: &[u8]) -> bool
     ensures { result ≡ specs.suffix_range e.now }
 {
     e.starts_with(b"-") && e.len() >= 2 && all_digits(e.split_at(1).1)
@@ -2394,7 +2446,7 @@ fn rs_add(s: &mut RSet, cur: &[u8])
 }
 
 #[total]
-fn range_set(v: &[u8]) -> RSet
+pub fn range_set(v: &[u8]) -> RSet
     ensures { result ≡ specs.range_set v.now }
 {
     let mut rest = v;

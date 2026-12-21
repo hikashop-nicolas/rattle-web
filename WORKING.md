@@ -10,6 +10,12 @@ HTTP-PLAN.md is the plan and the progress log; README.md describes the project.
 - In a new git worktree, run `./setup-worktree.sh` once: it links `upstream/` (the compiler checkout,
   953 MB, not in git) from the main checkout and makes `logs/` and `out/`.
 
+## Serving a folder
+
+tlsweb serves the files of one folder when `/config/rattle.conf` exists; its format is in
+`docs/config.md`, the design and proofs in `STATIC-PLAN.md`. `tests/tlsweb_static.py` writes a config
+and a site under `/srv`, so it runs only in a throwaway container (release.sh does that).
+
 ## The build queue
 
 All scripts that use Docker source `lock.sh` and take turns on one lock (`.git/build.lock`, shared by

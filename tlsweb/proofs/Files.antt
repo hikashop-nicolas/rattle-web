@@ -1,0 +1,219 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Files ⦃this_target : ThisTarget⦄ where
+
+-- A site's files (STATIC-PLAN.md D4, D5): the lookup and the pieces, call by call.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, None, pos, Option, cond, false, true, length, Bool, ◌⊎◌, ◌≤◌
+from native.List use take, drop, get_or, replicate, length-replicate
+from std.Path use sym, ◌∙◌, ap, subst
+from RattleStatements.Proofs.OwnCalls use own_steps
+from Rattle.std.specs.Lemmas.Io use take-drop
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use AreFilled, Appends, request as syscall
+from Rattle.tlsweb.specs use FOpen, FStat, FClose, FRead, fd_of, err_kind, filled, stat_of, is_zero, Probe, ProbePart, Probing
+from Rattle.tlsweb.specs use Piece, PiecePart, Piecing, same, same_b, piece_of, piece_b, Src, Site, Info, cnt
+from RattleGenerated.Prelude use ltb, min, ℤ
+from Prim.Native.Nat use suc, zero
+from Rattle.http.specs.Site use stat_info, target, tpath
+
+-- A buffer of n zeros after a call: what the call gave, over the zeros.
+pub filled-buf : (n : ℕ) (c : Exchange) (b : List ℕ) → AreFilled ((replicate n 0, b) ∷ []) c.received → b ≡ filled n c
+filled-buf n c b A = sym (take-drop (length (get_or c.received 0 [])) b) ∙ rw (A.0.1, A.1.0) refl
+
+-- ---- probe ----
+
+pub probing-open : (root : ℕ) (x : List ℕ × List ℕ × Bool) (prev now : List Exchange) (o : FOpen root x.0 prev now)
+    → Probing root (Some x) prev now
+probing-open root x prev now o = go (fd_of o.call.result) refl
+  where
+    go : (v : Option ℕ) → fd_of o.call.result ≡ v → Probing root (Some x) prev now
+    go None e = inr ((err_kind o.call.result, 0, 0, 0), inl (o, e, refl))
+    go (Some f) e = inl (f, now, o, e, inl refl)
+
+pub probe-open_beneath-r-always {𝓁} : needs.probe-open_beneath-r-always-goal {𝓁}
+probe-open_beneath-r-always k =
+    own_steps λ _ e. rw (k.in-Some.is) (probing-open k.args.root k.in-Some.field-0 _ _ (rw (k.as_slice.ensures.value) at e))
+
+pub probe-fstat-st-always {𝓁} : needs.probe-fstat-st-always-goal {𝓁}
+probe-fstat-st-always k =
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some-fd_of.field-0 =
+      ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some-fd_of.is in
+    own_steps λ _ e. rw (k.in-Some.is) (inl (k.in-Some-fd_of.field-0, k.open_beneath-r.io,
+      rw (k.as_slice.ensures.value) at O.0, F, inr e))
+
+pub probe-close-always {𝓁} : needs.probe-close-always-goal {𝓁}
+probe-close-always k =
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some-fd_of.field-0 =
+      ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some-fd_of.is in
+    let ST = k.fstat-st.ensures.io in
+    own_steps λ _ e. rw (k.in-Some.is) (inr (stat_of ST.0.call, inr (k.in-Some-fd_of.field-0, k.open_beneath-r.io, k.fstat-st.io,
+      rw (k.as_slice.ensures.value) at O.0, F, ST.0, e, refl)))
+
+pub probe-returns-then-st-ne0 {𝓁} : needs.probe-returns-then-st-ne0-goal {𝓁}
+probe-returns-then-st-ne0 k =
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some-fd_of.field-0 =
+      ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some-fd_of.is in
+    let ST = k.fstat-st.ensures.io in
+    let Z : is_zero ST.0.call.result ≡ false = grind (ST.1.0, k.if-st-ne0.is) in
+    record { plain = tt; io = rw (k.in-Some.is) (inr (k.in-Some-fd_of.field-0, k.open_beneath-r.io, k.fstat-st.io,
+      rw (k.as_slice.ensures.value) at O.0, F, ST.0, k.close.ensures.io.0, rw (Z) refl)) }
+
+pub probe-returns {𝓁} : needs.probe-returns-goal {𝓁}
+probe-returns k = elim k.match-tg.branch [
+    inl b ↦ record { plain = tt; io = rw (b.in-None.is, b.value-is, b.io-is) (refl, refl) }
+  | inr b ↦
+      let O = b.open_beneath-r.ensures.io in
+      elim b.match-fd_of.branch [
+          inl c ↦
+            let F : fd_of O.0.call.result ≡ None = ap fd_of O.1 ∙ sym b.fd_of.ensures.value ∙ c.in-None-fd_of.is in
+            record { plain = tt; io = rw (b.in-Some.is, b.value-is, b.io-is, c.value-is, c.io-is)
+              (inl (rw (b.as_slice.ensures.value) at O.0, F, grind (c.err_kind.ensures.value, O.1))) }
+        | inr c ↦
+            let F : fd_of O.0.call.result ≡ Some c.in-Some-fd_of.field-0 =
+              ap fd_of O.1 ∙ sym b.fd_of.ensures.value ∙ c.in-Some-fd_of.is in
+            let ST = c.fstat-st.ensures.io in
+            let Z : is_zero ST.0.call.result ≡ true = grind (ST.1.0, c.if-st-ne0.is) in
+            let B = filled-buf 144 ST.0.call c.borrow-fstat.new ST.1.1 in
+            record { plain = tt; io = rw (b.in-Some.is, b.value-is, b.io-is, c.value-is, c.io-is)
+              (inr (c.in-Some-fd_of.field-0, b.open_beneath-r.io, c.fstat-st.io,
+                rw (b.as_slice.ensures.value) at O.0, F, ST.0, c.close.ensures.io.0,
+                rw (Z) (c.stat_info.ensures.value ∙ ap stat_info B))) }
+      ]
+  ]
+
+-- ---- piece ----
+
+pub take-le : (m : ℕ) (xs : List ℕ) → length (take m xs) ≤ m
+take-le zero xs = grind
+take-le (suc m) [] = grind
+take-le (suc m) (x ∷ xs) = grind (take-le m xs)
+
+pub pb-len : (src : Src) (r : ℤ) (b v : List ℕ) → piece_b src r b ≡ Some v → length v ≤ src.2
+pb-len src r b v h = go (ltb 0 (cnt r)) refl
+  where
+    go : (c : Bool) → ltb 0 (cnt r) ≡ c → length v ≤ src.2
+    go true e =
+      let V : take (min (min (cnt r) src.2) 16384) b ≡ v = grind (h, e) in
+      grind (V, take-le (min (min (cnt r) src.2) 16384) b)
+    go false e = absurd (grind (h, e))
+
+-- A piece read is at most what is left of the file.
+pub piece-len : (site : Site) (src : Src) (prev now : List Exchange) (b : List ℕ) → Piece site src prev now (Some b) → length b ≤ src.2
+piece-len site src prev now b p = elim p [
+    inl x ↦ absurd (grind (x.2))
+  | inr y ↦ elim y [
+        inl x ↦ absurd (grind (x.2))
+      | inr x ↦ elim x.7 [
+            inl z ↦ absurd (grind (z.2))
+          | inr z ↦ pb-len src z.1.call.result (filled 16384 z.1.call) b (sym z.2)
+          ]
+      ]
+  ]
+
+-- The pread64 into 2^14 zeros is the piece read.
+pub fread-of : (f : ℕ) (src : Src) (m n : List Exchange)
+    → (a : Appends (syscall "pread64" (f ∷ length (replicate {A = ℕ} 16384 0) ∷ src.1 ∷ []) []) m n)
+    → (r : FRead f src m n) × (r.call ≡ a.call)
+unfolding replicate
+fread-of f src m n a = (a, refl)
+
+pub piecing-open : (site : Site) (src : Src) (prev now : List Exchange) (o : FOpen site.0 (tpath (target src.0 site.1)) prev now)
+    → Piecing site src prev now
+piecing-open site src prev now o = go (fd_of o.call.result) refl
+  where
+    go : (v : Option ℕ) → fd_of o.call.result ≡ v → Piecing site src prev now
+    go None e = inr (None, inr (inl (o, e, refl)))
+    go (Some f) e = inl (f, now, o, e, inl refl)
+
+pub piece-open_beneath-r-always {𝓁} : needs.piece-open_beneath-r-always-goal {𝓁}
+piece-open_beneath-r-always k =
+    let P : k.as_slice-3.result.now ≡ tpath (target k.args.src.now.0 k.args.site.now.1) =
+      grind (k.as_slice-3.ensures.value, k.target_path-p.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value) in
+    own_steps λ _ e. piecing-open k.args.site.now k.args.src.now _ _ (rw (P) at e)
+
+pub piece-returns-in-None {𝓁} : needs.piece-returns-in-None-goal {𝓁}
+piece-returns-in-None k =
+    let P : k.as_slice-3.result.now ≡ tpath (target k.args.src.now.0 k.args.site.now.1) =
+      grind (k.as_slice-3.ensures.value, k.target_path-p.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value) in
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ None = ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-None.is in
+    record { plain = record { fits = λ v h. absurd (grind (h)) }; io = inr (inl (rw (P) at O.0, F, refl)) }
+
+pub piece-fstat-st-always {𝓁} : needs.piece-fstat-st-always-goal {𝓁}
+piece-fstat-st-always k =
+    let P : k.as_slice-3.result.now ≡ tpath (target k.args.src.now.0 k.args.site.now.1) =
+      grind (k.as_slice-3.ensures.value, k.target_path-p.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value) in
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some.field-0 = ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some.is in
+    own_steps λ _ e. inl (k.in-Some.field-0, k.open_beneath-r.io, rw (P) at O.0, F, inr (inl e))
+
+pub piece-pread64-n-always {𝓁} : needs.piece-pread64-n-always-goal {𝓁}
+piece-pread64-n-always k =
+    let P : k.as_slice-3.result.now ≡ tpath (target k.args.src.now.0 k.args.site.now.1) =
+      grind (k.as_slice-3.ensures.value, k.target_path-p.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value) in
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some.field-0 = ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some.is in
+    let ST = k.fstat-st.ensures.io in
+    let B = filled-buf 144 ST.0.call k.borrow-fstat.new ST.1.1 in
+    let SAME : same k.args.src.now ST.0.call ≡ true =
+      rw (sym ST.1.0, sym B) (sym k.same.ensures.value ∙ k.if-same.is) in
+    own_steps λ _ e. inl (k.in-Some.field-0, k.open_beneath-r.io, rw (P) at O.0, F, inr (inr (k.fstat-st.io, ST.0, SAME, (fread-of k.in-Some.field-0 k.args.src.now _ _ e).0)))
+
+-- After the fstat: the same file, read; or not, nothing read.
+abbrev PX : Site → Src → ℕ → List Exchange → List Exchange → Exchange → Option (List ℕ) → Type 0
+PX site src f m2 m3 st got = ((m3 ≡ m2) × (same src st ≡ false) × (got ≡ None))
+    ⊎ ((same src st ≡ true) × (rd : FRead f src m2 m3) × (got ≡ piece_of src rd.call))
+
+pub piece-close-always {𝓁} : needs.piece-close-always-goal {𝓁}
+piece-close-always k =
+    let P : k.as_slice-3.result.now ≡ tpath (target k.args.src.now.0 k.args.site.now.1) =
+      grind (k.as_slice-3.ensures.value, k.target_path-p.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value) in
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some.field-0 = ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some.is in
+    let ST = k.fstat-st.ensures.io in
+    let B = filled-buf 144 ST.0.call k.borrow-fstat.new ST.1.1 in
+    let X : PX k.args.site.now k.args.src.now k.in-Some.field-0 k.fstat-st.io k.if-same.io ST.0.call k.if-same.out = elim k.if-same.branch [
+        inl b ↦
+          let RD = b.pread64-n.ensures.io in
+          let R0 = fread-of k.in-Some.field-0 k.args.src.now _ _ RD.0 in
+          let BB = filled-buf 16384 RD.0.call b.borrow-pread64.new RD.1.1 in
+          let X0 : PX k.args.site.now k.args.src.now k.in-Some.field-0 k.fstat-st.io b.pread64-n.io ST.0.call k.if-same.out =
+            inr (rw (sym ST.1.0, sym B) (sym k.same.ensures.value ∙ b.if-same.is), R0.0,
+              b.out-is ∙ b.piece_bytes-out.ensures.value ∙ ap (piece_b k.args.src.now b.pread64-n.result) BB
+                ∙ ap (λ z. piece_b k.args.src.now z (filled 16384 RD.0.call)) RD.1.0 ∙ ap (piece_of k.args.src.now) (sym R0.1)) in
+          subst (λ z. PX k.args.site.now k.args.src.now k.in-Some.field-0 k.fstat-st.io z ST.0.call k.if-same.out) (sym b.io-is) X0
+      | inr b ↦ inl (b.io-is, rw (sym ST.1.0, sym B) (sym k.same.ensures.value ∙ b.if-same.is), b.out-is)
+      ] in
+    own_steps λ _ e. inr (k.if-same.out, inr (inr (k.in-Some.field-0, k.open_beneath-r.io, k.fstat-st.io, k.if-same.io,
+      rw (P) at O.0, F, ST.0, X, e)))
+
+pub piece-returns {𝓁} : needs.piece-returns-goal {𝓁}
+piece-returns k =
+    let P : k.as_slice-3.result.now ≡ tpath (target k.args.src.now.0 k.args.site.now.1) =
+      grind (k.as_slice-3.ensures.value, k.target_path-p.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value) in
+    let O = k.open_beneath-r.ensures.io in
+    let F : fd_of O.0.call.result ≡ Some k.in-Some.field-0 = ap fd_of O.1 ∙ sym k.fd_of.ensures.value ∙ k.in-Some.is in
+    let ST = k.fstat-st.ensures.io in
+    let B = filled-buf 144 ST.0.call k.borrow-fstat.new ST.1.1 in
+    let X : PX k.args.site.now k.args.src.now k.in-Some.field-0 k.fstat-st.io k.if-same.io ST.0.call k.if-same.out = elim k.if-same.branch [
+        inl b ↦
+          let RD = b.pread64-n.ensures.io in
+          let R0 = fread-of k.in-Some.field-0 k.args.src.now _ _ RD.0 in
+          let BB = filled-buf 16384 RD.0.call b.borrow-pread64.new RD.1.1 in
+          let X0 : PX k.args.site.now k.args.src.now k.in-Some.field-0 k.fstat-st.io b.pread64-n.io ST.0.call k.if-same.out =
+            inr (rw (sym ST.1.0, sym B) (sym k.same.ensures.value ∙ b.if-same.is), R0.0,
+              b.out-is ∙ b.piece_bytes-out.ensures.value ∙ ap (piece_b k.args.src.now b.pread64-n.result) BB
+                ∙ ap (λ z. piece_b k.args.src.now z (filled 16384 RD.0.call)) RD.1.0 ∙ ap (piece_of k.args.src.now) (sym R0.1)) in
+          subst (λ z. PX k.args.site.now k.args.src.now k.in-Some.field-0 k.fstat-st.io z ST.0.call k.if-same.out) (sym b.io-is) X0
+      | inr b ↦ inl (b.io-is, rw (sym ST.1.0, sym B) (sym k.same.ensures.value ∙ b.if-same.is), b.out-is)
+      ] in
+    let FT : (v : List ℕ) → k.if-same.out ≡ Some v → (length v ≤ k.args.src.now.2) × (length v ≤ 16384) × (k.args.src.now.1 ≤ 9223372036854775807) =
+      λ v h. elim k.if-same.branch [
+          inl b ↦ let W = b.piece_bytes-out.ensures.fits v (sym b.out-is ∙ h) in (W.0, W.1, k.if-src-gt9223372036854775807.is)
+        | inr b ↦ absurd (grind (h, b.out-is))
+        ] in
+    record { plain = record { fits = FT }; io = inr (inr (k.in-Some.field-0, k.open_beneath-r.io, k.fstat-st.io, k.if-same.io,
+      rw (P) at O.0, F, ST.0, X, k.close.ensures.io.0)) }

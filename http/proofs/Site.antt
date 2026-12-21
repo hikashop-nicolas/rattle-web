@@ -1,0 +1,135 @@
+-- The site module (STATIC-PLAN.md): what the path filter and the config parser guarantee.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append
+from Rattle.std.specs.System.Linux use is_string, ends_at_first_zero
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.http.specs.Site use clean, good, d_root, d_index, bump, words, seg_byte, seg_bytes, seg_ok, all_ok, pscan, map_path, rjoin, rel, hexv,
+    Cf, conf, cscan, conf_line, c0, need_root, dflt_index, w_index_html, path_ok, psegs, site_segs
+
+-- ---- The path filter gives safe segments only (path-safe) ----
+
+pub all_ok-snoc : (acc : List (List ℕ)) (s : List ℕ) → all_ok acc ≡ true → seg_ok s ≡ true → all_ok (acc ++ [ s ]) ≡ true
+all_ok-snoc [] s a b = grind (b)
+all_ok-snoc (x ∷ xs) s a b = grind (a, b, all_ok-snoc xs s (grind (a)) b)
+
+-- The segments of a result, none for a refusal.
+abbrev pub outsegs : Option (List (List ℕ) × Bool) → List (List ℕ)
+outsegs None = []
+outsegs (Some r) = r.0
+
+pub pscan-safe : (xs : List ℕ) (acc : List (List ℕ)) (cur : List ℕ) (st h : ℕ) → all_ok acc ≡ true
+    → all_ok (outsegs (pscan xs acc cur st h)) ≡ true
+pscan-safe [] acc cur st h a = grind (a, all_ok-snoc acc cur a)
+pscan-safe (c ∷ r) acc cur st h a =
+    grind (a, pscan-safe r acc cur 1 0 a, pscan-safe r acc (cur ++ [ c ]) 0 0 a, pscan-safe r acc cur 2 (hexv c) a,
+      pscan-safe r acc (cur ++ [ h * 16 + hexv c ]) 0 0 a,
+      pscan-safe r (acc ++ [ cur ]) [] 0 0, all_ok-snoc acc cur a)
+
+-- Headline: every segment of a path the filter accepts is safe (D3).
+pub path-safe : (p : List ℕ) (segs : List (List ℕ)) (sl : Bool) → map_path p ≡ Some (segs, sl) → all_ok segs ≡ true
+path-safe p segs sl e =
+    let A : all_ok (outsegs (map_path p)) ≡ true = grind (pscan-safe (drop 1 p) [] [] 0 0 refl) in
+    rw (e) at A
+
+-- ---- The relative path cannot climb (rel-clean) ----
+
+-- A safe segment's bytes leave clean in its "not after '/'" state.
+pub seg-clean : (s r : List ℕ) → seg_bytes s ≡ true → clean (s ++ r) false ≡ clean r false
+seg-clean [] r e = refl
+seg-clean (c ∷ cs) r e = grind (e, seg-clean cs r (grind (e)))
+
+pub seg-clean1 : (s r : List ℕ) → seg_ok s ≡ true → clean (s ++ r) true ≡ clean r false
+seg-clean1 [] r e = grind (e)
+seg-clean1 (c ∷ cs) r e = grind (e, seg-clean cs r (grind (e)))
+
+pub join-clean : (segs : List (List ℕ)) → all_ok segs ≡ true → clean (rjoin segs false) false ≡ true
+join-clean [] a = refl
+join-clean (s ∷ ss) a = grind (seg-clean1 s (rjoin ss false) (grind (a)), join-clean ss (grind (a)))
+
+-- The relative path of accepted segments has no empty, "." or ".." component, does not start with '/',
+-- and holds no NUL before the one that ends it (D3, D4).
+pub rel-clean : (segs : List (List ℕ)) → all_ok segs ≡ true → clean (rjoin segs true) true ≡ true
+rel-clean [] a = refl
+rel-clean (s ∷ ss) a = grind (seg-clean1 s (rjoin ss false) (grind (a)), join-clean ss (grind (a)))
+
+-- ---- An accepted config has a safe root and index (conf-ok) ----
+
+pub d_root-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_root s w) ≡ true
+d_root-good s w g = grind (g)
+
+pub d_index-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_index s w) ≡ true
+d_index-good s w g = grind (g)
+
+pub conf_line-good : (s : Cf) (l : List ℕ) → good s ≡ true → good (conf_line s l) ≡ true
+conf_line-good s l g = grind (g, d_root-good (bump s) (words l) g, d_index-good (bump s) (words l) g)
+
+pub cscan-good : (b cur : List ℕ) (s : Cf) → good s ≡ true → good (cscan b cur s) ≡ true
+cscan-good [] cur s g = conf_line-good s cur g
+cscan-good (c ∷ r) cur s g = grind (cscan-good r [] (conf_line s cur) (conf_line-good s cur g), cscan-good r (cur ++ [ c ]) s g)
+
+-- Accepted (error 0): the root is an absolute path of safe segments and the index a safe name.
+pub conf-ok : (b : List ℕ) → eqb (conf b).5 0 ≡ true → (path_ok (conf b).1 ≡ true) × (seg_ok (conf b).3 ≡ true)
+conf-ok b e = let G = cscan-good b [] c0 refl in grind (e, G)
+
+
+-- ---- An accepted root is a C string (for openat) ----
+
+pub seg_bytes-left : (xs ys : List ℕ) → seg_bytes (xs ++ ys) ≡ true → seg_bytes xs ≡ true
+seg_bytes-left [] ys e = refl
+seg_bytes-left (x ∷ xs) ys e = grind (e, seg_bytes-left xs ys (grind (e)))
+
+pub seg_bytes-right : (xs ys : List ℕ) → seg_bytes (xs ++ ys) ≡ true → seg_bytes ys ≡ true
+seg_bytes-right [] ys e = e
+seg_bytes-right (x ∷ xs) ys e = seg_bytes-right xs ys (grind (e))
+
+psb : (c : ℕ) (r cur : List ℕ) (b : Bool) → eqb c 47 ≡ b → psegs (c ∷ r) cur ≡ true
+    → (psegs r (cur ++ [ c ]) ≡ true → seg_bytes (cur ++ [ c ]) ≡ true) → seg_bytes cur ≡ true
+psb c r cur true h e ih = grind (h, e)
+psb c r cur false h e ih = seg_bytes-left cur [ c ] (ih (grind (h, e)))
+
+pub psegs-bytes : (r cur : List ℕ) → psegs r cur ≡ true → seg_bytes cur ≡ true
+psegs-bytes [] cur e = grind (e)
+psegs-bytes (c ∷ r) cur e = psb c r cur (eqb c 47) refl e (psegs-bytes r (cur ++ [ c ]))
+
+pnz : (c : ℕ) (r cur : List ℕ) (b : Bool) → eqb c 47 ≡ b → psegs (c ∷ r) cur ≡ true
+    → (psegs r [] ≡ true → ends_at_first_zero (r ++ [ 0 ]) ≡ true)
+    → (psegs r (cur ++ [ c ]) ≡ true → ends_at_first_zero (r ++ [ 0 ]) ≡ true)
+    → ends_at_first_zero ((c ∷ r) ++ [ 0 ]) ≡ true
+pnz c r cur true h e i1 i2 = grind (h, i1 (grind (h, e)))
+pnz c r cur false h e i1 i2 =
+    let B : seg_bytes [ c ] ≡ true = seg_bytes-right cur [ c ] (psegs-bytes r (cur ++ [ c ]) (grind (h, e))) in
+    grind (B, i2 (grind (h, e)))
+
+pub psegs-nz : (r cur : List ℕ) → psegs r cur ≡ true → ends_at_first_zero (r ++ [ 0 ]) ≡ true
+psegs-nz [] cur e = refl
+psegs-nz (c ∷ r) cur e = pnz c r cur (eqb c 47) refl e (psegs-nz r []) (psegs-nz r (cur ++ [ c ]))
+
+pub root-string : (p : List ℕ) → path_ok p ≡ true → is_string (p ++ [ 0 ]) ≡ true
+root-string [] e = absurd (grind (e))
+root-string (c ∷ r) e = grind (e, psegs-nz r [] (grind (e)), length-append r [ 0 ])
+
+-- ---- A site's target is a string the kernel takes (D4) ----
+
+pub clean-nz : (xs : List ℕ) (p : Bool) → clean xs p ≡ true → ends_at_first_zero (xs ++ [ 0 ]) ≡ true
+clean-nz [] p e = refl
+clean-nz (zero ∷ r) p e = absurd (grind (e))
+clean-nz (suc k ∷ r) p e = clean-nz r (eqb (suc k) 47) (grind (e))
+
+pub all_ok-app : (xs ys : List (List ℕ)) → all_ok xs ≡ true → all_ok ys ≡ true → all_ok (xs ++ ys) ≡ true
+all_ok-app [] ys a b = b
+all_ok-app (x ∷ xs) ys a b = grind (a, all_ok-app xs ys (grind (a)) b)
+
+pub site_segs-ok : (segs : List (List ℕ)) (sl : Bool) (index : List ℕ) → all_ok segs ≡ true → seg_ok index ≡ true
+    → all_ok (site_segs segs sl index) ≡ true
+site_segs-ok segs true index a b = all_ok-app segs [ index ] a (grind (b))
+site_segs-ok segs false index a b = all_ok-app segs [] a refl
+
+pub target-string : (q : List ℕ) (segs : List (List ℕ)) (sl : Bool) (index p : List ℕ) → map_path q ≡ Some (segs, sl)
+    → seg_ok index ≡ true → p ≡ rel (site_segs segs sl index) → length p ≤ 4096 → is_string p ≡ true
+target-string q segs sl index p m ix e n =
+    let C = rel-clean (site_segs segs sl index) (site_segs-ok segs sl index (path-safe q segs sl m) ix) in
+    grind (e, n, clean-nz (rjoin (site_segs segs sl index) true) true C)

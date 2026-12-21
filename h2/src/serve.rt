@@ -2,11 +2,12 @@
 // function is proved equal to its spec in specs/Serve.antt (S below).
 
 use crate::{flag, frame_parse, b2, b4, rst_frame, goaway_frame, headers_frame, data_frame};
-use crate::engine::{Eng, Ev, recv, look, grant, finish, with_ph, drop_strm, sub, shutdown, recent};
+use crate::engine::{Eng, Ev, recv, look, grant, grant_n, finish, with_ph, drop_strm, sub, shutdown, recent};
 use crate::hpack;
 
 ghost { use Rattle.h2.specs.Serve as S };
 ghost { use Rattle.http.specs as H };
+ghost { use Rattle.h2.specs.Engine as E };
 ghost { from Rattle.h2.specs use render_all };
 ghost { from native.List use get_or };
 
@@ -18,8 +19,15 @@ pub type Rq = (usize, bool, Vec<Fld>, usize);
 pub type Pd = (usize, Vec<u8>);
 // The decoder's table: (entries, size, maximum), as hpack::Table.
 pub type Hp = (Vec<Fld>, usize, usize);
-// (engine, requests, replies, encoder table size, size update due, recent ids, SETTINGS time, top, decoder).
-pub type Conn = (Eng, Vec<Rq>, Vec<Pd>, usize, bool, Vec<usize>, u64, usize, Hp);
+// A site's request waiting for the host's lookup: (stream, path, HEAD, fields).
+pub type Wq = (usize, Vec<u8>, bool, Vec<Fld>);
+// The host's source of a file reply: (path, next offset, bytes left, size, seconds, nanoseconds).
+pub type Fsrc = (Vec<u8>, u64, u64, u64, u64, u64);
+pub type Fp = (usize, Fsrc);
+pub type Fs = Option<(Vec<Wq>, Vec<Fp>)>;
+// (engine, requests, replies, encoder table size, size update due, recent ids, SETTINGS time, top, decoder,
+// a site's files).
+pub type Conn = (Eng, Vec<Rq>, Vec<Pd>, usize, bool, Vec<usize>, u64, usize, Hp, Fs);
 type Ps = (usize, usize, usize, usize);
 
 const MAX_FRAME: usize = 16384;
@@ -281,6 +289,45 @@ fn h2_answer(fs: &[Fld], blen: usize, cur: u64) -> Option<(u8, bool)>
     Some((k, m == b"HEAD"))
 }
 
+// D7: what a site answers itself (a GET or HEAD the built-in page would route): (path, HEAD).
+#[total]
+fn h2_want(fs: &[Fld], blen: usize) -> Option<(Vec<u8>, bool)>
+    ensures { result ≡ S.h2_want fs.now blen }
+{
+    let (ps, n) = match walk(fs) { None => { return None; } Some(w) => w };
+    if ps.0 == 0 { return None; }
+    let rs = fs.split_at(n).1;
+    let m = fs[ps.0 - 1].1.as_slice();
+    let t: &[u8];
+    let a: Option<&[u8]>;
+    if m == b"CONNECT" {
+        if !(ps.1 == 0 && ps.2 == 0 && ps.3 != 0) { return None; }
+        let x = fs[ps.3 - 1].1.as_slice();
+        match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+        t = x;
+        a = Some(x);
+    } else {
+        if ps.1 == 0 || ps.2 == 0 { return None; }
+        let p = fs[ps.2 - 1].1.as_slice();
+        if !((p.len() > 0 && p[0] == 47) || p == b"*") { return None; }
+        t = p;
+        if ps.3 == 0 {
+            a = http::first_named(rs, b"host");
+        } else {
+            let x = fs[ps.3 - 1].1.as_slice();
+            match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+            a = Some(x);
+        }
+    }
+    if !cl_ok(rs, blen) { return None; }
+    let good = http::count_named(rs, b"host") <= 1 && match a { None => true, Some(x) => http::is_host_value(x) };
+    if !good || blen > BODY_MAX { return None; }
+    match http::site_route(m, t, a, rs) {
+        None => None,
+        Some(p) => Some((p, m == b"HEAD")),
+    }
+}
+
 #[total]
 fn big_list(fs: &[Fld]) -> bool
     ensures { result ≡ S.big_list fs.now }
@@ -400,17 +447,17 @@ fn h2_content(k: u8, hd: bool) -> Vec<u8>
 fn cut(c: Conn, code: usize) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.cut c code) }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let last = e.4;
-    (goaway_frame(last, code), (with_ph(e, 3), q, p, enc, due, seen, t0, top, hp))
+    (goaway_frame(last, code), (with_ph(e, 3), q, p, enc, due, seen, t0, top, hp, fz))
 }
 
 #[total]
 fn malformed(c: Conn, s: usize) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.malformed c s) }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
-    (rst_frame(s, 1), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp))
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    (rst_frame(s, 1), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz))
 }
 
 // h2_render: HEADERS now, the content when the windows allow (§8.1, §8.3.2).
@@ -420,19 +467,19 @@ fn answer(c: Conn, s: usize, now: u64, k: u8, hd: bool) -> (Vec<u8>, Conn)
 {
     let fs = h2_fields(now, k, hd);
     let content = h2_content(k, hd);
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let mut b: Vec<u8> = Vec::new();
     if due { size_update(enc, &mut b); }
     b.extend_from_copies(henc(fs.as_slice()).as_slice());
     if b.len() > MAX_FRAME {
-        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp));
+        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
     }
     if content.len() == 0 {
-        return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp));
+        return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp, fz));
     }
     let mut p2 = p;
     p2.push((s, content));
-    (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp))
+    (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz))
 }
 
 #[total]
@@ -460,7 +507,23 @@ fn reply_q(c: Conn, s: usize, now: u64, q: Rq) -> (Vec<u8>, Conn)
     if q.1 { return answer(c, s, now, 9, false); }
     match h2_answer(q.2.as_slice(), q.3, http::year_now(now)) {
         None => malformed(c, s),
-        Some((k, hd)) => answer(c, s, now, k, hd),
+        Some((k, hd)) => {
+            let w = match &c.9 { None => None, Some(_) => h2_want(q.2.as_slice(), q.3) };
+            match w {
+                None => answer(c, s, now, k, hd),
+                Some((path, h)) => {
+                    let (e, rq, p, enc, due, seen, t0, top, hp, fz) = c;
+                    match fz {
+                        None => (Vec::new(), (e, rq, p, enc, due, seen, t0, top, hp, None)),
+                        Some((ws, ps)) => {
+                            let mut ws2 = ws;
+                            ws2.push((s, path, h, q.2));
+                            (Vec::new(), (e, rq, p, enc, due, seen, t0, top, hp, Some((ws2, ps))))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -468,11 +531,11 @@ fn reply_q(c: Conn, s: usize, now: u64, q: Rq) -> (Vec<u8>, Conn)
 fn complete(c: Conn, s: usize, now: u64) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.complete c s now) }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let (hit, others) = pick(s, q);
     match hit {
-        None => (Vec::new(), (e, others, p, enc, due, seen, t0, top, hp)),
-        Some(r) => reply_q((e, others, p, enc, due, seen, t0, top, hp), s, now, r),
+        None => (Vec::new(), (e, others, p, enc, due, seen, t0, top, hp, fz)),
+        Some(r) => reply_q((e, others, p, enc, due, seen, t0, top, hp, fz), s, now, r),
     }
 }
 
@@ -481,10 +544,10 @@ fn open_rq(c: Conn, now: u64, s: usize, end: usize, fs: Vec<Fld>) -> (Vec<u8>, C
     ensures { result ≡ S.rb (S.open_rq c now s end fs) }
 {
     let big = big_list(fs.as_slice());
-    let (e, q, p, enc, due, seen, t0, _top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
     let mut q2 = q;
     q2.push((s, big, if big { Vec::new() } else { fs }, 0));
-    let c2 = (e, q2, p, enc, due, seen, t0, s, hp);
+    let c2 = (e, q2, p, enc, due, seen, t0, s, hp, fz);
     if end == 1 { complete(c2, s, now) } else { (Vec::new(), c2) }
 }
 
@@ -492,9 +555,9 @@ fn open_rq(c: Conn, now: u64, s: usize, end: usize, fs: Vec<Fld>) -> (Vec<u8>, C
 fn dec_c(c: Conn) -> (Option<Vec<Fld>>, Conn)
     ensures { result ≡ S.dec_c c }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let (r, hp2) = decode(hp, e.10.as_slice());
-    (r, (e, q, p, enc, due, seen, t0, top, hp2))
+    (r, (e, q, p, enc, due, seen, t0, top, hp2, fz))
 }
 
 #[total]
@@ -554,8 +617,8 @@ fn add_len(s: usize, n: usize, qs: Vec<Rq>) -> Vec<Rq>
 fn on_body(c: Conn, now: u64, s: usize, end: usize, n: usize) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.on_body c now s end n) }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
-    let c2 = (e, add_len(s, n, q), p, enc, due, seen, t0, top, hp);
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let c2 = (e, add_len(s, n, q), p, enc, due, seen, t0, top, hp, fz);
     if end == 1 { complete(c2, s, now) } else { (Vec::new(), c2) }
 }
 
@@ -626,11 +689,243 @@ fn flush(st0: Eng, ps: Vec<Pd>) -> (Vec<u8>, Eng, Vec<Pd>)
 pub fn pump(c: Conn) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.pump c) }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let lp = live_p(&e, p);
     let lq = live_q(&e, q);
     let (out, e2, keep) = flush(e, lp);
-    (out, (e2, lq, keep, enc, due, seen, t0, top, hp))
+    (out, (e2, lq, keep, enc, due, seen, t0, top, hp, fz))
+}
+
+// ---- A site's files (D7): the host's lookups and pieces ----
+
+// Whether a request waits for the host's lookup.
+#[total]
+pub fn wants(c: &Conn) -> bool
+    ensures { result ≡ S.wants c.now }
+{
+    match &c.9 { None => false, Some(f) => f.0.len() > 0 }
+}
+
+// The first request waiting, taken out.
+#[total]
+pub fn next_want(c: Conn) -> (Option<Wq>, Conn)
+    ensures { result ≡ S.next_want c }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    match fz {
+        None => (None, (e, q, p, enc, due, seen, t0, top, hp, None)),
+        Some((ws, ps)) => {
+            let mut first: Option<Wq> = None;
+            let mut rest: Vec<Wq> = Vec::new();
+            for w in ws {
+                if first.is_none() { first = Some(w); } else { rest.push(w); }
+            }
+            (first, (e, q, p, enc, due, seen, t0, top, hp, Some((rest, ps))))
+        }
+    }
+}
+
+#[total]
+fn live_f(st: &Eng, ps: Vec<Fp>) -> Vec<Fp>
+    ensures { result ≡ S.live_f st.now ps }
+{
+    let mut out: Vec<Fp> = Vec::new();
+    for p in ps {
+        let a = look(st.9.as_slice(), p.0).0;
+        if a == 1 || a == 2 { out.push(p); }
+    }
+    out
+}
+
+#[total]
+fn lname(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.lname n.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for c in n {
+        out.push(if *c >= 65 && *c <= 90 { *c + 32 } else { *c });
+    }
+    out
+}
+
+#[total]
+fn lfields(acc: Vec<Fld>, fs: &[Fld]) -> Vec<Fld>
+    ensures { result ≡ acc ++ S.lfields fs.now }
+{
+    let mut out: Vec<Fld> = acc;
+    for f in fs {
+        out.push((lname(f.0.as_slice()), bytes(f.1.as_slice())));
+    }
+    out
+}
+
+#[total]
+fn add_fp(st: &Eng, fz: Fs, p: Fp) -> Fs
+    ensures { result ≡ S.add_fp st.now fz p }
+{
+    match fz {
+        None => None,
+        Some((ws, ps)) => {
+            let mut ps2 = ps;
+            ps2.push(p);
+            Some((ws, live_f(st, ps2)))
+        }
+    }
+}
+
+#[total]
+fn r_fields(st: &[u8], fs: &[Fld]) -> Vec<Fld>
+    ensures { result ≡ (S.w_status, st.now) ∷ S.lfields fs.now }
+{
+    let mut out: Vec<Fld> = Vec::new();
+    out.push((bytes(b":status"), bytes(st)));
+    lfields(out, fs)
+}
+
+// The host's reply r on stream s, src.2 bytes of the file to follow (HEADERS alone, the file waits for
+// the windows); with none, as answer.
+#[total]
+pub fn fanswer(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>), src: Fsrc) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.fanswer c s r src) }
+{
+    let fs = r_fields(r.0.as_slice(), r.2.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    if b.len() > MAX_FRAME {
+        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
+    }
+    if src.2 == 0 {
+        if r.3.len() == 0 {
+            return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp, fz));
+        }
+        let mut p2 = p;
+        p2.push((s, r.3));
+        return (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz));
+    }
+    let f2 = add_fp(&e, fz, (s, src));
+    (headers_frame(s, false, b.as_slice()), (e, q, p, enc, false, seen, t0, top, hp, f2))
+}
+
+#[total]
+fn want_in(st: &Eng, ps: &[Fp]) -> Option<(usize, Fsrc)>
+    ensures { result ≡ S.want_in st.now ps.now }
+{
+    for p in ps {
+        let w: usize = if p.1.2 > 16384 { 16384 } else { p.1.2 as usize };
+        let n = grant_n(st, p.0, w);
+        if n > 0 {
+            return Some((p.0, (bytes(p.1.0.as_slice()), p.1.1, n as u64, p.1.3, p.1.4, p.1.5)));
+        }
+    }
+    None
+}
+
+// The next piece the windows allow: (stream, its source with what may go now as the bytes left).
+#[total]
+pub fn want(c: &Conn) -> Option<(usize, Fsrc)>
+    ensures { result ≡ S.want c.now }
+{
+    match &c.9 {
+        None => None,
+        Some(f) => want_in(&c.0, f.1.as_slice()),
+    }
+}
+
+#[total]
+fn drop_fp(s: usize, ps: Vec<Fp>) -> Vec<Fp>
+    ensures { result ≡ S.drop_fp s ps }
+{
+    let mut out: Vec<Fp> = Vec::new();
+    for x in ps { if x.0 != s { out.push(x); } }
+    out
+}
+
+#[total]
+fn adv_fp(s: usize, n: usize, ps: Vec<Fp>) -> Vec<Fp>
+    requires { n ≤ 16384 }
+    ensures { result ≡ S.adv_fp s n ps }
+{
+    let mut out: Vec<Fp> = Vec::new();
+    for x in ps {
+        if x.0 == s {
+            let (id, (path, o, l, sz, sec, nsec)) = x;
+            let o2 = if o <= 9223372036854775807 { o + n as u64 } else { o };
+            let l2 = if l >= n as u64 { l - n as u64 } else { 0 };
+            out.push((id, (path, o2, l2, sz, sec, nsec)));
+        } else {
+            out.push(x);
+        }
+    }
+    out
+}
+
+#[total]
+fn fp_find(s: usize, ps: &[Fp]) -> Option<(u64, u64)>
+    ensures { result ≡ elim (S.fp_of s ps.now) [ None ↦ None | Some x ↦ Some (x.1, x.2) ] }
+{
+    for p in ps {
+        if p.0 == s { return Some((p.1.1, p.1.2)); }
+    }
+    None
+}
+
+#[total]
+fn fs_drop(s: usize, fz: Fs) -> Fs
+    ensures { result ≡ S.fs_drop s fz }
+{
+    match fz { None => None, Some((ws, ps)) => Some((ws, drop_fp(s, ps))) }
+}
+
+// A piece that cannot be read: RST_STREAM INTERNAL_ERROR, the stream and its file reply dropped.
+#[total]
+pub fn freset(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.freset c s) }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fs_drop(s, fz)))
+}
+
+#[total]
+fn gave_ok(e: &Eng, s: usize, n: usize, off: u64, left: u64) -> bool
+    ensures { result ≡ (ltb 0 n && leb n 16384 && leb n left && leb off 9223372036854775807 && eqb (E.grant e.now s n).0 n) }
+{
+    n > 0 && n <= 16384 && (n as u64) <= left && off <= 9223372036854775807 && grant_n(e, s, n) == n
+}
+
+#[total]
+fn give_f(c: Conn, s: usize, b: &[u8], off: u64, left: u64) -> (Vec<u8>, Conn)
+    requires { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ (x.1 ≡ off) × (x.2 ≡ left) ] ] }
+    ensures { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ result ≡ S.rb (S.give_f c s b.now f) ] ] }
+{
+    let n = b.len();
+    if !gave_ok(&c.0, s, n, off, left) {
+        return freset(c, s);
+    }
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_, g) = grant(e, s, n);
+    if (n as u64) == left {
+        return (data_frame(s, true, b), (finish(g, s), q, p, enc, due, seen, t0, top, hp, fs_drop(s, fz)));
+    }
+    let f2 = match fz { None => None, Some((ws, ps)) => Some((ws, adv_fp(s, n, ps))) };
+    (data_frame(s, false, b), (g, q, p, enc, due, seen, t0, top, hp, f2))
+}
+
+// The bytes b of stream s's file, read for want: one DATA frame, END_STREAM with the last bytes.
+// Bytes the windows or the reply do not allow reset the stream instead.
+#[total]
+pub fn give(c: Conn, s: usize, b: &[u8]) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.give c s b.now) }
+{
+    let hit = match &c.9 {
+        None => { return (Vec::new(), c); }
+        Some(f) => fp_find(s, f.1.as_slice()),
+    };
+    match hit {
+        None => (Vec::new(), c),
+        Some((off, left)) => give_f(c, s, b, off, left),
+    }
 }
 
 // ---- One step ----
@@ -714,15 +1009,15 @@ pub fn step(c: Conn, now: u64, m: &[u8]) -> (usize, Vec<u8>, Conn)
         let (out, c2) = cut(c, 1);
         return (9 + n, out, c2);
     }
-    let (e, q, p, enc, due, seen, t0, top, hp) = c;
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let ph0 = e.0;
     let last0 = e.4;
     let (n, out0, ev, st) = recv(e, m);
-    if n == 0 { return (0, Vec::new(), (st, q, p, enc, due, seen, t0, top, hp)); }
-    if st.0 == 3 { return (n, out0, (st, q, p, enc, due, seen, t0, top, hp)); }
+    if n == 0 { return (0, Vec::new(), (st, q, p, enc, due, seen, t0, top, hp, fz)); }
+    if st.0 == 3 { return (n, out0, (st, q, p, enc, due, seen, t0, top, hp, fz)); }
     let (enc2, due2) = enc_after(enc, due, m);
     let last = st.4;
-    let c2 = (st, q, p, enc2, due2, note_seen(last0, last, seen), if ph0 == 0 { now } else { t0 }, top, hp);
+    let c2 = (st, q, p, enc2, due2, note_seen(last0, last, seen), if ph0 == 0 { now } else { t0 }, top, hp, fz);
     let (o1, c3) = on_event(c2, now, ev);
     let mut out = out0;
     out.extend_from_copies(o1.as_slice());
@@ -749,9 +1044,9 @@ pub fn idle(c: Conn) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.idle c) }
 {
     if c.0.0 == 1 || c.0.0 == 2 {
-        let (e, q, p, enc, due, seen, t0, top, hp) = c;
+        let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
         let (out, e2) = shutdown(e);
-        return (out, (e2, q, p, enc, due, seen, t0, top, hp));
+        return (out, (e2, q, p, enc, due, seen, t0, top, hp, fz));
     }
     (Vec::new(), c)
 }
@@ -760,5 +1055,13 @@ pub fn idle(c: Conn) -> (Vec<u8>, Conn)
 pub fn start() -> Conn
     ensures { result ≡ S.cstart }
 {
-    (crate::engine::start(), Vec::new(), Vec::new(), 4096, false, Vec::new(), 0, 0, (Vec::new(), 0, 4096))
+    (crate::engine::start(), Vec::new(), Vec::new(), 4096, false, Vec::new(), 0, 0, (Vec::new(), 0, 4096), None)
+}
+
+// The first state of a connection to a site.
+#[total]
+pub fn start_site() -> Conn
+    ensures { result ≡ S.cstart_site }
+{
+    (crate::engine::start(), Vec::new(), Vec::new(), 4096, false, Vec::new(), 0, 0, (Vec::new(), 0, 4096), Some((Vec::new(), Vec::new())))
 }
