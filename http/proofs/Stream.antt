@@ -1,0 +1,198 @@
+-- BODIES-PLAN.md D12, D13, D17: the streaming decoder. However the bytes arrive and whatever the
+-- handler takes at each step, it gets the content of the request read whole and the request ends
+-- where the framing says (as kept-length and kept-chunked state for the reader); and the decoder
+-- holds a bounded state whatever the cap.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, not, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, refl,
+    ltb, leb, length, ◌++◌, ◌-◌, ◌+◌, ◌≤◌, ◌<◌, take, drop, inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌
+from native.List use get_or, length-append
+from std.List use append-nil, append_assoc
+from Rattle.http.specs use
+    CState, cstep, cscan, dscan, ddata, cinit, cfinal, framing, count_named, w_transfer_encoding, w_content_length,
+    Bs, b_end, b_bad, b_big, bstart, blive, bcarries, cnext, bstep, bfeed, ball, bheld, sframing, stream_max, line_max
+
+-- ---- What the handler gets ----
+
+-- A state that ended or aborted takes nothing more.
+pub ball-dead : (cap : ℕ) (s : Bs) (xs : List ℕ) → blive s ≡ false → ball cap s xs ≡ (s, [], 0)
+ball-dead cap s [] h = refl
+ball-dead cap s (x ∷ r) h = grind (h)
+
+pub feed-dead : (cap : ℕ) (s : Bs) (xs : List ℕ) (k : ℕ) → blive s ≡ false → bfeed cap s xs k ≡ (s, [], 0)
+feed-dead cap s [] k h = refl
+feed-dead cap s (x ∷ r) k h = grind (h)
+
+-- D12: never more content than the handler takes.
+pub feed-take : (cap : ℕ) (s : Bs) (xs : List ℕ) (k : ℕ) → length (bfeed cap s xs k).1 ≤ k
+feed-take cap s [] k = grind
+feed-take cap s (x ∷ r) k = go (blive s) (bcarries s) (eqb k 0) refl refl refl (feed-take cap (bstep cap s x) r (k - 1)) (feed-take cap (bstep cap s x) r k)
+  where
+    go : (l c z : Bool) → blive s ≡ l → bcarries s ≡ c → eqb k 0 ≡ z
+      → length (bfeed cap (bstep cap s x) r (k - 1)).1 ≤ k - 1 → length (bfeed cap (bstep cap s x) r k).1 ≤ k
+      → length (bfeed cap s (x ∷ r) k).1 ≤ k
+    go false c z el ec ez i1 i0 = grind (el)
+    go true true true el ec ez i1 i0 = grind (el, ec, ez)
+    go true true false el ec ez i1 i0 = grind (el, ec, ez, i1, length-append)
+    go true false z el ec ez i1 i0 = grind (el, ec, ez, i0)
+
+-- It uses only bytes it was given.
+pub feed-used : (cap : ℕ) (s : Bs) (xs : List ℕ) (k : ℕ) → (bfeed cap s xs k).2 ≤ length xs
+feed-used cap s [] k = grind
+feed-used cap s (x ∷ r) k = go (blive s && not (bcarries s && eqb k 0)) refl (feed-used cap (bstep cap s x) r (k - cond (bcarries s) 1 0))
+  where
+    go : (g : Bool) → (blive s && not (bcarries s && eqb k 0)) ≡ g
+      → (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).2 ≤ length r → (bfeed cap s (x ∷ r) k).2 ≤ length (x ∷ r)
+    go false e ih = grind (e)
+    go true e ih = grind (e, ih)
+
+-- D12, partial delivery: what the handler took, then the rest read whole, is the content read whole
+-- in one go; the decoder ends in the same state after the same bytes. By induction, any sequence of
+-- takes gives the content and the end of the request read whole.
+pub feed-split : (cap : ℕ) (s : Bs) (xs : List ℕ) (k : ℕ)
+    → ball cap s xs ≡ ((ball cap (bfeed cap s xs k).0 (drop (bfeed cap s xs k).2 xs)).0,
+        (bfeed cap s xs k).1 ++ (ball cap (bfeed cap s xs k).0 (drop (bfeed cap s xs k).2 xs)).1,
+        (bfeed cap s xs k).2 + (ball cap (bfeed cap s xs k).0 (drop (bfeed cap s xs k).2 xs)).2)
+feed-split cap s [] k = grind
+feed-split cap s (x ∷ r) k = go (blive s && not (bcarries s && eqb k 0)) refl (feed-split cap (bstep cap s x) r (k - cond (bcarries s) 1 0))
+  where
+    go : (g : Bool) → (blive s && not (bcarries s && eqb k 0)) ≡ g
+      → ball cap (bstep cap s x) r ≡ ((ball cap (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).0 (drop (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).2 r)).0,
+          (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).1 ++ (ball cap (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).0 (drop (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).2 r)).1,
+          (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).2 + (ball cap (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).0 (drop (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).2 r)).2)
+      → ball cap s (x ∷ r) ≡ ((ball cap (bfeed cap s (x ∷ r) k).0 (drop (bfeed cap s (x ∷ r) k).2 (x ∷ r))).0,
+          (bfeed cap s (x ∷ r) k).1 ++ (ball cap (bfeed cap s (x ∷ r) k).0 (drop (bfeed cap s (x ∷ r) k).2 (x ∷ r))).1,
+          (bfeed cap s (x ∷ r) k).2 + (ball cap (bfeed cap s (x ∷ r) k).0 (drop (bfeed cap s (x ∷ r) k).2 (x ∷ r))).2)
+    go false e ih = grind (e)
+    go true e ih =
+      let lv : blive s ≡ true = grind (e) in
+      grind (e, lv, ih, append_assoc)
+
+-- Bytes that arrive in two parts: the decoder over the first, then over the second from where it
+-- stopped, is the decoder over both.
+pub ball-append : (cap : ℕ) (s : Bs) (xs ys : List ℕ)
+    → ball cap s (xs ++ ys) ≡ ((ball cap (ball cap s xs).0 ys).0, (ball cap s xs).1 ++ (ball cap (ball cap s xs).0 ys).1,
+        (ball cap s xs).2 + (ball cap (ball cap s xs).0 ys).2)
+ball-append cap s [] ys = grind
+ball-append cap s (x ∷ r) ys = go (blive s) refl (ball-append cap (bstep cap s x) r ys)
+  where
+    go : (l : Bool) → blive s ≡ l
+      → ball cap (bstep cap s x) (r ++ ys) ≡ ((ball cap (ball cap (bstep cap s x) r).0 ys).0, (ball cap (bstep cap s x) r).1 ++ (ball cap (ball cap (bstep cap s x) r).0 ys).1,
+          (ball cap (bstep cap s x) r).2 + (ball cap (ball cap (bstep cap s x) r).0 ys).2)
+      → ball cap s ((x ∷ r) ++ ys) ≡ ((ball cap (ball cap s (x ∷ r)).0 ys).0, (ball cap s (x ∷ r)).1 ++ (ball cap (ball cap s (x ∷ r)).0 ys).1,
+          (ball cap s (x ∷ r)).2 + (ball cap (ball cap s (x ∷ r)).0 ys).2)
+    go true e ih = grind (e, ih, append_assoc)
+    go false e ih = grind (e, ball-dead cap s ys e)
+
+-- ---- Where the request ends (as kept-length and kept-chunked) ----
+
+-- Content-Length n: the decoder ends after exactly n bytes, and they are the content.
+pub ball-length : (cap n : ℕ) (c : CState) (t : ℕ) (xs : List ℕ) → n < length xs
+    → ball cap (1, suc n, c, t) xs ≡ (b_end, take (suc n) xs, suc n)
+ball-length cap n c t [] h = absurd (grind (h))
+ball-length cap zero c t (x ∷ r) h = grind (ball-dead cap b_end r refl)
+ball-length cap (suc n) c t (x ∷ r) h = grind (ball-length cap n c t r (grind (h)))
+
+-- Fewer bytes: all of them are content, and the rest is still to come.
+pub ball-short : (cap n : ℕ) (c : CState) (t : ℕ) (xs : List ℕ) → length xs ≤ n
+    → ball cap (1, suc n, c, t) xs ≡ ((1, suc n - length xs, c, t), xs, length xs)
+ball-short cap n c t [] h = grind
+ball-short cap zero c t (x ∷ r) h = absurd (grind (h))
+ball-short cap (suc n) c t (x ∷ r) h = grind (ball-short cap n c t r (grind (h)))
+
+-- Chunked: the content is the chunk data of the bytes used, whatever the outcome.
+pub ball-content : (cap : ℕ) (l : ℕ) (c : CState) (t : ℕ) (xs : List ℕ)
+    → (ball cap (2, l, c, t) xs).1 ≡ dscan c (take (ball cap (2, l, c, t) xs).2 xs)
+ball-content cap l c t [] = grind
+ball-content cap l c t (x ∷ r) = go (eqb (cstep c x).0 5) (eqb (cstep c x).0 6 || ltb line_max (length (cstep c x).1)) (leb cap (t + 1)) refl refl refl
+    (ball-content cap l (cstep c x) (t + 1) r)
+  where
+    go : (e5 bad big : Bool) → eqb (cstep c x).0 5 ≡ e5 → (eqb (cstep c x).0 6 || ltb line_max (length (cstep c x).1)) ≡ bad
+      → leb cap (t + 1) ≡ big
+      → (ball cap (2, l, cstep c x, t + 1) r).1 ≡ dscan (cstep c x) (take (ball cap (2, l, cstep c x, t + 1) r).2 r)
+      → (ball cap (2, l, c, t) (x ∷ r)).1 ≡ dscan c (take (ball cap (2, l, c, t) (x ∷ r)).2 (x ∷ r))
+    go true bad big a1 a2 a3 ih = grind (a1, ball-dead cap b_end r refl)
+    go false true big a1 a2 a3 ih = grind (a1, a2, ball-dead cap b_bad r refl)
+    go false false true a1 a2 a3 ih = grind (a1, a2, a3, ball-dead cap b_big r refl)
+    go false false false a1 a2 a3 ih = grind (a1, a2, a3, ih)
+
+-- Chunked: when the decoder ends, the bytes used end the chunked body (the scanner's phase 5).
+pub ball-ends : (cap : ℕ) (l : ℕ) (c : CState) (t : ℕ) (xs : List ℕ) → (ball cap (2, l, c, t) xs).0 ≡ b_end
+    → eqb (cscan c (take (ball cap (2, l, c, t) xs).2 xs)).0 5 ≡ true
+ball-ends cap l c t [] h = absurd (grind (h))
+ball-ends cap l c t (x ∷ r) h = go (eqb (cstep c x).0 5) (eqb (cstep c x).0 6 || ltb line_max (length (cstep c x).1)) (leb cap (t + 1)) refl refl refl
+    (λ h2. ball-ends cap l (cstep c x) (t + 1) r h2)
+  where
+    go : (e5 bad big : Bool) → eqb (cstep c x).0 5 ≡ e5 → (eqb (cstep c x).0 6 || ltb line_max (length (cstep c x).1)) ≡ bad
+      → leb cap (t + 1) ≡ big
+      → ((ball cap (2, l, cstep c x, t + 1) r).0 ≡ b_end → eqb (cscan (cstep c x) (take (ball cap (2, l, cstep c x, t + 1) r).2 r)).0 5 ≡ true)
+      → eqb (cscan c (take (ball cap (2, l, c, t) (x ∷ r)).2 (x ∷ r))).0 5 ≡ true
+    go true bad big a1 a2 a3 ih = grind (a1, ball-dead cap b_end r refl)
+    go false true big a1 a2 a3 ih = absurd (grind (h, a1, a2, ball-dead cap b_bad r refl))
+    go false false true a1 a2 a3 ih = absurd (grind (h, a1, a2, a3, ball-dead cap b_big r refl))
+    go false false false a1 a2 a3 ih =
+      let h2 : (ball cap (2, l, cstep c x, t + 1) r).0 ≡ b_end = grind (h, a1, a2, a3) in
+      grind (a1, a2, a3, ih h2)
+
+-- And no shorter prefix ends it: the decoder never reads past the end of the chunked body.
+pub ball-first : (cap : ℕ) (l : ℕ) (c : CState) (t : ℕ) (xs : List ℕ) (j : ℕ) → cfinal c ≡ false
+    → j < (ball cap (2, l, c, t) xs).2 → cfinal (cscan c (take j xs)) ≡ false
+ball-first cap l c t [] j f h = absurd (grind (h))
+ball-first cap l c t (x ∷ r) zero f h = grind (f)
+ball-first cap l c t (x ∷ r) (suc j) f h = go (eqb (cstep c x).0 5) (eqb (cstep c x).0 6 || ltb line_max (length (cstep c x).1)) (leb cap (t + 1)) refl refl refl
+    (λ f2 h2. ball-first cap l (cstep c x) (t + 1) r j f2 h2)
+  where
+    go : (e5 bad big : Bool) → eqb (cstep c x).0 5 ≡ e5 → (eqb (cstep c x).0 6 || ltb line_max (length (cstep c x).1)) ≡ bad
+      → leb cap (t + 1) ≡ big
+      → (cfinal (cstep c x) ≡ false → j < (ball cap (2, l, cstep c x, t + 1) r).2 → cfinal (cscan (cstep c x) (take j r)) ≡ false)
+      → cfinal (cscan c (take (suc j) (x ∷ r))) ≡ false
+    go true bad big a1 a2 a3 ih = absurd (grind (h, a1, ball-dead cap b_end r refl))
+    go false true big a1 a2 a3 ih = absurd (grind (h, a1, a2, ball-dead cap b_bad r refl))
+    go false false true a1 a2 a3 ih = absurd (grind (h, a1, a2, a3, ball-dead cap b_big r refl))
+    go false false false a1 a2 a3 ih =
+      let f2 : cfinal (cstep c x) ≡ false = grind (a1, a2) in
+      let h2 : j < (ball cap (2, l, cstep c x, t + 1) r).2 = grind (h, a1, a2, a3) in
+      grind (ih f2 h2)
+
+-- ---- What the decoder holds (D17) ----
+
+pub bheld-step : (cap : ℕ) (s : Bs) (x : ℕ) → bheld cap s ≡ true → bheld cap (bstep cap s x) ≡ true
+bheld-step cap s x h = grind (h)
+
+pub ball-held : (cap : ℕ) (s : Bs) (xs : List ℕ) → bheld cap s ≡ true → bheld cap (ball cap s xs).0 ≡ true
+ball-held cap s [] h = h
+ball-held cap s (x ∷ r) h = go (blive s) refl (ball-held cap (bstep cap s x) r (bheld-step cap s x h))
+  where
+    go : (l : Bool) → blive s ≡ l → bheld cap (ball cap (bstep cap s x) r).0 ≡ true → bheld cap (ball cap s (x ∷ r)).0 ≡ true
+    go true e ih = grind (e, ih)
+    go false e ih = grind (e, h)
+
+pub feed-held : (cap : ℕ) (s : Bs) (xs : List ℕ) (k : ℕ) → bheld cap s ≡ true → bheld cap (bfeed cap s xs k).0 ≡ true
+feed-held cap s [] k h = h
+feed-held cap s (x ∷ r) k h = go (blive s && not (bcarries s && eqb k 0)) refl
+    (feed-held cap (bstep cap s x) r (k - cond (bcarries s) 1 0) (bheld-step cap s x h))
+  where
+    go : (g : Bool) → (blive s && not (bcarries s && eqb k 0)) ≡ g
+      → bheld cap (bfeed cap (bstep cap s x) r (k - cond (bcarries s) 1 0)).0 ≡ true → bheld cap (bfeed cap s (x ∷ r) k).0 ≡ true
+    go true e ih = grind (e, ih)
+    go false e ih = grind (e, h)
+
+-- A declared length is within the cap.
+pub sframing-cap : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (sframing cap rl fs).0 1 ≡ true
+    → (sframing cap rl fs).1 ≤ cap
+sframing-cap cap rl fs h = go (not (eqb (count_named fs w_transfer_encoding) 0) || eqb (count_named fs w_content_length) 0) refl
+  where
+    go : (g : Bool) → (not (eqb (count_named fs w_transfer_encoding) 0) || eqb (count_named fs w_content_length) 0) ≡ g
+      → (sframing cap rl fs).1 ≤ cap
+    go true e = absurd (grind (h, e))
+    go false e = grind (h, e)
+
+-- So the decoder starts bounded, and stays so whatever it is given (D17).
+pub bstart-held : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → 1 ≤ cap
+    → bheld cap (bstart (sframing cap rl fs)) ≡ true
+bstart-held cap rl fs one = go (eqb (sframing cap rl fs).0 1) refl
+  where
+    go : (g : Bool) → eqb (sframing cap rl fs).0 1 ≡ g → bheld cap (bstart (sframing cap rl fs)) ≡ true
+    go true e = grind (e, one, sframing-cap cap rl fs e)
+    go false e = grind (e, one)

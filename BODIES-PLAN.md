@@ -122,3 +122,81 @@ What this branch adds is listed under the phases below.
   digit check moved into `cl_step`). Matrix: 8 rows Proved, 4 stay Excluded; counts recomputed.
 - **Still open:** B-1, B-2, B-3 (Garden's reference servers are not built here; `out/garden`
   builds with the new framing).
+
+# Streaming bodies and backpressure · plan of 21 December 2026 (branch http/body-streaming)
+
+Goal: close B-1 and B-2. A handler receives the content in pieces as they arrive (the D6 events Data,
+End, Abort), with no whole-body buffer, and says how much it takes; what it does not take stays where it
+is and stops the producer. HTTP/1.1 stops reading the socket, HTTP/2 stops giving window. A stream that
+is too slow is ended (B-2).
+
+## Decisions
+
+- **D11. Handlers and caps.** The handler of a request is chosen from its head (HTTP/1.1) or its fields
+  (HTTP/2) before any content is read. Two kinds: the built-in page and static files (cap `body_max`,
+  16384; they discard content, so HTTP/1.1 keeps reading it whole into the head as today, and HTTP/2
+  credits it at once), and streaming handlers (cap `stream_max`, 64 MiB, a spec constant until the
+  config can set it). Today the one streaming handler is the test sink (D16); the FastCGI handler will be
+  the second. A declared length over the handler's cap is 413 before content is read, on both protocols.
+  HTTP/1.1 chunked: the running total of the encoding (sizes, extensions, data, trailers, as D4) past the
+  cap is 413 and closes, as at `body_max` today. HTTP/2 without content-length: DATA past the cap is
+  counted, credited at once and dropped, the handler gets Abort, and the reply at END_STREAM is 413
+  (the rule that already holds at `body_max`).
+- **D12. HTTP/1.1 producer.** After a full head whose handler streams, the opened bytes (`pend`) go
+  through the content decoder only as far as the handler takes them: the handler may take any number of
+  bytes at each step, and every theorem holds for every choice. While `pend` holds bytes no new record is
+  opened, and while a whole record waits in the inbox no read is made (the premises the `more` move
+  already has), so a paused handler stops the socket. The slot then asks epoll for no events
+  (EPOLL_CTL_MOD with an empty mask) so a full kernel buffer does not spin the loop; each pass of the loop
+  (at most a second, the epoll_wait timeout) offers the handler the bytes again. An event on a paused slot
+  can only be a hang-up or an error, and ends it.
+- **D13. The streaming decoder.** Content-Length counts down; chunked runs `cstep` (the proved scanner)
+  with `dstep`'s output rule. A size line (with its extensions) or a trailer line longer than `line_max`
+  (8192 bytes, the head limit) is malformed: the decoder's held state stays bounded whatever the cap.
+  The buffered path keeps `cstep` unchanged (there `body_max` bounds every line).
+- **D14. HTTP/2 credit on consumption (replaces D10).** Our receive windows stay at their initial 65535
+  (we never send SETTINGS_INITIAL_WINDOW_SIZE) and are now tracked. A DATA frame's padding is credited
+  at once; its data is credited (connection WINDOW_UPDATE, and the stream's while it is open) when the
+  handler takes it. Handlers that consume at once take it in the same step, so on the wire nothing
+  changes for them (one connection and one stream WINDOW_UPDATE per frame, as before). DATA beyond a
+  receive window is a FLOW_CONTROL_ERROR: a stream error when it overruns the stream's window, a
+  connection error when it overruns the connection's (RFC 9113 6.9.1 allows both; refusing is what keeps
+  the bound). So a streaming handler that takes nothing holds at most 65535 bytes of DATA per
+  connection, whatever the number of streams.
+- **D15. Body time limits (B-2), owner.** A streamed request's content must arrive within 30 s of its
+  head plus one second per 16 KiB already received (a floor of 16 KiB/s past the first 30 s); a 64 MiB
+  upload then has up to about 68 minutes. HTTP/1.1: the slot's deadline, then close_notify as D8 (D8's
+  30 s still bounds the head and buffered bodies). HTTP/2: the stream's own deadline, checked at every
+  serve step and every wake; past it, RST_STREAM CANCEL (RFC 9113 7: "the stream is no longer needed";
+  no reply has been sent, as HTTP/1.1 sends none past D8), and its queued DATA is dropped and credited
+  to the connection. The idle rule (10 s without progress) and the slow-reader rules are unchanged.
+  Time spent paused by our own handler is not excused: the test sink takes 256 KiB/s, far above the floor;
+  a handler slower than 16 KiB/s would need the floor lowered.
+- **D16. The test sink, owner.** POST or PUT to `/.rattle/sink` on a server with no rattle.conf (the
+  built-in page; any configured site never has it). It takes at most 256 KiB per second of the loop's
+  clock, discards it, and answers 204 No Content once the content ended (End); on Abort the HTTP/1.1
+  connection closes and the HTTP/2 stream is reset. It exists so the socket tests can watch backpressure;
+  once the URL-mapping config lands, it should move behind an explicit test directive.
+- **D17. What the proofs say about memory.** HTTP/1.1, between events, a slot holds at most the inbox
+  (one record and one read past it), `pend` (one record's plaintext), the head (24576) and the decoder
+  line (`line_max`): a fixed amount, proved as a bound on the connection's state whatever the handler
+  does. HTTP/2: the queued DATA of a connection is at most 65535 bytes, a stream's at most 65535, and the
+  window we advertise never goes below zero (received minus credited stays within the window).
+
+## Phases
+
+| Phase | Content | Evidence |
+|---|---|---|
+| S1 | Streaming decoder in the http crate: `sframing` with the cap, `bstep`/`bfeed` (bytes in, at most the taken content out), events | `feed-split` (any partition and any takes give the same content and the same end), `feed-content` (= `content_bytes`), `feed-end` (ends where `kept-length` / `kept-chunked` say), `feed-take` (never more than taken), `feed-cap`, `feed-line` |
+| S2 | HTTP/2: engine stops granting on arrival; serve tracks receive windows, queues a streaming handler's DATA, credits on `consume`; FLOW_CONTROL_ERROR on overrun; per-stream deadline | `credit-consumed`, `window-nonneg`, `queue-bounded`, `deadline-cancel`; cases; h2spec |
+| S3 | tlsweb HTTP/1.1: the `body` stage and its moves, pause and wake, the sink's 204 | `Move` restated; `paused-bounded`; `InOrder` with streamed requests |
+| S4 | tlsweb HTTP/2: the sink's `consume` move, wake | `H2Order` with consume acts |
+| S5 | Tests: `tests/tlsweb_stream.py` (HTTP/1.1 and HTTP/2) | release.sh |
+| S6 | Controls at the end of `controls.txt` | `logs/controls-streaming` |
+| S7 | Docs, matrix rows, counts, HTTP-PLAN.md progress | |
+
+## Open questions for the owner
+
+- D15: the 16 KiB/s floor and the 30 s grace (Apache's mod_reqtimeout uses 20 s and 500 B/s).
+- D16: the sink on servers without rattle.conf; or only behind a config directive later.
+- `stream_max` 64 MiB, a constant until the config sets it per mapping.
