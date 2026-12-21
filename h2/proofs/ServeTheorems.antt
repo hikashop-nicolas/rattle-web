@@ -14,7 +14,9 @@ from Rattle.h2.specs.Engine use St, Ev, f_goaway, f_rst, with_ph, grant, grant_n
 from Rattle.h2.specs.Serve use C, Rq, Pd, R, answer, malformed, cut, complete, reply_q, pick, with_rqs, with_eng, h2_resp,
     h2_answer, h2_fields, reply_h2, cl_ok, w_HEAD, block_of, size_update, henc, open_rq, on_block, on_trailers, on_refused,
     on_body, on_event, add_len, live_q, pump, flush, ids_at_most, step, stale, note, tail, enc_after_of, lower_to, cstart,
-    HPACK_TABLE, big_list, decode, dec_c, expire, note, enc_after, live_p, idle
+    HPACK_TABLE, big_list, decode, dec_c, expire, note, enc_after, live_p, idle, new_rq, finish_rq, once, sreset, ends,
+    push_q, to_once, take_q, sk_of, on_time, late, cancel, ev_bytes, qsum
+from Rattle.http.specs use stream_max
 from Rattle.h2.specs use SETTINGS, ACK, flag, payload
 
 -- ---- Cases ----
@@ -94,9 +96,9 @@ h2-resp-tls now k hd = refl
 -- the clock reading of the step. HEADERS carries :status and the fields; the content follows in order.
 -- Without a site (c.9 None); with one, a request the site answers waits for the host instead (park).
 pub reply-is-http : (c : C) (s now : ℕ) (q : Rq) (r : Req) → (pick s c.1).0 ≡ Some q → q.1 ≡ false
-    → req_h2 q.2 ≡ Some r → cl_ok r.3 q.3 ≡ true → c.9 ≡ None
+    → q.4.3 ≡ 0 → req_h2 q.2 ≡ Some r → cl_ok r.3 q.3 ≡ true → c.9 ≡ None
     → complete c s now ≡ answer (with_rqs c (pick s c.1).1) s (h2_resp now (reply_h2 true (year_now now) r q.3) (eq_bytes r.0 w_HEAD))
-reply-is-http c s now q r hq hb hr hl hn = grind (hq, hb, hr, hl, hn)
+reply-is-http c s now q r hq hb hm hr hl hn = grind (hq, hb, hm, hr, hl, hn)
 
 -- A request over the list size gets 431, whatever its fields.
 pub reply-big : (c : C) (s now : ℕ) (q : Rq) → (pick s c.1).0 ≡ Some q → q.1 ≡ true
@@ -143,6 +145,26 @@ pub ids-add : (t s n : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids
 ids-add t s n [] h = refl
 ids-add t s n (q ∷ qs) h = grind (h, ids-add t s n qs (grind (h)))
 
+pub ids-push : (t s : ℕ) (b : List ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (push_q s b qs) ≡ true
+ids-push t s b [] h = refl
+ids-push t s b (q ∷ qs) h = grind (h, ids-push t s b qs (grind (h)))
+
+pub ids-once : (t s n : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (to_once s n qs) ≡ true
+ids-once t s n [] h = refl
+ids-once t s n (q ∷ qs) h = grind (h, ids-once t s n qs (grind (h)))
+
+pub ids-ends : (t s : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (ends s qs) ≡ true
+ids-ends t s [] h = refl
+ids-ends t s (q ∷ qs) h = grind (h, ids-ends t s qs (grind (h)))
+
+pub ids-take : (t s n : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (take_q s n qs) ≡ true
+ids-take t s n [] h = refl
+ids-take t s n (q ∷ qs) h = grind (h, ids-take t s n qs (grind (h)))
+
+pub ids-on_time : (t now : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (on_time now qs) ≡ true
+ids-on_time t now [] h = refl
+ids-on_time t now (q ∷ qs) h = grind (h, ids-on_time t now qs (grind (h)))
+
 pub ids-live : (t : ℕ) (st : St) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (live_q st qs) ≡ true
 ids-live t st [] h = refl
 ids-live t st (q ∷ qs) h = grind (h, ids-live t st qs (grind (h)))
@@ -162,11 +184,11 @@ complete-kept c s now h =
 
 pub open-kept : (c : C) (now s e : ℕ) (fs : List Fld) → ids_at_most c.7 c.1 ≡ true → c.7 < s → Kept c (open_rq c now s e fs).1
 open-kept c now s e fs h l =
-    let i2 : ids_at_most s (c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ [])) ≡ true =
-      ids-snoc s c.1 (s, big_list fs, cond (big_list fs) [] fs, 0) (ids-mono c.7 s c.1 h (grind (l))) (grind) in
-    let k : Kept (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9)
-        (complete (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now).1 =
-      complete-kept (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now i2 in
+    let i2 : ids_at_most s (c.1 ++ (new_rq c now s fs ∷ [])) ≡ true =
+      ids-snoc s c.1 (new_rq c now s fs) (ids-mono c.7 s c.1 h (grind (l))) (grind) in
+    let k : Kept (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9)
+        (complete (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now).1 =
+      complete-kept (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now i2 in
     elim (bool-cases (eqb e 1)) [
         inl e1 ↦ (grind (e1, k.0), grind (e1, k.1, l))
       | inr e0 ↦ (grind (e0, i2), grind (e0, l)) ]
@@ -188,9 +210,24 @@ block-kept c now s e h = elim (opt-fs (dec_c c).0) [
         inl lt ↦ let k = open-kept (dec_c c).1 now s e d.0 h (grind (lt)) in (grind (d.1, lt, k.0), grind (d.1, lt, k.1))
       | inr ge ↦ (grind (d.1, ge, h), grind (d.1, ge)) ] ]
 
+-- The end of a body: the reply (complete), or the end noted for the handler.
+pub finish-kept : (c : C) (s now : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (finish_rq c s now).1
+finish-kept c s now h =
+    let k = complete-kept c s now h in
+    elim (bool-cases (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0))) [
+        inl d ↦ (grind (d, ids-ends c.7 s c.1 h), grind (d))
+      | inr n ↦ (grind (n, k.0), grind (n, k.1)) ]
+
+pub once-kept : (c : C) (now s e n : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (once c now s e n).1
+once-kept c now s e n h =
+    let k = complete-kept c s now h in
+    elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ (grind (e1, k.0), grind (e1, k.1))
+      | inr e0 ↦ (grind (e0, h), grind (e0)) ]
+
 pub trailers-kept : (c : C) (now s e : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_trailers c now s e).1
 trailers-kept c now s e h =
-    let k = complete-kept (dec_c c).1 s now h in
+    let k = finish-kept (dec_c c).1 s now h in
     elim (opt-fs (dec_c c).0) [
         inl n ↦ (grind (n, h), grind (n))
       | inr d ↦ elim (bool-cases (eqb e 1 && regulars d.0)) [
@@ -202,23 +239,35 @@ refused-kept c h = elim (opt-fs (dec_c c).0) [
     inl n ↦ (grind (n, h), grind (n))
   | inr d ↦ (grind (d.1, h), grind (d.1)) ]
 
-pub body-kept : (c : C) (now s e n : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_body c now s e n).1
-body-kept c now s e n h =
-    let i2 : ids_at_most c.7 (add_len s n c.1) ≡ true = ids-add c.7 s n c.1 h in
-    let k = complete-kept (with_rqs c (add_len s n c.1)) s now i2 in
-    elim (bool-cases (eqb e 1)) [
-        inl e1 ↦ (grind (e1, k.0), grind (e1, k.1))
-      | inr e0 ↦ (grind (e0, i2), grind (e0)) ]
+pub body-kept : (c : C) (now s e : ℕ) (b : List ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_body c now s e b).1
+body-kept c now s e b h =
+    let ka = once-kept (with_rqs c (add_len s (length b) c.1)) now s e (length b) (ids-add c.7 s (length b) c.1 h) in
+    let ko = once-kept (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b)
+      (ids-once c.7 s (length b) c.1 h) in
+    let ip : ids_at_most c.7 (push_q s b c.1) ≡ true = ids-push c.7 s b c.1 h in
+    let kf = finish-kept (with_rqs c (push_q s b c.1)) s now ip in
+    let ir : ids_at_most c.7 (pick s c.1).1 ≡ true = ids-pick c.7 s c.1 h in
+    elim (bool-cases (eqb (sk_of s c.1).3 1)) [
+        inr m0 ↦ (grind (m0, ka.0), grind (m0, ka.1))
+      | inl m1 ↦ elim (bool-cases (ltb 65535 (qsum c.1 + length b))) [
+            inl cc ↦ (grind (m1, cc, h), grind (m1, cc))
+          | inr nc ↦ elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
+                inl sc ↦ (grind (m1, nc, sc, ir), grind (m1, nc, sc))
+              | inr ns ↦ elim (bool-cases (ltb stream_max ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ (grind (m1, nc, ns, ov, ko.0), grind (m1, nc, ns, ov, ko.1))
+                  | inr un ↦ elim (bool-cases (eqb e 1)) [
+                        inl e1 ↦ (grind (m1, nc, ns, un, e1, kf.0), grind (m1, nc, ns, un, e1, kf.1))
+                      | inr e0 ↦ (grind (m1, nc, ns, un, e0, ip), grind (m1, nc, ns, un, e0)) ] ] ] ] ]
 
 -- one-reply, the trace side: an event keeps every entry at or below a top that only grows, and a new
 -- entry goes only to a stream above the top (on_block). So a stream gets an entry at most once in a
 -- connection, hence one reply or one RST_STREAM from complete at most once.
-pub event-kept : (c : C) (now : ℕ) (ev : Ev) → ids_at_most c.7 c.1 ≡ true → Kept c (on_event c now ev).1
-event-kept c now ev h =
+pub event-kept : (c : C) (now : ℕ) (ev : Ev) (m : List ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (on_event c now ev m).1
+event-kept c now ev m h =
     let b = block-kept c now ev.1 ev.2 h in
     let t = trailers-kept c now ev.1 ev.2 h in
     let r = refused-kept c h in
-    let d = body-kept c now ev.1 ev.2 ev.4 h in
+    let d = body-kept c now ev.1 ev.2 (ev_bytes ev m) h in
     (grind only (b.0, t.0, r.0, d.0, h), grind only (b.1, t.1, r.1, d.1))
 
 pub pump-kept : (c : C) → ids_at_most c.7 c.1 ≡ true → Kept c (pump c).1
@@ -238,10 +287,10 @@ tail-kept c fs r h k = elim (bool-cases (eqb r.1.0.0 3)) [
 pub one-reply : (c : C) (now : ℕ) (m : List ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (step c now m).2
 one-reply c now m h =
     let n = note-kept c now m (recv c.0 m).3 h in
-    let e : Kept (note c now m (recv c.0 m).3) (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2).1 =
-      event-kept (note c now m (recv c.0 m).3) now (recv c.0 m).2 (grind (n.0, n.1, h)) in
-    let t : Kept (note c now m (recv c.0 m).3) (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2)).1 =
-      tail-kept (note c now m (recv c.0 m).3) (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2) e.0 e in
+    let e : Kept (note c now m (recv c.0 m).3) (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m).1 =
+      event-kept (note c now m (recv c.0 m).3) now (recv c.0 m).2 m (grind (n.0, n.1, h)) in
+    let t : Kept (note c now m (recv c.0 m).3) (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m)).1 =
+      tail-kept (note c now m (recv c.0 m).3) (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m) e.0 e in
     elim (bool-cases (stale c m)) [
         inl st ↦ (grind (st, h), grind (st))
       | inr ok ↦ elim (bool-cases (eqb (recv c.0 m).0 0)) [
@@ -253,10 +302,12 @@ one-reply c now m h =
 pub start-kept : ids_at_most cstart.7 cstart.1 ≡ true
 start-kept = refl
 
-pub expire-kept : (c : C) (now : ℕ) → ((expire c now).1.1 ≡ c.1) × ((expire c now).1.7 ≡ c.7)
-expire-kept c now = elim (bool-cases (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb 5 (now - c.6))) [
-    inl y ↦ (grind (y), grind (y))
-  | inr n ↦ (grind (n), grind (n)) ]
+pub expire-kept : (c : C) (now : ℕ) → ids_at_most c.7 c.1 ≡ true → Kept c (expire c now).1
+expire-kept c now h = elim (bool-cases (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb 5 (now - c.6))) [
+    inl y ↦ (grind (y, h), grind (y))
+  | inr n ↦ elim (bool-cases (eqb c.0.0 1 || eqb c.0.0 2)) [
+        inl r ↦ (grind (n, r, ids-on_time c.7 now c.1 h), grind (n, r))
+      | inr q ↦ (grind (n, q, h), grind (n, q)) ] ]
 
 -- ---- SETTINGS_HEADER_TABLE_SIZE (§4.3.1, RFC 7541 §4.2) ----
 
@@ -293,7 +344,7 @@ pub settings-timeout : (c : C) (now : ℕ) → c.0.7 ≡ 0 → c.0.0 ≡ 2 → c
     → ((expire c now).0 ≡ f_goaway c.0.4 4 ∷ []) × ((expire c now).1.0.0 ≡ 3)
 settings-timeout c now a p l w = (grind (a, p, l, w), grind (a, p, l, w))
 
-pub settings-acked : (c : C) (now : ℕ) → c.0.7 ≢ 0 → expire c now ≡ ([], c)
+pub settings-acked : (c : C) (now : ℕ) → c.0.7 ≢ 0 → expire c now ≡ cond (eqb c.0.0 1 || eqb c.0.0 2) (cancel c now) ([], c)
 settings-acked c now a = grind (a)
 
 -- ---- The idle deadline (H6) ----

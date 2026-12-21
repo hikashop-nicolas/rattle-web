@@ -1,7 +1,7 @@
 // HTTP/2 requests and replies over the connection engine (RFC 9113 §8, H5 part 2): pure; each
 // function is proved equal to its spec in specs/Serve.antt (S below).
 
-use crate::{flag, frame_parse, b2, b4, rst_frame, goaway_frame, headers_frame, data_frame};
+use crate::{flag, frame_parse, b2, b4, rst_frame, goaway_frame, headers_frame, data_frame, window_frame};
 use crate::engine::{Eng, Ev, recv, look, grant, grant_n, finish, with_ph, drop_strm, sub, shutdown, recent};
 use crate::hpack;
 
@@ -13,8 +13,10 @@ ghost { from native.List use get_or };
 
 // A field (name, value), as HPACK gives it.
 pub type Fld = (Vec<u8>, Vec<u8>);
-// A request being read: (stream, over the list size, fields, DATA bytes).
-pub type Rq = (usize, bool, Vec<Fld>, usize);
+// A body as its handler takes it (BODIES-PLAN.md D14): (bytes not taken, head time, DATA bytes, mode).
+pub type Sk = (Vec<u8>, u64, usize, usize);
+// A request being read: (stream, over the list size, fields, DATA bytes, body).
+pub type Rq = (usize, bool, Vec<Fld>, usize, Sk);
 // A reply waiting for the window: (stream, content left).
 pub type Pd = (usize, Vec<u8>);
 // The decoder's table: (entries, size, maximum), as hpack::Table.
@@ -35,6 +37,8 @@ const MAX_LIST: usize = 8192;
 const BODY_MAX: usize = 16384;
 const MAX_SEEN: usize = 128;
 const SETTINGS_WAIT: u64 = 5;
+const BODY_WAIT: u64 = 30;
+const WINDOW: usize = 65535;
 
 #[total]
 fn bytes(s: &[u8]) -> Vec<u8>
@@ -482,6 +486,54 @@ fn answer(c: Conn, s: usize, now: u64, k: u8, hd: bool) -> (Vec<u8>, Conn)
     (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz))
 }
 
+// ---- The test sink (BODIES-PLAN.md D16) ----
+
+#[total]
+fn sink_cl(rs: &[Fld]) -> bool
+    ensures { result ≡ S.sink_cl rs.now }
+{
+    let k = http::count_named(rs, b"content-length");
+    if k == 0 { return true; }
+    if k != 1 { return false; }
+    match http::first_named(rs, b"content-length") {
+        None => false,
+        Some(v) => digits(v) && v.len() != 0 && http::dec_big(v) <= http::STREAM_MAX,
+    }
+}
+
+// Without a site, a POST or PUT to /.rattle/sink streams its body.
+#[total]
+fn sink_req(fz: &Fs, fs: &[Fld]) -> bool
+    ensures { result ≡ S.sink_req fz.now fs.now }
+{
+    match fz { None => {} Some(_) => { return false; } }
+    let (ps, n) = match walk(fs) { None => { return false; } Some(w) => w };
+    if ps.0 == 0 { return false; }
+    let rs = fs.split_at(n).1;
+    let m = fs[ps.0 - 1].1.as_slice();
+    if m == b"CONNECT" { return false; }
+    if ps.1 == 0 || ps.2 == 0 { return false; }
+    let p = fs[ps.2 - 1].1.as_slice();
+    if !((p.len() > 0 && p[0] == 47) || p == b"*") { return false; }
+    let a: Option<&[u8]>;
+    if ps.3 == 0 {
+        a = http::first_named(rs, b"host");
+    } else {
+        let x = fs[ps.3 - 1].1.as_slice();
+        match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return false; } } }
+        a = Some(x);
+    }
+    let good = http::count_named(rs, b"host") <= 1 && match a { None => true, Some(x) => http::is_host_value(x) };
+    (m == b"POST" || m == b"PUT") && p == b"/.rattle/sink" && good && sink_cl(rs)
+}
+
+#[total]
+fn sink_done(fs: &[Fld], got: usize) -> bool
+    ensures { result ≡ S.sink_done fs.now got }
+{
+    match http::first_named(fs, b"content-length") { None => true, Some(v) => http::dec_big(v) == got }
+}
+
 #[total]
 fn pick(s: usize, qs: Vec<Rq>) -> (Option<Rq>, Vec<Rq>)
     ensures { result ≡ S.pick s qs }
@@ -505,6 +557,9 @@ fn reply_q(c: Conn, s: usize, now: u64, q: Rq) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.reply_q c s now q) }
 {
     if q.1 { return answer(c, s, now, 9, false); }
+    if q.4.3 > 0 {
+        return if sink_done(q.2.as_slice(), q.4.2) { answer(c, s, now, 2, false) } else { malformed(c, s) };
+    }
     match h2_answer(q.2.as_slice(), q.3, http::year_now(now)) {
         None => malformed(c, s),
         Some((k, hd)) => {
@@ -545,8 +600,10 @@ fn open_rq(c: Conn, now: u64, s: usize, end: usize, fs: Vec<Fld>) -> (Vec<u8>, C
 {
     let big = big_list(fs.as_slice());
     let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
+    let kept = if big { Vec::new() } else { fs };
+    let mode = if sink_req(&fz, kept.as_slice()) { 1 } else { 0 };
     let mut q2 = q;
-    q2.push((s, big, if big { Vec::new() } else { fs }, 0));
+    q2.push((s, big, kept, 0, (Vec::new(), now, 0, mode)));
     let c2 = (e, q2, p, enc, due, seen, t0, s, hp, fz);
     if end == 1 { complete(c2, s, now) } else { (Vec::new(), c2) }
 }
@@ -579,7 +636,7 @@ fn on_trailers(c: Conn, now: u64, s: usize, end: usize) -> (Vec<u8>, Conn)
     let (r, c2) = dec_c(c);
     match r {
         None => cut(c2, 9),
-        Some(fs) => { if end == 1 && regulars(fs.as_slice()) { complete(c2, s, now) } else { malformed(c2, s) } }
+        Some(fs) => { if end == 1 && regulars(fs.as_slice()) { finish_rq(c2, s, now) } else { malformed(c2, s) } }
     }
 }
 
@@ -602,35 +659,263 @@ fn bump(b: usize, n: usize) -> usize
 }
 
 #[total]
+fn got_add(g: usize, n: usize) -> usize
+    ensures { result ≡ S.got_add g n }
+{
+    if g > http::STREAM_MAX || n > http::STREAM_MAX - g { http::STREAM_MAX + 1 } else { g + n }
+}
+
+#[total]
 fn add_len(s: usize, n: usize, qs: Vec<Rq>) -> Vec<Rq>
     ensures { result ≡ S.add_len s n qs }
 {
     let mut out: Vec<Rq> = Vec::new();
     for q in qs {
-        let (id, big, fs, b) = q;
-        if id == s { out.push((id, big, fs, bump(b, n))); } else { out.push((id, big, fs, b)); }
+        let (id, big, fs, b, k) = q;
+        if id == s {
+            let (bs, t, g, mode) = k;
+            out.push((id, big, fs, bump(b, n), (bs, t, got_add(g, n), mode)));
+        } else {
+            out.push((id, big, fs, b, k));
+        }
     }
     out
 }
 
 #[total]
-fn on_body(c: Conn, now: u64, s: usize, end: usize, n: usize) -> (Vec<u8>, Conn)
-    ensures { result ≡ S.rb (S.on_body c now s end n) }
+fn push_q(s: usize, b: &[u8], qs: Vec<Rq>) -> Vec<Rq>
+    ensures { result ≡ S.push_q s b.now qs }
 {
-    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
-    let c2 = (e, add_len(s, n, q), p, enc, due, seen, t0, top, hp, fz);
-    if end == 1 { complete(c2, s, now) } else { (Vec::new(), c2) }
+    let mut out: Vec<Rq> = Vec::new();
+    let mut hit = false;
+    for q in qs {
+        let (id, big, fs, n, k) = q;
+        if !hit && id == s {
+            let (bs, t, g, mode) = k;
+            let mut bs2 = bs;
+            bs2.extend_from_copies(b);
+            out.push((id, big, fs, n, (bs2, t, got_add(g, b.len()), mode)));
+            hit = true;
+        } else {
+            out.push((id, big, fs, n, k));
+        }
+    }
+    out
 }
 
 #[total]
-fn on_event(c: Conn, now: u64, ev: Ev) -> (Vec<u8>, Conn)
-    ensures { result ≡ S.rb (S.on_event c now ev) }
+fn to_once(s: usize, n: usize, qs: Vec<Rq>) -> Vec<Rq>
+    ensures { result ≡ S.to_once s n qs }
+{
+    let mut out: Vec<Rq> = Vec::new();
+    for q in qs {
+        let (id, big, fs, b, k) = q;
+        if id == s {
+            let (_bs, t, g, _mode) = k;
+            out.push((id, big, fs, BODY_MAX + 1, (Vec::new(), t, got_add(g, n), 0)));
+        } else {
+            out.push((id, big, fs, b, k));
+        }
+    }
+    out
+}
+
+#[total]
+fn ends(s: usize, qs: Vec<Rq>) -> Vec<Rq>
+    ensures { result ≡ S.ends s qs }
+{
+    let mut out: Vec<Rq> = Vec::new();
+    for q in qs {
+        let (id, big, fs, b, k) = q;
+        if id == s {
+            let (bs, t, g, _mode) = k;
+            out.push((id, big, fs, b, (bs, t, g, 2)));
+        } else {
+            out.push((id, big, fs, b, k));
+        }
+    }
+    out
+}
+
+#[total]
+fn take_q(s: usize, n: usize, qs: Vec<Rq>) -> Vec<Rq>
+    ensures { result ≡ S.take_q s n qs }
+{
+    let mut out: Vec<Rq> = Vec::new();
+    for q in qs {
+        let (id, big, fs, b, k) = q;
+        if id == s {
+            let (bs, t, g, mode) = k;
+            out.push((id, big, fs, b, (sub(bs.as_slice(), n, bs.len()), t, g, mode)));
+        } else {
+            out.push((id, big, fs, b, k));
+        }
+    }
+    out
+}
+
+// s's body: (bytes not taken, DATA bytes, mode).
+#[total]
+fn sk_len(s: usize, qs: &[Rq]) -> (usize, usize, usize)
+    ensures { result ≡ (length (S.sk_of s qs.now).0, (S.sk_of s qs.now).2, (S.sk_of s qs.now).3) }
+{
+    let mut rest = qs;
+    while let Some((q, tail)) = rest.split_first() {
+        if q.0 == s { return (q.4.0.len(), q.4.2, q.4.3); }
+        rest = tail;
+    }
+    (0, 0, 0)
+}
+
+// The first k bytes s's handler has not taken.
+#[total]
+fn sk_head(s: usize, qs: &[Rq], k: usize) -> Vec<u8>
+    ensures { result ≡ take k (S.sk_of s qs.now).0 }
+{
+    let mut rest = qs;
+    while let Some((q, tail)) = rest.split_first() {
+        if q.0 == s { return sub(q.4.0.as_slice(), 0, k); }
+        rest = tail;
+    }
+    Vec::new()
+}
+
+// Whether n more held bytes pass the connection window we advertised.
+#[total]
+fn over_conn(qs: &[Rq], n: usize) -> bool
+    ensures { result ≡ ltb 65535 (S.qsum qs.now + n) }
+{
+    if n > WINDOW { return true; }
+    let mut acc = n;
+    let mut rest = qs;
+    while let Some((q, tail)) = rest.split_first() {
+        if q.4.0.len() > WINDOW - acc { return true; }
+        acc = acc + q.4.0.len();
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn finish_rq(c: Conn, s: usize, now: u64) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.finish_rq c s now) }
+{
+    let (ql, _g, mode) = sk_len(s, c.1.as_slice());
+    if mode > 0 && ql > 0 {
+        let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+        return (Vec::new(), (e, ends(s, q), p, enc, due, seen, t0, top, hp, fz));
+    }
+    complete(c, s, now)
+}
+
+#[total]
+fn credit(s: usize, end: usize, n: usize) -> Vec<u8>
+    ensures { result ≡ render_all (S.credit s end n) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if n > 0 { out.extend_from_copies(window_frame(0, n).as_slice()); }
+    if end != 1 && n > 0 { out.extend_from_copies(window_frame(s, n).as_slice()); }
+    out
+}
+
+#[total]
+fn once(c: Conn, now: u64, s: usize, end: usize, n: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.once c now s end n) }
+{
+    let mut out = credit(s, end, n);
+    if end == 1 {
+        let (o, c2) = complete(c, s, now);
+        out.extend_from_copies(o.as_slice());
+        return (out, c2);
+    }
+    (out, c)
+}
+
+#[total]
+fn sreset(c: Conn, s: usize, code: usize, n: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.sreset c s code n) }
+{
+    let (ql, _g, _mode) = sk_len(s, c.1.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_hit, others) = pick(s, q);
+    let mut out = rst_frame(s, code);
+    if ql > 0 { out.extend_from_copies(window_frame(0, ql).as_slice()); }
+    if n > 0 { out.extend_from_copies(window_frame(0, n).as_slice()); }
+    (out, (drop_strm(s, e), others, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// A streaming body keeps its bytes for the handler, within the windows we advertised and stream_max;
+// every other body gives them back at once.
+#[total]
+fn on_body(c: Conn, now: u64, s: usize, end: usize, b: &[u8]) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.on_body c now s end b.now) }
+{
+    let n = b.len();
+    let (ql, g, mode) = sk_len(s, c.1.as_slice());
+    if mode == 1 {
+        if over_conn(c.1.as_slice(), n) { return cut(c, 3); }
+        if n > WINDOW || ql > WINDOW - n { return sreset(c, s, 3, n); }
+        if g > http::STREAM_MAX || n > http::STREAM_MAX - g {
+            let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+            return once((e, to_once(s, n, q), p, enc, due, seen, t0, top, hp, fz), now, s, end, ql + n);
+        }
+        let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+        let c2 = (e, push_q(s, b, q), p, enc, due, seen, t0, top, hp, fz);
+        if end == 1 { return finish_rq(c2, s, now); }
+        return (Vec::new(), c2);
+    }
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    once((e, add_len(s, n, q), p, enc, due, seen, t0, top, hp, fz), now, s, end, n)
+}
+
+#[total]
+fn on_event(c: Conn, now: u64, ev: Ev, m: &[u8]) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.on_event c now ev m.now) }
 {
     if ev.0 == 1 { return on_block(c, now, ev.1, ev.2); }
     if ev.0 == 2 { return on_trailers(c, now, ev.1, ev.2); }
     if ev.0 == 3 { return on_refused(c); }
-    if ev.0 == 4 { return on_body(c, now, ev.1, ev.2, ev.4); }
+    if ev.0 == 4 {
+        let pl = sub(m, 9, m.len());
+        return on_body(c, now, ev.1, ev.2, sub(pl.as_slice(), ev.3, ev.4).as_slice());
+    }
     (Vec::new(), c)
+}
+
+// ---- The handler takes bytes (D14) ----
+
+// s's streaming handler takes up to k of its bytes: (bytes taken, bytes to send, next state).
+#[total]
+pub fn consume(c: Conn, now: u64, s: usize, k: usize) -> (Vec<u8>, Vec<u8>, Conn)
+    ensures { result ≡ S.cb (S.consume c now s k) }
+{
+    let (ql, _g, mode) = sk_len(s, c.1.as_slice());
+    if mode == 0 { return (Vec::new(), Vec::new(), c); }
+    let t = sk_head(s, c.1.as_slice(), k);
+    let n = t.len();
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let c2 = (e, take_q(s, n, q), p, enc, due, seen, t0, top, hp, fz);
+    if mode == 2 && n == ql {
+        let mut out = credit(s, 1, n);
+        let (o, c3) = complete(c2, s, now);
+        out.extend_from_copies(o.as_slice());
+        return (t, out, c3);
+    }
+    (t, credit(s, if mode == 2 { 1 } else { 0 }, n), c2)
+}
+
+// The streams whose handlers have bytes to take.
+#[total]
+pub fn sinks(c: &Conn) -> Vec<usize>
+    ensures { result ≡ S.sinks c.now.1 }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut rest = c.1.as_slice();
+    while let Some((q, tail)) = rest.split_first() {
+        if q.4.3 > 0 && q.4.0.len() > 0 { out.push(q.0); }
+        rest = tail;
+    }
+    out
 }
 
 // ---- Sending the content ----
@@ -684,15 +969,32 @@ fn flush(st0: Eng, ps: Vec<Pd>) -> (Vec<u8>, Eng, Vec<Pd>)
     (out, st, keep)
 }
 
+// What handlers of closed streams held goes back to the connection.
+#[total]
+fn dead_wu(st: &Eng, qs: &[Rq]) -> Vec<u8>
+    ensures { result ≡ render_all (S.dead_wu st.now qs.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = qs;
+    while let Some((q, tail)) = rest.split_first() {
+        let a = look(st.9.as_slice(), q.0).0;
+        if !(a == 1 || a == 2) && q.4.0.len() > 0 { out.extend_from_copies(window_frame(0, q.4.0.len()).as_slice()); }
+        rest = tail;
+    }
+    out
+}
+
 // Drop what belongs to closed streams, then send what the windows allow.
 #[total]
 pub fn pump(c: Conn) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.pump c) }
 {
     let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut out = dead_wu(&e, q.as_slice());
     let lp = live_p(&e, p);
     let lq = live_q(&e, q);
-    let (out, e2, keep) = flush(e, lp);
+    let (o, e2, keep) = flush(e, lp);
+    out.extend_from_copies(o.as_slice());
     (out, (e2, lq, keep, enc, due, seen, t0, top, hp, fz))
 }
 
@@ -1018,7 +1320,7 @@ pub fn step(c: Conn, now: u64, m: &[u8]) -> (usize, Vec<u8>, Conn)
     let (enc2, due2) = enc_after(enc, due, m);
     let last = st.4;
     let c2 = (st, q, p, enc2, due2, note_seen(last0, last, seen), if ph0 == 0 { now } else { t0 }, top, hp, fz);
-    let (o1, c3) = on_event(c2, now, ev);
+    let (o1, c3) = on_event(c2, now, ev, m);
     let mut out = out0;
     out.extend_from_copies(o1.as_slice());
     if c3.0.0 == 3 { return (n, out, c3); }
@@ -1035,7 +1337,38 @@ pub fn expire(c: Conn, now: u64) -> (Vec<u8>, Conn)
     if c.0.7 == 0 && (c.0.0 == 1 || c.0.0 == 2) && c.6 <= now && now - c.6 >= SETTINGS_WAIT {
         return cut(c, 4);
     }
-    (Vec::new(), c)
+    if !(c.0.0 == 1 || c.0.0 == 2) { return (Vec::new(), c); }
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (out, e2, keep) = cancel(e, now, q);
+    (out, (e2, keep, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// D15: a body not yet ended gets BODY_WAIT seconds from its head, and one more per 16384 bytes.
+#[total]
+fn overdue(now: u64, q: &Rq) -> bool
+    ensures { result ≡ S.overdue now q.now }
+{
+    q.4.3 != 2 && q.4.1 < now && now - q.4.1 > BODY_WAIT + (q.4.2 / 16384) as u64
+}
+
+// Overdue bodies: RST_STREAM CANCEL, what their handlers held back to the connection, requests dropped.
+#[total]
+fn cancel(st0: Eng, now: u64, qs: Vec<Rq>) -> (Vec<u8>, Eng, Vec<Rq>)
+    ensures { result ≡ (render_all (S.rsts (S.late now qs)), S.drops (S.late now qs) st0, S.on_time now qs) }
+{
+    let mut st = st0;
+    let mut out: Vec<u8> = Vec::new();
+    let mut keep: Vec<Rq> = Vec::new();
+    for q in qs {
+        if overdue(now, &q) {
+            out.extend_from_copies(rst_frame(q.0, 8).as_slice());
+            if q.4.0.len() > 0 { out.extend_from_copies(window_frame(0, q.4.0.len()).as_slice()); }
+            st = drop_strm(q.0, st);
+        } else {
+            keep.push(q);
+        }
+    }
+    (out, st, keep)
 }
 
 // The idle deadline: GOAWAY NO_ERROR past the preface, then closed.

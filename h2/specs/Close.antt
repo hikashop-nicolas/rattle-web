@@ -4,14 +4,17 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, ℕ,
-    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌, take
 from std.List use append-nil, append_assoc
 from Rattle.http.specs use Resp
 from Rattle.h2.specs use Fr, render, render_all, frame_parse, payload, GOAWAY, PROTOCOL_ERROR, COMPRESSION_ERROR, SETTINGS_TIMEOUT
 from Rattle.h2.specs.Engine use St, Ev, Hr, recv, on_parsed, settle, dispatch, f_goaway, f_settings, with_ph, grant, finish
 from Rattle.h2.specs.Serve use C, R, Rq, Pd, cut, answer, malformed, complete, reply_q, open_rq, dec_c, on_block,
     on_trailers, on_refused, on_body, on_event, pump, flush, sent_st, live_p, step, stale, note, tail, expire, idle, Fld, regulars,
-    Fsrc, next_want, fanswer, freset, give, give_f, Wq, Fp, fp_of
+    Fsrc, next_want, fanswer, freset, give, give_f, Wq, Fp, fp_of, sink_done, finish_rq, once, sreset, sk_of, qsum,
+    push_q, to_once, add_len, ends, drops, late, cancel, ev_bytes, taken, consume, take_q, Sk
+from Rattle.h2.specs.Engine use drop_strm
+from Rattle.http.specs use stream_max
 
 pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
 bool-cases true = inl refl
@@ -106,7 +109,11 @@ pub answer-ph : (c : C) (s : ℕ) (r : Resp) → (answer c s r).1.0.0 ≡ c.0.0
 answer-ph c s r = grind
 
 pub reply-ph : (c : C) (s now : ℕ) (q : Rq) → (reply_q c s now q).1.0.0 ≡ c.0.0
-reply-ph c s now q = grind (answer-ph)
+reply-ph c s now q = elim (bool-cases q.1) [
+    inl b ↦ grind (b, answer-ph)
+  | inr nb ↦ elim (bool-cases (ltb 0 q.4.3)) [
+        inl k ↦ elim (bool-cases (sink_done q.2 q.4.2)) [ inl d ↦ grind (nb, k, d, answer-ph) | inr d ↦ grind (nb, k, d) ]
+      | inr k ↦ grind (nb, k, answer-ph) ] ]
 
 pub complete-ph : (c : C) (s now : ℕ) → (complete c s now).1.0.0 ≡ c.0.0
 complete-ph c s now = grind (reply-ph)
@@ -114,8 +121,42 @@ complete-ph c s now = grind (reply-ph)
 pub open-ph : (c : C) (now s e : ℕ) (fs : List Fld) → (open_rq c now s e fs).1.0.0 ≡ c.0.0
 open-ph c now s e fs = elim (bool-cases (eqb e 1)) [ inl a ↦ grind (a, complete-ph) | inr a ↦ grind (a) ]
 
-pub body-ph : (c : C) (now s e n : ℕ) → (on_body c now s e n).1.0.0 ≡ c.0.0
-body-ph c now s e n = elim (bool-cases (eqb e 1)) [ inl a ↦ grind (a, complete-ph) | inr a ↦ grind (a) ]
+pub finish-ph : (c : C) (s now : ℕ) → (finish_rq c s now).1.0.0 ≡ c.0.0
+finish-ph c s now = elim (bool-cases (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0))) [
+    inl a ↦ grind (a)
+  | inr a ↦ grind (a, complete-ph c s now) ]
+
+pub once-ph : (c : C) (now s e n : ℕ) → (once c now s e n).1.0.0 ≡ c.0.0
+once-ph c now s e n = elim (bool-cases (eqb e 1)) [ inl a ↦ grind (a, complete-ph c s now) | inr a ↦ grind (a) ]
+
+-- A handler taking bytes keeps the phase.
+pub taken-ph : (c : C) (now s : ℕ) (sk : Sk) (t : ℕ) → (taken c now s sk t).1.0.0 ≡ c.0.0
+taken-ph c now s sk t = elim (bool-cases (eqb sk.3 2 && eqb t (length sk.0))) [
+    inl a ↦ grind (a, complete-ph (Rattle.h2.specs.Serve.with_rqs c (take_q s t c.1)) s now)
+  | inr a ↦ grind (a) ]
+
+pub consume-ph : (c : C) (now s k : ℕ) → (consume c now s k).1.1.0.0 ≡ c.0.0
+consume-ph c now s k = elim (bool-cases (ltb 0 (sk_of s c.1).3)) [
+    inl a ↦ grind (a, taken-ph c now s (sk_of s c.1) (length (take k (sk_of s c.1).0)))
+  | inr a ↦ grind (a) ]
+
+-- A body keeps the phase, except a client past the connection's window (FLOW_CONTROL_ERROR, GOAWAY).
+pub body-shuts : (c : C) (now s e : ℕ) (b : List ℕ) → c.0.0 ≢ 3 → Shuts (on_body c now s e b)
+body-shuts c now s e b n3 h =
+    let ka = once-ph (Rattle.h2.specs.Serve.with_rqs c (add_len s (length b) c.1)) now s e (length b) in
+    let ko = once-ph (Rattle.h2.specs.Serve.with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b) in
+    let kf = finish-ph (Rattle.h2.specs.Serve.with_rqs c (push_q s b c.1)) s now in
+    elim (bool-cases (eqb (sk_of s c.1).3 1)) [
+        inr m0 ↦ absurd (n3 (grind (m0, h, ka)))
+      | inl m1 ↦ elim (bool-cases (ltb 65535 (qsum c.1 + length b))) [
+            inl cc ↦ ([], c.0.4, 3, grind (m1, cc))
+          | inr nc ↦ elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
+                inl sc ↦ absurd (n3 (grind (m1, nc, sc, h)))
+              | inr ns ↦ elim (bool-cases (ltb stream_max ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ absurd (n3 (grind (m1, nc, ns, ov, h, ko)))
+                  | inr un ↦ elim (bool-cases (eqb e 1)) [
+                        inl e1 ↦ absurd (n3 (grind (m1, nc, ns, un, e1, h, kf)))
+                      | inr e0 ↦ absurd (n3 (grind (m1, nc, ns, un, e0, h))) ] ] ] ] ]
 
 -- A site's files (STATIC-PLAN.md D7) keep it too.
 pub next_want-ph : (c : C) → (next_want c).1.0.0 ≡ c.0.0
@@ -161,15 +202,16 @@ refused-shuts c n3 h = elim (opt-fs (dec_c c).0) [
     inl n ↦ ([], c.0.4, COMPRESSION_ERROR, grind (n))
   | inr d ↦ absurd (n3 (grind (h, d.1))) ]
 
-pub event-shuts : (c : C) (now : ℕ) (ev : Ev) → c.0.0 ≢ 3 → Shuts (on_event c now ev)
-event-shuts c now ev n3 = elim (bool-cases (eqb ev.0 1)) [
-    inl e1 ↦ let r : on_event c now ev ≡ on_block c now ev.1 ev.2 = grind (e1) in rw r (block-shuts c now ev.1 ev.2 n3)
+pub event-shuts : (c : C) (now : ℕ) (ev : Ev) (m : List ℕ) → c.0.0 ≢ 3 → Shuts (on_event c now ev m)
+event-shuts c now ev m n3 = elim (bool-cases (eqb ev.0 1)) [
+    inl e1 ↦ let r : on_event c now ev m ≡ on_block c now ev.1 ev.2 = grind (e1) in rw r (block-shuts c now ev.1 ev.2 n3)
   | inr n1 ↦ elim (bool-cases (eqb ev.0 2)) [
-        inl e2 ↦ let r : on_event c now ev ≡ on_trailers c now ev.1 ev.2 = grind (n1, e2) in rw r (trailers-shuts c now ev.1 ev.2 n3)
+        inl e2 ↦ let r : on_event c now ev m ≡ on_trailers c now ev.1 ev.2 = grind (n1, e2) in rw r (trailers-shuts c now ev.1 ev.2 n3)
       | inr n2 ↦ elim (bool-cases (eqb ev.0 3)) [
-            inl e3 ↦ let r : on_event c now ev ≡ on_refused c = grind (n1, n2, e3) in rw r (refused-shuts c n3)
+            inl e3 ↦ let r : on_event c now ev m ≡ on_refused c = grind (n1, n2, e3) in rw r (refused-shuts c n3)
           | inr n3b ↦ elim (bool-cases (eqb ev.0 4)) [
-                inl e4 ↦ λ h. absurd (n3 (grind (h, n1, n2, n3b, e4, body-ph c now ev.1 ev.2 ev.4)))
+                inl e4 ↦ let r : on_event c now ev m ≡ on_body c now ev.1 ev.2 (ev_bytes ev m) = grind (n1, n2, n3b, e4) in
+                  rw r (body-shuts c now ev.1 ev.2 (ev_bytes ev m) n3)
               | inr n4 ↦ λ h. absurd (n3 (grind (h, n1, n2, n3b, n4))) ] ] ] ]
 
 pub tail-shuts : (fs : List Fr) (r : R) → Shuts r → Shuts (tail fs r)
@@ -190,17 +232,21 @@ step-shuts c now m n3 h = elim (bool-cases (stale c m)) [
               (g.0, g.1, g.2, grind (ok, u, cl, g.3))
           | inr op ↦
               let N : C = note c now m (recv c.0 m).3 in
-              let E = event-shuts N now (recv c.0 m).2 (λ e. grind (op, e)) in
-              let T = tail-shuts (recv c.0 m).1 (on_event N now (recv c.0 m).2) E in
-              let r : step c now m ≡ ((recv c.0 m).0, (tail (recv c.0 m).1 (on_event N now (recv c.0 m).2)).0,
-                  (tail (recv c.0 m).1 (on_event N now (recv c.0 m).2)).1) = grind (ok, u, op) in
+              let E = event-shuts N now (recv c.0 m).2 m (λ e. grind (op, e)) in
+              let T = tail-shuts (recv c.0 m).1 (on_event N now (recv c.0 m).2 m) E in
+              let r : step c now m ≡ ((recv c.0 m).0, (tail (recv c.0 m).1 (on_event N now (recv c.0 m).2 m)).0,
+                  (tail (recv c.0 m).1 (on_event N now (recv c.0 m).2 m)).1) = grind (ok, u, op) in
               rw r (T (rw (r) at h)) ] ] ]
 
--- The SETTINGS timeout (§6.5.3) closes with GOAWAY SETTINGS_TIMEOUT, else changes nothing.
+pub drops-ph : (qs : List Rq) (st : St) → (drops qs st).0 ≡ st.0
+drops-ph [] st = refl
+drops-ph (q ∷ qs) st = grind (drops-ph qs (drop_strm q.0 st))
+
+-- The SETTINGS timeout (§6.5.3) closes with GOAWAY SETTINGS_TIMEOUT; the body deadlines (D15) keep the phase.
 pub expire-shuts : (c : C) (now : ℕ) → c.0.0 ≢ 3 → Shuts (expire c now)
 expire-shuts c now n3 h = elim (bool-cases (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb 5 (now - c.6))) [
     inl y ↦ ([], c.0.4, SETTINGS_TIMEOUT, grind (y))
-  | inr n ↦ absurd (n3 (grind (n, h))) ]
+  | inr n ↦ absurd (n3 (grind (n, h, drops-ph (late now c.1) c.0))) ]
 
 -- ---- The serve layer: once closed ----
 
@@ -225,8 +271,8 @@ idle-quiet2 c a b = grind (a, b)
 -- ---- A GOAWAY from the client (T-121) ----
 
 -- The serve layer ignores the event: no frame, no change.
-pub goaway-ignored : (c : C) (now : ℕ) (ev : Ev) → ev.0 ≡ 6 → on_event c now ev ≡ ([], c)
-goaway-ignored c now ev h = grind (h)
+pub goaway-ignored : (c : C) (now : ℕ) (ev : Ev) (m : List ℕ) → ev.0 ≡ 6 → on_event c now ev m ≡ ([], c)
+goaway-ignored c now ev m h = grind (h)
 
 -- Over a step: the client's GOAWAY gives what any frame without an event gives (the content waiting for
 -- the windows, pump), and every request entry stays: the streams already open are still answered.
