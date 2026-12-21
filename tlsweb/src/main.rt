@@ -6,8 +6,9 @@ use std::io;
 use std::os::linux;
 use tls::secret::Secret8;
 
-// The site of static files: the root folder's descriptor (0: none, the built-in page) and the index name.
-type Site = (u32, Vec<u8>);
+// The site of static files: the root folder's descriptor (0: none, the built-in page), the index name, and
+// the locations as (prefix segments, folder descriptor) (MAPPINGS-PLAN.md M5).
+type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>);
 
 #[total]
 fn at(v: &[u8], i: usize) -> u8
@@ -125,8 +126,31 @@ fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     }
 }
 
+// The locations' folders, opened in file order with the root's call (MAPPINGS-PLAN.md M4). None: the
+// folder of the location on line bad does not open.
+#[never_panics]
+fn open_locs(cs: &[(Vec<u8>, Vec<u8>, usize)], bad: &mut usize) -> Option<Vec<(Vec<Vec<u8>>, u32)>>
+    requires { specs.locs_ok cs.now ≡ true }
+    always io { specs.Own (specs.LOpening cs.now io.old) io.log }
+    ensures io { elim result [ Some ls ↦ specs.LOpen io.old io.new cs.now ls | None ↦ specs.LFailed cs.now io.old io.new bad.new ] }
+{
+    let mut out: Vec<(Vec<Vec<u8>>, u32)> = Vec::new();
+    let mut rest = cs;
+    while let Some((c, tail)) = rest.split_first() {
+        let p = http::site::cstr(c.1.as_slice());
+        let raw = linux::openat(0xffff_ff9c, p.as_slice(), 0x90100, 0);
+        if raw < 3 || raw > 0x7fff_ffff {
+            *bad = c.2;
+            return None;
+        }
+        out.push((http::site::psplit(c.0.as_slice()), raw as u32));
+        rest = tail;
+    }
+    Some(out)
+}
+
 // The site from /config/rattle.conf (STATIC-PLAN.md D2): none without the file, else its root folder,
-// opened, and index. None: the file cannot be read, or is refused (the reason goes to stderr).
+// opened, index, and locations. None: the file cannot be read, or is refused (the reason goes to stderr).
 #[never_panics]
 fn configure() -> Option<Site>
     always io { specs.Own (specs.Configuring io.old) io.log }
@@ -136,7 +160,7 @@ fn configure() -> Option<Site>
     let b = match slurp(b"/config/rattle.conf\0", &mut gone) {
         None => {
             if gone {
-                return Some((0, Vec::new()));
+                return Some((0, Vec::new(), Vec::new()));
             }
             return None;
         }
@@ -154,7 +178,16 @@ fn configure() -> Option<Site>
         let _ = io::write(2, b"rattle.conf: root: the folder cannot be opened\n");
         return None;
     }
-    Some((raw as u32, copy(c.3.as_slice())))
+    let mut bad: usize = 0;
+    let locs = match open_locs(c.7.as_slice(), &mut bad) {
+        None => {
+            let m = http::site::conf_msg(14, bad);
+            let _ = io::write(2, m.as_slice());
+            return None;
+        }
+        Some(l) => l,
+    };
+    Some((raw as u32, copy(c.3.as_slice()), locs))
 }
 
 // The first record of the inbox, once whole (5.1), taken out of it.
@@ -621,13 +654,14 @@ fn h2_file(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
         Some(w) => w,
     };
     let now = tick();
-    let tg = http::site::target(w.1.as_slice(), site.1.as_slice());
-    let inf = probe(site.0, &tg);
+    let (dir, tg, ex) = http::site::route(site.0, site.2.as_slice(), w.1.as_slice(), site.1.as_slice());
+    let inf = probe(dir, &tg);
     let (sl, name) = match &tg {
         None => (false, Vec::new()),
         Some(x) => (x.2, copy(x.1.as_slice())),
     };
-    let r = http::site::site_resp(now, w.2, w.3.as_slice(), w.1.as_slice(), sl, name.as_slice(), inf.0, inf.1, inf.2, inf.3);
+    let fi = http::site::sinf(ex, inf.0, inf.1, inf.2, inf.3);
+    let r = http::site::site_resp(now, w.2, w.3.as_slice(), w.1.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
     let (o, g2) = h2::serve::fanswer(g1, w.0, r.0, (w.1, r.1, r.2, inf.1, inf.2, inf.3));
     k.h2 = g2;
     k.head.extend_from_copies(o.as_slice());
@@ -843,8 +877,9 @@ fn piece(site: &Site, src: &(Vec<u8>, u64, u64, u64, u64, u64)) -> Option<Vec<u8
     if src.1 > 0x7fff_ffff_ffff_ffff {
         return None;
     }
-    let p = http::site::target_path(src.0.as_slice(), site.1.as_slice());
-    let r = open_beneath(site.0, p.as_slice());
+    let (dir, tg, _) = http::site::route(site.0, site.2.as_slice(), src.0.as_slice(), site.1.as_slice());
+    let p = http::site::route_open(tg);
+    let r = open_beneath(dir, p.as_slice());
     let f = match fd_of(r) {
         None => return None,
         Some(f) => f,
@@ -957,13 +992,14 @@ fn answer(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
         match http::site_req(k.head.as_slice()) {
             None => {}
             Some(r) => {
-                let tg = http::site::target(r.0.as_slice(), site.1.as_slice());
-                let inf = probe(site.0, &tg);
+                let (dir, tg, ex) = http::site::route(site.0, site.2.as_slice(), r.0.as_slice(), site.1.as_slice());
+                let inf = probe(dir, &tg);
                 let (sl, name) = match &tg {
                     None => (false, Vec::new()),
                     Some(x) => (x.2, copy(x.1.as_slice())),
                 };
-                let h = http::site::site_head(now, r.2, r.1, r.3.as_slice(), r.0.as_slice(), sl, name.as_slice(), inf.0, inf.1, inf.2, inf.3);
+                let fi = http::site::sinf(ex, inf.0, inf.1, inf.2, inf.3);
+                let h = http::site::site_head(now, r.2, r.1, r.3.as_slice(), r.0.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
                 k.head = h.0;
                 k.x = h.3;
                 k.src = (r.0, h.1, h.2, inf.1, inf.2, inf.3);
