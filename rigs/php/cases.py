@@ -113,6 +113,8 @@ def static_cases(site, prefix, path, img):
                         grab(f"{n}_lm", r"(.*)", header="Last-Modified"))),
         dict(name=f"{site}/static-head", site=site, method="HEAD", path=path, expect=200),
         dict(name=f"{site}/static-query", site=site, path=path + "?ver=1.2", expect=200),
+        dict(name=f"{site}/static-encoded", site=site, path=re.sub(r"/(\w)([^/]*)$", lambda m: "/%%%02X%s" % (
+            ord(m.group(1)), m.group(2)), path), expect=200),
         dict(name=f"{site}/static-if-none-match", site=site, path=path, expect=304,
              headers=[("If-None-Match", "{%s_etag}" % n)], body_cmp="ignore"),
         dict(name=f"{site}/static-if-none-match-other", site=site, path=path, expect=200,
@@ -356,3 +358,16 @@ JO = [
 ] + static_cases("joomla", "jo", CSS_JO, IMG_JO)
 
 CASES = WP + JO
+
+# Requests a front can answer from the WordPress docroot alone, without PHP: static files,
+# conditionals, ranges, a directory redirect, 404s. For a front that serves files only today
+# (tlsweb before FastCGI); with PHP behind it, these also run as part of the full list.
+STATIC = [c for c in WP if c["name"] in {
+    "wp/readme-static", "wp/dot-segments", "wp/redirect-dir-no-slash", "wp/404-upload",
+}] + [c for c in WP if c["name"].startswith(("wp/static-", "wp/image-")) and c["name"] != "wp/static-missing"] + [
+    dict(name="wp/static-missing-css", site="wp", path="/wp-includes/css/none.css", expect=404, body_cmp="ignore"),
+    dict(name="wp/static-dir-no-index", site="wp", path="/wp-content/uploads/2024/03/", expect=(403, 404),
+         body_cmp="ignore"),
+]
+
+CASE_SETS = {"all": CASES, "static": STATIC}
