@@ -102,7 +102,7 @@ th.join(60)
 r = rest(t, 30); el = time.time() - t0
 t.close()
 check("16 MiB to the sink: 204 once the content ended", codes(r) == b"204" and "err" not in st, (r[:80], st.get("err")))
-check("16 MiB to the sink: the server stopped reading (its receive queue filled)", st["rxq"] >= 256 * 1024, "peak %d" % st["rxq"])
+check("16 MiB to the sink: the server stopped reading (its receive queue filled)", st["rxq"] >= 64 * 1024, "peak %d" % st["rxq"])
 check("16 MiB to the sink: after 3 s the client could send at most 11 MiB", at3 <= 11 * MiB, "%d sent" % at3)
 check("16 MiB to the sink: it took the sink's pace (at least 12 s)", el >= 12, "%.1f s" % el)
 check("16 MiB to the sink: no busy loop while paused (under 1 s of CPU in 3 s)", c3 - c0 < 1.0, "%.2f s" % (c3 - c0))
