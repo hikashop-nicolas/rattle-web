@@ -1,0 +1,274 @@
+// A site of static files (STATIC-PLAN.md): the config file, the request path filter. Pure; each
+// function is proved equal to its spec in specs/Site.antt (S below).
+
+ghost { use Rattle.http.specs.Site as S };
+ghost { from native.List use get_or };
+
+// The config so far: (line, root, root seen, index, index seen, error, line of the error).
+pub type Cf = (usize, Vec<u8>, bool, Vec<u8>, bool, u8, usize);
+
+// The byte at i, 0 past the end.
+#[total]
+fn at(s: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or s.now i 0 }
+{
+    if i < s.len() { s[i] } else { 0 }
+}
+
+// The word at i, empty past the end.
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// ---- Safe names (D3) ----
+
+#[total]
+fn seg_byte(c: u8) -> bool
+    ensures { result ≡ S.seg_byte c }
+{
+    c >= 32 && c != 127 && c != b'/' && c != b'\\'
+}
+
+#[total]
+fn seg_bytes(s: &[u8]) -> bool
+    ensures { result ≡ S.seg_bytes s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !seg_byte(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// One path segment that may be opened: not empty, at most 255 bytes, no '/', '\', NUL or control byte,
+// and not starting with '.' (so not ".", "..", nor a dotfile).
+#[total]
+pub fn seg_ok(s: &[u8]) -> bool
+    ensures { result ≡ S.seg_ok s.now }
+{
+    s.len() > 0 && s.len() <= 255 && at(s, 0) != b'.' && seg_bytes(s)
+}
+
+// An absolute path of safe segments, at most 1024 bytes, not "/" alone.
+#[total]
+pub fn path_ok(p: &[u8]) -> bool
+    ensures { result ≡ S.path_ok p.now }
+{
+    if p.len() < 2 || p.len() > 1024 || at(p, 0) != b'/' { return false; }
+    let mut rest = p.split_at(1).1;
+    let mut cur: Vec<u8> = Vec::new();
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b'/' {
+            if !seg_ok(cur.as_slice()) { return false; }
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    seg_ok(cur.as_slice())
+}
+
+// ---- The config file (D2) ----
+
+#[total]
+fn ws(c: u8) -> bool
+    ensures { result ≡ S.ws c }
+{
+    c == 32 || c == 9 || c == 13
+}
+
+// The words of a line: runs of bytes between spaces, tabs and CRs.
+#[total]
+fn words(l: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.words l.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = l;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if ws(c) {
+            if cur.len() > 0 { out.push(cur); }
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    if cur.len() > 0 { out.push(cur); }
+    out
+}
+
+#[total]
+fn reserved(n: &[u8]) -> bool
+    ensures { result ≡ S.reserved n.now }
+{
+    n == b"location" || n == b"redirect" || n == b"allow" || n == b"deny" || n == b"header"
+}
+
+#[total]
+fn fail(s: &mut Cf, e: u8)
+    ensures { s.new ≡ S.fail s.old e }
+{
+    s.5 = e;
+    s.6 = s.0;
+}
+
+// One line of the config, after the first error nothing changes.
+#[total]
+fn conf_line(s: &mut Cf, l: &[u8])
+    ensures { s.new ≡ S.conf_line s.old l.now }
+{
+    if s.5 != 0 { return; }
+    s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
+    let w = words(l);
+    if w.len() == 0 { return; }
+    let n = word(w.as_slice(), 0);
+    if n.len() > 0 && at(n, 0) == b'#' { return; }
+    if n == b"root" {
+        if w.len() != 2 { return fail(s, 2); }
+        if s.2 { return fail(s, 3); }
+        if !path_ok(word(w.as_slice(), 1)) { return fail(s, 4); }
+        s.1 = bytes(word(w.as_slice(), 1));
+        s.2 = true;
+        return;
+    }
+    if n == b"index" {
+        if w.len() != 2 { return fail(s, 2); }
+        if s.4 { return fail(s, 3); }
+        if !seg_ok(word(w.as_slice(), 1)) { return fail(s, 5); }
+        s.3 = bytes(word(w.as_slice(), 1));
+        s.4 = true;
+        return;
+    }
+    if reserved(n) { return fail(s, 6); }
+    fail(s, 1)
+}
+
+// The config file's bytes, read whole: lines end at LF, the last one may not. Error 0: accepted.
+#[total]
+pub fn conf(b: &[u8]) -> Cf
+    ensures { result ≡ S.conf b.now }
+{
+    let mut s: Cf = (0, Vec::new(), false, Vec::new(), false, 0, 0);
+    if b.len() > 65536 {
+        s.5 = 8;
+        return s;
+    }
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 10 {
+            conf_line(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    conf_line(&mut s, cur.as_slice());
+    if s.5 == 0 && !s.2 {
+        s.5 = 7;
+        s.6 = 0;
+    }
+    if s.5 == 0 && !s.4 {
+        s.3 = bytes(b"index.html");
+    }
+    s
+}
+
+// ---- The request path (D3) ----
+
+#[total]
+fn hexdig(c: u8) -> bool
+    ensures { result ≡ S.hexdig c }
+{
+    (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F')
+}
+
+#[total]
+fn hexv(c: u8) -> u8
+    ensures value { result ≡ S.hexv c }
+    ensures fits { result < 16 }
+{
+    if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else if c >= b'A' && c <= b'F' { c - b'A' + 10 } else { 0 }
+}
+
+// The segments a path names, percent-decoded and each safe, and whether it ends with '/'.
+// None: the path is refused (404).
+#[total]
+pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
+    ensures {
+        elim result [ None ↦ S.map_path p.now ≡ None
+          | Some r ↦ S.map_path p.now ≡ Some r ]
+    }
+{
+    if p.len() == 0 { return Some((Vec::new(), true)); }
+    if at(p, 0) != b'/' { return None; }
+    let mut acc: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut st: u8 = 0;
+    let mut h: u8 = 0;
+    let mut rest = p.split_at(1).1;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if st == 0 {
+            if c == b'/' {
+                if !seg_ok(cur.as_slice()) || acc.len() >= 32 { return None; }
+                acc.push(cur);
+                cur = Vec::new();
+                h = 0;
+            } else if c == b'%' {
+                st = 1;
+                h = 0;
+            } else {
+                cur.push(c);
+                h = 0;
+            }
+        } else {
+            if !hexdig(c) { return None; }
+            if st == 1 {
+                h = hexv(c);
+                st = 2;
+            } else {
+                cur.push(h * 16 + hexv(c));
+                st = 0;
+                h = 0;
+            }
+        }
+    }
+    if st != 0 { return None; }
+    if cur.len() == 0 { return Some((acc, true)); }
+    if !seg_ok(cur.as_slice()) || acc.len() >= 32 { return None; }
+    acc.push(cur);
+    Some((acc, false))
+}
+
+// The relative path openat2 is given: the segments joined with '/', then NUL.
+#[total]
+pub fn rel(segs: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ S.rel segs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    for s in segs {
+        if !first { out.push(b'/'); }
+        out.extend_from_copies(s.as_slice());
+        first = false;
+    }
+    out.push(0);
+    out
+}

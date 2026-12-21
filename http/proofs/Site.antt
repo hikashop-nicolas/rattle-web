@@ -1,0 +1,75 @@
+-- The site module (STATIC-PLAN.md): what the path filter and the config parser guarantee.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.http.specs.Site use clean, good, d_root, d_index, bump, words, seg_byte, seg_bytes, seg_ok, all_ok, pscan, map_path, rjoin, rel, hexv,
+    Cf, conf, cscan, conf_line, c0, need_root, dflt_index, w_index_html, path_ok
+
+-- ---- The path filter gives safe segments only (path-safe) ----
+
+pub all_ok-snoc : (acc : List (List ℕ)) (s : List ℕ) → all_ok acc ≡ true → seg_ok s ≡ true → all_ok (acc ++ [ s ]) ≡ true
+all_ok-snoc [] s a b = grind (b)
+all_ok-snoc (x ∷ xs) s a b = grind (a, b, all_ok-snoc xs s (grind (a)) b)
+
+-- The segments of a result, none for a refusal.
+abbrev pub outsegs : Option (List (List ℕ) × Bool) → List (List ℕ)
+outsegs None = []
+outsegs (Some r) = r.0
+
+pub pscan-safe : (xs : List ℕ) (acc : List (List ℕ)) (cur : List ℕ) (st h : ℕ) → all_ok acc ≡ true
+    → all_ok (outsegs (pscan xs acc cur st h)) ≡ true
+pscan-safe [] acc cur st h a = grind (a, all_ok-snoc acc cur a)
+pscan-safe (c ∷ r) acc cur st h a =
+    grind (a, pscan-safe r acc cur 1 0 a, pscan-safe r acc (cur ++ [ c ]) 0 0 a, pscan-safe r acc cur 2 (hexv c) a,
+      pscan-safe r acc (cur ++ [ h * 16 + hexv c ]) 0 0 a,
+      pscan-safe r (acc ++ [ cur ]) [] 0 0, all_ok-snoc acc cur a)
+
+-- Headline: every segment of a path the filter accepts is safe (D3).
+pub path-safe : (p : List ℕ) (segs : List (List ℕ)) (sl : Bool) → map_path p ≡ Some (segs, sl) → all_ok segs ≡ true
+path-safe p segs sl e =
+    let A : all_ok (outsegs (map_path p)) ≡ true = grind (pscan-safe (drop 1 p) [] [] 0 0 refl) in
+    rw (e) at A
+
+-- ---- The relative path cannot climb (rel-clean) ----
+
+-- A safe segment's bytes leave clean in its "not after '/'" state.
+pub seg-clean : (s r : List ℕ) → seg_bytes s ≡ true → clean (s ++ r) false ≡ clean r false
+seg-clean [] r e = refl
+seg-clean (c ∷ cs) r e = grind (e, seg-clean cs r (grind (e)))
+
+pub seg-clean1 : (s r : List ℕ) → seg_ok s ≡ true → clean (s ++ r) true ≡ clean r false
+seg-clean1 [] r e = grind (e)
+seg-clean1 (c ∷ cs) r e = grind (e, seg-clean cs r (grind (e)))
+
+pub join-clean : (segs : List (List ℕ)) → all_ok segs ≡ true → clean (rjoin segs false) false ≡ true
+join-clean [] a = refl
+join-clean (s ∷ ss) a = grind (seg-clean1 s (rjoin ss false) (grind (a)), join-clean ss (grind (a)))
+
+-- The relative path of accepted segments has no empty, "." or ".." component, does not start with '/',
+-- and holds no NUL before the one that ends it (D3, D4).
+pub rel-clean : (segs : List (List ℕ)) → all_ok segs ≡ true → clean (rjoin segs true) true ≡ true
+rel-clean [] a = refl
+rel-clean (s ∷ ss) a = grind (seg-clean1 s (rjoin ss false) (grind (a)), join-clean ss (grind (a)))
+
+-- ---- An accepted config has a safe root and index (conf-ok) ----
+
+pub d_root-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_root s w) ≡ true
+d_root-good s w g = grind (g)
+
+pub d_index-good : (s : Cf) (w : List (List ℕ)) → good s ≡ true → good (d_index s w) ≡ true
+d_index-good s w g = grind (g)
+
+pub conf_line-good : (s : Cf) (l : List ℕ) → good s ≡ true → good (conf_line s l) ≡ true
+conf_line-good s l g = grind (g, d_root-good (bump s) (words l) g, d_index-good (bump s) (words l) g)
+
+pub cscan-good : (b cur : List ℕ) (s : Cf) → good s ≡ true → good (cscan b cur s) ≡ true
+cscan-good [] cur s g = conf_line-good s cur g
+cscan-good (c ∷ r) cur s g = grind (cscan-good r [] (conf_line s cur) (conf_line-good s cur g), cscan-good r (cur ++ [ c ]) s g)
+
+-- Accepted (error 0): the root is an absolute path of safe segments and the index a safe name.
+pub conf-ok : (b : List ℕ) → eqb (conf b).5 0 ≡ true → (path_ok (conf b).1 ≡ true) × (seg_ok (conf b).3 ≡ true)
+conf-ok b e = let G = cscan-good b [] c0 refl in grind (e, G)
