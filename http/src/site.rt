@@ -1,6 +1,9 @@
 // A site of static files (STATIC-PLAN.md): the config file, the request path filter. Pure; each
 // function is proved equal to its spec in specs/Site.antt (S below).
 
+use crate::{put, put_status, put_field, has, date_field, range_set, is_int_range, is_suffix_range, find_byte, rfind_byte,
+    ieq, count_named, first_named, is_token, etagc, imf, stamp, hsts};
+
 ghost { use Rattle.http.specs.Site as S };
 ghost { from native.List use get_or };
 
@@ -271,4 +274,517 @@ pub fn rel(segs: &[Vec<u8>]) -> Vec<u8>
     }
     out.push(0);
     out
+}
+
+// ---- Numbers in replies ----
+
+
+const P10: [u64; 19] = [10000000000000000000, 1000000000000000000, 100000000000000000, 10000000000000000,
+    1000000000000000, 100000000000000, 10000000000000, 1000000000000, 100000000000, 10000000000, 1000000000,
+    100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10];
+const P16: [u64; 15] = [1152921504606846976, 72057594037927936, 4503599627370496, 281474976710656, 17592186044416,
+    1099511627776, 68719476736, 4294967296, 268435456, 16777216, 1048576, 65536, 4096, 256, 16];
+
+#[total]
+fn digc(d: u64) -> u8
+    requires { d < 16 }
+    ensures { result ≡ S.digc d }
+{
+    if d < 10 { 48 + d as u8 } else { 87 + d as u8 }
+}
+
+// n in base b, the powers of b from the highest in ps, without leading zeros.
+#[total]
+fn num(ps: &[u64], b: u64, n: u64) -> Vec<u8>
+    requires { (0 < b) × (b ≤ 16) }
+    ensures { result ≡ S.dgl ps.now b n false }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut st = false;
+    for &p in ps {
+        let d = if p > 0 { n / p % b } else { 0 };
+        if st || d != 0 {
+            out.push(digc(d));
+            st = true;
+        }
+    }
+    out.push(digc(n % b));
+    out
+}
+
+#[total]
+pub fn decs(n: u64) -> Vec<u8>
+    ensures { result ≡ S.decs n }
+{
+    num(&P10, 10, n)
+}
+
+#[total]
+pub fn hexs(n: u64) -> Vec<u8>
+    ensures { result ≡ S.hexs n }
+{
+    num(&P16, 16, n)
+}
+
+// ---- Content-Type by the last extension (D6) ----
+
+#[total]
+fn ctype_of(e: &[u8]) -> &'static [u8]
+    ensures { result.now ≡ S.ctype_of e.now }
+{
+    if ieq(e, b"html") { return b"text/html; charset=utf-8"; }
+    if ieq(e, b"css") { return b"text/css; charset=utf-8"; }
+    if ieq(e, b"js") { return b"text/javascript; charset=utf-8"; }
+    if ieq(e, b"json") { return b"application/json"; }
+    if ieq(e, b"svg") { return b"image/svg+xml"; }
+    if ieq(e, b"png") { return b"image/png"; }
+    if ieq(e, b"jpg") { return b"image/jpeg"; }
+    if ieq(e, b"gif") { return b"image/gif"; }
+    if ieq(e, b"webp") { return b"image/webp"; }
+    if ieq(e, b"ico") { return b"image/x-icon"; }
+    if ieq(e, b"txt") { return b"text/plain; charset=utf-8"; }
+    if ieq(e, b"pdf") { return b"application/pdf"; }
+    if ieq(e, b"woff2") { return b"font/woff2"; }
+    b"application/octet-stream"
+}
+
+#[total]
+pub fn ctype(name: &[u8]) -> &'static [u8]
+    ensures { result.now ≡ S.ctype name.now }
+{
+    match rfind_byte(name, b'.') {
+        None => b"application/octet-stream",
+        Some(i) => ctype_of(name.split_at(i + 1).1),
+    }
+}
+
+// ---- Validators (D6) ----
+
+// The opaque-tag: size, seconds and nanoseconds of the modification time, in hex.
+#[total]
+pub fn etag(size: u64, sec: u64, nsec: u64) -> Vec<u8>
+    ensures { result ≡ S.etag size sec nsec }
+{
+    let mut out = hexs(size);
+    out.push(b'-');
+    put(&mut out, hexs(sec).as_slice());
+    out.push(b'-');
+    put(&mut out, hexs(nsec).as_slice());
+    out
+}
+
+#[total]
+fn tag_eq_t(t: &[u8], strong: bool, weak: bool, o: &[u8]) -> bool
+    ensures { result ≡ S.tag_eq_t t.now strong weak o.now }
+{
+    o == t && (!strong || !weak)
+}
+
+// The #entity-tag scanner of the http crate, for the file's tag t.
+#[total]
+fn tstep_t(t: &[u8], strong: bool, st: u8, weak: bool, cur: Vec<u8>, hit: bool, c: u8) -> (u8, bool, Vec<u8>, bool)
+    ensures { result ≡ S.tstep_t t.now strong (st, weak, cur, hit) c }
+{
+    if st == 0 {
+        if c == 32 || c == 9 || c == 44 { return (st, weak, cur, hit); }
+        if c == 87 { return (1, true, Vec::new(), hit); }
+        if c == 34 { return (3, false, Vec::new(), hit); }
+        return (9, false, Vec::new(), false);
+    }
+    if st == 1 { return if c == 47 { (2, true, Vec::new(), hit) } else { (9, false, Vec::new(), false) }; }
+    if st == 2 { return if c == 34 { (3, true, Vec::new(), hit) } else { (9, false, Vec::new(), false) }; }
+    if st == 3 {
+        if c == 34 { let h = hit || tag_eq_t(t, strong, weak, cur.as_slice()); return (4, false, Vec::new(), h); }
+        if etagc(c) { let mut n = cur; n.push(c); return (3, weak, n, hit); }
+        return (9, false, Vec::new(), false);
+    }
+    if st == 4 {
+        if c == 32 || c == 9 { return (st, weak, cur, hit); }
+        if c == 44 { return (0, false, Vec::new(), hit); }
+    }
+    (9, false, Vec::new(), false)
+}
+
+#[total]
+fn tags_hit_t(t: &[u8], strong: bool, v: &[u8]) -> bool
+    ensures { result ≡ S.tags_hit_t t.now strong v.now }
+{
+    let mut st: u8 = 0;
+    let mut weak = false;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut hit = false;
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        let (a, b, d, e) = tstep_t(t, strong, st, weak, cur, hit, c);
+        st = a;
+        weak = b;
+        cur = d;
+        hit = e;
+        rest = tail;
+    }
+    (st == 0 || st == 4) && hit
+}
+
+#[total]
+fn any_tag_t(t: &[u8], strong: bool, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
+    ensures { result ≡ S.any_tag_t t.now strong fields.now n.now }
+{
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) && (f.1.as_slice() == b"*" || tags_hit_t(t, strong, f.1.as_slice())) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// If-None-Match, else If-Modified-Since: 12 (304) or 0.
+#[total]
+fn fpre_inm(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], t: &[u8], lm: u64) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ S.fpre_inm cur fields.now t.now lm }
+{
+    if has(fields, b"if-none-match") { return if any_tag_t(t, false, fields, b"if-none-match") { 12 } else { 0 }; }
+    match date_field(cur, fields, b"if-modified-since") { None => 0, Some(d) => if lm <= d { 12 } else { 0 } }
+}
+
+// RFC 9110 13.2.2 for a file with tag t and Last-Modified lm: 0 go on, 12 (304), 13 (412).
+#[total]
+fn fpre(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], t: &[u8], lm: u64) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ S.fpre cur fields.now t.now lm }
+{
+    if has(fields, b"if-match") { return if any_tag_t(t, true, fields, b"if-match") { fpre_inm(cur, fields, t, lm) } else { 13 }; }
+    match date_field(cur, fields, b"if-unmodified-since") {
+        None => fpre_inm(cur, fields, t, lm),
+        Some(d) => if d < lm { 13 } else { fpre_inm(cur, fields, t, lm) },
+    }
+}
+
+// ---- One byte range of a file (RFC 9110 14) ----
+
+// Decimal value, saturated once past 10^17 (no file is that large).
+#[total]
+fn dnum(v: &[u8]) -> u64
+    ensures { result ≡ S.dnum_from 0 v.now }
+{
+    let mut rest = v;
+    let mut acc: u64 = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if acc < 100000000000000000 { acc = acc * 10 + if c >= 48 && c <= 57 { (c - 48) as u64 } else { 0 }; }
+    }
+    acc
+}
+
+// What one byte range asks of a file of size n: (0, _, _) nothing, (1, _, _) not satisfiable, (2, first, last).
+#[total]
+fn fpick(e: &[u8], n: u64) -> (u8, u64, u64)
+    ensures { result ≡ S.fpick e.now n }
+{
+    if is_int_range(e) {
+        let Some(i) = find_byte(e, b'-') else { return (0, 0, 0); };
+        let a = dnum(e.split_at(i).0);
+        if a >= n { return (1, 0, 0); }
+        let last = e.split_at(i + 1).1;
+        if last.len() == 0 { return (2, a, n - 1); }
+        let b = dnum(last);
+        if b < a { return (0, 0, 0); }
+        return (2, a, if b < n - 1 { b } else { n - 1 });
+    }
+    if is_suffix_range(e) {
+        let k = dnum(e.split_at(1).1);
+        if k == 0 || n == 0 { return (1, 0, 0); }
+        return (2, n - if k < n { k } else { n }, n - 1);
+    }
+    (0, 0, 0)
+}
+
+// ranges-specifier: "bytes" "=" one range; several ranges are answered whole.
+#[total]
+fn franges(v: &[u8], n: u64) -> (u8, u64, u64)
+    ensures { result ≡ S.franges v.now n }
+{
+    let Some(i) = find_byte(v, b'=') else { return (0, 0, 0); };
+    let unit = v.split_at(i).0;
+    let set = range_set(v.split_at(i + 1).1);
+    if is_token(unit) && ieq(unit, b"bytes") && set.2 && set.0 == 1 { fpick(set.1.as_slice(), n) } else { (0, 0, 0) }
+}
+
+// If-Range (13.1.5): none, or one field holding the strong tag qt or exactly Last-Modified lm.
+#[total]
+fn fif_range(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], qt: &[u8], lm: u64) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ S.fif_range cur fields.now qt.now lm }
+{
+    if !has(fields, b"if-range") { return true; }
+    if count_named(fields, b"if-range") != 1 { return false; }
+    let tag = match first_named(fields, b"if-range") { None => false, Some(v) => v == qt };
+    if tag { return true; }
+    match date_field(cur, fields, b"if-range") { None => false, Some(d) => d == lm }
+}
+
+#[total]
+fn frange(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: u64, qt: &[u8], lm: u64) -> (u8, u64, u64)
+    requires { cur ≤ 100000 }
+    ensures { result ≡ S.frange cur fields.now n qt.now lm }
+{
+    if count_named(fields, b"range") != 1 || !fif_range(cur, fields, qt, lm) { return (0, 0, 0); }
+    match first_named(fields, b"range") {
+        None => (0, 0, 0),
+        Some(v) => franges(v, n),
+    }
+}
+
+// The reply to a GET or HEAD of a file of size n: (k, first, count); k 0 (200), 12 (304), 13 (412), 14 (416), 16 (206).
+#[total]
+pub fn fdecide(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: u64, t: &[u8], qt: &[u8], lm: u64) -> (u8, u64, u64)
+    requires { cur ≤ 100000 }
+    ensures value { result ≡ S.fdecide cur fields.now n t.now qt.now lm }
+    ensures fits { (result.0 ≡ 16) → (0 < result.2) × (result.1 + result.2 ≤ n) }
+{
+    let k = fpre(cur, fields, t, lm);
+    if k != 0 { return (k, 0, 0); }
+    let (r, a, b) = frange(cur, fields, n, qt, lm);
+    if r == 1 { return (14, 0, 0); }
+    if r == 2 && a <= b && b < n { return (16, a, b + 1 - a); }
+    (0, 0, n)
+}
+
+// ---- The head of a reply (D6) ----
+
+#[total]
+fn field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, n: &[u8], v: &[u8])
+    ensures { fs.new ≡ fs.old ++ [ (n.now, v.now) ] }
+{
+    fs.push((bytes(n), bytes(v)));
+}
+
+#[total]
+fn put_fields(out: &mut Vec<u8>, fs: &[(Vec<u8>, Vec<u8>)])
+    ensures { out.new ≡ out.old ++ specs.field_lines fs.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        put_field(out, f.0.as_slice(), f.1.as_slice());
+        rest = tail;
+    }
+}
+
+// A reply as status, reason, fields and content (specs.render).
+#[total]
+pub fn render(code: &[u8], reason: &[u8], fs: &[(Vec<u8>, Vec<u8>)], content: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.render (code.now, reason.now, fs.now, content.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    put_status(&mut out, code, reason);
+    put_fields(&mut out, fs);
+    out.push(13);
+    out.push(10);
+    put(&mut out, content);
+    out
+}
+
+// Date, Cache-Control, and on TLS Strict-Transport-Security: what every reply starts with.
+#[total]
+fn front(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, tls: bool, d: &[u8], store: bool)
+    ensures { fs.new ≡ fs.old ++ S.front tls d.now store }
+{
+    field(fs, b"Date", d);
+    field(fs, b"Cache-Control", if store { b"no-cache" } else { b"no-store" });
+    if tls { field(fs, b"Strict-Transport-Security", hsts()); }
+}
+
+const T412: &[u8] = b"Precondition failed: the file does not match the request's conditions.\n";
+const T416: &[u8] = b"Range not satisfiable: Content-Range gives the file's size.\n";
+
+// Content-Range: bytes first-last/size.
+#[total]
+fn crange(a: u64, c: u64, n: u64) -> Vec<u8>
+    requires { (0 < c) × (a + c < 18446744073709551616) }
+    ensures { result ≡ S.crange a c n }
+{
+    let mut cr: Vec<u8> = Vec::new();
+    put(&mut cr, b"bytes ");
+    put(&mut cr, decs(a).as_slice());
+    cr.push(b'-');
+    put(&mut cr, decs(a + c - 1).as_slice());
+    cr.push(b'/');
+    put(&mut cr, decs(n).as_slice());
+    cr
+}
+
+// The fields of a 200 or 206 after the front ones.
+#[total]
+fn fh_ok(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, name: &[u8], n: u64, k: u8, a: u64, c: u64, qt: &[u8], lm: u64)
+    requires { (k ≡ 16) → (0 < c) × (a + c ≤ n) }
+    ensures { fs.new ≡ fs.old ++ S.fh_ok name.now n (k, a, c) qt.now lm }
+{
+    field(fs, b"Content-Type", ctype(name));
+    if k == 16 { field(fs, b"Content-Range", crange(a, c, n).as_slice()); }
+    field(fs, b"Content-Length", decs(c).as_slice());
+    field(fs, b"ETag", qt);
+    field(fs, b"Last-Modified", imf(lm).as_slice());
+    if k == 0 { field(fs, b"Accept-Ranges", b"bytes"); }
+    field(fs, b"X-Content-Type-Options", b"nosniff");
+}
+
+#[total]
+fn fh_body(k: u8) -> &'static [u8]
+    ensures { result.now ≡ S.fh_body k }
+{
+    if k == 13 { T412 } else if k == 14 { T416 } else { b"" }
+}
+
+// The fields of a 412 or 416 after the front ones.
+#[total]
+fn fh_err(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, n: u64, k: u8)
+    ensures { fs.new ≡ fs.old ++ S.fh_err n k }
+{
+    if k == 14 {
+        let mut cr: Vec<u8> = Vec::new();
+        put(&mut cr, b"bytes */");
+        put(&mut cr, decs(n).as_slice());
+        field(fs, b"Content-Range", cr.as_slice());
+    }
+    field(fs, b"Content-Type", b"text/plain");
+    field(fs, b"Content-Length", decs(fh_body(k).len() as u64).as_slice());
+}
+
+#[total]
+fn fh_status(k: u8) -> (&'static [u8], &'static [u8])
+    ensures { (result.0.now ≡ (S.fh_status k).0) × (result.1.now ≡ (S.fh_status k).1) }
+{
+    if k == 0 { (b"200", b"OK") } else if k == 16 { (b"206", b"Partial Content") }
+    else if k == 12 { (b"304", b"Not Modified") } else if k == 13 { (b"412", b"Precondition Failed") }
+    else { (b"416", b"Range Not Satisfiable") }
+}
+
+// Connection: close when the connection ends after this reply.
+#[total]
+fn close_field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, close: bool)
+    ensures { fs.new ≡ fs.old ++ S.close_field close }
+{
+    if close { field(fs, b"Connection", b"close"); }
+}
+
+// The fields after the front ones, by kind of reply.
+#[total]
+fn fh_mid(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, name: &[u8], n: u64, k: u8, a: u64, c: u64, qt: &[u8], lm: u64)
+    requires { (k ≡ 16) → (0 < c) × (a + c ≤ n) }
+    ensures { fs.new ≡ fs.old ++ S.fh_mid name.now n (k, a, c) qt.now lm }
+{
+    if k == 0 || k == 16 { fh_ok(fs, name, n, k, a, c, qt, lm); }
+    else if k == 12 { field(fs, b"ETag", qt); }
+    else { fh_err(fs, n, k); }
+}
+
+#[total]
+fn fh_store(k: u8) -> bool
+    ensures { result ≡ (eqb k 0 || eqb k 12 || eqb k 16) }
+{
+    k == 0 || k == 12 || k == 16
+}
+
+#[total]
+fn fh_send(hd: bool, k: u8, c: u64) -> u64
+    ensures { result ≡ S.fh_send hd k c }
+{
+    if hd || (k != 0 && k != 16) { 0 } else { c }
+}
+
+#[total]
+fn content(hd: bool, b: &'static [u8]) -> &'static [u8]
+    ensures { result.now ≡ S.content hd b.now }
+{
+    if hd { b"" } else { b }
+}
+
+// The reply head for a decision r = (k, first, count).
+#[total]
+fn fh_out(tls: bool, st: u64, close: bool, hd: bool, name: &[u8], n: u64, k: u8, a: u64, c: u64, qt: &[u8], lm: u64) -> (Vec<u8>, u64, u64)
+    requires { (k ≡ 16) → (0 < c) × (a + c ≤ n) }
+    ensures { result ≡ S.fh_out tls st close hd name.now n (k, a, c) qt.now lm }
+{
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    front(&mut fs, tls, imf(st).as_slice(), fh_store(k));
+    fh_mid(&mut fs, name, n, k, a, c, qt, lm);
+    close_field(&mut fs, close);
+    let sl = fh_status(k);
+    (render(sl.0, sl.1, fs.as_slice(), content(hd, fh_body(k))), a, fh_send(hd, k, c))
+}
+
+// The tag in quotes.
+#[total]
+fn qtag(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.qtag t.now }
+{
+    let mut qt: Vec<u8> = Vec::new();
+    qt.push(34);
+    put(&mut qt, t);
+    qt.push(34);
+    qt
+}
+
+#[total]
+fn fh_lm(st: u64, sec: u64) -> u64
+    ensures { result ≡ S.fh_lm st sec }
+{
+    if sec < st { sec } else { st }
+}
+
+// A file's reply head at time now: the bytes, then the first position and count of content to send.
+#[total]
+pub fn file_head(tls: bool, now: u64, cur: u64, close: bool, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], name: &[u8],
+    n: u64, sec: u64, nsec: u64) -> (Vec<u8>, u64, u64)
+    requires { cur ≤ 100000 }
+    ensures { result ≡ S.file_head tls now cur close hd fields.now name.now n sec nsec }
+{
+    let t = etag(n, sec, nsec);
+    let qt = qtag(t.as_slice());
+    let st = stamp(now);
+    let lm = fh_lm(st, sec);
+    let r = fdecide(cur, fields, n, t.as_slice(), qt.as_slice(), lm);
+    fh_out(tls, st, close, hd, name, n, r.0, r.1, r.2, qt.as_slice(), lm)
+}
+
+const T301: &[u8] = b"Moved permanently: the folder's address ends with a slash, see Location.\n";
+const T403: &[u8] = b"Forbidden: this file may not be read.\n";
+const T404: &[u8] = b"Not found.\n";
+const T500: &[u8] = b"Internal error: the file could not be read.\n";
+
+#[total]
+fn sr_body(k: u8) -> &'static [u8]
+    ensures { result.now ≡ S.sr_body k }
+{
+    if k == 1 { T301 } else if k == 3 { T403 } else if k == 4 { T404 } else { T500 }
+}
+
+#[total]
+fn sr_status(k: u8) -> (&'static [u8], &'static [u8])
+    ensures { (result.0.now ≡ (S.sr_status k).0) × (result.1.now ≡ (S.sr_status k).1) }
+{
+    if k == 1 { (b"301", b"Moved Permanently") } else if k == 3 { (b"403", b"Forbidden") }
+    else if k == 4 { (b"404", b"Not Found") } else { (b"500", b"Internal Server Error") }
+}
+
+#[total]
+fn loc_field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, k: u8, loc: &[u8])
+    ensures { fs.new ≡ fs.old ++ S.loc_field k loc.now }
+{
+    if k == 1 { field(fs, b"Location", loc); }
+}
+
+// The other replies of a site: k 1 (301 to loc), 3 (403), 4 (404), 5 (500).
+#[total]
+pub fn site_reply(tls: bool, now: u64, close: bool, hd: bool, k: u8, loc: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.site_reply tls now close hd k loc.now }
+{
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    front(&mut fs, tls, imf(stamp(now)).as_slice(), false);
+    loc_field(&mut fs, k, loc);
+    field(&mut fs, b"Content-Type", b"text/plain");
+    field(&mut fs, b"Content-Length", decs(sr_body(k).len() as u64).as_slice());
+    close_field(&mut fs, close);
+    let sl = sr_status(k);
+    render(sl.0, sl.1, fs.as_slice(), content(hd, sr_body(k)))
 }
