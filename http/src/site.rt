@@ -6,6 +6,7 @@ use crate::{put, put_status, put_field, has, date_field, range_set, is_int_range
 
 ghost { use Rattle.http.specs.Site as S };
 ghost { from native.List use get_or };
+ghost { from Rattle.std.specs.System.Linux use is_string };
 
 // The config so far: (line, root, root seen, index, index seen, error, line of the error).
 pub type Cf = (usize, Vec<u8>, bool, Vec<u8>, bool, u8, usize);
@@ -163,7 +164,7 @@ fn conf_line(s: &mut Cf, l: &[u8])
 
 // The config file's bytes, read whole: lines end at LF, the last one may not. Error 0: accepted.
 #[total]
-pub fn conf(b: &[u8]) -> Cf
+fn conf_all(b: &[u8]) -> Cf
     ensures { result ≡ S.conf b.now }
 {
     let mut s: Cf = (0, Vec::new(), false, Vec::new(), false, 0, 0);
@@ -191,6 +192,56 @@ pub fn conf(b: &[u8]) -> Cf
         s.3 = bytes(b"index.html");
     }
     s
+}
+
+// Why the config was refused (D2), by error code.
+#[total]
+fn conf_reason(e: u8) -> &'static [u8]
+    ensures { result.now ≡ S.conf_reason e }
+{
+    if e == 1 { b"unknown directive" }
+    else if e == 2 { b"expected one value" }
+    else if e == 3 { b"directive given twice" }
+    else if e == 4 { b"root: an absolute path of plain names" }
+    else if e == 5 { b"index: a plain file name" }
+    else if e == 6 { b"not supported yet" }
+    else if e == 7 { b"root is missing" }
+    else { b"the file is over 64 KiB" }
+}
+
+// The message for a refused config: rattle.conf:LINE: REASON and a newline.
+#[total]
+pub fn conf_msg(e: u8, line: usize) -> Vec<u8>
+    ensures { result ≡ S.conf_msg e line }
+{
+    let mut m: Vec<u8> = Vec::new();
+    put(&mut m, b"rattle.conf:");
+    put(&mut m, decs(line as u64).as_slice());
+    put(&mut m, b": ");
+    put(&mut m, conf_reason(e));
+    m.push(10);
+    m
+}
+
+// The config, and what an accepted one guarantees (conf-ok).
+#[total]
+pub fn conf(b: &[u8]) -> Cf
+    ensures value { result ≡ S.conf b.now }
+    ensures ok { (eqb result.5 0 ≡ true) → (S.path_ok result.1 ≡ true) × (S.seg_ok result.3 ≡ true) }
+{
+    conf_all(b)
+}
+
+// An accepted root as a C string, for openat.
+#[total]
+pub fn cstr(p: &[u8]) -> Vec<u8>
+    ensures value { result ≡ p.now ++ [ 0 ] }
+    ensures string { (S.path_ok p.now ≡ true) → (is_string result ≡ true) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    put(&mut v, p);
+    v.push(0);
+    v
 }
 
 // ---- The request path (D3) ----

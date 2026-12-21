@@ -120,6 +120,38 @@ fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     }
 }
 
+// The site from /config/rattle.conf (STATIC-PLAN.md D2): none without the file, else its root folder,
+// opened, and index. None: the file cannot be read, or is refused (the reason goes to stderr).
+#[never_panics]
+fn configure() -> Option<Site>
+    always io { specs.Own (specs.Configuring io.old) io.log }
+    ensures io { elim result [ Some w ↦ specs.Configured io.old io.new w | None ↦ Unit ] }
+{
+    let mut gone = false;
+    let b = match slurp(b"/config/rattle.conf\0", &mut gone) {
+        None => {
+            if gone {
+                return Some((0, Vec::new()));
+            }
+            return None;
+        }
+        Some(b) => b,
+    };
+    let c = http::site::conf(b.as_slice());
+    if c.5 != 0 {
+        let m = http::site::conf_msg(c.5, c.6);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    let p = http::site::cstr(c.1.as_slice());
+    let raw = linux::openat(0xffff_ff9c, p.as_slice(), 0x90100, 0);
+    if raw < 3 || raw > 0x7fff_ffff {
+        let _ = io::write(2, b"rattle.conf: root: the folder cannot be opened\n");
+        return None;
+    }
+    Some((raw as u32, copy(c.3.as_slice())))
+}
+
 // The first record of the inbox, once whole (5.1), taken out of it.
 #[total]
 fn take_record(inbox: &mut Vec<u8>) -> Option<Vec<u8>>
@@ -1108,6 +1140,10 @@ fn main() -> u8
         None => return 26,
         Some(s) => s,
     };
+    let site = match configure() {
+        None => return 27,
+        Some(w) => w,
+    };
     let raw = linux::socket(2, 1, 0);
     if raw < 3 || raw > 0x7fff_ffff {
         return 1;
@@ -1137,7 +1173,6 @@ fn main() -> u8
     if linux::epoll_ctl_add(ep, 1, server, Some(&event(server))) != 0 {
         return 7;
     }
-    let site: Site = (0, Vec::new());
     let mut conns: Vec<Conn> = Vec::new();
     while conns.len() < 256 {
         conns.push(vacant());

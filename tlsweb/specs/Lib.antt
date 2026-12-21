@@ -1,4 +1,5 @@
 pub from Rattle.http.specs use rstate, answer, stop, served, keep, cont, r100, secs_of
+from Rattle.http.specs.Site use conf, conf_msg
 from Rattle.tls.specs use hello_of, keys_of, ap_in_t as ap_in, pem_der, p256_key, tk_out_t as tk_out
 pub from Rattle.tls.specs use ap_out_t as ap_out, ap_alert_t as ap_alert, alpn_alert, alpn_rec, alpn_refused
 pub from Rattle.tls.specs use vals
@@ -422,11 +423,49 @@ Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t
 
 -- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915), then the ticket secret.
 -- d: the P-256 key, then the ticket secret (32 bytes each).
-abbrev pub Boot : List (List ℕ) → List ℕ → Site → List Exchange → Type 0
-Boot chain d site now =
+abbrev pub Certs : List (List ℕ) → List ℕ → List Exchange → Type 0
+Certs chain d now =
   (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 t2 cb
   × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (p256_key k ≡ Some dk)
   × Ticketed dk t2 now d
+
+-- ---- The site of static files (STATIC-PLAN.md D2, D4) ----
+
+-- "/config/rattle.conf"
+abbrev pub conf_path : List ℕ
+conf_path = 47 ∷ 99 ∷ 111 ∷ 110 ∷ 102 ∷ 105 ∷ 103 ∷ 47 ∷ 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 46 ∷ 99 ∷ 111 ∷ 110 ∷ 102 ∷ 0 ∷ []
+
+-- openat(AT_FDCWD, root, O_RDONLY | O_DIRECTORY | O_NOCTTY | O_CLOEXEC, 0)
+abbrev pub RootOpen : List ℕ → List Exchange → List Exchange → Type 0
+RootOpen root a now = Appends (syscall "openat" [ 4294967196,590080,0 ] [ root ++ [ 0 ] ]) a now
+
+-- The site: none without a config file; else the accepted config's root folder, opened, and its index.
+abbrev pub Configured : List Exchange → List Exchange → Site → Type 0
+Configured a now site =
+  (Absent conf_path a now × (site ≡ (0, [])))
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true)
+    × (it : RootOpen (conf b).1 mid now) × (it.call.result ≡ pos site.0) × (3 ≤ site.0) × (site.1 ≡ (conf b).3))
+
+-- Why the server will not start: rattle.conf:LINE: REASON, or a root folder that does not open.
+abbrev pub root_msg : List ℕ
+root_msg = 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 46 ∷ 99 ∷ 111 ∷ 110 ∷ 102 ∷ 58 ∷ 32 ∷ 114 ∷ 111 ∷ 111 ∷ 116 ∷ 58 ∷ 32 ∷ 116 ∷ 104 ∷ 101 ∷ 32 ∷ 102 ∷ 111 ∷ 108 ∷ 100 ∷ 101 ∷ 114 ∷ 32 ∷ 99 ∷ 97 ∷ 110 ∷ 110 ∷ 111 ∷ 116 ∷ 32 ∷ 98 ∷ 101 ∷ 32 ∷ 111 ∷ 112 ∷ 101 ∷ 110 ∷ 101 ∷ 100 ∷ 10 ∷ []
+
+abbrev pub Refused : List Exchange → List Exchange → List ℕ → Type 0
+Refused a now msg =
+  ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).5 0 ≡ false) × (msg ≡ conf_msg (conf b).5 (conf b).6))
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true)
+    × RootOpen (conf b).1 mid now × (msg ≡ root_msg))
+
+-- The calls of reading the config: the file, the root folder, or the message to stderr before exit code 27.
+abbrev pub Configuring : List Exchange → List Exchange → Type 0
+Configuring a now =
+  Slurping conf_path a now
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).5 0 ≡ true) × RootOpen (conf b).1 mid now)
+  ⊎ ((mid : List Exchange) × (msg : List ℕ) × Refused a mid msg × Writes 2 msg mid now)
+
+-- The certificates, the ticket secret, then the site.
+abbrev pub Boot : List (List ℕ) → List ℕ → Site → List Exchange → Type 0
+Boot chain d site now = (t3 : List Exchange) × Certs chain d t3 × Configured t3 now site
 
 -- ---- The listening socket, as in the web crate; port 8443 on any address ----
 
@@ -574,7 +613,8 @@ abbrev pub Legal : List Exchange → Type 0
 Legal now =
   Slurping key_path [] now
   ⊎ (((t1 : List Exchange) × (kb : List ℕ) × Slurped key_path [] t1 kb × Slurping chain_path t1 now)
-    ⊎ ((t2 : List Exchange) × Loaded t2 × Slurping tk_path t2 now))
+    ⊎ ((t2 : List Exchange) × Loaded t2 × Slurping tk_path t2 now)
+    ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (t3 : List Exchange) × Certs chain d t3 × Configuring t3 now))
   ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (site : Site) × (b : List Exchange) × Boot chain d site b
     × (Appends (syscall "socket" [ 2,1,0 ] []) b now
       ⊎ ((s : ℕ) × (prev : List Exchange) × Sock s b prev
