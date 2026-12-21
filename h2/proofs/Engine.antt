@@ -4,15 +4,15 @@ from RattleGenerated.Prelude use
     None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
     ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
 from std.List use append-nil, append_assoc
-from native.List use length-append
+from native.List use length-append, length-drop
 from std.Path use ap, sym, ◌∙◌
-from Rattle.h2.specs use Fr, render, render_all, b2, b4, frame_parse, f_len, payload, flag, be4, MAX_FRAME, END_STREAM, MAX_STREAMS, body_of, HEADERS, CONTINUATION, DATA, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE, ACK, STREAM_CLOSED
+from Rattle.h2.specs use END_HEADERS, Fr, render, render_all, b2, b4, frame_parse, f_len, payload, flag, be4, MAX_FRAME, END_STREAM, MAX_STREAMS, body_of, HEADERS, CONTINUATION, DATA, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE, ACK, STREAM_CLOSED
 from Rattle.h2.specs.Engine use
     init_of, settle, settle_b, hbytes, obytes, Hr, St, Out, recv, on_parsed, dispatch, on_data, on_headers, on_cont,
     on_rst, on_settings, on_ping, on_window, f_goaway, f_settings, none, Strm, put, grant, grant_n, avail, look, cwu, swu, f_wu, BIAS, MAX_WINDOW,
     shifted, shift_ok, wins_ok, ids_le, bounded, calm, calm_fr, MAX_BLOCK, block, hdr_new, hdr_trail,
     settle, with_ph, drop_strm, f_rst, with_tl, new_window, ended, endf, empty_block, start, Ev, err_of, bad, ret, P_INBLOCK, P_FIRST, P_IDLE, P_EVEN,
-    f_pong, f_ack, clamp, MAX_PINGS, MAX_SETTINGS
+    f_pong, f_ack, clamp, MAX_PINGS, MAX_SETTINGS, MAX_RECENT, note_reset, recent, late_st, empty_data
 
 -- ---- Lemmas for the code proofs ----
 
@@ -32,6 +32,16 @@ init_of-pos (suc k) p i cur _ = grind
 pub init_of-zero : (p : List ℕ) (i cur : ℕ) → init_of 0 p i cur ≡ cur
 unfolding init_of
 init_of-zero p i cur = refl
+
+-- A running connection's step on a frame that is not a connection error of the frame layer, as bytes.
+pub recv-dispatched : (st : St) (m : List ℕ) (v : ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → st.0 ≢ 3 → st.0 ≢ 0
+    → frame_parse m ≡ Some v → v.0 ≢ 3
+    → obytes (recv st m) ≡ settle_b (9 + v.5) v.4 (hbytes (dispatch st v.0 v.1 v.2 v.3 v.4 (payload m)))
+recv-dispatched st m v n3 n0 hp hv =
+    let r1 : recv st m ≡ on_parsed st m (frame_parse m) = grind only (n3, n0) in
+    let r2 : on_parsed st m (frame_parse m) ≡ settle (9 + v.5) v.4 (dispatch st v.0 v.1 v.2 v.3 v.4 (payload m)) =
+      grind only (hp, hv) in
+    ap obytes (r1 ∙ r2) ∙ settle-bytes (9 + v.5) v.4 (dispatch st v.0 v.1 v.2 v.3 v.4 (payload m))
 
 -- What frame_parse gives as the length is the frame's length field.
 pub parse-len : (m : List ℕ) (v : ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → frame_parse m ≡ Some v → v.5 ≡ f_len m
@@ -141,8 +151,9 @@ window-replenished st fl s p hn h3 =
     (cond (eqb (look s st.9).0 0 || eqb (look s st.9).0 2) [] (swu fl s p), grind (hn, h3))
 
 pub window-replenished-stream : (st : St) (fl s : ℕ) (p : List ℕ) → 0 < length p → (on_data st fl s p).0 ≡ 0
-    → flag fl END_STREAM ≡ false → (on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ f_wu s (length p) ∷ []
-window-replenished-stream st fl s p hn h0 he = grind (hn, h0, he)
+    → flag fl END_STREAM ≡ false → (look s st.9).0 ≢ 0
+    → (on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ f_wu s (length p) ∷ []
+window-replenished-stream st fl s p hn h0 he hl = grind (hn, h0, he, hl)
 
 -- And DATA reaches on_data once the connection runs and no field block is open.
 pub data-dispatched : (st : St) (fl s : ℕ) (p : List ℕ) → st.1 ≡ 0 → eqb st.0 1 ≡ false
@@ -191,12 +202,19 @@ pub ids-shifted : (l nw ow : ℕ) (t : List Strm) → ids_le l t ≡ true → id
 ids-shifted l nw ow [] h = refl
 ids-shifted l nw ow (x ∷ r) h = grind (h, ids-shifted l nw ow r (grind (h)))
 
+pub length-note : (s : ℕ) (r : List ℕ) → length r ≤ MAX_RECENT → length (note_reset s r) ≤ MAX_RECENT
+length-note s r h =
+    let cases : (leb MAX_RECENT (length r) ≡ true) ⊎ (leb MAX_RECENT (length r) ≡ false) = grind in
+    elim cases [
+        inl full ↦ grind (h, full, length-append (drop 1 r) (s ∷ []), length-drop 1 r)
+      | inr room ↦ grind (h, room, length-append r (s ∷ [])) ]
+
 pub calm-append : (l : ℕ) (fs gs : List Fr) → calm l (fs ++ gs) ≡ (calm l fs && calm l gs)
 calm-append l [] gs = grind
 calm-append l (f ∷ fs) gs = grind (calm-append l fs gs)
 
 pub ruleset table_facts = (length-put, wins-put, ids-put, ids-mono, wins-push, ids-push, look-win, length-shifted,
-    wins-shifted, ids-shifted, calm-append)
+    wins-shifted, ids-shifted, calm-append, length-note)
 
 -- ---- Each handler keeps the bounds and sends only calm frames ----
 
@@ -224,7 +242,7 @@ settings-good st fl s p h = (grind (h, table_facts), grind (h), λ e. grind (h, 
 abbrev pub core : St → Bool
 core st = leb st.0 3 && leb (length st.9) MAX_STREAMS
     && leb st.8.0 1000 && leb st.8.1 1000 && leb st.8.2 1000 && leb st.8.3 1000
-    && leb st.5 (BIAS + MAX_WINDOW) && wins_ok st.9 && ids_le st.4 st.9
+    && leb st.5 (BIAS + MAX_WINDOW) && wins_ok st.9 && ids_le st.4 st.9 && leb (length st.11) 128
 
 pub block-bounded : (st : St) (fl s e k : ℕ) (frag : List ℕ) (emp : Bool) → core st ≡ true → length frag ≤ 8192
     → s ≤ st.4 → (emp ≡ true → st.8.3 < 1000) → bounded (block st fl s e k frag emp).4 ≡ true
@@ -381,10 +399,11 @@ idle-window st s p h0 h = grind (h0, h)
 pub even-headers : (st : St) (fl s : ℕ) (p : List ℕ) → s % 2 ≡ 0 → on_headers st fl s p ≡ bad st P_EVEN
 even-headers st fl s p h = grind (h)
 
--- half-closed (remote) and closed: DATA is a stream error STREAM_CLOSED.
+-- half-closed (remote) and closed (other than by our recent RST_STREAM): DATA is a stream error STREAM_CLOSED.
 pub closed-data : (st : St) (fl s : ℕ) (p : List ℕ) → s ≤ st.4 → (eqb (look s st.9).0 0 || eqb (look s st.9).0 2) ≡ true
+    → (eqb (look s st.9).0 0 && recent s st.11) ≡ false
     → ((on_data st fl s p).0 ≡ 2) × ((on_data st fl s p).1 ≡ STREAM_CLOSED)
-closed-data st fl s p h1 h2 = (grind (h1, h2), grind (h1, h2))
+closed-data st fl s p h1 h2 h3 = (grind (h1, h2, h3), grind (h1, h2, h3))
 
 -- open: END_STREAM on accepted DATA makes it half-closed (remote).
 pub data-ends-stream : (st : St) (fl s : ℕ) (p : List ℕ) → (on_data st fl s p).0 ≡ 0 → (look s st.9).0 ≡ 1
@@ -417,3 +436,40 @@ settings-acked-now st fl p h hl hs = grind (h, hl, hs)
 pub window-closed-quiet : (st : St) (s : ℕ) (p : List ℕ) → 0 < s → s ≤ st.4 → (look s st.9).0 ≡ 0
     → on_window st s p ≡ ret st [] none
 window-closed-quiet st s p h0 hl ha = grind (h0, hl, ha)
+
+-- ---- O-1: streams we reset lately (§5.1, §5.4.2, §6.4) ----
+
+pub recent-last : (s : ℕ) (a : List ℕ) → recent s (a ++ (s ∷ [])) ≡ true
+recent-last s [] = grind
+recent-last s (x ∷ r) = grind (recent-last s r)
+
+-- Every stream we reset is remembered: drop_strm (the engine's stream errors in settle, and the serve
+-- layer's resets) closes it and puts it last in the list.
+pub reset-remembered : (s : ℕ) (st : St) → recent s (drop_strm s st).11 ≡ true
+reset-remembered s st = recent-last s (cond (leb MAX_RECENT (length st.11)) (drop 1 st.11) st.11)
+
+pub settle-remembers : (n s : ℕ) (h : Hr) → h.0 ≡ 2 → recent s (settle n s h).3.11 ≡ true
+settle-remembers n s h e =
+    let r = reset-remembered s (with_ph 2 h.4) in grind (e, r)
+
+-- T-029, T-046, T-047, T-069: DATA on a stream we reset lately (closed, remembered) is no error and sends
+-- one frame: the connection WINDOW_UPDATE that gives its bytes back (§6.9: it counts for flow control).
+-- No second RST_STREAM, no event; only the empty-frame counter may move.
+pub late-data-quiet : (st : St) (fl s : ℕ) (p : List ℕ) → s ≤ st.4 → (look s st.9).0 ≡ 0 → recent s st.11 ≡ true
+    → (empty_data fl p && leb 1000 st.8.3) ≡ false → on_data st fl s p ≡ ret (late_st st fl p) (cwu p) none
+late-data-quiet st fl s p hl ha hr he = grind (hl, ha, hr, he)
+
+pub late-data-streams : (st : St) (fl : ℕ) (p : List ℕ) → ((late_st st fl p).9 ≡ st.9) × ((late_st st fl p).11 ≡ st.11)
+    × ((late_st st fl p).4 ≡ st.4) × ((late_st st fl p).0 ≡ st.0)
+late-data-streams st fl p = (refl, refl, refl, refl)
+
+-- T-029, T-069: trailers (HEADERS) on a stream we reset lately are read, then given to the decoder to be
+-- dropped (event kind 3 once the block is complete, as for a refused stream, so HPACK stays in step):
+-- no error, no frame, the connection goes on.
+pub late-headers-dropped : (st : St) (fl s : ℕ) (p : List ℕ) → s % 2 ≡ 1 → s ≤ st.4 → (look s st.9).0 ≡ 0
+    → recent s st.11 ≡ true → length (body_of HEADERS fl p) ≤ MAX_BLOCK
+    → (empty_block fl (body_of HEADERS fl p) && leb 1000 st.8.3) ≡ false
+    → ((on_headers st fl s p).0 ≡ 0) × ((on_headers st fl s p).2 ≡ [])
+    × (flag fl END_HEADERS ≡ true → (on_headers st fl s p).3 ≡ (3, s, endf fl, 0, 0))
+late-headers-dropped st fl s p ho hl ha hr hb he =
+    (grind (ho, hl, ha, hr, hb, he), grind (ho, hl, ha, hr, hb, he), λ eh. grind (ho, hl, ha, hr, hb, he, eh))

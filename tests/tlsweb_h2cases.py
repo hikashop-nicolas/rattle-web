@@ -267,4 +267,29 @@ check("client GOAWAY: stream 1 answered, then our GOAWAY NO_ERROR naming stream 
       "%.1f s, frames %s, end %s" % (time.time() - start, [f[:2] for f in fs], end))
 t.close()
 
+# 9. Frames in flight after our RST_STREAM (RFC 9113 5.1, 5.4.2, 6.4; matrix T-029, T-046, T-047, T-069).
+# The client sends a stream's DATA and trailers before it can see that we reset the stream. We reset it
+# once; the DATA is counted (a WINDOW_UPDATE on stream 0 gives its bytes back) and dropped with no second
+# RST_STREAM, the trailers are read and dropped, and the connection goes on (stream 3 is answered).
+TRAILER = lit(58, b"t")  # user-agent: t, a regular field
+def late(name, trigger, code):
+    t = conn(["h2"])
+    t.sendall(PREFACE + SETTINGS)
+    read_until(t, lambda fs: any(f[0] == 4 and not f[1] & 1 for f in fs))
+    head = frame(1, 4, 1, b"\x82\x87\x84" + lit(1, b"localhost"))  # END_HEADERS only: the stream stays open
+    t.sendall(SETTINGS_ACK + head + trigger + frame(0, 0, 1, b"abcde") + frame(1, 5, 1, TRAILER) + get(3))
+    fs = read_until(t, want([3]), limit=5)
+    rst = [f for f in fs if f[0] == 3]
+    check(name + ": one RST_STREAM on stream 1 (code %d), no second one" % code,
+          len(rst) == 1 and rst[0][2] == 1 and rst[0][3] == code.to_bytes(4, "big"), [f[:3] for f in fs])
+    check(name + ": DATA in flight counted (WINDOW_UPDATE 5 on stream 0)",
+          any(f[0] == 8 and f[2] == 0 and f[3] == (5).to_bytes(4, "big") for f in fs), [f[:3] for f in fs])
+    check(name + ": trailers in flight dropped, no GOAWAY, stream 3 answered",
+          not any(f[0] == 7 for f in fs) and replies(fs).get(3, (0,))[0] == 200, [f[:3] for f in fs])
+    t.close()
+# 9a. The engine resets: the client's WINDOW_UPDATE takes the stream window past 2^31-1 (FLOW_CONTROL_ERROR).
+late("late frames after an engine reset", frame(8, 0, 1, (2147483647).to_bytes(4, "big")), 3)
+# 9b. The serve layer resets: trailers without END_STREAM are malformed (PROTOCOL_ERROR).
+late("late frames after a serve reset", frame(1, 4, 1, TRAILER), 1)
+
 raise SystemExit(fails)
