@@ -1,12 +1,15 @@
 # rattle.conf
 
 tlsweb reads `/config/rattle.conf` once at start. Without the file it serves its built-in page, as before.
-With it, it serves the files of one folder (STATIC-PLAN.md has the design and the proofs).
+With it, it serves the files of one folder, and of more folders under URL prefixes (STATIC-PLAN.md and
+MAPPINGS-PLAN.md have the design and the proofs).
 
 ```
 # The site
 root /srv/site
 index index.html
+location /docs /srv/docs
+location /docs/api /srv/api-reference
 ```
 
 ## Format
@@ -21,10 +24,11 @@ index index.html
 |---|---|---|
 | `root` | the site's folder | Required, once. An absolute path of safe segments (see below), at most 1024 bytes. The folder must open when the server starts. |
 | `index` | the file served for a folder | At most once; default `index.html`. One safe segment. |
+| `location` | a URL prefix, then a folder | Any number up to 64, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once. The folder is a path as for `root`, and must open when the server starts. |
 
-Reserved for later, refused today with "not supported yet": `location`, `redirect`, `allow`, `deny`,
-`header`. They will take more values on one line (`location /prefix /folder`, `redirect /from CODE /to`,
-`header NAME VALUE`), so today's files stay valid.
+Reserved for later, refused today with "not supported yet": `redirect`, `allow`, `deny`, `header`. They
+will take more values on one line (`redirect /from CODE /to`, `header NAME VALUE`), so today's files stay
+valid.
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
@@ -32,12 +36,14 @@ is at most 255 bytes.
 ## Errors
 
 Anything else refuses to start: an unknown name, a missing or extra value, a second `root` or `index`,
-a bad value, or a root folder that does not open. The server writes one line to stderr and exits with
-code 27:
+a bad value, a prefix given twice, a 65th `location`, or a folder that does not open. The server writes
+one line to stderr and exits with code 27:
 
 ```
 rattle.conf:2: unknown directive
 rattle.conf: root: the folder cannot be opened
+rattle.conf:4: location: prefix given twice
+rattle.conf:5: location: the folder cannot be opened
 ```
 
 ## What is served
@@ -51,5 +57,11 @@ rattle.conf: root: the folder cannot be opened
 - Content-Type by extension (html, htm, css, js, mjs, json, svg, png, jpg, jpeg, gif, webp, ico, txt,
   pdf, woff2, wasm; anything else application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
   size and modification time, so 304, 206 and 416 work per file; HSTS on every reply.
+- Locations: the request's path is decoded and split into segments first (the rules above), then the
+  location whose prefix is made of the path's first whole segments, with the most segments, serves the
+  rest of the path from its folder; with none, `root` does. So `/docs` serves `/docs` and `/docs/x`, not
+  `/docsx`; `/docs/api/x` goes to the longer `/docs/api`; `/do%63s/x` is `/docs/x`. A request for the
+  prefix itself answers 301 to the prefix with a `/`, which answers the folder's index file. A location
+  hides a file or folder of the same name under `root`.
 - The same over HTTP/1.1 and HTTP/2. A file that changes while it is sent is cut short: over HTTP/1.1
   the connection closes, over HTTP/2 the stream is reset and the connection lives on.

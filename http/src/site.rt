@@ -8,8 +8,9 @@ ghost { use Rattle.http.specs.Site as S };
 ghost { from native.List use get_or };
 ghost { from Rattle.std.specs.System.Linux use is_string };
 
-// The config so far: (line, root, root seen, index, index seen, error, line of the error).
-pub type Cf = (usize, Vec<u8>, bool, Vec<u8>, bool, u8, usize);
+// The config so far: (line, root, root seen, index, index seen, error, line of the error, locations).
+// A location: (prefix, folder, line), MAPPINGS-PLAN.md M1.
+pub type Cf = (usize, Vec<u8>, bool, Vec<u8>, bool, u8, usize, Vec<(Vec<u8>, Vec<u8>, usize)>);
 
 // The byte at i, 0 past the end.
 #[total]
@@ -120,7 +121,53 @@ fn words(l: &[u8]) -> Vec<Vec<u8>>
 fn reserved(n: &[u8]) -> bool
     ensures { result ≡ S.reserved n.now }
 {
-    n == b"location" || n == b"redirect" || n == b"allow" || n == b"deny" || n == b"header"
+    n == b"redirect" || n == b"allow" || n == b"deny" || n == b"header"
+}
+
+#[total]
+fn no_pct(p: &[u8]) -> bool
+    ensures { result ≡ S.no_pct p.now }
+{
+    let mut rest = p;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b'%' { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// A location's prefix: an absolute path of safe segments without '%'.
+#[total]
+fn pre_ok(p: &[u8]) -> bool
+    ensures { result ≡ S.pre_ok p.now }
+{
+    path_ok(p) && no_pct(p)
+}
+
+#[total]
+fn has_pre(ls: &[(Vec<u8>, Vec<u8>, usize)], p: &[u8]) -> bool
+    ensures { result ≡ S.has_pre ls.now p.now }
+{
+    let mut rest = ls;
+    while let Some((l, tail)) = rest.split_first() {
+        if l.0.as_slice() == p { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// location PREFIX FOLDER
+#[total]
+fn d_loc(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_loc s.old w.now }
+{
+    if w.len() != 3 { return fail(s, 13); }
+    if !pre_ok(word(w, 1)) { return fail(s, 9); }
+    if !path_ok(word(w, 2)) { return fail(s, 10); }
+    if has_pre(s.7.as_slice(), word(w, 1)) { return fail(s, 11); }
+    if s.7.len() >= 64 { return fail(s, 12); }
+    let e = (bytes(word(w, 1)), bytes(word(w, 2)), s.0);
+    s.7.push(e);
 }
 
 #[total]
@@ -158,6 +205,7 @@ fn conf_line(s: &mut Cf, l: &[u8])
         s.4 = true;
         return;
     }
+    if n == b"location" { return d_loc(s, w.as_slice()); }
     if reserved(n) { return fail(s, 6); }
     fail(s, 1)
 }
@@ -167,7 +215,7 @@ fn conf_line(s: &mut Cf, l: &[u8])
 fn conf_all(b: &[u8]) -> Cf
     ensures { result ≡ S.conf b.now }
 {
-    let mut s: Cf = (0, Vec::new(), false, Vec::new(), false, 0, 0);
+    let mut s: Cf = (0, Vec::new(), false, Vec::new(), false, 0, 0, Vec::new());
     if b.len() > 65536 {
         s.5 = 8;
         return s;
@@ -206,7 +254,13 @@ fn conf_reason(e: u8) -> &'static [u8]
     else if e == 5 { b"index: a plain file name" }
     else if e == 6 { b"not supported yet" }
     else if e == 7 { b"root is missing" }
-    else { b"the file is over 64 KiB" }
+    else if e == 8 { b"the file is over 64 KiB" }
+    else if e == 9 { b"location: the prefix is an absolute path of plain names, without %" }
+    else if e == 10 { b"location: the folder is an absolute path of plain names" }
+    else if e == 11 { b"location: prefix given twice" }
+    else if e == 12 { b"location: at most 64" }
+    else if e == 13 { b"location: expected a prefix and a folder" }
+    else { b"location: the folder cannot be opened" }
 }
 
 // The message for a refused config: rattle.conf:LINE: REASON and a newline.
@@ -227,7 +281,10 @@ pub fn conf_msg(e: u8, line: usize) -> Vec<u8>
 #[total]
 pub fn conf(b: &[u8]) -> Cf
     ensures value { result ≡ S.conf b.now }
-    ensures ok { (eqb result.5 0 ≡ true) → (S.path_ok result.1 ≡ true) × (S.seg_ok result.3 ≡ true) }
+    ensures ok {
+        (eqb result.5 0 ≡ true) → (S.path_ok result.1 ≡ true) × (S.seg_ok result.3 ≡ true)
+          × (S.locs_ok result.7 ≡ true) × (length result.7 ≤ 64) × (S.nodup_from [] result.7 ≡ true)
+    }
 {
     conf_all(b)
 }
@@ -961,36 +1018,115 @@ pub fn site_resp(now: u64, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl
     (sr_rout(now, hd, sh_k(kind), b""), 0, 0)
 }
 
-// What a site opens for a path: the relative path (NUL-ended, at most 4096 bytes), the name the type
-// comes from, and whether the path ended with '/'. None: refused (404), or an unsafe index.
+// ---- Locations (MAPPINGS-PLAN.md M2, M3) ----
+
+// ps are the first segments of qs, byte for byte.
 #[total]
-pub fn target(q: &[u8], index: &[u8]) -> Option<(Vec<u8>, Vec<u8>, bool)>
-    ensures value { result ≡ S.target q.now index.now }
-    ensures string { is_string (S.tpath result) ≡ true }
+fn segpre(ps: &[Vec<u8>], qs: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.segpre ps.now qs.now }
 {
-    if !seg_ok(index) {
+    let mut a = ps;
+    let mut b = qs;
+    while let Some((p, pt)) = a.split_first() {
+        match b.split_first() {
+            None => return false,
+            Some((q, qt)) => {
+                if p.as_slice() != q.as_slice() { return false; }
+                a = pt;
+                b = qt;
+            }
+        }
+    }
+    true
+}
+
+#[total]
+fn longer(cur: &Option<(usize, u32)>, n: usize) -> bool
+    ensures { result ≡ S.longer cur.now n }
+{
+    match cur {
+        None => true,
+        Some(b) => b.0 < n,
+    }
+}
+
+// The location with the longest prefix of qs: (its prefix's length in segments, its folder's descriptor).
+#[total]
+pub fn best(locs: &[(Vec<Vec<u8>>, u32)], qs: &[Vec<u8>]) -> Option<(usize, u32)>
+    ensures { result ≡ S.best locs.now qs.now }
+{
+    let mut cur: Option<(usize, u32)> = None;
+    let mut rest = locs;
+    while let Some((l, tail)) = rest.split_first() {
+        if segpre(l.0.as_slice(), qs) && longer(&cur, l.0.len()) {
+            cur = Some((l.0.len(), l.1));
+        }
+        rest = tail;
+    }
+    cur
+}
+
+#[total]
+fn copy_segs(segs: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ segs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for s in segs {
+        out.push(bytes(s.as_slice()));
+    }
+    out
+}
+
+// What a site opens beneath a folder for the segments after the prefix.
+#[total]
+fn lopen(segs: &[Vec<u8>], sl: bool, index: &[u8]) -> Option<(Vec<u8>, Vec<u8>, bool)>
+    ensures { result ≡ S.lopen segs.now sl index.now }
+{
+    let ss = site_segs(copy_segs(segs), sl, index);
+    let p = rel(ss.as_slice());
+    if p.len() > 4096 {
         return None;
     }
+    Some((p, last_seg(ss.as_slice()), sl))
+}
+
+// A request q: the folder's descriptor (root, or the location with the longest prefix), what to open
+// beneath it, and whether q is a location's prefix itself without the final '/' (M3).
+#[total]
+pub fn route(root: u32, locs: &[(Vec<Vec<u8>>, u32)], q: &[u8], index: &[u8]) -> (u32, Option<(Vec<u8>, Vec<u8>, bool)>, bool)
+    ensures value { result ≡ S.route root locs.now q.now index.now }
+    ensures string { is_string (S.tpath (S.route root locs.now q.now index.now).1) ≡ true }
+{
+    if !seg_ok(index) {
+        return (root, None, false);
+    }
     match map_path(q) {
-        None => None,
+        None => (root, None, false),
         Some((segs, sl)) => {
-            let ss = site_segs(segs, sl, index);
-            let p = rel(ss.as_slice());
-            if p.len() > 4096 {
-                return None;
+            let (dir, n) = match best(locs, segs.as_slice()) {
+                None => (root, 0),
+                Some(b) => (b.1, b.0),
+            };
+            if n > 0 && !sl && n == segs.len() {
+                return (dir, None, true);
             }
-            Some((p, last_seg(ss.as_slice()), sl))
+            if n > segs.len() {
+                let none: Vec<Vec<u8>> = Vec::new();
+                return (dir, lopen(none.as_slice(), sl, index), false);
+            }
+            (dir, lopen(segs.as_slice().split_at(n).1, sl, index), false)
         }
     }
 }
 
-// The path a site opens for q: target's, or an empty path (which no file has) when it refuses q.
+// The path q opens: route's, or an empty path (which no file has) when there is nothing to open.
 #[total]
-pub fn target_path(q: &[u8], index: &[u8]) -> Vec<u8>
-    ensures value { result ≡ S.tpath (S.target q.now index.now) }
+pub fn route_open(w: Option<(Vec<u8>, Vec<u8>, bool)>) -> Vec<u8>
+    requires { is_string (S.tpath w) ≡ true }
+    ensures value { result ≡ S.tpath w }
     ensures string { is_string result ≡ true }
 {
-    match target(q, index) {
+    match w {
         None => {
             let mut v: Vec<u8> = Vec::new();
             v.push(0);
@@ -998,6 +1134,25 @@ pub fn target_path(q: &[u8], index: &[u8]) -> Vec<u8>
         }
         Some(x) => x.0,
     }
+}
+
+// A location's prefix as tlsweb holds it: its segments.
+#[total]
+pub fn psplit(p: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.psplit p.now }
+{
+    match map_path(p) {
+        None => Vec::new(),
+        Some((segs, _)) => segs,
+    }
+}
+
+// What the lookup found: a folder when q is a location's prefix itself.
+#[total]
+pub fn sinf(ex: bool, kind: u8, n: u64, sec: u64, nsec: u64) -> (u8, u64, u64, u64)
+    ensures { result ≡ S.sinf ex (kind, n, sec, nsec) }
+{
+    if ex { (1, n, sec, nsec) } else { (kind, n, sec, nsec) }
 }
 
 // A little-endian u64 at i, as secs_of reads one: 0 when its top bit is set.
