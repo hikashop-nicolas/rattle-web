@@ -252,6 +252,14 @@ fed2 g t buf = ((sb (sstep g t buf)).0, (sb (sstep g t buf)).1 ++ (rb (sexpire (
 abbrev pub idle2 : C → List ℕ × C
 idle2 g = rb (sidle g)
 
+-- Why an HTTP/2 connection may end with close_notify (RFC 9113 5.4.1, 6.8): while the serve layer
+-- is open, at any time (the client gone or broken, the deadline before the preface); once it has
+-- closed (its GOAWAY was given), only when everything it gave is sent, or our record numbers are spent.
+pub data Quit2 : C → ℕ → List ℕ → Type 0 where
+  q_open : (g : C) (ss : ℕ) (out : List ℕ) → g.0.0 ≢ 3 → Quit2 g ss out
+  q_sent : (g : C) (ss : ℕ) (out : List ℕ) → out ≡ [] → Quit2 g ss out
+  q_spent : (g : C) (ss : ℕ) (out : List ℕ) → seq_cap ≤ ss → Quit2 g ss out
+
 -- One step: a system call, or a decision on what the client sent.
 pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) : List Exchange → Phase → List ℕ → List Exchange → Phase → List ℕ → Type 0 where
   random : (prev next : List Exchange) (rr : List ℕ)
@@ -350,14 +358,15 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) 
   -- Any other end of a connection with keys starts with close_notify (RFC 9112 9.8, RFC 8446 6.1).
   notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib ib2 : List ℕ)
     → Move chain d site fd now (reading (req c s cs ss head pend)) ib now (writing bye (ap_alert s ss)) ib2
-  -- HTTP/2: an application data record, opened into the serve layer's buffer.
+  -- HTTP/2: an application data record, opened into the serve layer's buffer while it is open
+  -- (after its GOAWAY nothing more is read, RFC 9113 5.4.1).
   h2open : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib m : List ℕ)
-    → ready ib ≡ true → cs < seq_cap
+    → g.0.0 ≢ 3 → ready ib ≡ true → cs < seq_cap
     → ap_in c cs (take 5 (rec_of ib)) (drop 5 (rec_of ib)) ≡ Some m
     → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s (cs + 1) ss g (buf ++ m) out)) (rest_of ib)
-  -- A serve step at clock reading t; what it gives waits in out.
+  -- A serve step at clock reading t, while it is open; what it gives waits in out.
   h2fed : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t : ℕ)
-    → Ticked prev now t
+    → g.0.0 ≢ 3 → Ticked prev now t
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
         now (reading (h2s c s cs ss (fed2 g t buf).2 (drop (fed2 g t buf).0 buf) (out ++ (fed2 g t buf).1))) ib
   -- What waits goes out in records of at most 2^14 bytes; frames may span records (the record layer
@@ -371,8 +380,9 @@ pub data Move (chain : List (List ℕ)) (d : List ℕ) (site : Site) (fd : ℕ) 
   -- The idle deadline: GOAWAY NO_ERROR waits to go out.
   h2idle : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ)
     → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (reading (h2s c s cs ss (idle2 g).1 buf (out ++ (idle2 g).0))) ib
-  -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1).
+  -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1), for a reason above.
   h2notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib ib2 : List ℕ)
+    → Quit2 g ss out
     → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (writing h2bye (ap_alert s ss)) ib2
 
 -- A connection between events, as the code holds it (tag 1, 2, 3, 4: hello, fin, req, h2s).
@@ -578,7 +588,7 @@ Slurped path a now xs =
   × (r : Reads f 4096 prev mid) × (r.call.result ≡ pos 0)
   × (it : Appends (syscall "close" [ f ] []) mid now) × (it.call.result ≡ pos 0)
 
--- "/certs/ticketkey": 32 random bytes, the same for every copy of the server.
+-- "/certs/ticketkey": 32 random bytes (the current key), or 64 (current, then previous), the same for every copy.
 abbrev pub tk_path : List ℕ
 tk_path = 47 ∷ 99 ∷ 101 ∷ 114 ∷ 116 ∷ 115 ∷ 47 ∷ 116 ∷ 105 ∷ 99 ∷ 107 ∷ 101 ∷ 116 ∷ 107 ∷ 101 ∷ 121 ∷ 0 ∷ []
 
@@ -586,19 +596,20 @@ tk_path = 47 ∷ 99 ∷ 101 ∷ 114 ∷ 116 ∷ 115 ∷ 47 ∷ 116 ∷ 105 ∷ 9
 abbrev pub Absent : List ℕ → List Exchange → List Exchange → Type 0
 Absent path a now = (it : Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now) × (it.call.result ≡ negsuc 1)
 
--- The secrets sk after the P-256 key dk: dk, then the ticket key file's 32 bytes, or dk again with no file
--- (the ticket secret is then dk, as before the file existed).
+-- The secrets sk: the P-256 key dk, then the current and the previous ticket secrets (RFC 9325 3.4). They are
+-- the ticket key file's 64 bytes, its 32 bytes twice, or dk twice with no file (as before the file existed).
 abbrev pub Ticketed : List ℕ → List Exchange → List Exchange → List ℕ → Type 0
 Ticketed dk a now sk =
-  ((ts : List ℕ) × Slurped tk_path a now ts × (length ts ≡ 32) × (sk ≡ dk ++ ts))
-  ⊎ (Absent tk_path a now × (sk ≡ dk ++ dk))
+  ((ts : List ℕ) × Slurped tk_path a now ts × (length ts ≡ 64) × (sk ≡ dk ++ ts))
+  ⊎ ((ts : List ℕ) × Slurped tk_path a now ts × (length ts ≡ 32) × (sk ≡ dk ++ (ts ++ ts)))
+  ⊎ (Absent tk_path a now × (sk ≡ dk ++ (dk ++ dk)))
 
 -- Both certificate files read, in this order.
 abbrev pub Loaded : List Exchange → Type 0
 Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 now cb
 
 -- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915), then the ticket secret.
--- d: the P-256 key, then the ticket secret (32 bytes each).
+-- d: the P-256 key, then the current and the previous ticket secrets (32 bytes each).
 abbrev pub Certs : List (List ℕ) → List ℕ → List Exchange → Type 0
 Certs chain d now =
   (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 t2 cb
@@ -840,12 +851,12 @@ took (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (closing _ _ _ _ _ _ _ _ _) = []
 took (kept _ _ _ _ _ _ _ _ _) = []
 took (notify _ _ _ _ _ _ _ _ _) = []
-took (h2open _ _ _ _ _ _ _ _ _ m _ _ _) = m
-took (h2fed _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2open _ _ _ _ _ _ _ _ _ m _ _ _ _) = m
+took (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2back _ _ _ _ _ _ _ _ _) = []
 took (h2idle _ _ _ _ _ _ _ _ _) = []
-took (h2notify _ _ _ _ _ _ _ _ _ _) = []
+took (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- What a step put in the server's records as a response (not the 100, not close_notify).
 unfoldable pub gave : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
@@ -873,12 +884,12 @@ gave (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (closing _ _ _ _ _ _ _ _ _) = []
 gave (kept _ _ _ _ _ _ _ _ _) = []
 gave (notify _ _ _ _ _ _ _ _ _) = []
-gave (h2open _ _ _ _ _ _ _ _ _ _ _ _ _) = []
-gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2sent _ _ _ _ _ _ _ out _ _ _) = take 16384 out
 gave (h2back _ _ _ _ _ _ _ _ _) = []
 gave (h2idle _ _ _ _ _ _ _ _ _) = []
-gave (h2notify _ _ _ _ _ _ _ _ _ _) = []
+gave (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- The clock reading a step took, if any.
 unfoldable pub tick : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
@@ -906,12 +917,12 @@ tick (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (closing _ _ _ _ _ _ _ _ _) = []
 tick (kept _ _ _ _ _ _ _ _ _) = []
 tick (notify _ _ _ _ _ _ _ _ _) = []
-tick (h2open _ _ _ _ _ _ _ _ _ _ _ _ _) = []
-tick (h2fed _ _ _ _ _ _ _ _ _ _ t _) = [ t ]
+tick (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (h2fed _ _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
 tick (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2back _ _ _ _ _ _ _ _ _) = []
 tick (h2idle _ _ _ _ _ _ _ _ _) = []
-tick (h2notify _ _ _ _ _ _ _ _ _ _) = []
+tick (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- All the client's request bytes a run of steps opened, and all the response bytes it sent.
 unfoldable pub heard : {chain : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}

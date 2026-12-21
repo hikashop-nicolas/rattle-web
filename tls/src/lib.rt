@@ -3579,6 +3579,20 @@ fn psk_in(d: &[Secret8], m: &[u8], q: usize, t: u64) -> Option<Vec<Secret8>>
     }
 }
 
+// RFC 9325 3.4: ts is the current ticket secret, then the previous one; a ticket opens under either, current first.
+#[total]
+fn psk_two(ts: &[Secret8], m: &[u8], q: usize, t: u64) -> Option<Vec<Secret8>>
+    requires { (length m.now < 2 ^ 24) × (4 ≤ q) × (q < 2 ^ 26) × (specs.psk_wf m.now q ≡ true) × (length ts.now ≡ 64) }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.psk_two (specs.vals (λ x. x.field-0) ts.now) m.now q t }
+    ensures { elim result [ Some p ↦ length p ≤ 32 | None ↦ ⊤ ] }
+{
+    let (cur, prev) = ts.split_at(32);
+    match psk_in(cur, m, q, t) {
+        Some(p) => Some(p),
+        None => psk_in(prev, m, q, t),
+    }
+}
+
 // 4.2.11.2: the first binder is the one psk gives for the ClientHello up to the binders.
 #[total]
 fn binder_ok(m: &[u8], q: usize, psk: &[Secret8]) -> bool
@@ -3704,14 +3718,14 @@ fn hello_q(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Secret8
     requires {
         (length rr.now ≡ 64) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now pos ≡ true) × (length d.now ≡ 32)
             × (specs.k_ok (specs.vals (λ x. x.field-0) d.now) ≡ true) × (length (specs.cert_entries chain.now) + 4 < 16000)
-            × (4 ≤ q) × (q < 2 ^ 26) × (length ts.now ≡ 32)
+            × (4 ≤ q) × (q < 2 ^ 26) × (length ts.now ≡ 64)
     }
     ensures { result ≡ specs.hello_q rr.now ch.now chain.now (specs.vals (λ x. x.field-0) d.now) (specs.vals (λ x. x.field-0) ts.now) pos t (Some q) }
 {
     if !psk_wf(ch, q) {
         return None;
     }
-    let p = if modes_ok(ch) { psk_in(ts, ch, q, t) } else { None };
+    let p = if modes_ok(ch) { psk_two(ts, ch, q, t) } else { None };
     match p {
         None => hello_full(rr, ch, chain, d, pos),
         Some(psk) => {
@@ -3720,10 +3734,10 @@ fn hello_q(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Secret8
     }
 }
 
-// The same with the certificate key d and the ticket secret ts apart.
+// The same with the certificate key d and the ticket secrets ts (current, previous) apart.
 #[total]
 fn hello_with(rr: &[u8], rec: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Secret8], t: u64) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
-    requires { length ts.now ≡ 32 }
+    requires { length ts.now ≡ 64 }
     ensures { result ≡ specs.hello_by rr.now rec.now chain.now (specs.vals (λ x. x.field-0) d.now) (specs.vals (λ x. x.field-0) ts.now) t }
 {
     if !rec_check(rr, rec) {
@@ -3744,12 +3758,12 @@ fn hello_with(rr: &[u8], rec: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Sec
 }
 
 // Our reply to the first record at time t, the transcript through the server Finished, and what we keep.
-// sk: the certificate key (32 bytes), then the ticket secret (32 bytes).
+// sk: the certificate key, then the current and the previous ticket secrets (32 bytes each).
 #[total]
 pub fn hello_reply(rr: &[u8], rec: &[u8], chain: &[Vec<u8>], sk: &[Secret8], t: u64) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
     ensures { result ≡ specs.hello_of rr.now rec.now chain.now (specs.vals (λ x. x.field-0) sk.now) t }
 {
-    if sk.len() != 64 {
+    if sk.len() != 96 {
         return None;
     }
     let (d, ts) = sk.split_at(32);
@@ -3812,16 +3826,17 @@ fn finish_with(rr: &[u8], t4: &[u8], crec: &[u8], d: &[Secret8], t: u64) -> Opti
     finish_from(pub_at(rr, 128), chs.as_slice(), ms.as_slice(), t4, hdr, body, d, t)
 }
 
-// The same with sk as hello_reply takes it: the ticket secret is its last 32 bytes.
+// The same with sk as hello_reply takes it: new tickets are sealed under the current ticket secret (bytes 32 to 63).
 #[total]
 pub fn finish_keys(rr: &[u8], t4: &[u8], crec: &[u8], sk: &[Secret8], t: u64) -> Option<(Vec<Secret8>, Vec<Secret8>, Vec<u8>)>
     ensures { specs.opt3_vals (λ x. x.field-0) result ≡ specs.keys_of rr.now t4.now crec.now (specs.vals (λ x. x.field-0) sk.now) t }
 {
-    if sk.len() != 64 {
+    if sk.len() != 96 {
         return None;
     }
     let (_, ts) = sk.split_at(32);
-    finish_with(rr, t4, crec, ts, t)
+    let (cur, _) = ts.split_at(32);
+    finish_with(rr, t4, crec, cur, t)
 }
 
 // ---- ChaCha20 (RFC 8439 2.1 to 2.4), on Secret32 words: additions, xors and rotations only ----

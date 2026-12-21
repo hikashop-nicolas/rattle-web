@@ -1,0 +1,97 @@
+-- RFC 9113 5.4.1 and 6.8 over the records: the end of an HTTP/2 connection. Once the serve layer has
+-- closed it gives nothing more, what it gave ends with a GOAWAY frame, and close_notify (h2notify,
+-- whose reason Quit2 the trace spec asks for) comes only once all of it was sent.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, ◌<◌, ◌≤◌, ℕ, refl, inl, inr, ◌⊎◌, Bool, true, false, eqb, ◌||◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.h2.specs use render, render_all
+from Rattle.h2.specs.Engine use f_goaway
+from Rattle.h2.specs.Serve use C, cstart, sb, rb, step as sstep, expire as sexpire, idle as sidle
+from Rattle.h2.specs.Close use GoawayLast, step-shuts, expire-shuts, step-closed, expire-closed, bool-cases,
+    ra-append as render_all-append, idle-goaway2 as idle-goaway, idle-quiet2 as idle-quiet
+from Rattle.tlsweb.specs use Site, Seg, Phase, fresh, reading, h2s, seq_cap, Quit2, q_open, q_sent, q_spent
+from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, act, h2run, gots, clocks, fed2, idle2, heard, ticks, said
+from Rattle.tlsweb.crate.proofs.Order use seg-inv
+
+-- Bytes that end with a GOAWAY frame.
+abbrev pub ByeLast : List ℕ → Type 0
+ByeLast bs = (pre : List ℕ) × (last : ℕ) × (code : ℕ) × (bs ≡ pre ++ render (f_goaway last code))
+
+-- ---- One act ----
+
+pub act-closed : (g : C) (buf : List ℕ) (a : Act) → g.0.0 ≡ 3 → ((act g buf a).0 ≡ []) × ((act g buf a).1.0.0 ≡ 3)
+act-closed g buf (rcvd m) h = (refl, h)
+act-closed g buf (stepped t) h =
+    let S = step-closed g t buf h in
+    let E = expire-closed (sstep g t buf).2 t S.2 in
+    (grind (S.1, E), grind (S.2, E))
+act-closed g buf idled h =
+    let Q = idle-quiet g (λ e. grind (e, h)) (λ e. grind (e, h)) in
+    (grind (Q), grind (Q, h))
+
+pub act-shuts : (g : C) (buf : List ℕ) (a : Act) → g.0.0 ≢ 3 → (act g buf a).1.0.0 ≡ 3 → ByeLast (act g buf a).0
+act-shuts g buf (rcvd m) n3 h = absurd (n3 h)
+act-shuts g buf (stepped t) n3 h = elim (bool-cases (eqb (sstep g t buf).2.0.0 3)) [
+    inl cl ↦
+      let L = step-shuts g t buf n3 (grind (cl)) in
+      let E = expire-closed (sstep g t buf).2 t (grind (cl)) in
+      (render_all L.0, L.1, L.2, grind (L.3, E, render_all-append, append-nil, append_assoc))
+  | inr op ↦
+      let X = expire-shuts (sstep g t buf).2 t (λ e. grind (op, e)) (grind (h)) in
+      (render_all (sstep g t buf).1 ++ render_all X.0, X.1, X.2, grind (X.3, render_all-append, append-nil, append_assoc)) ]
+act-shuts g buf idled n3 h = elim (bool-cases (eqb g.0.0 1 || eqb g.0.0 2)) [
+    inl y ↦
+      let I = idle-goaway g (elim (bool-cases (eqb g.0.0 1)) [ inl a ↦ inl (grind (a)) | inr a ↦ inr (grind (a, y)) ]) in
+      ([], g.0.4, 0, grind (I.0, append-nil))
+  | inr n ↦ absurd (n3 (grind (h, n, idle-quiet g (λ e. grind (e, n)) (λ e. grind (e, n))))) ]
+
+-- ---- Acts in order ----
+
+-- Once closed, the serve layer gives nothing more and stays closed.
+pub run-closed : (g : C) (buf : List ℕ) (xs : List Act) → g.0.0 ≡ 3 → ((h2run g buf xs).0 ≡ []) × ((h2run g buf xs).1.0.0 ≡ 3)
+unfolding h2run
+run-closed g buf [] h = (refl, h)
+run-closed g buf (a ∷ xs) h =
+    let A = act-closed g buf a h in
+    let R = run-closed (act g buf a).1 (act g buf a).2 xs A.1 in
+    (grind (A.0, R.0), R.1)
+
+-- From an open state, a run that ends closed gave a GOAWAY frame last (an error's or the idle deadline's).
+pub run-shuts : (g : C) (buf : List ℕ) (xs : List Act) → g.0.0 ≢ 3 → (h2run g buf xs).1.0.0 ≡ 3 → ByeLast (h2run g buf xs).0
+unfolding h2run
+run-shuts g buf [] n3 h = absurd (n3 h)
+run-shuts g buf (a ∷ xs) n3 h = elim (bool-cases (eqb (act g buf a).1.0.0 3)) [
+    inl cl ↦
+      let A = act-shuts g buf a n3 (grind (cl)) in
+      let R = run-closed (act g buf a).1 (act g buf a).2 xs (grind (cl)) in
+      (A.0, A.1, A.2, grind (A.3, R.0, append-nil))
+  | inr op ↦
+      let R = run-shuts (act g buf a).1 (act g buf a).2 xs (λ e. grind (op, e)) h in
+      ((act g buf a).0 ++ R.0, R.1, R.2, grind (R.3, append_assoc)) ]
+
+-- ---- close_notify ----
+
+-- What Quit2 gives once the serve layer has closed and record numbers are left: nothing waits.
+pub quit-closed : {g : C} {ss : ℕ} {out : List ℕ} → Quit2 g ss out → g.0.0 ≡ 3 → ss < seq_cap → out ≡ []
+quit-closed (q_open _ _ _ n) h _ = absurd (n h)
+quit-closed (q_sent _ _ _ e) _ _ = e
+quit-closed (q_spent _ _ _ l) _ s = absurd (grind (l, s))
+
+-- T-044, T-045, T-120, T-211: when close_notify ends an HTTP/2 connection whose serve layer has closed
+-- (after an error's GOAWAY or the idle deadline's) and our record numbers are not spent, what the
+-- server sent on it is everything the serve layer gave for what the client sent, and it ends with that
+-- GOAWAY frame. The serve layer gives nothing after it (run-closed), so close_notify follows it directly.
+pub h2-goaway-then-notify : {ch : List (List ℕ)} {d : List ℕ} {site : Site} {fd : ℕ} {a b : List Exchange} {ib : List ℕ}
+    {c s : List ℕ} {cs ss : ℕ} {g : C} {buf out : List ℕ}
+    → (S : Seg ch d site fd a fresh [] b (reading (h2s c s cs ss g buf out)) ib)
+    → Quit2 g ss out → g.0.0 ≡ 3 → ss < seq_cap
+    → (xs : List Act) × (gots xs ≡ heard S) × (clocks xs ≡ ticks S) × (said S ≡ (h2run cstart [] xs).0) × ByeLast (said S)
+h2-goaway-then-notify {g = g} S q h l =
+    let v = seg-inv S in
+    let E = quit-closed q h l in
+    let O : said S ≡ (h2run cstart [] v.0).0 = grind (v.3, E, append-nil) in
+    let G : (h2run cstart [] v.0).1 ≡ g = grind (v.3) in
+    let B = run-shuts cstart [] v.0 (λ e. grind (e)) (rw (G) h) in
+    (v.0, v.1, v.2, O, rw (O) B)

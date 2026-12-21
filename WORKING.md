@@ -71,6 +71,20 @@ fresh certificate (add it to `empty_certs` in `release.sh` if it makes its own, 
 it must never be missing). One that needs a server already running goes in `not_alone` and is called
 from a runner script such as `tests/tlsweb_h2_run.sh`, which takes the binary path.
 
+## Rotating the ticket key
+
+tlsweb reads `/certs/ticketkey` once at start: 32 bytes (the current key) or 64 (the current key, then the
+previous one); new tickets are sealed under the current key and tickets under either key resume (RFC 9325 3.4).
+To rotate, on the machine that holds the certificate folder (the one mounted as `/certs`):
+
+    tools/rotate-ticketkey.sh /path/to/certs
+
+It writes a new random key followed by the old current key to a temp file in that folder and renames it over
+`ticketkey` (atomic), mode 0400, with the old file's owner and group (run it as root or as that owner); it never
+prints key bytes, and refuses a file that is not 32 or 64 bytes. With no file yet it writes the new key alone.
+Then restart the server copies one at a time; each picks up the new file when it starts. A ticket lives through
+one rotation, not two, so rotate at most once a day (the ticket lifetime). Never read, print or copy the file.
+
 ## Negative controls
 
 `controls.sh` copies this checkout (tracked and untracked sources, not `logs/` or `out/`) to a temp

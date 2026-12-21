@@ -97,7 +97,8 @@ fn slurp(path: &[u8], gone: &mut bool) -> Option<Vec<u8>>
     None
 }
 
-// The P-256 key dk, then the ticket secret: the ticket key file's 32 bytes, or dk again with no file.
+// The P-256 key dk, then the current and previous ticket secrets: the ticket key file's 64 bytes (current, previous),
+// its 32 bytes twice, or dk twice with no file (RFC 9325 3.4).
 #[never_panics]
 fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     always io { specs.Own (specs.Slurping specs.tk_path io.old) io.log }
@@ -106,16 +107,20 @@ fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     let mut gone = false;
     match slurp(b"/certs/ticketkey\0", &mut gone) {
         Some(b) => {
+            let ts = tls::secret_bytes(b.as_slice());
+            if b.len() == 64 {
+                return Some(tls::join_secrets(dk.as_slice(), ts.as_slice()));
+            }
             if b.len() != 32 {
                 return None;
             }
-            Some(tls::join_secrets(dk.as_slice(), tls::secret_bytes(b.as_slice()).as_slice()))
+            Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(ts.as_slice(), ts.as_slice()).as_slice()))
         }
         None => {
             if !gone {
                 return None;
             }
-            Some(tls::join_secrets(dk.as_slice(), dk.as_slice()))
+            Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(dk.as_slice(), dk.as_slice()).as_slice()))
         }
     }
 }
@@ -227,6 +232,9 @@ struct Conn {
     pend: Vec<u8>,
     inbox: Vec<u8>,
     until: u64,
+    // The last move with no HTTP/1.1 request in progress, and whether one was answered since (D8).
+    born: u64,
+    done: bool,
     // The protocol ALPN chose (RFC 7301): 0 none sent, 1 http/1.1, 4 h2.
     alpn: u8,
     // HTTP/2 (tag 4): the serve layer's state; pend holds the bytes it has not used, head what waits to go out.
@@ -243,7 +251,7 @@ fn vacant() -> Conn
 {
     Conn {
         fd: 0, tag: 0, x: false, rr: Vec::new(), rec: Vec::new(), t4: Vec::new(), c: Vec::new(), s: Vec::new(), kc: tls::no_keys(), ks: tls::no_keys(),
-        cs: 0, ss: 0, head: Vec::new(), state: http::reader(), pend: Vec::new(), inbox: Vec::new(), until: 0, alpn: 0,
+        cs: 0, ss: 0, head: Vec::new(), state: http::reader(), pend: Vec::new(), inbox: Vec::new(), until: 0, born: 0, done: false, alpn: 0,
         h2: h2::serve::start(), wb: Vec::new(), src: (Vec::new(), 0, 0, 0, 0, 0),
     }
 }
@@ -352,6 +360,7 @@ fn hello_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: 
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
         × ((result ≡ 1) → k.new.alpn ≡ specs.alpn_rec k.new.rec)
+        × ((result ≡ 2) → k.new.tag ≢ 4)
     }
 {
     let rec = match take_record(&mut k.inbox) {
@@ -390,6 +399,7 @@ fn fin_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u6
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.tag ≢ 4)
     }
 {
     let r = match take_record(&mut k.inbox) {
@@ -442,6 +452,7 @@ fn req_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.tag ≢ 4)
     }
 {
     if k.pend.len() == 0 {
@@ -540,6 +551,7 @@ fn h2_flush(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.h2.0.0 ≢ 3)
     }
 {
     if k.ss >= 1048576 {
@@ -560,13 +572,14 @@ fn h2_flush(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
 // A serve step on the bytes not used yet, at a clock reading, then the SETTINGS timeout check.
 #[never_panics]
 fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
-    requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
+    requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × (k.old.h2.0.0 ≢ 3) }
     always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox) io.log }
     ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.h2.0.0 ≢ 3)
     }
 {
     let now = tick();
@@ -577,8 +590,8 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     k.head.extend_from_copies(o1.as_slice());
     k.head.extend_from_copies(o2.as_slice());
     k.pend = after(k.pend.as_slice(), n);
-    if n == 0 {
-        // whole guessed wrong: never loop on it.
+    if n == 0 && k.h2.0.0 != 3 {
+        // whole guessed wrong: never loop on it (closed, the next move sends what waits).
         notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
         return 0;
     }
@@ -588,13 +601,14 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
 // The next record, opened into the bytes not used yet.
 #[never_panics]
 fn h2_open(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
-    requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) }
+    requires { (k.old.tag ≡ 4) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × (k.old.h2.0.0 ≢ 3) }
     always io { specs.Own (specs.Stopped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox) io.log }
     ensures io { specs.Stepped chain.now (specs.vals (λ y. y.field-0) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src) k.new.wb k.new.inbox }
     ensures {
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.h2.0.0 ≢ 3)
     }
 {
     // Out of record numbers from the client, or more unused bytes than any frame needs: close.
@@ -635,6 +649,7 @@ fn h2_step(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → k.new.h2.0.0 ≢ 3)
     }
 {
     if k.h2.0.0 == 3 {
@@ -890,6 +905,7 @@ fn answer(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site) -> u8
     let (out, keep) = http::reply(now, k.head.as_slice());
     k.head = out;
     k.x = keep;
+    k.done = true;
     k.wb = Vec::new();
     k.src = (Vec::new(), 0, 0, 0, 0, 0);
     k.tag = 5;
@@ -906,6 +922,7 @@ fn stage(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) 
         (k.new.fd ≡ k.old.fd)
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 2) → specs.ready k.new.inbox ≡ false)
+        × ((result ≡ 2) → (k.new.tag ≡ 4) → k.new.h2.0.0 ≢ 3)
     }
 {
     if k.tag == 1 {
@@ -930,6 +947,7 @@ fn pump(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -
         × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3))
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 1) → (specs.ready k.new.inbox ≡ false) × (specs.fits k.new.inbox ≡ true))
+        × ((result ≡ 1) → (k.new.tag ≡ 4) → k.new.h2.0.0 ≢ 3)
     }
 {
     loop {
@@ -974,6 +992,10 @@ fn serve(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) 
             if k.tag == 3 {
                 notify(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             } else if k.tag == 4 {
+                // Closed after its GOAWAY: what waits goes first.
+                if k.h2.0.0 == 3 {
+                    return pump(k, chain, d, site, now);
+                }
                 notify2(k.fd, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
             }
             0
@@ -1039,8 +1061,17 @@ fn later(now: u64) -> u64
     if now < 0xffff_ffff_0000_0000 { now + 10 } else { now }
 }
 
+// BODIES-PLAN.md D8: a request being read must arrive whole within 30 s of born.
+#[total]
+fn cap(until: u64, born: u64) -> u64
+    ensures { (result ≤ until) × ((born < 2 ^ 63) → result ≤ born + 30) }
+{
+    if born < 0x8000_0000_0000_0000 && born + 30 < until { born + 30 } else { until }
+}
+
 // An event on a slot: serve it (or send what waits), then keep it or end it. Bytes read or written
 // push its deadline back. 1: epoll should now watch it for writing; 2: for reading again; 0: no change.
+// While an HTTP/1.1 request is read, the deadline is also at most 30 s after born (slow bodies).
 #[never_panics]
 fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u64) -> u8
     requires { specs.Calm k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head k.old.inbox k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
@@ -1057,6 +1088,12 @@ fn on_event(k: &mut Conn, chain: &[Vec<u8>], d: &[Secret8], site: &Site, now: u6
         finish(k);
     } else if r != 2 {
         k.until = later(now);
+    }
+    if k.tag != 3 || k.done || k.head.len() == 0 {
+        k.born = now;
+        k.done = false;
+    } else {
+        k.until = cap(k.until, k.born);
     }
     if k.tag == 0 || (k.tag >= 5) == was { 0 } else if k.tag >= 5 { 1 } else { 2 }
 }
@@ -1285,7 +1322,7 @@ fn main() -> u8
         None => return 25,
         Some(d) => d,
     };
-    // The P-256 key, then the ticket secret (session tickets stay valid when the certificate key changes).
+    // The P-256 key, then the ticket secrets (session tickets stay valid when the certificate key changes).
     let d = match with_tickets(dk) {
         None => return 26,
         Some(s) => s,

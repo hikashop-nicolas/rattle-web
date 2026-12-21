@@ -416,6 +416,7 @@ fn decide(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> u8
     if !host_ok(fields, byte_at(v, 7) != b'0') { return 3; }
     let (kind, n) = framing(rl, fields);
     if kind == 3 { return n as u8; }
+    if expect_bad(rl, fields) { return 15; }
     by_method(m, t)
 }
 
@@ -425,6 +426,32 @@ fn early(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
 {
     let v = parts(rl).2;
     byte_at(v, 5) != b'1' || !host_ok(fields, byte_at(v, 7) != b'0') || framing(rl, fields).0 == 3
+        || expect_bad(rl, fields)
+}
+
+/// An HTTP/1.1 request whose Expect fields are not exactly one 100-continue (RFC 9110 10.1.1): 417.
+#[total]
+fn expect_bad(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.expect_bad rl.now fields.now }
+{
+    if byte_at(parts(rl).2, 7) == b'0' { return false; }
+    let n = count_named(fields, b"expect");
+    if n == 0 { return false; }
+    if n != 1 { return true; }
+    match first_named(fields, b"expect") {
+        None => true,
+        Some(v) => !ieq(v, b"100-continue"),
+    }
+}
+
+/// Whether the content will be read: no early reply, and the framing announces content.
+#[total]
+fn reads(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.reads rl.now fields.now }
+{
+    if early(rl, fields) { return false; }
+    let (kind, n) = framing(rl, fields);
+    (kind == 1 && n >= 1) || kind == 2
 }
 
 // ---- The response serializer (RFC 9112 4, 5, 2.1) ----
@@ -478,6 +505,7 @@ const T416: &[u8] = b"Range not satisfiable: the page has 15 bytes, numbered 0 t
 const T421: &[u8] = b"Misdirected request: this server does not answer for that host or scheme on this connection.\n";
 
 const T412: &[u8] = b"Precondition failed: the page does not match the request's conditions.\n";
+const T417: &[u8] = b"Expectation failed: this server takes only Expect: 100-continue.\n";
 const ETAG: &[u8] = b"\"rattle-1\"";
 const LM: &[u8] = b"Sun, 20 Dec 2026 00:00:00 GMT";
 
@@ -500,6 +528,7 @@ fn put_status_of(out: &mut Vec<u8>, k: u8)
     else if k == 11 { put_status(out, b"421", b"Misdirected Request"); }
     else if k == 12 { put_status(out, b"304", b"Not Modified"); }
     else if k == 13 { put_status(out, b"412", b"Precondition Failed"); }
+    else if k == 15 { put_status(out, b"417", b"Expectation Failed"); }
     else { put_status(out, b"400", b"Bad Request"); }
 }
 
@@ -542,6 +571,7 @@ fn put_fields_of(out: &mut Vec<u8>, k: u8)
         else if k == 10 { put_field(out, b"Content-Length", b"56"); }
         else if k == 11 { put_field(out, b"Content-Length", b"93"); }
         else if k == 13 { put_field(out, b"Content-Length", b"71"); }
+        else if k == 15 { put_field(out, b"Content-Length", b"65"); }
         else { put_field(out, b"Content-Length", b"85"); }
     }
 }
@@ -574,6 +604,7 @@ pub fn put_content(out: &mut Vec<u8>, k: u8)
     else if k == 11 { put(out, T421); }
     else if k == 12 { }
     else if k == 13 { put(out, T412); }
+    else if k == 15 { put(out, T417); }
     else { put(out, T400); }
 }
 
@@ -1030,6 +1061,68 @@ fn ends_chunked(v: &[u8]) -> bool
     ieq(last_elem(v), b"chunked")
 }
 
+/// Every Content-Length value, each followed by ",".
+#[total]
+fn cl_join(fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ specs.cl_join fields.now }
+{
+    let mut out = Vec::new();
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), b"content-length") {
+            put(&mut out, f.1.as_slice());
+            out.push(44);
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// The Content-Length list scanner's state: where, first element, current element, fine so far.
+pub type ClS = (u8, Vec<u8>, Vec<u8>, bool);
+
+#[total]
+fn cl_step(s: &mut ClS, c: u8)
+    ensures { s.new ≡ specs.cl_step s.old c }
+{
+    if !s.3 { return; }
+    if c == 44 {
+        if s.0 == 0 { *s = (0, Vec::new(), Vec::new(), false); return; }
+        if s.1.len() == 0 { *s = (0, copy(s.2.as_slice()), Vec::new(), true); return; }
+        if s.2.as_slice() == s.1.as_slice() { s.0 = 0; s.2 = Vec::new(); return; }
+        *s = (0, Vec::new(), Vec::new(), false);
+        return;
+    }
+    if c == b' ' || c == b'\t' {
+        if s.0 != 0 { s.0 = 2; }
+        return;
+    }
+    if is_digit(c) && s.0 != 2 { s.0 = 1; s.2.push(c); return; }
+    *s = (0, Vec::new(), Vec::new(), false);
+}
+
+#[total]
+fn cl_scan_all(b: &[u8]) -> ClS
+    ensures { result ≡ specs.cl_scan (0, [], [], true) b.now }
+{
+    let mut s: ClS = (0, Vec::new(), Vec::new(), true);
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        cl_step(&mut s, c);
+    }
+    s
+}
+
+/// The one length every Content-Length element states (RFC 9110 8.6), or None.
+#[total]
+fn cl_value(fields: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.cl_value fields.now }
+{
+    let (_, first, _, ok) = cl_scan_all(cl_join(fields).as_slice());
+    if ok && first.len() >= 1 { Some(first) } else { None }
+}
+
 /// RFC 9112 6.3 for a request: (0, _) none, (1, n) length, (2, _) chunked, (3, k) reply k.
 #[total]
 pub fn framing(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> (u8, usize)
@@ -1045,12 +1138,10 @@ pub fn framing(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> (u8, usize)
         };
     }
     if cl == 0 { return (0, 0); }
-    if cl != 1 { return (3, 3); }
-    match first_named(fields, b"content-length") {
+    match cl_value(fields) {
         None => (3, 3),
         Some(v) => {
-            if !(all_digits(v) && v.len() >= 1) { return (3, 3); }
-            let n = dec_value(v);
+            let n = dec_value(v.as_slice());
             if n <= 16384 { (1, n) } else { (3, 10) }
         }
     }
@@ -1330,6 +1421,66 @@ fn h1_gate(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Option<u8>
         return Some(if b.len() >= 16384 { 10 } else { 3 });
     }
     None
+}
+
+// ---- What a handler gets (BODIES-PLAN.md D6) ----
+
+/// One byte of a chunked body, streamed: the scanner steps, and a content byte goes to out.
+#[total]
+pub fn dstep(s: &mut CState, b: u8, out: &mut Vec<u8>)
+    ensures { (s.new ≡ specs.cstep s.old b) × (out.new ≡ out.old ++ specs.ddata s.old b) }
+{
+    if s.0 == 1 { out.push(b); }
+    cstep(s, b);
+}
+
+#[total]
+fn dechunk(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.dscan specs.cinit b.now }
+{
+    let mut s = cinit();
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        dstep(&mut s, c, &mut out);
+    }
+    out
+}
+
+#[total]
+fn first_bytes(b: &[u8], n: usize) -> Vec<u8>
+    ensures { result ≡ take n b.now }
+{
+    if n < b.len() { copy(b.split_at(n).0) } else { copy(b) }
+}
+
+/// The content of a request read whole: the first n bytes, or the chunk data.
+#[total]
+pub fn content_bytes(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.content_of rl.now fields.now b.now }
+{
+    let (kind, n) = framing(rl, fields);
+    if kind == 1 { return first_bytes(b, n); }
+    if kind == 2 { return dechunk(b); }
+    Vec::new()
+}
+
+/// A handler's events for a request read whole: (0, bytes) Data, (1, []) End, (2, []) Abort.
+#[total]
+pub fn body_events(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Vec<(u8, Vec<u8>)>
+    ensures { result ≡ specs.body_events rl.now fields.now b.now }
+{
+    let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+    match h1_gate(rl, fields, b) {
+        Some(_) => out.push((2, Vec::new())),
+        None => {
+            let c = content_bytes(rl, fields, b);
+            if c.len() != 0 { out.push((0, c)); }
+            out.push((1, Vec::new()));
+        }
+    }
+    out
 }
 
 // ---- Hosts and schemes (RFC 9110 7.4, 421) ----
@@ -1646,7 +1797,7 @@ pub fn cont(xs: &[u8]) -> bool
             if b.len() != 0 { return false; }
             match parse_head(h.as_slice()) {
                 None => false,
-                Some(p) => expects(p.0.as_slice(), p.1.as_slice()),
+                Some(p) => expects(p.0.as_slice(), p.1.as_slice()) && reads(p.0.as_slice(), p.1.as_slice()),
             }
         }
     }

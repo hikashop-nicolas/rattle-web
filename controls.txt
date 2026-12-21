@@ -65,7 +65,7 @@ if byte_at(parts(rl).2, 7) == b'0' || cl ||| if false || cl
 # Content-Length above the limit is 413
 if n <= 16384 { (1, n) } else { (3, 10) } ||| if n <= 16385 { (1, n) } else { (3, 10) }
 # a Content-Length value is digits only
-if !(all_digits(v) && v.len() >= 1) { return (3, 3); } ||| if !(v.len() >= 1) { return (3, 3); }
+if is_digit(c) && s.0 != 2 { s.0 = 1; s.2.push(c); return; } ||| if s.0 != 2 { s.0 = 1; s.2.push(c); return; }
 # chunked must be the last coding
 Some(i) => !all_seps(w.split_at(i).0), ||| Some(i) => all_seps(w.split_at(i).0),
 # a chunk extension needs a name after ";"
@@ -852,11 +852,11 @@ tlsweb: slurp(b"/certs/ticketkey\0", &mut gone) ||| slurp(b"/certs/ticketkex\0",
 tlsweb: *gone = raw == -2; ||| *gone = raw < 0;
 tlsweb:             if !gone {\n                return None;\n            } |||             if false {\n                return None;\n            }
 tlsweb: if b.len() != 32 { ||| if b.len() < 32 {
-tlsweb: Some(tls::join_secrets(dk.as_slice(), tls::secret_bytes(b.as_slice()).as_slice())) ||| Some(tls::join_secrets(tls::secret_bytes(b.as_slice()).as_slice(), dk.as_slice()))
-tlsweb:             Some(tls::join_secrets(dk.as_slice(), dk.as_slice())) |||             Some(dk)
+tlsweb: Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(ts.as_slice(), ts.as_slice()).as_slice())) ||| Some(tls::join_secrets(tls::join_secrets(ts.as_slice(), ts.as_slice()).as_slice(), dk.as_slice()))
+tlsweb:             Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(dk.as_slice(), dk.as_slice()).as_slice())) |||             Some(dk)
 tls:     hello_with(rr, rec, chain, d, ts, t) |||     hello_with(rr, rec, chain, d, d, t)
-tls:     let (_, ts) = sk.split_at(32);\n    finish_with(rr, t4, crec, ts, t) |||     let (ts, _) = sk.split_at(32);\n    finish_with(rr, t4, crec, ts, t)
-tls: let p = if modes_ok(ch) { psk_in(ts, ch, q, t) } else { None }; ||| let p = if modes_ok(ch) { psk_in(d, ch, q, t) } else { None };
+tls:     let (_, ts) = sk.split_at(32);\n    let (cur, _) = ts.split_at(32); |||     let (ts, _) = sk.split_at(32);\n    let (cur, _) = ts.split_at(32);
+tls: let p = if modes_ok(ch) { psk_two(ts, ch, q, t) } else { None }; ||| let p = if modes_ok(ch) { psk_two(d, ch, q, t) } else { None };
 tls:     append(copy(a), b)\n} |||     append(copy(b), a)\n}
 # H6 HTTP/2 in tlsweb (branch h2/live): h2 preferred in ALPN, records carry the serve layer's bytes
 tls:     if g { 4 } else if h { 1 } else { 2 } |||     if h { 1 } else if g { 4 } else { 2 }
@@ -920,3 +920,48 @@ const HSTS: &[u8] = b"max-age=86400"; ||| const HSTS: &[u8] = b"max-age=86400; i
                     (out(true, now, f, false, head_m(p.0.as_slice())), true) |||                     (out(false, now, f, false, head_m(p.0.as_slice())), true)
 h2serve:     field(&mut out, b"strict-transport-security", http::hsts());\n ||| 
 h2serve:     field(&mut out, b"strict-transport-security", http::hsts()); |||     field(&mut out, b"Strict-Transport-Security", http::hsts());
+# Ticket key rotation (branch tls/ticket-rotation, O-3): current and previous ticket secrets, new tickets under the current
+tls:     let (cur, _) = ts.split_at(32);\n    finish_with(rr, t4, crec, cur, t) |||     let (_, cur) = ts.split_at(32);\n    finish_with(rr, t4, crec, cur, t)
+tls:         None => psk_in(prev, m, q, t), |||         None => None,
+tls:     match psk_in(cur, m, q, t) { |||     match psk_in(prev, m, q, t) {
+tls:     let (cur, prev) = ts.split_at(32); |||     let (cur, prev) = ts.split_at(16);
+tls:     if sk.len() != 96 {\n        return None;\n    }\n    let (d, ts) = sk.split_at(32); |||     if sk.len() != 64 {\n        return None;\n    }\n    let (d, ts) = sk.split_at(32);
+tls:     if sk.len() != 96 {\n        return None;\n    }\n    let (_, ts) = sk.split_at(32); |||     if sk.len() != 64 {\n        return None;\n    }\n    let (_, ts) = sk.split_at(32);
+tlsweb: return Some(tls::join_secrets(dk.as_slice(), ts.as_slice())); ||| return Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(ts.as_slice(), ts.as_slice()).as_slice()));
+tlsweb: if b.len() == 64 { ||| if b.len() >= 64 {
+tlsweb: Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(ts.as_slice(), ts.as_slice()).as_slice())) ||| Some(tls::join_secrets(dk.as_slice(), tls::join_secrets(ts.as_slice(), dk.as_slice()).as_slice()))
+
+# Close proofs (branch h2/close-proofs): close_notify only once what the serve layer gave after its GOAWAY is sent (Quit2)
+tlsweb:     if k.h2.0.0 == 3 {\n        if k.head.len() > 0 { |||     if k.h2.0.0 == 3 {\n        if k.pend.len() > 0 {
+tlsweb:     if k.h2.0.0 == 3 {\n        if k.head.len() > 0 { |||     if k.h2.0.1 == 3 {\n        if k.head.len() > 0 {
+tlsweb:     if n == 0 && k.h2.0.0 != 3 { |||     if n == 0 && k.h2.0.1 != 3 {
+tlsweb:                 if k.h2.0.0 == 3 {\n                    return pump(k, chain, d, now); |||                 if k.h2.0.1 == 3 {\n                    return pump(k, chain, d, now);
+tlsweb:         if k.head.len() > 0 {\n            return h2_flush(k, chain, d);\n        }\n        // close_notify |||         if k.head.len() > 0 {\n            return 2;\n        }\n        // close_notify
+
+# Request bodies (branch http/request-bodies, BODIES-PLAN.md): Content-Length lists (D2), 417 (D3), handler content (D6), the 30 s cap (D8)
+if s.2.as_slice() == s.1.as_slice() { s.0 = 0; s.2 = Vec::new(); return; } ||| if s.2.len() == s.1.len() { s.0 = 0; s.2 = Vec::new(); return; }
+if s.0 == 0 { *s = (0, Vec::new(), Vec::new(), false); return; } ||| if s.0 == 0 { return; }
+        if s.0 != 0 { s.0 = 2; } |||         if s.0 != 0 { s.0 = 1; }
+if ok && first.len() >= 1 { Some(first) } ||| if ok { Some(first) }
+            put(&mut out, f.1.as_slice());\n            out.push(44); |||             put(&mut out, f.1.as_slice());
+            if n <= 16384 { (1, n) } else { (3, 10) } |||             if n <= 16384 { (1, n) } else { (3, 3) }
+    if byte_at(parts(rl).2, 7) == b'0' { return false; } |||     if byte_at(parts(rl).2, 7) == b'1' { return false; }
+    if n != 1 { return true; } |||     if n > 2 { return true; }
+        Some(v) => !ieq(v, b"100-continue"), |||         Some(v) => v.len() != 12,
+    if expect_bad(rl, fields) { return 15; } |||     if expect_bad(rl, fields) { return 3; }
+        || expect_bad(rl, fields) |||         || false
+    (kind == 1 && n >= 1) || kind == 2 |||     kind == 1 || kind == 2
+Some(p) => expects(p.0.as_slice(), p.1.as_slice()) && reads(p.0.as_slice(), p.1.as_slice()), ||| Some(p) => expects(p.0.as_slice(), p.1.as_slice()),
+const T417: &[u8] = b"Expectation failed: ||| const T417: &[u8] = b"Expectation Failed:
+        else if k == 15 { put_field(out, b"Content-Length", b"65"); } |||         else if k == 15 { put_field(out, b"Content-Length", b"64"); }
+    else if k == 15 { put_status(out, b"417", b"Expectation Failed"); } |||     else if k == 15 { put_status(out, b"400", b"Expectation Failed"); }
+    if s.0 == 1 { out.push(b); } |||     if s.0 == 1 || s.0 == 2 { out.push(b); }
+    if n < b.len() { copy(b.split_at(n).0) } else { copy(b) } |||     if n + 1 < b.len() { copy(b.split_at(n).0) } else { copy(b) }
+    if kind == 1 { return first_bytes(b, n); } |||     if kind == 1 { return copy(b); }
+    if kind == 2 { return dechunk(b); } |||     if kind == 2 { return copy(b); }
+            if c.len() != 0 { out.push((0, c)); } |||             out.push((0, c));
+        Some(_) => out.push((2, Vec::new())), |||         Some(_) => out.push((1, Vec::new())),
+h2serve:     else if k == 15 { bytes(b"417") } |||     else if k == 15 { bytes(b"400") }
+h2serve:         else if k == 15 { field(out, b"content-length", b"65"); } |||         else if k == 15 { field(out, b"content-length", b"64"); }
+tlsweb:     if born < 0x8000_0000_0000_0000 && born + 30 < until { born + 30 } else { until } |||     if born < 0x8000_0000_0000_0000 && born + 31 < until { born + 31 } else { until }
+tlsweb:     if born < 0x8000_0000_0000_0000 && born + 30 < until { born + 30 } else { until } |||     if born < 0x8000_0000_0000_0000 { born + 30 } else { until }
