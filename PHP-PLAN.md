@@ -197,6 +197,8 @@ Every decision was settled with the owner on 2026-12-21.
   content get 411. The site's own `body_max` still applies, to the decoded length: over it the reply is 413, also
   when `body_max` is below 16384 (`len-cap`). A chunked body that does not end within 16384 bytes gets 411
   whatever `body_max` is, since its length is never known. A malformed one gets 400.
+  Amendment (O13): the same over HTTP/2 for DATA without `content-length`: at most 16384 bytes of content are held to
+  their END_STREAM and go to PHP with that length, 16385 get 411, and `body_max` still gives 413.
 - **D15. STDIN in step with the client.** `fcgi::client::request(p, b)` renders the whole request at
   once; P1 splits it into `opening(p)` (BEGIN_REQUEST and the PARAMS stream), `stdin(c)` (one
   STDIN record, `0 < |c| ≤ 16384`) and `stdin_end` (the empty one), and restates `request-order` over
@@ -458,7 +460,7 @@ script, never sent to PHP. This is not what P4 had recommended (a plain 404 for 
 
 ## Decisions settled with the owner after P4 (2026-12-22)
 
-All five as recommended:
+All as recommended (O13 during P5):
 
 - **O8. `Expect: 100-continue` with a small body.** The reader holds a body of at most 16384 bytes whole before it
   looks at the site, so that 100 goes out on the head, before FPM is tried (D17, amended); D17 holds above that size.
@@ -470,14 +472,15 @@ All five as recommended:
   too, so no source can leak and no page comes without its files. No `php` line on a live site before P5.
 - **O12. A client that half-closes its side** (FIN after the request) while PHP runs ends the request, as D25 of
   FCGI-PLAN.md has it for a client that goes away.
+- **O13. A small HTTP/2 body without `content-length`** (D14, amended). Decided: as O5 for HTTP/1.1. At most 16384 bytes
+  are held until END_STREAM, before the lookups, and go to PHP with their number as `CONTENT_LENGTH`; past 16384
+  bytes the answer is 411, whether or not the body came whole, so it does not depend on timing. The wait is under the body
+  deadline (30 s, plus 1 s per 16 KiB; then RST_STREAM) and takes no place at PHP. What a connection can hold this way:
+  at most 65535 bytes over all its streams, since the connection's window is given back only as PHP takes the
+  bytes (`Held` in `h2/proofs/ServeStream.antt`, proved); so not streams times 16384.
 
 ## Open decisions from P5
 
-- **O13. A small HTTP/2 body without `content-length`** (decided by the owner, 2026-12-22: as O5; D14 amended). A stream
-  whose request has content but no length waits for its END_STREAM before the lookup, holding at most 16384 bytes, and
-  goes to PHP with the length it had as `CONTENT_LENGTH`; past 16384 bytes it is 411. The client gets the same answer
-  over both protocols. In the code since P5; 16385 bytes get 411 whether or not they came whole, so the answer
-  does not depend on timing.
 - **O14. The time an HTTP/2 body has, when PHP is the slow one** (open). Over HTTP/1.1 the client's body deadline (30 s
   plus 1 s per 16 KiB, BODIES-PLAN.md D15) counts only while FPM has taken all it was given; else the 60 s of D27 rule.
   Over HTTP/2 that deadline is the `h2` crate's own, and it counts from the head on whatever FPM does. A PHP script that
@@ -636,7 +639,7 @@ All five as recommended:
     (`php-parked`, `php-body-short`, `php-body-whole`, and evaluated cases on real frames).
   - Replies: a head of any length with CONTINUATION frames, content cut to both windows and the frame size, an end, an
     early end (D18) and a broken reply (`ServePhp.antt`): only the end carries END_STREAM, and what is sent is what was given.
-  - O13 is decided (as O5) and not in the code yet: a small body without `content-length`.
+  - O13 is decided (as O5) and not in the code at this point: a small body without `content-length`.
   Left in P5: the PHP streams in tlsweb with `H2Order` restated and the goals of P4 for them, the end of the 404
   stopgap, `tests/h2_php.py`, h2spec with a PHP site, and `release.sh`.
 - 2026-12-22: P5, the tlsweb half. Requests to a site with PHP that come over HTTP/2 go through the same lookups and
@@ -657,7 +660,7 @@ All five as recommended:
     wait (5 s, never renewed).
   - Only tested: the deadlines in real time, fairness between streams and connections, the costs, what PHP itself does, and
     events for a descriptor closed or reused within one epoll batch.
-  - `tests/h2_php.py`, 190 checks against PHP-FPM 8.4 and the stub, h2spec 146 of 146 on a file and on a script of a PHP
+  - `tests/h2_php.py`, 191 checks against PHP-FPM 8.4 and the stub, h2spec 146 of 146 on a file and on a script of a PHP
     site. Its client sends no frame a test did not ask for, so a reply that waits for the client's next frame fails.
     100000 one-byte records of PHP over HTTP/2 cost 200 to 360 ms of CPU, as over HTTP/1.1. `release.sh` runs and requires
     the suite.

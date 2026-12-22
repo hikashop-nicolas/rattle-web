@@ -300,6 +300,7 @@ def bodies(web):
         t.t.sendall(frame(0, 1, s, b"def")); t.run(r.over); check("then all of it", bytes(r.body) == sums(b"abcdef"), r)
         s = [t.head("/sha.php", "POST", end=False) for _ in range(20)]
         for x in s: t.data(x, b"%d" % x, end=False)
+        q = t.ask("/hello.php"); check("twenty bodies that wait take no place at PHP", bytes(q.body) == b"hello from php", q)
         for x in s[::2]: t.reset(x)
         for x in s[1::2]: t.t.sendall(frame(0, 1, x))
         t.run(lambda: all(t.st[x].over() for x in s[1::2]))
