@@ -1,6 +1,8 @@
 // Echo server for HTTP Garden: each request is answered with how the proved
 // reader and parser read it (method, target, version, fields, decoded body).
-// Requests the parser rejects get the web server's own error reply.
+// It follows tlsweb's HTTP/1.1 path over plain TCP: the same reader, 100 (Continue),
+// the streaming test sink at /.rattle/sink, and keep-alive while tlsweb would keep
+// the connection. Requests the parser rejects get the web server's own error reply.
 // Test tool only, never deployed. The writer is total; its output has no proof.
 #![targets("x86_64-linux")]
 
@@ -12,6 +14,16 @@ fn put(out: &mut Vec<u8>, s: &[u8]) {
     let mut rest = s;
     while let Some((&b, tail)) = rest.split_first() {
         out.push(b);
+        rest = tail;
+    }
+}
+
+/// s in ASCII lower case (configured names are lower case, HOSTS-PLAN.md).
+#[total]
+fn put_lower(out: &mut Vec<u8>, s: &[u8]) {
+    let mut rest = s;
+    while let Some((&b, tail)) = rest.split_first() {
+        out.push(http::lower(b));
         rest = tail;
     }
 }
@@ -77,36 +89,12 @@ fn line_parts(rl: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (m, t, v)
 }
 
-/// The content as framed: n bytes, or the chunks' data (the reader already checked the chunked body).
-#[total]
-fn content(kind: u8, n: usize, b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut rest = b;
-    if kind == 1 {
-        let mut left = n;
-        while let Some((&c, tail)) = rest.split_first() {
-            rest = tail;
-            if left > 0 { out.push(c); left -= 1; }
-        }
-        return out;
-    }
-    if kind == 2 {
-        let mut s: http::CState = (0, Vec::new(), 0);
-        while let Some((&c, tail)) = rest.split_first() {
-            rest = tail;
-            if s.0 == 1 { out.push(c); }
-            if s.0 != 5 && s.0 != 6 { http::cstep(&mut s, c); }
-        }
-    }
-    out
-}
-
 /// Whether the reply is the parser's refusal rather than routing (404, 405, an unknown method's 501).
 #[total]
 fn refused(ans: &[u8], kind: u8) -> bool {
     ans.starts_with(b"HTTP/1.1 400") || ans.starts_with(b"HTTP/1.1 413") || ans.starts_with(b"HTTP/1.1 414")
-        || ans.starts_with(b"HTTP/1.1 421") || ans.starts_with(b"HTTP/1.1 431") || ans.starts_with(b"HTTP/1.1 505")
-        || (ans.starts_with(b"HTTP/1.1 501") && kind == 3)
+        || ans.starts_with(b"HTTP/1.1 417") || ans.starts_with(b"HTTP/1.1 421") || ans.starts_with(b"HTTP/1.1 431")
+        || ans.starts_with(b"HTTP/1.1 505") || (ans.starts_with(b"HTTP/1.1 501") && kind == 3)
 }
 
 #[total]
@@ -125,63 +113,186 @@ fn put_fields(out: &mut Vec<u8>, fields: &[(Vec<u8>, Vec<u8>)]) {
     }
 }
 
-/// The reply to everything the reader read: the web server's when it refuses, else the echo.
+/// Garden's JSON for a request the server accepts, with its content; Content-Length framed, and
+/// Connection: close unless the connection stays open.
 #[total]
-fn echo(now: u64, xs: &[u8]) -> Vec<u8> {
-    let ans = http::answer(now, xs);
-    let Some((h, b)) = http::split_head(xs) else { return ans; };
-    let Some(p) = http::parse_head(h.as_slice()) else { return ans; };
-    let (kind, n) = http::framing(p.0.as_slice(), p.1.as_slice());
-    if refused(ans.as_slice(), kind) { return ans; }
-    let (m, t, v) = line_parts(p.0.as_slice());
+fn echo_json(keep: bool, h: &http::Head, body: &[u8]) -> Vec<u8> {
+    let (m, t, v) = line_parts(h.0.as_slice());
+    let mut js = Vec::new();
+    put(&mut js, b"{\"headers\":[");
+    put_fields(&mut js, h.1.as_slice());
+    js.push(93);
+    put_member(&mut js, b"body", body);
+    put_member(&mut js, b"method", m.as_slice());
+    put_member(&mut js, b"uri", t.as_slice());
+    put_member(&mut js, b"version", v.as_slice());
+    js.push(125);
     let mut out = Vec::new();
-    put(&mut out, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"headers\":[");
-    put_fields(&mut out, p.1.as_slice());
-    out.push(93);
-    put_member(&mut out, b"body", content(kind, n, b).as_slice());
-    put_member(&mut out, b"method", m.as_slice());
-    put_member(&mut out, b"uri", t.as_slice());
-    put_member(&mut out, b"version", v.as_slice());
-    out.push(125);
+    put(&mut out, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
+    put(&mut out, http::site::decs(js.len() as u64).as_slice());
+    if !keep { put(&mut out, b"\r\nConnection: close"); }
+    put(&mut out, b"\r\n\r\n");
+    put(&mut out, js.as_slice());
     out
 }
 
-/// The web server's reader: one byte at a time until the proved reader stops.
-#[unconfined]
-fn receive(fd: u32, bound: usize) -> Option<Vec<u8>> {
-    let mut head = Vec::new();
-    let mut state = http::reader();
-    while head.len() < bound {
-        let mut byte = [0u8; 1];
-        match io::read(fd, &mut byte) {
-            Err(_) => return None,
-            Ok(n) => {
-                if n == 0 { return Some(head); }
-                head.push(byte[0]);
-                if http::advance(&mut state, head.as_slice()) { return Some(head); }
-            }
-        }
+/// The authority of an absolute-form target ("http://" or "https://", any case), up to "/", "?" or "#".
+#[total]
+fn authority(t: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = if t.len() >= 7 && http::ieq(t.split_at(7).0, b"http://") { t.split_at(7).1 }
+        else if t.len() >= 8 && http::ieq(t.split_at(8).0, b"https://") { t.split_at(8).1 }
+        else { return None; };
+    let mut out = Vec::new();
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 47 || c == 63 || c == 35 { break; }
+        out.push(c);
     }
-    Some(head)
+    Some(out)
+}
+
+/// The names of a tlsweb whose one site is named after the request's own host, so that host routing
+/// (421, HOSTS-PLAN.md) never answers in place of the parser: ["", host, ""] (no SNI tag, one site),
+/// the host lower-cased as a config's names are.
+#[total]
+fn names_for(xs: &[u8]) -> Vec<Vec<u8>> {
+    let mut ns: Vec<Vec<u8>> = Vec::new();
+    let Some((h, _)) = http::split_head(xs) else { return ns; };
+    let Some(p) = http::parse_head(h.as_slice()) else { return ns; };
+    let (_, t, _) = line_parts(p.0.as_slice());
+    let a = match authority(t.as_slice()) {
+        Some(a) => a,
+        None => match http::first_named(p.1.as_slice(), b"host") {
+            None => return ns,
+            Some(v) => { let mut w = Vec::new(); put(&mut w, v); w }
+        },
+    };
+    let mut n = Vec::new();
+    put_lower(&mut n, http::trim_dot(http::host_name(a.as_slice())));
+    ns.push(Vec::new());
+    ns.push(n);
+    ns.push(Vec::new());
+    ns
+}
+
+/// A request read whole by the web server's reader (body_max): its reply as tlsweb's reply decides it
+/// for a site named after the request's host (the refusal unchanged, else the echo of the content as
+/// content_bytes frames it), and whether the connection stays open.
+#[total]
+fn whole(now: u64, xs: &[u8]) -> (Vec<u8>, bool) {
+    let ns = names_for(xs);
+    let (ans, keep) = http::reply(ns.as_slice(), now, xs);
+    let Some((h, b)) = http::split_head(xs) else { return (ans, keep); };
+    let Some(p) = http::parse_head(h.as_slice()) else { return (ans, keep); };
+    let (kind, _) = http::framing(p.0.as_slice(), p.1.as_slice());
+    if refused(ans.as_slice(), kind) { return (ans, keep); }
+    let c = http::content_bytes(p.0.as_slice(), p.1.as_slice(), b);
+    (echo_json(keep, &p, c.as_slice()), keep)
 }
 
 #[unconfined]
-fn serve(fd: u32) {
-    let Some(xs) = receive(fd, 24576) else { return; };
+fn after(v: &[u8], n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if n < v.len() { out.extend_from_copies(v.split_at(n).1); }
+    out
+}
+
+/// One read of at most 4096 bytes onto pend; false at end of input or on an error (the 1 s timeout).
+#[unconfined]
+fn fill(fd: u32, pend: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 4096];
+    match io::read(fd, &mut buf) {
+        Err(_) => false,
+        Ok(n) => {
+            if n == 0 || n > 4096 { return false; }
+            pend.extend_from_copies(buf.as_slice().split_at(n).0);
+            true
+        }
+    }
+}
+
+/// tlsweb's absorb: the bytes of pend go to the head through the proved reader until it stops; what it
+/// does not take stays in pend. Whether the head is full.
+#[unconfined]
+fn absorb(head: &mut Vec<u8>, state: &mut http::RState, pend: &mut Vec<u8>) -> bool {
+    let mut used: usize = 0;
+    let mut full = false;
+    while used < pend.len() && !full {
+        head.push(pend[used]);
+        used += 1;
+        full = http::advance(state, head.as_slice()) || head.len() >= 24576;
+    }
+    *pend = after(pend.as_slice(), used);
+    full
+}
+
+/// tlsweb's test sink (BODIES-PLAN.md D16), with the content echoed instead of dropped: the streaming
+/// decoder (bfeed under STREAM_MAX) takes the bytes after the head as they come. Always closes.
+#[unconfined]
+fn sink(fd: u32, f: (u8, usize), b: Vec<u8>, pend: &mut Vec<u8>, h: &http::Head) -> Vec<u8> {
+    let mut bs = http::sstart(f);
+    let mut buf = b;
+    buf.extend_from_copies(pend.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let used = http::bfeed(http::STREAM_MAX, &mut bs, buf.as_slice(), http::STREAM_MAX, &mut out);
+        buf = after(buf.as_slice(), used);
+        if bs.0 != 1 && bs.0 != 2 { break; }
+        if !fill(fd, &mut buf) { break; }
+    }
     let mut clock = [0u8; 16];
     linux::clock_gettime(0, &mut clock);
-    let bytes = echo(http::secs_of(&clock), xs.as_slice());
-    let _ = io::write_all(fd, bytes.as_slice());
+    if bs.0 == 3 { echo_json(false, h, out.as_slice()) } else { http::sink_out(http::secs_of(&clock), &bs) }
+}
+
+/// The requests of one connection, as tlsweb's HTTP/1.1 path serves them: the reader reads each head,
+/// 100 (Continue) is sent when the head waits for it, the sink streams, and the connection stays open
+/// while tlsweb's reply keeps it (at most 32 requests).
+#[unconfined]
+fn serve(fd: u32) {
+    let mut pend: Vec<u8> = Vec::new();
+    let mut served: usize = 0;
+    while served < 32 {
+        served += 1;
+        let mut head: Vec<u8> = Vec::new();
+        let mut state = http::reader();
+        let mut eof = false;
+        loop {
+            let was = http::cont(head.as_slice());
+            if absorb(&mut head, &mut state, &mut pend) { break; }
+            if !was && http::cont(head.as_slice()) {
+                let cb = http::continue_bytes();
+                match io::write_all(fd, cb.as_slice()) { Err(_) => return, Ok(()) => {} }
+            }
+            if !fill(fd, &mut pend) { eof = true; break; }
+        }
+        if eof && head.len() == 0 { return; }
+        match http::sink_head(head.as_slice()) {
+            None => {}
+            Some((f, b)) => {
+                let Some((h, _)) = http::split_head(head.as_slice()) else { return; };
+                let Some(p) = http::parse_head(h.as_slice()) else { return; };
+                let bytes = sink(fd, f, b, &mut pend, &p);
+                let _ = io::write_all(fd, bytes.as_slice());
+                return;
+            }
+        }
+        let mut clock = [0u8; 16];
+        linux::clock_gettime(0, &mut clock);
+        let (bytes, keep) = whole(http::secs_of(&clock), head.as_slice());
+        match io::write_all(fd, bytes.as_slice()) { Err(_) => return, Ok(()) => {} }
+        if !keep || eof { return; }
+    }
 }
 
 // The web server's lingering close.
 #[unconfined]
 fn linger(fd: u32) {
     linux::shutdown(fd, 1);
-    let mut sink = [0u8; 4096];
+    let mut waste = [0u8; 4096];
     let mut done: usize = 0;
     while done < 16 {
-        match io::read(fd, &mut sink) {
+        match io::read(fd, &mut waste) {
             Err(_) => return,
             Ok(n) => { if n == 0 { return; } }
         }
@@ -189,7 +300,7 @@ fn linger(fd: u32) {
     }
 }
 
-// Listens on 0.0.0.0:8080 and serves one request per connection, forever.
+// Listens on 0.0.0.0:8080 and serves one connection at a time, forever.
 #[unconfined]
 fn main() -> u8 {
     let raw = linux::socket(2, 1, 0);

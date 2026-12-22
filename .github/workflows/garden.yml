@@ -1,0 +1,142 @@
+# HTTP Garden differential (docs/garden.md): the garden/ echo, which reads requests with tlsweb's
+# HTTP/1.1 reader and framing, against Garden's reference servers built from source, over the fixed
+# corpus conformance/garden-corpus.tsv. Fails on a discrepancy that conformance/garden-known.tsv
+# does not triage.
+#   push to main, or a branch that changes http/, garden/ or the Garden files against main: runs
+#   workflow_dispatch: any ref
+# The reference images are cached under the Garden commit and the list of references.
+name: HTTP Garden
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to check (empty = the one selected above)
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: garden-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+env:
+  RW_JOBS: "4"
+  GARDEN_REPO: https://github.com/narfindustries/http-garden
+  GARDEN_COMMIT: b417e806c1b15e8ea0b9312f81a91fbdcbc7a83e
+  GARDEN_REFS: nginx,apache_httpd,go_stdlib,hyper,gunicorn
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ inputs.ref || github.sha }}
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          if [[ $EVENT == workflow_dispatch || $REF == refs/heads/main ]]; then run=true
+          elif git diff --name-only "$(git merge-base origin/main HEAD)" HEAD \
+              | grep -qE '^(http/|garden/|garden\.sh$|conformance/garden|docs/garden\.md$|\.github/workflows/garden\.yml$)'; then run=true
+          else run=false; fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
+  garden:
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: ./.github/actions/toolchain
+        with:
+          devbox: "true"
+      - name: Garden checkout
+        run: |
+          git clone -q "$GARDEN_REPO" /mnt/rw-cache/http-garden
+          git -C /mnt/rw-cache/http-garden checkout -q "$GARDEN_COMMIT"
+          python3 -m venv /mnt/rw-cache/garden-venv
+          /mnt/rw-cache/garden-venv/bin/pip install -q docker pyyaml
+          echo "key=garden-images-$GARDEN_COMMIT-${GARDEN_REFS//,/-}-v1" >> "$GITHUB_OUTPUT"
+        id: garden
+      - id: images
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /mnt/rw-cache/garden-images.tar.zst
+          key: ${{ steps.garden.outputs.key }}
+      - name: Reference servers
+        env:
+          HIT: ${{ steps.images.outputs.cache-hit }}
+        run: |
+          start=$(date +%s); f=/mnt/rw-cache/garden-images.tar.zst
+          imgs=$(tr , '\n' <<<"$GARDEN_REFS" | sed 's/^/http-garden-/')
+          if [[ $HIT == true ]]; then
+            zstd -dc "$f" | docker load
+            echo "references: restored $(du -h "$f" | cut -f1) in $(( $(date +%s) - start ))s" | tee -a /mnt/rw-cache/garden-times.txt
+          else
+            cd /mnt/rw-cache/http-garden
+            docker build -q images/http-garden-soil -t http-garden-soil
+            docker compose -p http-garden build ${GARDEN_REFS//,/ }
+            echo "references: built from source in $(( $(date +%s) - start ))s" | tee -a /mnt/rw-cache/garden-times.txt
+            docker save $imgs | zstd -q -T0 -3 -o "$f"
+            echo "references: archive $(du -h "$f" | cut -f1)"
+          fi
+      - if: steps.images.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: /mnt/rw-cache/garden-images.tar.zst
+          key: ${{ steps.garden.outputs.key }}
+      - name: Echo server (./garden.sh)
+        run: |
+          rm -f /mnt/rw-cache/garden-images.tar.zst /mnt/rw-cache/build.tar.zst
+          start=$(date +%s)
+          ./garden.sh
+          echo "echo: built in $(( $(date +%s) - start ))s, sha256 $(sha256sum out/garden | cut -c1-16)" | tee -a /mnt/rw-cache/garden-times.txt
+      - name: Start servers
+        run: |
+          cd /mnt/rw-cache/http-garden
+          docker compose -p http-garden up -d --no-build ${GARDEN_REFS//,/ }
+          # Garden maps containers on its network by their compose service label.
+          docker run -d --name rattle-echo --network http-garden_default --label com.docker.compose.service=rattle-echo \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/out/garden,target=/garden,readonly" \
+            debian:trixie-slim /garden
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rattle-echo)
+          echo "ECHO_IP=$ip" >> "$GITHUB_ENV"
+          for i in $(seq 60); do
+            ok=1
+            for c in rattle-echo $(docker compose -p http-garden ps -q); do
+              a=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$c")
+              p=80; [[ $c == rattle-echo ]] && p=8080
+              timeout 1 bash -c "exec 3<>/dev/tcp/$a/$p" 2>/dev/null || ok=0
+            done
+            [[ $ok == 1 ]] && break; sleep 1
+          done
+          docker ps --format '{{.Names}} {{.Status}}'
+      - name: Differential run
+        run: |
+          start=$(date +%s)
+          set +e
+          /mnt/rw-cache/garden-venv/bin/python -I conformance/garden_diff.py /mnt/rw-cache/http-garden "$ECHO_IP" logs/garden --refs "$GARDEN_REFS"
+          rc=$?
+          set -e
+          echo "corpus: ran in $(( $(date +%s) - start ))s" | tee -a /mnt/rw-cache/garden-times.txt
+          { cat logs/garden/report.md; echo; echo '```'; cat /mnt/rw-cache/garden-times.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cp /mnt/rw-cache/garden-times.txt logs/garden/
+          exit $rc
+      - if: always()
+        run: docker logs rattle-echo > logs/garden/echo.log 2>&1 || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: garden-${{ github.sha }}
+          path: logs/garden/
+          retention-days: 30
