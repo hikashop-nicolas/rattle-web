@@ -9,6 +9,7 @@ are removed at the end. The second container runs this same file with "client". 
 if any fails. Takes about 70 s: the 60 s limit of a silent PHP (504) is one of the checks.
 """
 import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.parse
+from urllib.parse import quote
 
 FPM = "php:8.4-fpm@sha256:cac1a98c3857bd820ae1d73d09a12e959dfa33fb4c6c1333cf8b2229a52ee25f"
 CHECK = "rattle-web-check:3237c14"
@@ -164,6 +165,7 @@ def dial(rcvbuf=None):
         s.settimeout(90)
         if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         try:
+            s.bind(("127.0.0.2", 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
             s.connect(("127.0.0.1", 8443))
             return ctx.wrap_socket(s, server_hostname=None)
         except (ConnectionRefusedError, ConnectionResetError):
@@ -401,11 +403,13 @@ def dispatch(web):
     e = json.loads(text("/env.php/in%20fo?a=1&b=%32", extra="Proxy: evil\r\nX-Two: 1\r\nX-Two: 2\r\nCookie: k=v\r\nContent-Type: text/x\r\n"))
     want = {"SCRIPT_FILENAME": "/srv/www/env.php", "SCRIPT_NAME": "/env.php", "PATH_INFO": "/in fo", "QUERY_STRING": "a=1&b=%32",
             "REQUEST_URI": "/env.php/in%20fo?a=1&b=%32", "DOCUMENT_ROOT": "/srv/www", "SERVER_NAME": "localhost", "SERVER_PORT": "443",
-            "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "127.0.0.1", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
+            "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "127.0.0.2", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
             "GATEWAY_INTERFACE": "CGI/1.1", "HTTP_HOST": "localhost", "HTTP_COOKIE": "k=v"}
     for k, v in want.items(): check(f"param {k}", e.get(k) == v, e.get(k))
     check("param REMOTE_PORT", e.get("REMOTE_PORT", "").isdigit() and int(e["REMOTE_PORT"]) > 1023, e.get("REMOTE_PORT"))
     check("no HTTP_PROXY", "HTTP_PROXY" not in e)
+    again = json.loads(text(quote(e["SCRIPT_NAME"] + e["PATH_INFO"]) + "?" + e["QUERY_STRING"]))  # RFC 3875 3.3: the Script-URI
+    check("the Script-URI gives the same script and path info", all(again.get(k) == e.get(k) for k in ("SCRIPT_NAME", "PATH_INFO", "QUERY_STRING", "SCRIPT_FILENAME")), again)
     check("two fields of one name", e.get("HTTP_X_TWO") in ("1, 2", "1,2"), e.get("HTTP_X_TWO"))
     check("no CONTENT_TYPE without content", e.get("CONTENT_TYPE", "") == "" and "HTTP_CONTENT_TYPE" not in e, e.get("CONTENT_TYPE"))
     e = json.loads(text("/env.php", method="POST", body=b"abc", extra="Content-Type: text/x\r\n"))

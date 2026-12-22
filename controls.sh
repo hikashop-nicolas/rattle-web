@@ -8,15 +8,18 @@
 # Lines in FILE: [prefix: ]<old text> ||| <new text> ("\n" for a newline). The prefix picks the
 # file and the trial (table below); no prefix means http/src/lib.rt with dev.sh.
 # To add a source file, add one row to the table.
+# prefix@NAME: the proof named NAME (in another .antt file) must be among what fails. A mutation of a spec (specs/*.antt) needs it: it shows that the theorem can fail, not only
+# that the code no longer meets the spec.
 #
 # Every control ends as exactly one of:
 #   refused   the trial failed with a checker diagnostic in the mutated crate
 #             (kind "proof": unproved goals or a failed equation; kind "compile": only type or
 #             name errors, so the contract is guarded by typing alone)
 #   survived  the trial passed: the contract does not catch this mutation
+#   elsewhere (prefix@NAME only) refused, but NAME itself did not fail
 #   harness   anything else (missing script, lock or Docker failure, timeout, no diagnostic,
 #             diagnostics only in other crates, a mutation that does not apply)
-# Survivors, harness errors and setup failures make the run fail.
+# Survivors, elsewhere, harness errors and setup failures make the run fail.
 #
 # Mutations go to a disposable snapshot of this checkout (tracked and untracked sources), never
 # to the checkout itself: editing or merging here during a run is safe, and an interruption
@@ -50,7 +53,18 @@ targets=("|          http/src/lib.rt       ./dev.sh"
          "fcgicgi|   fcgi/src/cgi.rt       ./fcgidev.sh"
          "fcgiup|    fcgi/src/up.rt        ./fcgidev.sh"
          "target|    http/proofs/Target.antt ./dev.sh"
-         "h2size|    h2/proofs/Size.antt   ./h2dev.sh")
+         "h2size|    h2/proofs/Size.antt   ./h2dev.sh"
+         "phpspec|   http/specs/Php.antt   ./dev.sh"
+         "sitespec|  http/specs/Site.antt  ./dev.sh"
+         "preqspec|  http/specs/Preq.antt  ./dev.sh"
+         "prepspec|  http/specs/Prep.antt  ./dev.sh"
+         "clientspec| fcgi/specs/Client.antt ./fcgidev.sh"
+         "cgispec|   fcgi/specs/Cgi.antt   ./fcgidev.sh"
+         "upspec|    fcgi/specs/Up.antt    ./fcgidev.sh"
+         "servespec| h2/specs/Serve.antt   ./h2dev.sh"
+         "model|     tlsweb/specs/Lib.antt ./tlswebdev.sh"
+         "planspec|  tlsweb/specs/Plan.antt ./tlswebdev.sh"
+         "stagespec| tlsweb/specs/Php.antt ./tlswebdev.sh")
 
 die() { echo "controls: setup failed: $*" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -60,7 +74,7 @@ while [[ $# -gt 0 ]]; do
         --log-dir) [[ $# -ge 2 ]] || die "--log-dir needs a directory"; logdir="$2"; shift 2 ;;
         --lines) [[ $# -ge 2 ]] || die "--lines needs a list"; lines="$2"; shift 2 ;;
         --slice) [[ $# -ge 2 ]] || die "--slice needs K/N"; slice="$2"; shift 2 ;;
-        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) break ;;
     esac
 done
@@ -147,11 +161,11 @@ run_trial() {
     return $status
 }
 
-# classify STATUS LOG FILE -> "outcome<TAB>kind<TAB>reason"
+# classify STATUS LOG FILE NAME TREE -> "outcome<TAB>kind<TAB>reason"
 classify() {
     python3 - "$@" <<'PY'
 import re, sys
-status, log, f = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+status, log, f, name, tree = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 text = open(log, errors="replace").read()
 lines = text.splitlines()
 def out(o, k, r): print(f"{o}\t{k}\t{' '.join(r.split())[:300]}"); sys.exit(0)
@@ -189,6 +203,20 @@ if not mine:
     tail = next((l for l in reversed(lines) if l.strip()), "")
     out("harness", "-", f"exit {status}; no checker diagnostic; last line: {tail}")
 proof = [(m, l) for m, l in mine if goal.search(m) or (l and l.split(":")[0].endswith(".antt") and not typing.search(m))]
+if name != "-":
+    # The declaration a diagnostic is in: the last line at or above it that starts in column 0.
+    def within(l):
+        path, n = l.split(":")[0], int(l.split(":")[1])
+        if path == f or not path.endswith(".antt"): return None
+        src = open(f"{tree}/{path}").read().split("\n")[:n]
+        for t in reversed(src):
+            d = re.match(r"(?:pub )?(?:abbrev )?(?:pub )?(?:data )?([^\s:(){}]+)", t)
+            if d and not t.startswith("--"): return d.group(1)
+    at = {}
+    for m, l in proof:
+        if l: at.setdefault(within(l), (m, l))
+    if name in at: out("refused", "proof", f"{at[name][0]} @ {at[name][1]} in {name}")
+    out("elsewhere", "-", f"not in {name}; fails in: " + (", ".join(sorted(k for k in at if k)) or mine[0][1] or "?"))
 m, l = (proof or mine)[0]
 out("refused", "proof" if proof else "compile", f"{m} @ {l or 'no location'}")
 PY
@@ -200,13 +228,17 @@ n=0; trials=""
 while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
     [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
-    raw="$line"; file=http/src/lib.rt; check=./dev.sh
+    raw="$line"; file=http/src/lib.rt; check=./dev.sh; name=-
+    if [[ "$line" =~ ^([a-z0-9]+)@([^\ :]+):\ (.*)$ ]]; then
+        name="${BASH_REMATCH[2]}"; line="${BASH_REMATCH[1]}: ${BASH_REMATCH[3]}"
+    fi
     for t in "${targets[@]}"; do
         p="${t%%|*}"; read -r f c <<<"${t#*|}"
         if [[ -n "$p" && "$line" == "$p: "* ]]; then line="${line#"$p: "}"; file=$f; check=$c; break; fi
     done
     id="L$n-$(printf '%s' "$raw" | shasum | cut -c1-8)"
-    printf '%s\t%s\t%s\t%s\n' "$id" "$file" "$check" "$line" >> "$work/plan"
+    [[ "$file" != */specs/* || "$name" != - ]] || die "line $n mutates a spec: say which proof must fail (prefix@NAME)"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$file" "$check" "$name" "$line" >> "$work/plan"
     [[ " $trials " == *" $check "* ]] || trials="$trials $check"
 done < "$work/controls.txt"
 # Selection: --lines keeps the listed lines, --slice a contiguous K-th of the plan sorted by trial.
@@ -259,7 +291,7 @@ done
 # --- mutants -------------------------------------------------------------------------------
 printf 'id\toutcome\tkind\tfile\ttrial\trevision\treason\n' > "$logdir/results.tsv"
 i=0
-while IFS=$'\t' read -r id file check line; do
+while IFS=$'\t' read -r id file check name line; do
     i=$((i + 1))
     old="${line%% ||| *}"; new="${line#* ||| }"
     clog="$logdir/$id.log"
@@ -280,7 +312,7 @@ open(p, "w", newline="").write(s.replace(o, n))' > "$clog" 2>&1; then
             res=$(printf 'harness\t-\tmutation does not apply: %s' "$(tail -1 "$clog")")
         else
             run_trial "$check" "$clog"; st=$?
-            res=$(classify "$st" "$clog" "$file") || res=$(printf 'harness\t-\tclassifier failed')
+            res=$(classify "$st" "$clog" "$file" "$name" "$work/tree") || res=$(printf 'harness\t-\tclassifier failed')
         fi
         cp "$work/base/$file" "$tree"
     fi
@@ -295,11 +327,11 @@ done < "$work/plan"
 # --- summary -------------------------------------------------------------------------------
 {
     echo "controls: $total from $ctl${sel:+ (${sel# })} at $rev"
-    for o in refused survived harness; do
+    for o in refused survived elsewhere harness; do
         echo "$o: $(awk -F'\t' -v o="$o" 'NR > 1 && $2 == o' "$logdir/results.tsv" | wc -l | tr -d ' ')"
     done
     echo "refused by compile errors only: $(awk -F'\t' 'NR > 1 && $3 == "compile"' "$logdir/results.tsv" | wc -l | tr -d ' ')"
-    for o in survived harness; do
+    for o in survived elsewhere harness; do
         awk -F'\t' -v o="$o" 'NR > 1 && $2 == o { print o ": " $1 " " $4 ": " $7 }' "$logdir/results.tsv"
     done
     awk -F'\t' 'NR > 1 && $3 == "compile" { print "compile-only: " $1 " " $4 ": " $7 }' "$logdir/results.tsv"

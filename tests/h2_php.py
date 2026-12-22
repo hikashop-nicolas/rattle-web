@@ -8,6 +8,7 @@ here sends no frame a test did not ask for, but for window updates where a test 
 send more, which hides a reply that waits for the client's next frame). Takes about 90 s, for the 60 s limit of PHP.
 """
 import hashlib, json, os, random, re, socket, ssl, struct, subprocess, sys, threading, time
+from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tlsweb_php as P
 from tlsweb_php import check, cpu, rss, sums, OK
@@ -87,6 +88,7 @@ class H2:
         for _ in range(200):
             s = socket.socket(); s.settimeout(wait)
             if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            s.bind(("127.0.0.2", 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
             try: s.connect(("127.0.0.1", 8443)); break
             except (ConnectionRefusedError, ConnectionResetError): s.close(); time.sleep(.05)
         self.t = c.wrap_socket(s, server_hostname=None)
@@ -236,11 +238,13 @@ def dispatch(web):
     e = json.loads(text("/env.php/in%20fo?a=1&b=%32", extra=[("proxy", "evil"), ("x-two", "1"), ("x-two", "2"), ("cookie", "k=v"), ("cookie", "l=w"), ("cookie", "m=x"), ("content-type", "text/x")]))
     want = {"SCRIPT_FILENAME": "/srv/www/env.php", "SCRIPT_NAME": "/env.php", "PATH_INFO": "/in fo", "QUERY_STRING": "a=1&b=%32",
             "REQUEST_URI": "/env.php/in%20fo?a=1&b=%32", "DOCUMENT_ROOT": "/srv/www", "SERVER_NAME": "localhost", "SERVER_PORT": "443",
-            "SERVER_PROTOCOL": "HTTP/2.0", "REMOTE_ADDR": "127.0.0.1", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
+            "SERVER_PROTOCOL": "HTTP/2.0", "REMOTE_ADDR": "127.0.0.2", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
             "GATEWAY_INTERFACE": "CGI/1.1", "HTTP_HOST": "localhost", "HTTP_COOKIE": "k=v; l=w; m=x"}
     for k, v in want.items(): check(f"param {k}", e.get(k) == v, e.get(k))
     check("param REMOTE_PORT", e.get("REMOTE_PORT", "").isdigit() and int(e["REMOTE_PORT"]) > 1023, e.get("REMOTE_PORT"))
     check("no HTTP_PROXY, and no pseudo-field", "HTTP_PROXY" not in e and not [k for k in e if ":" in k or k.startswith("HTTP__")], sorted(e))
+    again = json.loads(text(quote(e["SCRIPT_NAME"] + e["PATH_INFO"]) + "?" + e["QUERY_STRING"]))  # RFC 3875 3.3: the Script-URI
+    check("the Script-URI gives the same script and path info", all(again.get(k) == e.get(k) for k in ("SCRIPT_NAME", "PATH_INFO", "QUERY_STRING", "SCRIPT_FILENAME")), again)
     check("two fields of one name", e.get("HTTP_X_TWO") in ("1, 2", "1,2"), e.get("HTTP_X_TWO"))
     check("no CONTENT_TYPE without content", e.get("CONTENT_TYPE", "") == "" and "HTTP_CONTENT_TYPE" not in e, e.get("CONTENT_TYPE"))
     e = json.loads(text("/env.php", method="POST", body=b"abc", extra=[("content-type", "text/x")]))
