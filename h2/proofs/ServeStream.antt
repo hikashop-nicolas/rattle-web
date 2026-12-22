@@ -1,0 +1,204 @@
+-- Request bodies over HTTP/2 (BODIES-PLAN.md D14, D15, D17): what handlers have still to take stays
+-- within the window we advertised (65535 per connection), DATA a streaming handler keeps is given back
+-- only when it takes it, and an overdue body is reset with CANCEL.
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from native.List use length-drop, length-append
+from Rattle.h2.specs.Engine use St, Ev, f_rst, recv, cwun
+from Rattle.h2.specs use Fr
+from Rattle.h2.specs.Serve use C, Rq, R, Fld, complete, reply_q, pick, with_rqs, with_eng, answer, malformed, cut, open_rq,
+    on_block, on_trailers, on_refused, on_body, on_event, live_q, pump, step, stale, note, tail, dec_c, expire, cancel,
+    finish_rq, once, sreset, ends, push_q, to_once, add_len, take_q, sk_of, qsum, on_time, late, overdue, rsts, consume,
+    taken, credit, new_rq, idle, ev_bytes
+from Rattle.h2.crate.proofs.ServeTheorems use bool-cases, opt-fs, answer-keeps, reply_q-keeps, complete-takes
+from Rattle.http.specs use stream_max
+
+-- ---- held-bounded (D17): the bytes handlers hold ----
+
+abbrev pub Held : C → Type 0
+Held d = qsum d.1 ≤ 65535
+
+pub qsum-append : (xs ys : List Rq) → qsum (xs ++ ys) ≡ qsum xs + qsum ys
+qsum-append [] ys = grind
+qsum-append (x ∷ xs) ys = grind (qsum-append xs ys)
+
+pub qsum-pick : (s : ℕ) (qs : List Rq) → qsum (pick s qs).1 ≤ qsum qs
+qsum-pick s [] = grind
+qsum-pick s (q ∷ qs) = grind (qsum-pick s qs)
+
+pub qsum-add : (s n : ℕ) (qs : List Rq) → qsum (add_len s n qs) ≡ qsum qs
+qsum-add s n [] = grind
+qsum-add s n (q ∷ qs) = grind (qsum-add s n qs)
+
+pub qsum-ends : (s : ℕ) (qs : List Rq) → qsum (ends s qs) ≡ qsum qs
+qsum-ends s [] = grind
+qsum-ends s (q ∷ qs) = grind (qsum-ends s qs)
+
+pub qsum-once : (s n : ℕ) (qs : List Rq) → qsum (to_once s n qs) ≤ qsum qs
+qsum-once s n [] = grind
+qsum-once s n (q ∷ qs) = grind (qsum-once s n qs)
+
+pub qsum-take : (s n : ℕ) (qs : List Rq) → qsum (take_q s n qs) ≤ qsum qs
+qsum-take s n [] = grind
+qsum-take s n (q ∷ qs) = grind (qsum-take s n qs, length-drop n q.4.0)
+
+pub qsum-push : (s : ℕ) (b : List ℕ) (qs : List Rq) → qsum (push_q s b qs) ≤ qsum qs + length b
+qsum-push s b [] = grind
+qsum-push s b (q ∷ qs) = grind (qsum-push s b qs, length-append q.4.0 b)
+
+pub qsum-live : (st : St) (qs : List Rq) → qsum (live_q st qs) ≤ qsum qs
+qsum-live st [] = grind
+qsum-live st (q ∷ qs) = grind (qsum-live st qs)
+
+pub qsum-on_time : (now : ℕ) (qs : List Rq) → qsum (on_time now qs) ≤ qsum qs
+qsum-on_time now [] = grind
+qsum-on_time now (q ∷ qs) = grind (qsum-on_time now qs)
+
+pub complete-held : (c : C) (s now : ℕ) → Held c → Held (complete c s now).1
+complete-held c s now h = grind (h, (complete-takes c s now).0, qsum-pick s c.1)
+
+pub finish-held : (c : C) (s now : ℕ) → Held c → Held (finish_rq c s now).1
+finish-held c s now h = elim (bool-cases (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0))) [
+    inl d ↦ grind (d, h, qsum-ends s c.1)
+  | inr n ↦ grind (n, complete-held c s now h) ]
+
+pub once-held : (c : C) (now s e n : ℕ) → Held c → Held (once c now s e n).1
+once-held c now s e n h = elim (bool-cases (eqb e 1)) [
+    inl e1 ↦ grind (e1, complete-held c s now h)
+  | inr e0 ↦ grind (e0, h) ]
+
+pub open-held : (c : C) (now s e : ℕ) (fs : List Fld) → Held c → Held (open_rq c now s e fs).1
+open-held c now s e fs h =
+    let q : qsum (c.1 ++ (new_rq c now s fs ∷ [])) ≡ qsum c.1 = grind (qsum-append c.1 (new_rq c now s fs ∷ [])) in
+    elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ grind (e1, complete-held (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now (grind (q, h)))
+      | inr e0 ↦ grind (e0, q, h) ]
+
+pub block-held : (c : C) (now s e : ℕ) → Held c → Held (on_block c now s e).1
+block-held c now s e h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ grind (n, h)
+  | inr d ↦ elim (bool-cases (ltb c.7 s)) [
+        inl lt ↦ grind (d.1, lt, open-held (dec_c c).1 now s e d.0 (grind (h)))
+      | inr ge ↦ grind (d.1, ge, h) ] ]
+
+pub trailers-held : (c : C) (now s e : ℕ) → Held c → Held (on_trailers c now s e).1
+trailers-held c now s e h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ grind (n, h)
+  | inr d ↦ elim (bool-cases (eqb e 1 && Rattle.h2.specs.Serve.regulars d.0)) [
+        inl ok ↦ grind (d.1, ok, finish-held (dec_c c).1 s now (grind (h)))
+      | inr bad ↦ grind (d.1, bad, h) ] ]
+
+pub refused-held : (c : C) → Held c → Held (on_refused c).1
+refused-held c h = elim (opt-fs (dec_c c).0) [ inl n ↦ grind (n, h) | inr d ↦ grind (d.1, h) ]
+
+-- A streaming handler's bytes are kept only while the connection's total stays within 65535; past it the
+-- connection ends (FLOW_CONTROL_ERROR), so a client that ignores our window cannot make us hold more.
+pub body-held : (c : C) (now s e : ℕ) (b : List ℕ) → Held c → Held (on_body c now s e b).1
+body-held c now s e b h =
+    let ka = once-held (with_rqs c (add_len s (length b) c.1)) now s e (length b) (grind (h, qsum-add s (length b) c.1)) in
+    let ko = once-held (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b)
+      (grind (h, qsum-once s (length b) c.1)) in
+    elim (bool-cases (eqb (sk_of s c.1).3 1)) [
+        inr m0 ↦ grind (m0, ka)
+      | inl m1 ↦ elim (bool-cases (ltb 65535 (qsum c.1 + length b))) [
+            inl cc ↦ grind (m1, cc, h)
+          | inr nc ↦
+              let hp : Held (with_rqs c (push_q s b c.1)) = grind (nc, qsum-push s b c.1) in
+              let kf = finish-held (with_rqs c (push_q s b c.1)) s now hp in
+              elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
+                inl sc ↦ grind (m1, nc, sc, h, qsum-pick s c.1)
+              | inr ns ↦ elim (bool-cases (ltb stream_max ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ grind (m1, nc, ns, ov, ko)
+                  | inr un ↦ elim (bool-cases (eqb e 1)) [
+                        inl e1 ↦ grind (m1, nc, ns, un, e1, kf)
+                      | inr e0 ↦ grind (m1, nc, ns, un, e0, hp) ] ] ] ] ]
+
+pub event-held : (c : C) (now : ℕ) (ev : Ev) (m : List ℕ) → Held c → Held (on_event c now ev m).1
+event-held c now ev m h =
+    let b = block-held c now ev.1 ev.2 h in
+    let t = trailers-held c now ev.1 ev.2 h in
+    let r = refused-held c h in
+    let d = body-held c now ev.1 ev.2 (ev_bytes ev m) h in
+    grind only (b, t, r, d, h)
+
+pub pump-held : (c : C) → Held c → Held (pump c).1
+pump-held c h = grind (h, qsum-live c.0 c.1)
+
+pub tail-held : (fs : List Fr) (r : R) → Held r.1 → Held (tail fs r).1
+tail-held fs r h = elim (bool-cases (eqb r.1.0.0 3)) [
+    inl z ↦ grind (z, h)
+  | inr nz ↦ grind (nz, pump-held r.1 h) ]
+
+-- held-bounded: a step keeps what handlers hold within 65535 bytes, whatever the client sends; and so
+-- do the deadline sweep and a handler taking bytes.
+pub step-held : (c : C) (now : ℕ) (m : List ℕ) → Held c → Held (step c now m).2
+step-held c now m h =
+    let e : Held (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m).1 =
+      event-held (note c now m (recv c.0 m).3) now (recv c.0 m).2 m (grind (h)) in
+    let t = tail-held (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m) e in
+    elim (bool-cases (stale c m)) [
+        inl st ↦ grind (st, h)
+      | inr ok ↦ elim (bool-cases (eqb (recv c.0 m).0 0)) [
+            inl u0 ↦ grind (ok, u0, h)
+          | inr u ↦ elim (bool-cases (eqb (recv c.0 m).3.0 3)) [
+                inl cl ↦ grind (ok, u, cl, h)
+              | inr op ↦ grind (ok, u, op, t) ] ] ]
+
+pub expire-held : (c : C) (now : ℕ) → Held c → Held (expire c now).1
+expire-held c now h = grind (h, qsum-on_time now c.1)
+
+pub consume-held : (c : C) (now s k : ℕ) → Held c → Held (consume c now s k).1.1
+consume-held c now s k h =
+    let w : Held (with_rqs c (take_q s (length (take k (sk_of s c.1).0)) c.1)) =
+      grind (h, qsum-take s (length (take k (sk_of s c.1).0)) c.1) in
+    grind (h, w, complete-held (with_rqs c (take_q s (length (take k (sk_of s c.1).0)) c.1)) s now w)
+
+pub idle-held : (c : C) → Held c → Held (idle c).1
+idle-held c h = grind (h)
+
+-- ---- credit-on-consumption (D14) ----
+
+-- DATA a streaming handler keeps, within the windows and stream_max, sends nothing back: no WINDOW_UPDATE
+-- before the handler takes the bytes (with Engine.window-padding: only the padding is given at once).
+pub stream-held-quiet : (c : C) (now s : ℕ) (b : List ℕ) → (sk_of s c.1).3 ≡ 1
+    → qsum c.1 + length b ≤ 65535 → length (sk_of s c.1).0 + length b ≤ 65535 → (sk_of s c.1).2 + length b ≤ stream_max
+    → on_body c now s 0 b ≡ ([], with_rqs c (push_q s b c.1))
+stream-held-quiet c now s b m q w g = grind (m, q, w, g)
+
+-- What a handler takes goes back to the connection's window and, while the client may still send, the
+-- stream's: exactly the bytes taken (and, once the body has ended and nothing is left, the reply follows).
+pub consume-credit : (c : C) (now s k : ℕ) → (sk_of s c.1).3 ≡ 1
+    → consume c now s k ≡ (take k (sk_of s c.1).0,
+        (credit s 0 (length (take k (sk_of s c.1).0)), with_rqs c (take_q s (length (take k (sk_of s c.1).0)) c.1)))
+consume-credit c now s k m = grind (m)
+
+-- Every other body is given back as it comes (the at-once handlers: built-in page, site files).
+pub once-credit : (c : C) (now s e : ℕ) (b : List ℕ) → (sk_of s c.1).3 ≢ 1
+    → on_body c now s e b ≡ once (with_rqs c (add_len s (length b) c.1)) now s e (length b)
+once-credit c now s e b m = grind (m)
+
+-- ---- deadline-cancel (D15) ----
+
+abbrev pub fresh : ℕ → List Rq → Bool
+fresh now [] = true
+fresh now (q ∷ qs) = not (overdue now q) && fresh now qs
+
+pub on_time-fresh : (now : ℕ) (qs : List Rq) → fresh now (on_time now qs) ≡ true
+on_time-fresh now [] = refl
+on_time-fresh now (q ∷ qs) = grind (on_time-fresh now qs)
+
+-- Each overdue body gets RST_STREAM CANCEL first thing.
+pub late-reset : (now : ℕ) (q : Rq) (qs : List Rq) → overdue now q ≡ true
+    → rsts (late now (q ∷ qs)) ≡ f_rst q.0 8 ∷ (cwun (length q.4.0) ++ rsts (late now qs))
+late-reset now q qs h = grind (h)
+
+-- deadline-cancel: on a running connection whose SETTINGS were acknowledged, the sweep resets every
+-- overdue body (CANCEL, its handler's bytes given back) and keeps only requests within their deadline.
+pub deadline-cancel : (c : C) (now : ℕ) → c.0.7 ≢ 0 → (c.0.0 ≡ 1) ⊎ (c.0.0 ≡ 2)
+    → ((expire c now).0 ≡ rsts (late now c.1)) × ((expire c now).1.1 ≡ on_time now c.1)
+    × (fresh now (expire c now).1.1 ≡ true)
+deadline-cancel c now a p = elim p [
+    inl r ↦ (grind (a, r), grind (a, r), grind (a, r, on_time-fresh now c.1))
+  | inr r ↦ (grind (a, r), grind (a, r), grind (a, r, on_time-fresh now c.1)) ]

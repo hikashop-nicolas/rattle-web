@@ -1904,3 +1904,114 @@ served_resp now xs = elim (split_head xs) [
 
 abbrev pub served : ℕ → List ℕ → List ℕ
 served now xs = render (served_resp now xs)
+
+-- ---- Streaming bodies (BODIES-PLAN.md D11 to D13) ----
+
+-- The cap of a streaming handler (the test sink, the FastCGI handler to come): 64 MiB.
+abbrev pub stream_max : ℕ
+stream_max = 67108864
+
+-- D13: the longest size line or trailer line the streaming decoder holds.
+abbrev pub line_max : ℕ
+line_max = 8192
+
+-- Decimal value, saturated once past 10^10 (enough to compare with any cap).
+abbrev pub dec_big : ℕ → List ℕ → ℕ
+dec_big acc [] = acc
+dec_big acc (c ∷ rest) = dec_big (cond (leb 10000000000 acc) acc (acc * 10 + (c - 48))) rest
+
+-- D11: framing with the handler's cap in place of body_max for Content-Length; the rest as framing.
+abbrev pub sframing : ℕ → List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ
+sframing cap rl fs =
+    cond (not (eqb (count_named fs w_transfer_encoding) 0) || eqb (count_named fs w_content_length) 0) (framing rl fs)
+      (elim (cl_value fs) [
+          None ↦ (3, 3)
+        | Some v ↦ cond (leb (dec_big 0 v) cap) (1, dec_big 0 v) (3, 10) ])
+
+-- The decoder's state: (kind, bytes left, chunked scanner, encoding bytes so far). Kind 1 Content-Length,
+-- 2 chunked, 3 ended (End), 4 malformed (Abort, 400), 5 over the cap (Abort, 413).
+abbrev pub Bs : Type 0
+Bs = ℕ × ℕ × CState × ℕ
+
+abbrev pub b_end : Bs
+b_end = (3, 0, cinit, 0)
+
+abbrev pub b_bad : Bs
+b_bad = (4, 0, cinit, 0)
+
+abbrev pub b_big : Bs
+b_big = (5, 0, cinit, 0)
+
+-- The state for a framing: no content ends at once.
+abbrev pub bstart : ℕ × ℕ → Bs
+bstart f = cond (eqb f.0 1) (cond (eqb f.1 0) b_end (1, f.1, cinit, 0)) (cond (eqb f.0 2) (2, 0, cinit, 0) b_end)
+
+abbrev pub blive : Bs → Bool
+blive s = eqb s.0 1 || eqb s.0 2
+
+-- Whether the next byte is content (goes to the handler).
+abbrev pub bcarries : Bs → Bool
+bcarries s = eqb s.0 1 || (eqb s.0 2 && eqb s.2.0 1)
+
+-- A chunked step: the scanner's step (cstep), then the end, a refused or too long line, or the cap.
+abbrev pub cnext : ℕ → Bs → CState → Bs
+cnext cap s c = cond (eqb c.0 5) b_end
+    (cond (eqb c.0 6 || ltb line_max (length c.1)) b_bad
+      (cond (leb cap (s.3 + 1)) b_big (2, s.1, c, s.3 + 1)))
+
+-- One byte of the encoding.
+abbrev pub bstep : ℕ → Bs → ℕ → Bs
+bstep cap s b = cond (eqb s.0 1) (cond (leb s.1 1) b_end (1, s.1 - 1, s.2, s.3))
+    (cond (eqb s.0 2) (cnext cap s (cstep s.2 b)) s)
+
+-- D12: the bytes xs through the decoder while the handler takes at most k more content bytes:
+-- (state, content given, bytes of xs used). It stops before the first content byte it may not give.
+abbrev pub bfeed : ℕ → Bs → List ℕ → ℕ → Bs × List ℕ × ℕ
+bfeed cap s [] k = (s, [], 0)
+bfeed cap s (b ∷ bs) k = cond (blive s && not (bcarries s && eqb k 0))
+    ((bfeed cap (bstep cap s b) bs (k - cond (bcarries s) 1 0)).0,
+      cond (bcarries s) [ b ] [] ++ (bfeed cap (bstep cap s b) bs (k - cond (bcarries s) 1 0)).1,
+      suc (bfeed cap (bstep cap s b) bs (k - cond (bcarries s) 1 0)).2)
+    (s, [], 0)
+
+-- The same with no limit on what the handler takes: the content read whole, in one go.
+abbrev pub ball : ℕ → Bs → List ℕ → Bs × List ℕ × ℕ
+ball cap s [] = (s, [], 0)
+ball cap s (b ∷ bs) = cond (blive s)
+    ((ball cap (bstep cap s b) bs).0, cond (bcarries s) [ b ] [] ++ (ball cap (bstep cap s b) bs).1, suc (ball cap (bstep cap s b) bs).2)
+    (s, [], 0)
+
+-- D17: what the decoder holds stays bounded: a chunked state's line is at most line_max bytes and its
+-- count stays below the cap; a Content-Length state counts down from at most the cap.
+abbrev pub bheld : ℕ → Bs → Bool
+bheld cap s = cond (eqb s.0 2) (leb (length s.2.1) line_max && ltb s.3 cap) (cond (eqb s.0 1) (leb s.1 cap) true)
+
+-- ---- The test sink over HTTP/1.1 (BODIES-PLAN.md D16) ----
+
+-- "/.rattle/sink"
+abbrev pub w_sink : List ℕ
+w_sink = [ 47, 46, 114, 97, 116, 116, 108, 101, 47, 115, 105, 110, 107 ]
+
+-- A POST or PUT to /.rattle/sink over HTTP/1.x, with its Host as h1_gate wants it and no Expect it refuses.
+abbrev pub sinkable : List ℕ → List (List ℕ × List ℕ) → Bool
+sinkable rl fs = (eq_bytes (method_of rl) w_POST || eq_bytes (method_of rl) w_PUT) && eq_bytes (target_of rl) w_sink
+    && eqb (get_or (version_of rl) 5 0) 49 && host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)) && not (expect_bad rl fs)
+
+-- Such a head (what the reader read): its framing under stream_max, and the content bytes it already holds.
+abbrev pub sink_head : List ℕ → Option ((ℕ × ℕ) × List ℕ)
+sink_head xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ None
+      | Some p ↦ cond (sinkable p.0 p.1) (Some (sframing stream_max p.0 p.1, hb.1)) None ] ]
+
+-- The decoder's first state: a framing refused at once is malformed (400) or over the cap (413).
+abbrev pub sstart : ℕ × ℕ → Bs
+sstart f = cond (eqb f.0 3) (cond (eqb f.1 10) b_big b_bad) (bstart f)
+
+-- The sink's reply once its decoder stops: 204, 413 past the cap, else 400; then the connection closes.
+abbrev pub sink_k : Bs → ℕ
+sink_k s = cond (eqb s.0 3) 2 (cond (eqb s.0 5) 10 3)
+
+abbrev pub sink_out : ℕ → Bs → List ℕ
+sink_out now s = out true now (sink_k s) true false
