@@ -354,4 +354,60 @@ check("POST with 20000 bytes of DATA: 413, the connection goes on", r.get(1, (0,
       (r.get(1), r.get(3, (0,))[0]))
 t.close()
 
+# Header lists around the 8192 octets we advertise (RFC 9113 6.5.2: name, value and 32 per field). Past
+# them no field is built, but the block is read to its end: the table stays in step, errors are found.
+
+def text(v):
+    n = len(v)
+    return (bytes([n]) if n < 127 else bytes([127, (n - 127) % 128 + 128, (n - 127) // 128])) + v
+
+
+def add(idx, v): return bytes([0x40 | idx]) + text(v)                  # into the table, static name
+def st431(r, sid): return r.get(sid, (0, b""))[0] == "literal 0x08" and b"Header fields too large" in r[sid][1]
+
+
+HEAD = b"\x82\x87\x84" + lit(1, b"localhost")                          # counts 42 + 44 + 38 + 51
+ROOM = 8192 - 175 - 47                                                 # for the value of accept-encoding
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + frame(1, 5, 1, HEAD + b"\x0f\x01" + text(b"a" * ROOM))
+          + frame(1, 5, 3, HEAD + b"\x0f\x01" + text(b"a" * (ROOM + 1))) + get(5))
+r = replies(read_until(t, want([1, 3, 5])))
+check("a header list of 8192 octets is answered, one of 8193 gets 431, the next request 200",
+      r.get(1, (0,))[0] == 200 and st431(r, 3) and r.get(5, (0,))[0] == 200, r)
+t.close()
+
+# Stream 3 passes the limit with references to one large field, then adds two fields: a path, and one
+# that takes its name from the table. Stream 5 asks for them by index.
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + frame(1, 5, 1, HEAD + add(16, b"v" * 3000))
+          + frame(1, 5, 3, HEAD + b"\xbe" * 5000 + add(4, b"/nope") + b"\x7e" + text(b"/nope2"))
+          + frame(1, 5, 5, b"\x82\x87\xbf" + lit(1, b"localhost")) + frame(1, 5, 7, HEAD + b"\xc0")
+          + frame(1, 5, 9, b"\x82\x87\xbe" + lit(1, b"localhost")) + get(11))
+r = replies(read_until(t, want([1, 3, 5, 7, 9, 11])))
+check("a list far past the limit: 431, and what its end added to the table is there for later requests",
+      st431(r, 3) and [r.get(s, (0,))[0] for s in (1, 5, 7, 9, 11)] == [200, 404, 200, 404, 200],
+      {s: v[0] for s, v in r.items()})
+t.close()
+
+for name, tail in [("an unknown index", b"\xff\x20"), ("a table size update", b"\x20"), ("a cut string", b"\x00\x05ab"),
+                   ("bad Huffman padding", b"\x00\x81\x00\x00")]:
+    t = conn(["h2"])
+    t.sendall(PREFACE + SETTINGS + frame(1, 5, 1, HEAD + add(16, b"v" * 3000)) + frame(1, 5, 3, HEAD + b"\xbe" * 5000 + tail))
+    fs = read_until(t, lambda fs: any(f[0] == 7 for f in fs))
+    gone = [f[3][4:8] for f in fs if f[0] == 7]
+    check("past the limit, %s is still COMPRESSION_ERROR" % name, gone == [(9).to_bytes(4, "big")], gone)
+    t.close()
+
+# Trailers have no limit of their own: only their field rules count.
+t = conn(["h2"])
+t.sendall(PREFACE + SETTINGS + frame(1, 5, 1, HEAD + add(16, b"v" * 3000))
+          + post(3) + frame(1, 5, 3, b"\xbe" * 5000) + post(5) + frame(1, 5, 5, b"\xbe" * 5000 + b"\x84") + get(7))
+fs = read_until(t, want([1, 3, 7]))
+r = replies(fs)
+rst = [(f[2], f[3]) for f in fs if f[0] == 3]
+check("long trailers of good fields end the request, a pseudo-header field at their end resets it",
+      r.get(3, (0, b""))[1] != b"" and rst == [(5, (1).to_bytes(4, "big"))] and r.get(7, (0,))[0] == 200,
+      ({s: v[0] for s, v in r.items()}, rst))
+t.close()
+
 raise SystemExit(fails)

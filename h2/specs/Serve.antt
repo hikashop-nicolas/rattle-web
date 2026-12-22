@@ -131,6 +131,44 @@ abbrev pub regulars : List Fld → Bool
 regulars [] = true
 regulars (f ∷ fs) = regular_ok f && regulars fs
 
+-- ---- Blocks read without building their fields ----
+
+-- regular_ok in two parts: the name's own rules, and the value's with the TE rule.
+abbrev pub fine_name : List ℕ → Bool
+fine_name n = name_ok n && not (conn_name n)
+
+abbrev pub fine_rest : Fld → Bool
+fine_rest f = value_ok f.1 && (not (eq_bytes f.0 w_te) || eq_bytes f.1 w_trailers)
+
+-- Marks g on a table's entries, newest first: (its name is known to be fine, its rest is).
+abbrev pub marked : List (Bool × Bool) → List Fld → Bool
+marked [] t = true
+marked (b ∷ g) [] = true
+marked (b ∷ g) (e ∷ t) = (not b.0 || fine_name e.0) && (not b.1 || fine_rest e) && marked g t
+
+-- A block read for its table, and (chk) whether all its fields are regular ones.
+abbrev pub skimmed : Bool → Option (List Fld × List Fld × ℕ) → Option (Bool × List Fld × ℕ)
+skimmed chk None = None
+skimmed chk (Some d) = Some (not chk || regulars d.0, d.1, d.2)
+
+-- The same for one representation: (emits a field, that field passes, next position, table, maximum).
+abbrev pub passed : Bool → Option (Bool × Fld × ℕ × List Fld × ℕ) → Option (Bool × Bool × ℕ × List Fld × ℕ)
+passed chk None = None
+passed chk (Some r) = Some (r.0, not r.0 || not chk || regular_ok r.1, r.2, r.3, r.4)
+
+abbrev pub pres : Option (Bool × Bool × ℕ) → List Fld → ℕ → Option (Bool × Bool × ℕ × List Fld × ℕ)
+pres None t x = None
+pres (Some r) t x = Some (r.0, r.1, r.2, t, x)
+
+abbrev pub sres : Option Bool → List Fld → ℕ → Option (Bool × List Fld × ℕ)
+sres None t x = None
+sres (Some b) t x = Some (b, t, x)
+
+-- What the fields before gave, with the rest of the block.
+abbrev pub sand : Bool → Option (Bool × List Fld × ℕ) → Option (Bool × List Fld × ℕ)
+sand b None = None
+sand b (Some r) = Some (b && r.0, r.1, r.2)
+
 -- ---- Pseudo-header fields (§8.3) ----
 
 abbrev pub is_pseudo : List ℕ → Bool
@@ -214,6 +252,13 @@ big_from acc (f ∷ fs) = ltb MAX_LIST acc || ltb MAX_LIST (length f.0) || ltb M
 
 abbrev pub big_list : List Fld → Bool
 big_list fs = big_from 0 fs
+
+-- decode's result with an oversized list dropped, and without its list.
+abbrev pub trim : Option (List Fld) × Hp → Option (Bool × List Fld) × Hp
+trim r = (elim r.0 [ None ↦ None | Some fs ↦ Some (big_list fs, cond (big_list fs) [] fs) ], r.1)
+
+abbrev pub skim : Bool → Option (List Fld) × Hp → Option Bool × Hp
+skim chk r = (elim r.0 [ None ↦ None | Some fs ↦ Some (not chk || regulars fs) ], r.1)
 
 -- ---- The reply (h2_render) ----
 
@@ -410,6 +455,12 @@ finish_rq c s now = cond (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0
 abbrev pub new_rq : C → ℕ → ℕ → List Fld → Rq
 new_rq c now s fs = (s, big_list fs, cond (big_list fs) [] fs, 0,
     ([], now, 0, cond (sink_req c.9 (cond (big_list fs) [] fs)) 1 0))
+
+-- open_rq from what is kept of the fields: whether they are oversized, and else the fields.
+abbrev pub open_kept : C → ℕ → ℕ → ℕ → Bool → List Fld → R
+open_kept c now s e b k = cond (eqb e 1)
+    (complete (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
+    ([], (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
 
 abbrev pub open_rq : C → ℕ → ℕ → ℕ → List Fld → R
 open_rq c now s e fs = cond (eqb e 1)
