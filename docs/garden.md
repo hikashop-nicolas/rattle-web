@@ -46,7 +46,20 @@ files under `conformance/` or this workflow against `main`. It also runs on dema
 `gh workflow run garden.yml --ref BRANCH`. A `scope` job of a few seconds decides. Other branches skip
 the job.
 
-TIMES
+Wall-clock times of the first runs (2026-12-22, ubuntu-24.04 runners; not benchmarks):
+
+| Step | Cache hit (usual) | Cache miss (new Garden commit or list of references) |
+|---|---|---|
+| Toolchain restore (`.github/actions/toolchain`, rw-dev) | about 2 min | the same (it shares `release.yml`'s cache) |
+| Reference images | 2.5 min: 2.6 GB from the cache, then `docker load` | 6 min to build all five from source in parallel, plus the save |
+| Echo (`./garden.sh`, all goals proved) | 1 min | 1 min |
+| Start and wait for the servers | 1 min | 1 min |
+| Corpus (214 cases, 0.5 s timeouts, 6 servers) | 4 min | 4 min |
+| Whole job | about 11 min | about 17 min |
+
+The image cache takes 2.6 GB of the repository's 10 GB cache, next to the toolchain's 2.4 GB. The
+first run on a new Garden commit saves it. A branch sees only its own cache and `main`'s, so other
+branches restore it once `main` has run the job.
 
 ## Triaging a new discrepancy
 
@@ -62,8 +75,8 @@ TIMES
 
 ## The discrepancies, triaged
 
-Run of 2026-12-22 on `test/http-garden`. RFC sections are from RFC 9110 (semantics) and RFC 9112
-(HTTP/1.1).
+Run of 2026-12-22 on `test/http-garden`: 214 cases, five references, 278 discrepancies, all
+triaged. RFC sections are from RFC 9110 (semantics) and RFC 9112 (HTTP/1.1).
 
 ### We refuse what some reference accepts (deliberate)
 
