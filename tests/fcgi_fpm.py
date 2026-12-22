@@ -75,6 +75,7 @@ SCRIPTS = {
     "reason.php": "<?php header('HTTP/1.1 299 Custom Thing'); echo 'r';",
     "clen_short.php": "<?php header('Content-Length: 10'); echo 'hello';",
     "clen_long.php": "<?php header('Content-Length: 3'); echo 'hello';",
+    "clen_nc.php": "<?php http_response_code(204); header('Content-Length: 99');",
     "clen_204.php": "<?php http_response_code(304); header('Content-Length: 99');",
     "kill_early.php": "<?php posix_kill(getmypid(), 9);",
     "kill_late.php": "<?php echo 'partial'; flush(); usleep(200000); posix_kill(getmypid(), 9);",
@@ -373,6 +374,8 @@ def h1_cases(fpm):
     check("h1 more bytes than Content-Length: cut, none sent past it", b"\r\nContent-Length: 3\r\n" in w and w.endswith(b"\r\n\r\n"), w[-60:])
     w = wire("clen_204.php")
     check("h1 304: head only", b" 304 " in w[:20] and w.endswith(b"\r\n\r\n"), w[-60:])
+    w = wire("clen_nc.php")
+    check("h1 204: no Content-Length (O6)", b" 204 " in w[:20] and b"ontent-length" not in w.replace(b"L", b"l") and w.endswith(b"\r\n\r\n"), w[-60:])
     rep, got, _ = run("GET /env.php HTTP/1.1", "env.php", extra=many)
     env = json.loads(got or b"{}")
     check("h1 700 fields all passed", all(env.get(f"HTTP_A{i}") == str(i) for i in range(700)))

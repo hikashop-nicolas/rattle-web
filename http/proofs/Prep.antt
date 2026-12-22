@@ -5,10 +5,10 @@ from RattleGenerated.Prelude use
     ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌<◌, ◌/◌, ◌%◌, ◌*◌, refl
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, ◌∙◌
-from Rattle.http.specs use status_code, reason_chars, fields_wf, field_value, token, imf, stamp, count_named, w_sts, w_content_length,
+from Rattle.http.specs use status_code, reason_chars, fields_wf, field_value, token, imf, stamp, count_named, ieq, w_sts, w_content_length,
     w_transfer_encoding, dscan, cscan, cinit, hex_from, HEXDIG, hexval
 from Rattle.http.specs.Site use digc
-from Rattle.http.specs.Prep use reason_txt, code3, php_reason, rframe, rkeep, own_fields, hex4, chunk, chunks, last_chunk
+from Rattle.http.specs.Prep use no_len, passed, reason_txt, code3, php_reason, rframe, rkeep, own_fields, hex4, chunk, chunks, last_chunk
 from Rattle.http.crate.proofs.Render use imf-value
 from Rattle.http.crate.proofs.Chunked use Chunk, chunk_ok, chunks_ok, chunk_wire, chunks_wire, content, hexdigs, chunks-end, chunked-complete
 from Rattle.http.crate.proofs.Bodies use content-chunks
@@ -29,21 +29,58 @@ wf-append (f ∷ fs) gs h1 h2 = grind (h1, wf-append fs gs (grind (h1)) h2)
 pub own-wf : (now : ℕ) (keep : Bool) (f : ℕ × ℕ) → fields_wf (own_fields now keep f) ≡ true
 own-wf now keep f = grind (imf-value (stamp now))
 
-pub head-wf : (now : ℕ) (keep : Bool) (f : ℕ × ℕ) (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true
-    → fields_wf (fs ++ own_fields now keep f) ≡ true
-head-wf now keep f fs h = wf-append fs (own_fields now keep f) h (own-wf now keep f)
-
 pub count-append : (n : List ℕ) (fs gs : List (List ℕ × List ℕ)) → count_named (fs ++ gs) n ≡ count_named fs n + count_named gs n
 count-append n [] gs = grind
 count-append n (f ∷ fs) gs = grind (count-append n fs gs)
 
+-- O6: a 204 has no Content-Length, whatever PHP sent.
+no-len-step : (f : List ℕ × List ℕ) (fs : List (List ℕ × List ℕ)) (b : Bool) → ieq f.0 w_content_length ≡ b
+    → count_named (no_len fs) w_content_length ≡ 0 → count_named (no_len (f ∷ fs)) w_content_length ≡ 0
+no-len-step f fs true e h = grind (e, h)
+no-len-step f fs false e h = grind (e, h)
+
+no-len : (fs : List (List ℕ × List ℕ)) → count_named (no_len fs) w_content_length ≡ 0
+no-len [] = refl
+no-len (f ∷ fs) = no-len-step f fs (ieq f.0 w_content_length) refl (no-len fs)
+
+pub no-length-204 : (now : ℕ) (keep v11 hd : Bool) (c : ℕ × ℕ) (fs : List (List ℕ × List ℕ))
+    → count_named (passed 204 fs ++ own_fields now keep (rframe v11 hd 204 c)) w_content_length ≡ 0
+no-length-204 now keep v11 hd c fs =
+    grind (no-len fs, count-append w_content_length (no_len fs) (own_fields now keep (rframe v11 hd 204 c)))
+
+no-len-wf : (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → fields_wf (no_len fs) ≡ true
+no-len-wf [] h = refl
+no-len-wf (f ∷ fs) h = go (ieq f.0 w_content_length) refl (no-len-wf fs (grind (h)))
+  where
+    go : (b : Bool) → ieq f.0 w_content_length ≡ b → fields_wf (no_len fs) ≡ true → fields_wf (no_len (f ∷ fs)) ≡ true
+    go true e r = grind (e, r)
+    go false e r = grind (e, h, r)
+
+pub passed-wf : (k : ℕ) (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → fields_wf (passed k fs) ≡ true
+passed-wf k fs h = grind (h, no-len-wf fs h)
+
+no-len-te : (fs : List (List ℕ × List ℕ)) → count_named fs w_transfer_encoding ≡ 0 → count_named (no_len fs) w_transfer_encoding ≡ 0
+no-len-te [] h = refl
+no-len-te (f ∷ fs) h = go (ieq f.0 w_content_length) refl (no-len-te fs (grind (h)))
+  where
+    go : (b : Bool) → ieq f.0 w_content_length ≡ b → count_named (no_len fs) w_transfer_encoding ≡ 0 → count_named (no_len (f ∷ fs)) w_transfer_encoding ≡ 0
+    go true e r = grind (e, r)
+    go false e r = grind (e, h, r)
+
+pub passed-te : (k : ℕ) (fs : List (List ℕ × List ℕ)) → count_named fs w_transfer_encoding ≡ 0 → count_named (passed k fs) w_transfer_encoding ≡ 0
+passed-te k fs h = grind (h, no-len-te fs h)
+
+pub head-wf : (now : ℕ) (keep : Bool) (f : ℕ × ℕ) (k : ℕ) (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true
+    → fields_wf (passed k fs ++ own_fields now keep f) ≡ true
+head-wf now keep f k fs h = wf-append (passed k fs) (own_fields now keep f) (passed-wf k fs h) (own-wf now keep f)
+
 -- D22: Transfer-Encoding is sent once, and only when PHP gave no Content-Length and there is a body.
 pub te-once : (now : ℕ) (keep v11 hd : Bool) (k : ℕ) (c : ℕ × ℕ) (fs : List (List ℕ × List ℕ))
     → count_named fs w_transfer_encoding ≡ 0
-    → count_named (fs ++ own_fields now keep (rframe v11 hd k c)) w_transfer_encoding
+    → count_named (passed k fs ++ own_fields now keep (rframe v11 hd k c)) w_transfer_encoding
       ≡ cond (eqb (rframe v11 hd k c).0 2) 1 0
 te-once now keep v11 hd k c fs h =
-    grind (h, count-append w_transfer_encoding fs (own_fields now keep (rframe v11 hd k c)))
+    grind (passed-te k fs h, count-append w_transfer_encoding (passed k fs) (own_fields now keep (rframe v11 hd k c)))
 
 pub te-only : (v11 hd : Bool) (k : ℕ) (c : ℕ × ℕ) → eqb (rframe v11 hd k c).0 2 ≡ true
     → (v11 ≡ true) × (hd ≡ false) × (eqb k 204 ≡ false) × (eqb k 304 ≡ false) × (eqb c.0 1 ≡ false)
