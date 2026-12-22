@@ -451,5 +451,7 @@ owner decides otherwise.
   lookups' kinds as inputs (kp, kix, kf) with `only-php`, `split-sound` (and `split-front`),
   `front-only-missing`, `no-source` (and `no-source-index`), `dispatch-plain`, `host-known` (HTTP/1.1 and
   HTTP/2, on main's names; restated with `known ns` when `site/hosts` merges). Open decisions O1 to O4.
-  17 `php:` controls. For P4: kind 4 is ENOENT/ENOTDIR only; give ELOOP its own kind (dispatch answers
+  Checks on 725da8e (GitHub Actions): Release check green (trials, `check.sh`, `release.sh` with the
+  verdicts and every suite), 17 of 17 `php:` controls refused by proof (one survivor on the first run
+  showed a redundant static check in dispatch, removed). For P4: kind 4 is ENOENT/ENOTDIR only; give ELOOP its own kind (dispatch answers
   any other kind 404 without the front controller).
