@@ -5,7 +5,8 @@
 pub mod secret;
 use secret::{Secret8, Secret32, Secret64, Secret128};
 
-ghost { from native.List use get_or, replicate };
+ghost { from native.List use get_or, replicate, take };
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian };
 
 // ---- SHA-256 (FIPS 180-4) ----
 
@@ -205,17 +206,49 @@ fn copy(m: &[Secret8]) -> Vec<Secret8>
     append(Vec::new(), m)
 }
 
+// The padding of a final piece m of a message of total bytes (5.1.1): m's own zeros, total's length field.
 #[total]
-fn pad(m: &[Secret8]) -> Vec<Secret8>
-    requires { length m.now < 1152921504606846976 }
-    ensures { specs.vals (λ x. x.field-0) result ≡ specs.pad (specs.vals (λ x. x.field-0) m.now) }
+fn pad_to(m: &[Secret8], total: usize) -> Vec<Secret8>
+    requires { total < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ (specs.vals (λ x. x.field-0) m.now ++ (128 ∷ replicate ((119 - length m.now % 64) % 64) 0)) ++ big_endian 8 (8 * total) }
 {
     let mut p = copy(m);
     p.push(Secret8::classify(128));
     let n = p.len() + (119 - m.len() % 64) % 64;
     p.resize_with_copies(n, Secret8::classify(0));
-    Secret8::push_u64_be(&mut p, (m.len() as u64) * 8);
+    Secret8::push_u64_be(&mut p, (total as u64) * 8);
     p
+}
+
+// 5.3.3: the initial hash value.
+#[total]
+fn h0() -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.H0 }
+{
+    (Secret32::classify(0x6a09e667), Secret32::classify(0xbb67ae85), Secret32::classify(0x3c6ef372), Secret32::classify(0xa54ff53a), Secret32::classify(0x510e527f), Secret32::classify(0x9b05688c), Secret32::classify(0x1f83d9ab), Secret32::classify(0x5be0cd19))
+}
+
+// The whole 64-byte blocks of m from the state s0; a last partial block is left.
+#[total]
+fn run_blocks(s0: S8, m: &[Secret8]) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.blocks (length m.now / 64) (specs.v8 (λ x. x.field-0) s0) (specs.vals (λ x. x.field-0) m.now) }
+{
+    let mut s = s0;
+    let mut rest: &[Secret8] = m;
+    while rest.len() >= 64 {
+        let (b, r) = rest.split_at(64);
+        s = block(s, b);
+        rest = r;
+    }
+    s
+}
+
+#[total]
+fn pad(m: &[Secret8]) -> Vec<Secret8>
+    requires { length m.now < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.pad (specs.vals (λ x. x.field-0) m.now) }
+{
+    pad_to(m, m.len())
 }
 
 // SHA-256 of a message shorter than 2^60 bytes. Only the length is public.
@@ -224,15 +257,18 @@ pub fn sha256(m: &[Secret8]) -> Vec<Secret8>
     requires { length m.now < 1152921504606846976 }
     ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha256 (specs.vals (λ x. x.field-0) m.now) }
 {
-    let p = pad(m);
-    let mut s: S8 = (Secret32::classify(0x6a09e667), Secret32::classify(0xbb67ae85), Secret32::classify(0x3c6ef372), Secret32::classify(0xa54ff53a), Secret32::classify(0x510e527f), Secret32::classify(0x9b05688c), Secret32::classify(0x1f83d9ab), Secret32::classify(0x5be0cd19));
-    let mut rest: &[Secret8] = p.as_slice();
-    while rest.len() >= 64 {
-        let (b, r) = rest.split_at(64);
-        s = block(s, b);
-        rest = r;
-    }
-    digest(s)
+    digest(run_blocks(h0(), pad(m).as_slice()))
+}
+
+// SHA-256 of p ++ q from s0, the state after the whole blocks of p: a shared prefix is hashed once.
+#[total]
+fn sha256_from(s0: S8, p: &[Secret8], q: &[Secret8]) -> Vec<Secret8>
+    requires { (length p.now + length q.now < 1152921504606846976) × (specs.v8 (λ x. x.field-0) s0 ≡ specs.blocks (length p.now / 64) specs.H0 (specs.vals (λ x. x.field-0) p.now)) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha256 (specs.vals (λ x. x.field-0) p.now ++ specs.vals (λ x. x.field-0) q.now) }
+{
+    let (_, r) = p.split_at(p.len() / 64 * 64);
+    let t = append(copy(r), q);
+    digest(run_blocks(s0, pad_to(t.as_slice(), p.len() + q.len()).as_slice()))
 }
 
 // ---- HMAC-SHA-256 (RFC 2104) ----
@@ -3151,6 +3187,33 @@ fn cat(a: &[u8], b: &[u8]) -> Vec<u8>
     out
 }
 
+// A transcript prefix hashed once: the state after its whole blocks, its bytes, its SHA-256.
+pub type Pre = (S8, Vec<Secret8>, Vec<Secret8>);
+
+#[total]
+fn pre_hash(t: &[u8]) -> Pre
+    requires { length t.now < 2 ^ 32 }
+    ensures { (specs.vals (λ x. x.field-0) result.1 ≡ t.now) × (specs.v8 (λ x. x.field-0) result.0 ≡ specs.blocks (length t.now / 64) specs.H0 t.now) × (specs.vals (λ x. x.field-0) result.2 ≡ specs.sha256 t.now) }
+{
+    let c = classify_all(t);
+    let s = run_blocks(h0(), c.as_slice());
+    let e: Vec<Secret8> = Vec::new();
+    let h = sha256_from(s, c.as_slice(), e.as_slice());
+    (s, c, h)
+}
+
+// SHA-256 of t, which starts with the prefix p: only the bytes after p's whole blocks are hashed.
+#[total]
+fn hash_from(p: &Pre, t: &[u8]) -> Vec<Secret8>
+    requires {
+        (length t.now < 2 ^ 32) × (length p.now.1 ≤ length t.now) × (specs.vals (λ x. x.field-0) p.now.1 ≡ take (length p.now.1) t.now) × (specs.v8 (λ x. x.field-0) p.now.0 ≡ specs.blocks (length p.now.1 / 64) specs.H0 (specs.vals (λ x. x.field-0) p.now.1))
+    }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha256 t.now }
+{
+    let (_, rest) = t.split_at(p.1.len());
+    sha256_from(p.0, p.1.as_slice(), classify_all(rest).as_slice())
+}
+
 // SHA-256 of public bytes (a transcript).
 #[total]
 fn hash_pub(t: &[u8]) -> Vec<Secret8>
@@ -3188,13 +3251,15 @@ fn cv_msg(d: &[Secret8], th: &[Secret8]) -> Option<Vec<u8>>
     }
 }
 
-// Finished for the transcript t under the traffic secret s.
+// Finished for the transcript t, which starts with the prefix p, under the traffic secret s.
 #[total]
-fn fin_msg(s: &[Secret8], t: &[u8]) -> Vec<u8>
-    requires { (length s.now ≡ 32) × (length t.now < 2 ^ 32) }
+fn fin_from(s: &[Secret8], p: &Pre, t: &[u8]) -> Vec<u8>
+    requires {
+        (length s.now ≡ 32) × (length t.now < 2 ^ 32) × (length p.now.1 ≤ length t.now) × (specs.vals (λ x. x.field-0) p.now.1 ≡ take (length p.now.1) t.now) × (specs.v8 (λ x. x.field-0) p.now.0 ≡ specs.blocks (length p.now.1 / 64) specs.H0 (specs.vals (λ x. x.field-0) p.now.1))
+    }
     ensures { (result ≡ specs.sv_fin (specs.vals (λ x. x.field-0) s.now) t.now) × (length result ≡ 36) }
 {
-    finished(declassify_all(verify_data(s, hash_pub(t).as_slice()).as_slice()).as_slice())
+    finished(declassify_all(verify_data(s, hash_from(p, t).as_slice()).as_slice()).as_slice())
 }
 
 // A handshake record (sequence 0) under the traffic secret s and suite q.
@@ -3221,11 +3286,12 @@ pub fn flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8], chain: &[Vec<u8>], d:
     let ee = encrypted_extensions(ch);
     let cert = certificate(chain);
     let pre = cat(cat(chsh.as_slice(), ee.as_slice()).as_slice(), cert.as_slice());
-    match cv_msg(d, hash_pub(pre.as_slice()).as_slice()) {
+    let ph = pre_hash(pre.as_slice());
+    match cv_msg(d, ph.2.as_slice()) {
         None => None,
         Some(cv) => {
             let t3 = cat(pre.as_slice(), cv.as_slice());
-            let fin = fin_msg(s.as_slice(), t3.as_slice());
+            let fin = fin_from(s.as_slice(), &ph, t3.as_slice());
             let p = cat(cat(cat(ee.as_slice(), cert.as_slice()).as_slice(), cv.as_slice()).as_slice(), fin.as_slice());
             Some((seal_hs(q, s.as_slice(), p.as_slice()), cat(t3.as_slice(), fin.as_slice())))
         }
@@ -3965,10 +4031,11 @@ fn res_flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> (Vec<u8>, Vec<u8>)
     }
 {
     let chsh = cat(ch, sh);
-    let s = derive_secret(hs, &L_S_HS, hash_pub(chsh.as_slice()).as_slice());
+    let ph = pre_hash(chsh.as_slice());
+    let s = derive_secret(hs, &L_S_HS, ph.2.as_slice());
     let ee = encrypted_extensions(ch);
     let pre = cat(chsh.as_slice(), ee.as_slice());
-    let fin = fin_msg(s.as_slice(), pre.as_slice());
+    let fin = fin_from(s.as_slice(), &ph, pre.as_slice());
     (seal_hs(q, s.as_slice(), cat(ee.as_slice(), fin.as_slice()).as_slice()), cat(pre.as_slice(), fin.as_slice()))
 }
 
@@ -4083,9 +4150,9 @@ fn finish_from(q: u8, chs: &[Secret8], ms: &[Secret8], t4: &[u8], hdr: &[u8], bo
     requires { (length chs.now ≡ 32) × (length ms.now ≡ 32) × (length t4.now < 2 ^ 31) × (length d.now ≡ 32) }
     ensures { specs.opt3_vals (λ x. x.field-0) result ≡ specs.fin_of q (specs.vals (λ x. x.field-0) chs.now) (specs.vals (λ x. x.field-0) ms.now) t4.now hdr.now body.now (specs.vals (λ x. x.field-0) d.now) t }
 {
-    let th = hash_pub(t4);
+    let ph = pre_hash(t4);
     let mut want = classify_all(&[20, 0, 0, 32]);
-    want.extend_from_copies(verify_data(chs, th.as_slice()).as_slice());
+    want.extend_from_copies(verify_data(chs, ph.2.as_slice()).as_slice());
     let k = traffic_q(q, chs);
     match open_k(&k, 0, hdr, classify_all(body).as_slice()) {
         None => None,
@@ -4102,8 +4169,8 @@ fn finish_from(q: u8, chs: &[Secret8], ms: &[Secret8], t4: &[u8], hdr: &[u8], bo
                 return None;
             }
             let t5 = cat(t4, declassify_all(want.as_slice()).as_slice());
-            let rms = derive_secret(ms, &L_RES_MASTER, hash_pub(t5.as_slice()).as_slice());
-            Some((tagged(q, derive_secret(ms, &L_C_AP, th.as_slice()).as_slice()), tagged(q, derive_secret(ms, &L_S_AP, th.as_slice()).as_slice()),
+            let rms = derive_secret(ms, &L_RES_MASTER, hash_from(&ph, t5.as_slice()).as_slice());
+            Some((tagged(q, derive_secret(ms, &L_C_AP, ph.2.as_slice()).as_slice()), tagged(q, derive_secret(ms, &L_S_AP, ph.2.as_slice()).as_slice()),
                 new_ticket(d, rms.as_slice(), t)))
         }
     }
