@@ -1,13 +1,14 @@
 -- What the model says of a request at PHP (PHP-PLAN.md, "What gets proved"): which socket it goes to, that its
 -- script was looked up, and that its connection to PHP-FPM is always closed.
 from Prim.Native.Nat use suc, zero
-from RattleGenerated.Prelude use pos, ◌≤◌
+from RattleGenerated.Prelude use pos, ◌≤◌, ◌+◌
 from RattleIntegers.Integer use negsuc, ℤ
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, length, take, ℕ, ◌++◌, ◌∷◌, ◌≢◌, ◌||◌, ◌<◌, ◌≡◌, ◌⊎◌, inl, inr, refl
 from native.List use get_or, length-append
 from std.Path use ap, sym, ◌∙◌
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.h2.specs.Close use bool-cases
+from Rattle.h2.specs.Serve use C, Wq, consume
 from Rattle.http.specs.Php use Pb, Dv, verdict, look, Look
 from Rattle.http.specs.Site use beneath
 from Rattle.http.specs.Plan use Brief, locs_of, dir_of, way
@@ -15,7 +16,7 @@ from Rattle.http.specs.Found use script-found
 from Rattle.tlsweb.specs.Plan use Dec, Here, settle, start, prms, len_of, held_of, owes, flags
 from Rattle.tlsweb.specs use Chains, Keys, Site, Stage, Phase, Move, Seg, Shut, Next, FClose, FOpen, FStat, Probe, Info, Asked, anone, amore, asks, Settled, Mine, goes,
     block, is_file, closable, bare, keyless, wquiet, at_php, stat_of, fd_of, err_kind, stay, step, reading, writing, fresh,
-    hello, flight, fin, req, rep, sink, php, bye, h2s, h2bye, fds, none_of, h2cut, h2hung
+    hello, flight, fin, req, rep, sink, php, bye, h2s, h2bye, fds, none_of, h2cut, h2hung, Ph, Hup, Act, Pm, Hstep, h2php, hact, hbody, hhead, hgive, hend, hfail, hcut, hleave, mstep, mturn, mnote, mhang, mpop, mwait, mfull, mfile, mserved, mown, mdown, mgone, mgo
 from Rattle.tlsweb.specs use random, more, again, hangup, sent, replied, refused, flown, skipped, keyed, keyed2, opened, fed, continued, resumed, answered, fanswered, chunk, fpiece, fbroke, closing, kept, notify, sunk, sinkfed, sinkopen, sinkdone, sinknotify, pfile, pserved, pown, pdown, pwait, pgo, pact, popen, phund, pout, pback, pdone, pfail, pcut, pcutw, pbye, h2open, h2fed, h2sent, h2back, h2idle, h2filed, h2piece, h2took, h2notify
 
 -- ---- connect-configured, script-checked ----
@@ -160,6 +161,44 @@ one-link : (f x : ℕ) (m b : List Exchange) → FClose x m b
     → (times f (x ∷ []) ≤ times f []) ⊎ ((times f (x ∷ []) ≡ suc (times f [])) × (m : List Exchange) × FClose f m b)
 one-link f x m b C = drop-link f x [] m b C
 
+times-app : (f : ℕ) (a b : List ℕ) → times f (a ++ b) ≡ times f a + times f b
+unfolding times
+times-app f [] b = grind
+times-app f (x ∷ r) b = grind (times-app f r b)
+
+fds-app : (a b : List Hup) → fds (a ++ b) ≡ fds a ++ fds b
+fds-app [] b = refl
+fds-app (h ∷ r) b = ap (λ z. h.1.0 ∷ z) (fds-app r b)
+
+-- One step keeps the request's connection.
+pub hs-fd : {g : C} {a b : List Exchange} {h h2 : Hup} {x : Act} → Hstep g a h b x h2 → h2.1.0 ≡ h.1.0
+hs-fd (hact _ _ _ _ _ _ _ _ _ _ _ _) = refl
+hs-fd (hbody _ _ _ _ _ _ _ _ _ _) = refl
+hs-fd (hhead _ _ _ _ _ _ _ _ _ _) = refl
+hs-fd (hgive _ _ _ _ _ _ _ _ _) = refl
+hs-fd (hend _ _ _ _ _ _ _) = refl
+hs-fd (hfail _ _ _ _ _ _ _ _ _ _) = refl
+hs-fd (hcut _ _ _ _ _) = refl
+hs-fd (hleave _ _ _ _ _ _) = refl
+
+pm-link : {site : Site} {g : C} {f : ℕ} {a b : List Exchange} {p p2 : Ph} {x : Act} → Pm site g a p b x p2
+    → (times f (fds p.0) ≤ times f (fds p2.0)) ⊎ ((times f (fds p.0) ≡ suc (times f (fds p2.0))) × (m : List Exchange) × FClose f m b)
+unfolding times
+pm-link (mstep _ _ h h2 r _ _ H) = inl (rw (hs-fd H) grind)
+pm-link {f = f} (mturn _ h r _) = inl (rw (fds-app r (h ∷ []), times-app f (fds r) (h.1.0 ∷ [])) grind)
+pm-link (mnote _ _ _ _ _) = inl (grind)
+pm-link {f = f} (mhang m _ h r _ _ C) = drop-link f h.1.0 (fds r) m _ C
+pm-link (mpop _ _ _ _ _ _) = inl (grind)
+pm-link (mwait _ _ _ _ _ _) = inl (grind)
+pm-link (mfull _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+pm-link (mfile _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+pm-link (mserved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+pm-link (mown _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+pm-link (mdown _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+pm-link (mgone _ _ _ _ _ _) = inl (grind)
+pm-link {f = f} (mgo _ _ _ _ w _ r _ _ e fd x _ _ _ _ _ _ _) =
+    inl (rw (fds-app r ((w.0, (fd, false, e.4), [], false, x) ∷ []), times-app f (fds r) (fd ∷ [])) grind)
+
 -- One move keeps those connections, or closes one as its last call.
 pub move-link : {ch : Chains} {d : Keys} {site : Site} {fd f : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {q : Phase} {j : List ℕ}
     → Move ch d site fd a p i b q j
@@ -217,6 +256,7 @@ move-link (h2idle _ _ _ _ _ _ _ _ _) = inl (grind)
 move-link (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
 move-link (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
 move-link (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ M) = pm-link M
 move-link (h2notify _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
 move-link (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
 move-link {f = f} (h2hung m _ x fs _ _ C) = drop-link f x fs m _ C

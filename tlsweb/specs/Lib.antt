@@ -11,7 +11,8 @@ from Rattle.tls.specs use hello_of, keys_of, ap_in_t as ap_in, pem_der, p256_key
 pub from Rattle.tls.specs use sni_rec
 pub from Rattle.tls.specs use ap_out_t as ap_out, ap_alert_t as ap_alert, alpn_alert, alpn_rec, alpn_refused
 pub from Rattle.tls.specs use vals
-from Rattle.h2.specs.Serve use C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume
+from Rattle.h2.specs.Serve use C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume, phead, pgive, pfin, pcut as pabort, pdrop, h2_resp
+from Rattle.h2.specs.Engine use sendable, look, grant_n
 pub from Rattle.h2.specs.Serve use Wq, next_want, want, wants
 from Rattle.std.specs.System.Linux use Appends, request as syscall
 pub from Rattle.std.specs.System.Linux use is_string
@@ -34,9 +35,9 @@ pub from Rattle.tlsweb.specs.Upstream use zeros16, clock_bytes, Clock, Ticked, u
 use Rattle.tlsweb.specs.Php as P
 from Rattle.tlsweb.specs.Php use Slot
 from Rattle.tlsweb.specs.Plan use Dec, decide
-pub from Rattle.http.specs.Plan use Brief, brief, mine, ask, block
-from Rattle.http.specs.Prep use own_reply
-from Rattle.http.specs use head_m
+pub from Rattle.http.specs.Plan use Brief, brief, h2_brief, mine, ask, block
+from Rattle.http.specs.Prep use own_reply, own_resp
+from Rattle.http.specs use head_m, get_m, options_m
 
 -- ---- The records the client sends (RFC 8446 5.1) ----
 
@@ -384,6 +385,190 @@ abbrev pub Settled : Site → List ℕ → List ℕ → List ℕ → List Exchan
 Settled site rec head pend a now inf d = (b : Brief) × (peer loc ks : List ℕ) × Mine site rec head b × Asked site b a now ks inf
     × (asks site b ks ≡ None) × (d ≡ goes site rec head peer loc b ks pend)
 
+-- What the serve layer was given on an HTTP/2 connection: opened bytes, a step at a clock reading,
+-- the idle deadline.
+pub data Act : Type 0 where
+  rcvd : List ℕ → Act
+  stepped : ℕ → Act
+  idled : Act
+  -- D7: a site's reply on stream s after the lookup at clock reading t; a piece of a file (None: unreadable).
+  filed : ℕ → ℕ → Resp → Src → Act
+  pieced : ℕ → Option (List ℕ) → Act
+  -- D14: a streaming handler took up to k bytes of stream s at clock reading t.
+  taken : ℕ → ℕ → ℕ → Act
+  -- PHP-PLAN.md P5, a request to a site with PHP: taken out of the queue; the server's own reply r on stream s at clock
+  -- reading t; PHP's head at t; a part of its body; its end; the reply cut; nothing more for s, which cannot send;
+  -- and a step the serve layer has no part in.
+  qpop : Act
+  qown : ℕ → ℕ → Resp → Src → Act
+  qhead : ℕ → ℕ → Resp → Act
+  qgive : ℕ → List ℕ → Act
+  qend : ℕ → Act
+  qcut : ℕ → Act
+  qleave : ℕ → Act
+  qnote : Act
+
+-- The server answers s itself: what its body held is given back first.
+abbrev pub owned2 : C → ℕ → Resp → Src → List ℕ × C
+owned2 g s r src = ((rb (pdrop g s)).0 ++ (rb (fanswer (pdrop g s).1 s r src)).0, (rb (fanswer (pdrop g s).1 s r src)).1)
+
+-- One act on (state, unused bytes): the bytes it gives, the next state and unused bytes.
+abbrev pub act : C → List ℕ → Act → List ℕ × C × List ℕ
+act g buf (rcvd m) = ([], g, buf ++ m)
+act g buf (stepped t) = ((fed2 g t buf).1, (fed2 g t buf).2, drop (fed2 g t buf).0 buf)
+act g buf idled = ((idle2 g).0, (idle2 g).1, buf)
+act g buf (filed t s r src) = cond (eqb g.0.0 3) ([], g, buf) ((filed2 g s r src).0, (filed2 g s r src).1, buf)
+act g buf (pieced s gt) = cond (eqb g.0.0 3) ([], g, buf) ((piece2 g s gt).0, (piece2 g s gt).1, buf)
+act g buf (taken t s k) = cond (eqb g.0.0 3) ([], g, buf) ((took2 g t s k).0, (took2 g t s k).1, buf)
+act g buf qpop = cond (eqb g.0.0 3) ([], g, buf) ([], (next_want g).1, buf)
+act g buf (qown t s r src) = cond (eqb g.0.0 3) ([], g, buf) ((owned2 g s r src).0, (owned2 g s r src).1, buf)
+act g buf (qhead t s r) = cond (eqb g.0.0 3) ([], g, buf) ((rb (phead g s r)).0, (rb (phead g s r)).1, buf)
+act g buf (qgive s b) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pgive g s b)).0, (rb (pgive g s b)).1, buf)
+act g buf (qend s) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pfin g s)).0, (rb (pfin g s)).1, buf)
+act g buf (qcut s) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pabort g s)).0, (rb (pabort g s)).1, buf)
+act g buf (qleave s) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pdrop g s)).0, (rb (pdrop g s)).1, buf)
+act g buf qnote = ([], g, buf)
+
+-- The bytes opened, and the clock readings, of some acts.
+unfoldable pub gots : List Act → List ℕ
+gots [] = []
+gots (rcvd m ∷ xs) = m ++ gots xs
+gots (stepped t ∷ xs) = gots xs
+gots (idled ∷ xs) = gots xs
+gots (filed t s r src ∷ xs) = gots xs
+gots (pieced s gt ∷ xs) = gots xs
+gots (taken t s k ∷ xs) = gots xs
+gots (qpop ∷ xs) = gots xs
+gots (qown t s r src ∷ xs) = gots xs
+gots (qhead t s r ∷ xs) = gots xs
+gots (qgive s b ∷ xs) = gots xs
+gots (qend s ∷ xs) = gots xs
+gots (qcut s ∷ xs) = gots xs
+gots (qleave s ∷ xs) = gots xs
+gots (qnote ∷ xs) = gots xs
+
+unfoldable pub clocks : List Act → List ℕ
+clocks [] = []
+clocks (rcvd m ∷ xs) = clocks xs
+clocks (stepped t ∷ xs) = t ∷ clocks xs
+clocks (idled ∷ xs) = clocks xs
+clocks (filed t s r src ∷ xs) = t ∷ clocks xs
+clocks (pieced s gt ∷ xs) = clocks xs
+clocks (taken t s k ∷ xs) = t ∷ clocks xs
+clocks (qpop ∷ xs) = clocks xs
+clocks (qown t s r src ∷ xs) = t ∷ clocks xs
+clocks (qhead t s r ∷ xs) = t ∷ clocks xs
+clocks (qgive s b ∷ xs) = clocks xs
+clocks (qend s ∷ xs) = clocks xs
+clocks (qcut s ∷ xs) = clocks xs
+clocks (qleave s ∷ xs) = clocks xs
+clocks (qnote ∷ xs) = clocks xs
+
+-- ---- Requests for PHP over HTTP/2 (PHP-PLAN.md P5) ----
+
+-- Request w of the serve layer's queue is b, for a site with PHP.
+abbrev pub Mine2 : Site → Wq → Brief → Type 0
+Mine2 site w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
+
+abbrev pub goes2 : Site → List ℕ → List ℕ → Brief → List ℕ → Dec
+goes2 site peer loc b ks = decide (block site.4.0 b.4) site.2 site.3 (site.4.1, site.4.2, peer, loc) b (get_m b.0) ks []
+
+-- As Settled: all its lookups made, and the decision d.
+abbrev pub Settled2 : Site → Wq → List Exchange → List Exchange → Info → Dec → Type 0
+Settled2 site w a now inf d = (b : Brief) × (peer loc ks : List ℕ) × Mine2 site w b × Asked site b a now ks inf
+    × (asks site b ks ≡ None) × (d ≡ goes2 site peer loc b ks)
+
+-- The reply with the file at p that the lookups chose, and the source of its pieces, as hresp and hsrc.
+abbrev pub presp : Site → ℕ → Wq → List ℕ → Info → Resp × ℕ × ℕ
+presp site t w p inf = site_resp t w.2 w.3 p (tsl (sway site w.4 p).1) (tname (sway site w.4 p).1) (sinf (sway site w.4 p).2 inf)
+
+abbrev pub psrc : Site → ℕ → Wq → List ℕ → Info → Src
+psrc site t w p inf = (p, (presp site t w p inf).1, (presp site t w p inf).2, inf.1, inf.2, inf.3, w.4)
+
+-- Whether the server may still send on stream s.
+abbrev pub sends : C → ℕ → Bool
+sends g s = sendable (look s g.0.9).0
+
+-- One step of one request at PHP, whose stream is not over: what the serve layer is given for it, and what it is then.
+pub data Hstep (g : C) : List Exchange → Hup → List Exchange → Act → Hup → Type 0 where
+  -- One call on its connection to FPM, or one record of what FPM gave.
+  hact : (prev now : List Exchange) (s f : ℕ) (hd hd2 : Bool) (u u2 : Slot) (w w2 : List ℕ) (x : ℕ × Bool × Bool × Bool × Bool)
+    → PhpAct f false prev w hd u now w2 hd2 u2 []
+    → Hstep g prev (s, (f, hd, u), w, false, x) now qnote (s, (f, hd2, u2), w2, false, x)
+  -- D15: up to k more bytes of the client's content, only while some is owed; the client's credit grows by them.
+  hbody : (prev now : List Exchange) (s : ℕ) (up : Up) (w : List ℕ) (x : ℕ × Bool × Bool × Bool × Bool) (t k : ℕ)
+    → 0 < up.2.0 → Ticked prev now t
+    → Hstep g prev (s, up, w, false, x) now (taken t s k) (s, (up.0, up.1, P.content up.2 (consume g t s k).0), w, false, x)
+  -- The record that ends PHP's header block: HEADERS, at clock reading t.
+  hhead : (prev now : List Exchange) (s f : ℕ) (u : Slot) (x : ℕ × Bool × Bool × Bool × Bool) (t : ℕ)
+    → Ticked prev now t → (P.next u).0.0 ≡ 2 → (P.head2 t (P.next u).1 (P.next u).0.2).0.0 ≡ 1
+    → Hstep g prev (s, (f, false, u), [], false, x) now (qhead t s (P.head2 t (P.next u).1 (P.next u).0.2).0.3)
+        (s, (f, true, (P.head2 t (P.next u).1 (P.next u).0.2).1), (P.head2 t (P.next u).1 (P.next u).0.2).0.2, false, x)
+  -- What the windows allow of the bytes that wait, one DATA frame at most.
+  hgive : (now : List Exchange) (s f : ℕ) (u : Slot) (w : List ℕ) (x : ℕ × Bool × Bool × Bool × Bool) (n : ℕ)
+    → n ≡ grant_n g.0 s (length w) → 0 < n
+    → Hstep g now (s, (f, true, u), w, false, x) now (qgive s (take n w)) (s, (f, true, u), drop n w, false, x)
+  -- D24: END_STREAM only once FPM ended the request and all it gave is sent.
+  hend : (now : List Exchange) (s f : ℕ) (u : Slot) (x : ℕ × Bool × Bool × Bool × Bool)
+    → (P.next u).0.0 ≡ 4 → (P.next u).0.2 ≡ []
+    → Hstep g now (s, (f, true, u), [], false, x) now (qend s) (s, (f, true, u), [], true, x)
+  -- It failed before the head: the server's own reply n (502, 503, 504).
+  hfail : (prev now : List Exchange) (s f : ℕ) (u : Slot) (w : List ℕ) (x : ℕ × Bool × Bool × Bool × Bool) (t n : ℕ)
+    → Ticked prev now t
+    → Hstep g prev (s, (f, false, u), w, false, x) now (qown t s (own_resp t u.5.0 n) no_src) (s, (f, false, u), [], true, x)
+  -- It failed after the head: RST_STREAM INTERNAL_ERROR, never END_STREAM.
+  hcut : (now : List Exchange) (s : ℕ) (up : Up) (w : List ℕ) (x : ℕ × Bool × Bool × Bool × Bool)
+    → Hstep g now (s, up, w, false, x) now (qcut s) (s, up, [], true, x)
+  -- The client reset its stream, or the serve layer did: FPM's request is aborted (D16, D25).
+  hleave : (now : List Exchange) (s : ℕ) (up : Up) (w : List ℕ) (x : ℕ × Bool × Bool × Bool × Bool)
+    → sends g s ≡ false
+    → Hstep g now (s, up, w, false, x) now (qleave s) (s, up, [], true, x)
+
+-- One step of the requests for PHP of a connection, on the first of those at PHP or the first of those that wait.
+pub data Pm (site : Site) (g : C) : List Exchange → Ph → List Exchange → Act → Ph → Type 0 where
+  mstep : (prev now : List Exchange) (h h2 : Hup) (r : List Hup) (q : List Hold) (a : Act)
+    → Hstep g prev h now a h2 → Pm site g prev (h ∷ r, q) now a (h2 ∷ r, q)
+  -- They take turns (D29); what the code notes of one is its own.
+  mturn : (now : List Exchange) (h : Hup) (r : List Hup) (q : List Hold) → Pm site g now (h ∷ r, q) now qnote (r ++ [ h ], q)
+  mnote : (now : List Exchange) (h : Hup) (x : ℕ × Bool × Bool × Bool × Bool) (r : List Hup) (q : List Hold)
+    → Pm site g now (h ∷ r, q) now qnote ((h.0, h.1, h.2, h.3, x) ∷ r, q)
+  -- Once its stream is over, its connection to FPM is closed: the only way out of the list.
+  mhang : (prev now : List Exchange) (h : Hup) (r : List Hup) (q : List Hold) → h.3 ≡ true → FClose h.1.0 prev now
+    → Pm site g prev (h ∷ r, q) now qnote (r, q)
+  -- The next request of the serve layer's queue waits for its lookups.
+  mpop : (now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) → (next_want g).0 ≡ Some w
+    → Pm site g now (r, q) now qpop (r, q ++ [ (w, n) ])
+  mwait : (now : List Exchange) (w : Wq) (n n2 : ℕ × Bool) (r : List Hup) (q : List Hold) → Pm site g now (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
+  -- Its lookups say it needs PHP, which has no place for it: it waits as it is.
+  mfull : (prev now : List Exchange) (w : Wq) (n n2 : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec)
+    → Settled2 site w prev now inf e → e.0 ≡ 1 → Pm site g prev (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
+  -- After its lookups (D7, D8): a file,
+  mfile : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
+    → Settled2 site w prev mid inf e → e.0 ≡ 0 → Ticked mid now t
+    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (presp site t w e.3 inf).0 (psrc site t w e.3 inf)) (r, q)
+  -- or the http crate's reply (204 to OPTIONS, else 405),
+  mserved : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ) (b : Brief)
+    → Settled2 site w prev mid inf e → e.0 ≡ 2 → Mine2 site w b → Ticked mid now t
+    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (h2_resp t (cond (options_m b.0) 2 5) false) no_src) (r, q)
+  -- or the server's own (404, 403, 500, 411, 413),
+  mown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
+    → Settled2 site w prev mid inf e → e.0 ≡ 3 → Ticked mid now t
+    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t e.2.1 e.1) no_src) (r, q)
+  -- or 502 when no socket could be made, 503 when it waited too long (D28), 500 for a decision that is none of these.
+  mdown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t k : ℕ)
+    → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled2 site w prev m1 inf e × Socket m1 mid)
+      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled2 site w prev mid inf e) ⊎ ((k ≡ 500) × (mid ≡ prev) × ((b : Brief) → Mine2 site w b → ⊥))
+    → Ticked mid now t
+    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t w.2 k) no_src) (r, q)
+  -- Its stream was reset while it waited.
+  mgone : (now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) → sends g w.0 ≡ false
+    → Pm site g now (r, (w, n) ∷ q) now (qleave w.0) (r, q)
+  -- Or PHP: a new connection to the socket its site names, at most four at once (D28).
+  mgo : (prev m1 m2 now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (f : ℕ) (x : ℕ × Bool × Bool × Bool × Bool)
+    → Settled2 site w prev m1 inf e → e.0 ≡ 1 → length r < 4
+    → (it : Socket m1 m2) → it.call.result ≡ pos f → 3 ≤ f → Dial f e.3 m2 now
+    → Pm site g prev (r, (w, n) ∷ q) now qnote (r ++ [ (w.0, (f, false, e.4), [], false, x) ], q)
+
 -- Why an HTTP/2 connection may end with close_notify (RFC 9113 5.4.1, 6.8): while the serve layer
 -- is open, at any time (the client gone or broken, the deadline before the preface); once it has
 -- closed (its GOAWAY was given), only when everything it gave is sent, or our record numbers are spent.
@@ -620,6 +805,11 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
     → g.0.0 ≢ 3 → Ticked prev now t
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out ph)) ib
         now (reading (h2s c s cs ss (took2 g t w k).1 buf (out ++ (took2 g t w k).0) ph)) ib
+  -- One step of its requests for PHP (Pm).
+  h2php : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (p p2 : Ph) (a : Act)
+    → g.0.0 ≢ 3 → Pm site g prev p now a p2
+    → Move chain d site fd prev (reading (h2s c s cs ss g buf out p)) ib
+        now (reading (h2s c s cs ss (act g buf a).1 (act g buf a).2 (out ++ (act g buf a).0) p2)) ib
   -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1), for a reason above.
   h2notify : {ph : Ph} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib ib2 : List ℕ)
     → Quit2 g ss out
@@ -746,7 +936,8 @@ RMid site bye prev now = (true ≡ false)
 RMid site (h2s c s cs ss g buf out p) prev now = (g.0.0 ≢ 3)
     × (((w : Wq) × (t : ℕ) × (site.0 ≢ 0) × ((next_want g).0 ≡ Some w)
         × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (hway site w.4 w.1).0 (hway site w.4 w.1).1 mid now)))
-      ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × PiecePart site p.1 prev now))
+      ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × PiecePart site p.1 prev now)
+      ⊎ ((w : Wq) × (b : Brief) × Mine2 site w b × Asking site b prev now))
 RMid site (h2bye fs) prev now = (true ≡ false)
 
 unfoldable pub Midway : Site → Phase → List Exchange → List Exchange → Type 0
@@ -1342,6 +1533,7 @@ took (h2idle _ _ _ _ _ _ _ _ _) = []
 took (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2hung _ _ _ _ _ _ _) = []
@@ -1401,6 +1593,7 @@ gave (h2idle _ _ _ _ _ _ _ _ _) = []
 gave (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2hung _ _ _ _ _ _ _) = []
@@ -1460,6 +1653,7 @@ tick (h2idle _ _ _ _ _ _ _ _ _) = []
 tick (h2filed _ _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _) = [ t ]
 tick (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2took _ _ _ _ _ _ _ _ _ _ t _ _ _ _) = [ t ]
+tick (h2php _ _ _ _ _ _ _ _ _ _ _ _ a _ _) = clocks (a ∷ [])
 tick (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2hung _ _ _ _ _ _ _) = []
@@ -1538,51 +1732,11 @@ InOrder site i ts o = (rec : List ℕ) × (n : ℕ) × (ys : List (List ℕ)) ×
 
 -- ---- HTTP/2 in order (RFC 9113 over the records) ----
 
--- What the serve layer was given on an HTTP/2 connection: opened bytes, a step at a clock reading,
--- the idle deadline.
-pub data Act : Type 0 where
-  rcvd : List ℕ → Act
-  stepped : ℕ → Act
-  idled : Act
-  -- D7: a site's reply on stream s after the lookup at clock reading t; a piece of a file (None: unreadable).
-  filed : ℕ → ℕ → Resp → Src → Act
-  pieced : ℕ → Option (List ℕ) → Act
-  -- D14: a streaming handler took up to k bytes of stream s at clock reading t.
-  taken : ℕ → ℕ → ℕ → Act
-
--- One act on (state, unused bytes): the bytes it gives, the next state and unused bytes.
-abbrev pub act : C → List ℕ → Act → List ℕ × C × List ℕ
-act g buf (rcvd m) = ([], g, buf ++ m)
-act g buf (stepped t) = ((fed2 g t buf).1, (fed2 g t buf).2, drop (fed2 g t buf).0 buf)
-act g buf idled = ((idle2 g).0, (idle2 g).1, buf)
-act g buf (filed t s r src) = cond (eqb g.0.0 3) ([], g, buf) ((filed2 g s r src).0, (filed2 g s r src).1, buf)
-act g buf (pieced s gt) = cond (eqb g.0.0 3) ([], g, buf) ((piece2 g s gt).0, (piece2 g s gt).1, buf)
-act g buf (taken t s k) = cond (eqb g.0.0 3) ([], g, buf) ((took2 g t s k).0, (took2 g t s k).1, buf)
-
 -- Acts in order, from a state and unused bytes: all the bytes given, the last state and unused bytes.
 unfoldable pub h2run : C → List ℕ → List Act → List ℕ × C × List ℕ
 h2run g buf [] = ([], g, buf)
 h2run g buf (a ∷ xs) = ((act g buf a).0 ++ (h2run (act g buf a).1 (act g buf a).2 xs).0,
     (h2run (act g buf a).1 (act g buf a).2 xs).1, (h2run (act g buf a).1 (act g buf a).2 xs).2)
-
--- The bytes opened, and the clock readings, of some acts.
-unfoldable pub gots : List Act → List ℕ
-gots [] = []
-gots (rcvd m ∷ xs) = m ++ gots xs
-gots (stepped t ∷ xs) = gots xs
-gots (idled ∷ xs) = gots xs
-gots (filed t s r src ∷ xs) = gots xs
-gots (pieced s gt ∷ xs) = gots xs
-gots (taken t s k ∷ xs) = gots xs
-
-unfoldable pub clocks : List Act → List ℕ
-clocks [] = []
-clocks (rcvd m ∷ xs) = clocks xs
-clocks (stepped t ∷ xs) = t ∷ clocks xs
-clocks (idled ∷ xs) = clocks xs
-clocks (filed t s r src ∷ xs) = t ∷ clocks xs
-clocks (pieced s gt ∷ xs) = clocks xs
-clocks (taken t s k ∷ xs) = t ∷ clocks xs
 
 -- What the server sent on an HTTP/2 connection, with what still waits, is the start of what the
 -- serve layer gave, from its first state, for the bytes the client sent (i) in order, its steps and a
