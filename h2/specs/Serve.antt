@@ -5,14 +5,14 @@ from RattleGenerated.Prelude use
 from native.List use get_or
 from Rattle.h2.specs use
     render_all, frame_parse, payload, flag, b2, b4, be4, Fr, MAX_FRAME, MAX_LIST, PROTOCOL_ERROR, INTERNAL_ERROR, COMPRESSION_ERROR,
-    SETTINGS_TIMEOUT, HEADERS, SETTINGS, END_STREAM, END_HEADERS, ACK, DATA
+    SETTINGS_TIMEOUT, HEADERS, SETTINGS, END_STREAM, END_HEADERS, ACK, DATA, FLOW_CONTROL_ERROR
 from Rattle.h2.specs.Engine use
-    St, Ev, start, recv, look, f_goaway, f_rst, with_ph, drop_strm, grant, grant_n, finish, sendable, smaller, shutdown, recent
+    St, Ev, start, recv, look, f_goaway, f_rst, f_wu, cwun, with_ph, drop_strm, grant, grant_n, finish, sendable, smaller, shutdown, recent
 from Rattle.h2.specs.Hpack use hdecode, hencode, tsize, esize
 from Rattle.http.specs.Site use site_route, hname
 from Rattle.http.specs use
     Req, Resp, reply_req, sent, dated, cached, out_resp, imf, stamp, tchar, eq_bytes, count_named, first_named, host_value,
-    digits, dec_from, body_max, lower, year_now
+    digits, dec_from, body_max, lower, year_now, stream_max, dec_big
 
 -- HTTP/2 requests and replies over the connection engine (RFC 9113 §8, H5 part 2): the HPACK hook, the
 -- field rules of §8.2 and §8.3, req_of_h2 and reply_req, h2_render, the 16384-byte body limit, the
@@ -235,12 +235,19 @@ lfields (f ∷ fs) = (lname f.0, f.1) ∷ lfields fs
 abbrev pub h2_fields : Resp → List Fld
 h2_fields r = (w_status, r.0) ∷ lfields r.2
 
+-- A request body as its handler takes it (BODIES-PLAN.md D14 to D16): the bytes it has not taken yet,
+-- when the request's head came, the DATA bytes so far (up to stream_max + 1), and the mode: 0 the
+-- handler takes the body at once (its DATA is given back on arrival), 1 streaming, 2 streaming and the
+-- body ended (what is left waits for the handler).
+abbrev pub Sk : Type 0
+Sk = List ℕ × ℕ × ℕ × ℕ
+
 -- The connection beyond the engine: 0 engine, 1 requests being read (stream, over the list size,
--- fields, DATA bytes), 2 replies waiting for the window (stream, content left), 3 our encoder's
+-- fields, DATA bytes up to body_max + 1, body as its handler takes it), 2 replies waiting for the window (stream, content left), 3 our encoder's
 -- table size, 4 a size update is due, 5 recent new stream ids, 6 when our SETTINGS went, 7 the
 -- highest stream that got a request entry, 8 the HPACK decoder's table.
 abbrev pub Rq : Type 0
-Rq = ℕ × Bool × List Fld × ℕ
+Rq = ℕ × Bool × List Fld × ℕ × Sk
 
 abbrev pub Pd : Type 0
 Pd = ℕ × List ℕ
@@ -328,6 +335,37 @@ park c s q = elim c.9 [
     None ↦ None
   | Some f ↦ elim (h2_want f.2 q.2 q.3) [ None ↦ None | Some w ↦ Some (Some (f.0 ++ ((s, w.0, w.1, q.2, w.2) ∷ []), f.1, f.2)) ] ]
 
+-- ---- The test sink (BODIES-PLAN.md D16) ----
+
+-- "/.rattle/sink", "POST", "PUT".
+abbrev pub w_sink : List ℕ
+w_sink = [ 47, 46, 114, 97, 116, 116, 108, 101, 47, 115, 105, 110, 107 ]
+abbrev pub w_POST : List ℕ
+w_POST = [ 80, 79, 83, 84 ]
+abbrev pub w_PUT : List ℕ
+w_PUT = [ 80, 85, 84 ]
+
+-- At most one Content-Length, digits, within stream_max.
+abbrev pub sink_cl : List Fld → Bool
+sink_cl rs = eqb (count_named rs w_content_length) 0 || (eqb (count_named rs w_content_length) 1
+    && elim (first_named rs w_content_length) [
+        None ↦ false
+      | Some v ↦ digits v && not (eqb (length v) 0) && leb (dec_big 0 v) stream_max ])
+
+-- D16: on a server without a site, a POST or PUT to /.rattle/sink streams its body to a handler that
+-- takes it slowly and discards it. Its fields are the ones kept (none when over the list size).
+abbrev pub sink_req : Fs → List Fld → Bool
+sink_req z fs = elim z [
+    None ↦ elim (req_h2 fs) [
+        None ↦ false
+      | Some r ↦ (eq_bytes r.0 w_POST || eq_bytes r.0 w_PUT) && eq_bytes r.1 w_sink && auth_ok r && sink_cl r.3 ]
+  | Some f ↦ false ]
+
+-- At its end the sink's body matches its Content-Length, if it has one (§8.1.1; no pseudo-header
+-- field has that name).
+abbrev pub sink_done : List Fld → ℕ → Bool
+sink_done fs got = elim (first_named fs w_content_length) [ None ↦ true | Some v ↦ eqb (dec_big 0 v) got ]
+
 -- The request of stream s, and the others.
 abbrev pub pick : ℕ → List Rq → Option Rq × List Rq
 pick s [] = (None, [])
@@ -336,9 +374,10 @@ pick s (q ∷ qs) = cond (eqb q.0 s) (Some q, qs) ((pick s qs).0, q ∷ (pick s 
 -- The reply to request q on stream s, whose entry is already gone from c.
 abbrev pub reply_q : C → ℕ → ℕ → Rq → R
 reply_q c s now q = cond q.1 (answer c s (h2_resp now 9 false))
+    (cond (ltb 0 q.4.3) (cond (sink_done q.2 q.4.2) (answer c s (h2_resp now 2 false)) (malformed c s))
     (elim (h2_answer (cnames c) q.2 q.3 (year_now now)) [
         None ↦ malformed c s
-      | Some a ↦ elim (park c s q) [ None ↦ answer c s (h2_resp now a.0 a.1) | Some f ↦ ([], with_fs c f) ] ])
+      | Some a ↦ elim (park c s q) [ None ↦ answer c s (h2_resp now a.0 a.1) | Some f ↦ ([], with_fs c f) ] ]))
 
 -- Stream s ended (END_STREAM): its request is complete.
 abbrev pub complete : C → ℕ → ℕ → R
@@ -347,10 +386,35 @@ complete c s now = elim (pick s c.1).0 [
   | Some q ↦ reply_q (with_rqs c (pick s c.1).1) s now q ]
 
 -- A request's field block (event kind 1): a new entry, only above every stream that had one.
+-- ---- Request bodies (BODIES-PLAN.md D14) ----
+
+-- s's body as its handler takes it (mode 0 when s has no request).
+abbrev pub sk_of : ℕ → List Rq → Sk
+sk_of s [] = ([], 0, 0, 0)
+sk_of s (q ∷ qs) = cond (eqb q.0 s) q.4 (sk_of s qs)
+
+-- The bytes every handler has still to take: what the client may not send again yet.
+abbrev pub qsum : List Rq → ℕ
+qsum [] = 0
+qsum (q ∷ qs) = length q.4.0 + qsum qs
+
+-- The end of s's body: its reply, or, while its handler has bytes left to take, the end noted.
+abbrev pub ends : ℕ → List Rq → List Rq
+ends s [] = []
+ends s (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, q.3, (q.4.0, q.4.1, q.4.2, 2)) q ∷ ends s qs
+
+abbrev pub finish_rq : C → ℕ → ℕ → R
+finish_rq c s now = cond (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0)) ([], with_rqs c (ends s c.1))
+    (complete c s now)
+
+abbrev pub new_rq : C → ℕ → ℕ → List Fld → Rq
+new_rq c now s fs = (s, big_list fs, cond (big_list fs) [] fs, 0,
+    ([], now, 0, cond (sink_req c.9 (cond (big_list fs) [] fs)) 1 0))
+
 abbrev pub open_rq : C → ℕ → ℕ → ℕ → List Fld → R
 open_rq c now s e fs = cond (eqb e 1)
-    (complete (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
-    ([], (c.0, c.1 ++ ((s, big_list fs, cond (big_list fs) [] fs, 0) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
+    (complete (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
+    ([], (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
 
 -- The engine's block decoded with the connection's table, and the connection with the new table.
 abbrev pub dec_c : C → Option (List Fld) × C
@@ -365,28 +429,95 @@ on_block c now s e = elim (dec_c c).0 [
 abbrev pub on_trailers : C → ℕ → ℕ → ℕ → R
 on_trailers c now s e = elim (dec_c c).0 [
     None ↦ cut (dec_c c).1 COMPRESSION_ERROR
-  | Some fs ↦ cond (eqb e 1 && regulars fs) (complete (dec_c c).1 s now) (malformed (dec_c c).1 s) ]
+  | Some fs ↦ cond (eqb e 1 && regulars fs) (finish_rq (dec_c c).1 s now) (malformed (dec_c c).1 s) ]
 
 -- A refused stream's block (kind 3) is decoded too, to keep the table in step (T-017).
 abbrev pub on_refused : C → R
 on_refused c = elim (dec_c c).0 [ None ↦ cut (dec_c c).1 COMPRESSION_ERROR | Some fs ↦ ([], (dec_c c).1) ]
 
--- DATA bytes are counted (up to body_max + 1); the request is complete at END_STREAM.
+-- DATA bytes are counted (up to body_max + 1 for the reply, stream_max + 1 for the deadline).
 abbrev pub bump : ℕ → ℕ → ℕ
 bump b n = cond (ltb body_max b || ltb body_max n) (body_max + 1) (smaller (b + n) (body_max + 1))
 
+abbrev pub got_add : ℕ → ℕ → ℕ
+got_add g n = cond (ltb stream_max g || ltb (stream_max - g) n) (stream_max + 1) (g + n)
+
 abbrev pub add_len : ℕ → ℕ → List Rq → List Rq
 add_len s n [] = []
-add_len s n (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, bump q.3 n) q ∷ add_len s n qs
+add_len s n (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, bump q.3 n, (q.4.0, q.4.1, got_add q.4.2 n, q.4.3)) q ∷ add_len s n qs
 
-abbrev pub on_body : C → ℕ → ℕ → ℕ → ℕ → R
-on_body c now s e n = cond (eqb e 1) (complete (with_rqs c (add_len s n c.1)) s now) ([], with_rqs c (add_len s n c.1))
+-- A streaming body's bytes, kept for its handler (s's first entry, the one sk_of reads).
+abbrev pub push_q : ℕ → List ℕ → List Rq → List Rq
+push_q s b [] = []
+push_q s b (q ∷ qs) = cond (eqb q.0 s) ((q.0, q.1, q.2, q.3, (q.4.0 ++ b, q.4.1, got_add q.4.2 (length b), q.4.3)) ∷ qs)
+    (q ∷ push_q s b qs)
 
-abbrev pub on_event : C → ℕ → Ev → R
-on_event c now ev = cond (eqb ev.0 1) (on_block c now ev.1 ev.2)
+-- Past stream_max (D11) the handler stops (its bytes dropped) and the body is counted to its end, for 413.
+abbrev pub to_once : ℕ → ℕ → List Rq → List Rq
+to_once s n [] = []
+to_once s n (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, body_max + 1, ([], q.4.1, got_add q.4.2 n, 0)) q ∷ to_once s n qs
+
+-- n bytes given back to the connection's window and, while the client may still send on it, s's.
+abbrev pub wus : ℕ → ℕ → List Fr
+wus s n = cond (ltb 0 n) (f_wu s n ∷ []) []
+
+abbrev pub credit : ℕ → ℕ → ℕ → List Fr
+credit s e n = cwun n ++ cond (eqb e 1) [] (wus s n)
+
+-- A body the handler takes at once: n more bytes given back now; complete at END_STREAM.
+abbrev pub once : C → ℕ → ℕ → ℕ → ℕ → R
+once c now s e n = cond (eqb e 1) (credit s e n ++ (complete c s now).0, (complete c s now).1) (credit s e n, c)
+
+-- s reset with code: its request and the bytes it held are dropped, and those and n more given back to
+-- the connection.
+abbrev pub sreset : C → ℕ → ℕ → ℕ → R
+sreset c s code n = (f_rst s code ∷ (cwun (length (sk_of s c.1).0) ++ cwun n),
+    (drop_strm s c.0, (pick s c.1).1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, c.9))
+
+-- The DATA bytes b of stream s (e: END_STREAM). A streaming body keeps them for its handler, as far as
+-- the windows we advertised allow (65535 each, §6.9.1: past them a FLOW_CONTROL_ERROR, of the
+-- connection or the stream) and stream_max; every other body gives them back at once.
+abbrev pub on_body : C → ℕ → ℕ → ℕ → List ℕ → R
+on_body c now s e b = cond (eqb (sk_of s c.1).3 1)
+    (cond (ltb 65535 (qsum c.1 + length b)) (cut c FLOW_CONTROL_ERROR)
+    (cond (ltb 65535 (length (sk_of s c.1).0 + length b)) (sreset c s FLOW_CONTROL_ERROR (length b))
+    (cond (ltb stream_max ((sk_of s c.1).2 + length b))
+      (once (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b))
+    (cond (eqb e 1) (finish_rq (with_rqs c (push_q s b c.1)) s now) ([], with_rqs c (push_q s b c.1))))))
+    (once (with_rqs c (add_len s (length b) c.1)) now s e (length b))
+
+-- The bytes of a DATA event: its data, from the frame m.
+abbrev pub ev_bytes : Ev → List ℕ → List ℕ
+ev_bytes ev m = take ev.4 (drop ev.3 (drop 9 m))
+
+abbrev pub on_event : C → ℕ → Ev → List ℕ → R
+on_event c now ev m = cond (eqb ev.0 1) (on_block c now ev.1 ev.2)
     (cond (eqb ev.0 2) (on_trailers c now ev.1 ev.2)
     (cond (eqb ev.0 3) (on_refused c)
-    (cond (eqb ev.0 4) (on_body c now ev.1 ev.2 ev.4) ([], c))))
+    (cond (eqb ev.0 4) (on_body c now ev.1 ev.2 (ev_bytes ev m)) ([], c))))
+
+-- ---- The handler takes bytes (D14) ----
+
+abbrev pub take_q : ℕ → ℕ → List Rq → List Rq
+take_q s k [] = []
+take_q s k (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, q.3, (drop k q.4.0, q.4.1, q.4.2, q.4.3)) q ∷ take_q s k qs
+
+-- After taking t of the bytes left: when the body has ended and nothing is left, the reply.
+abbrev pub taken : C → ℕ → ℕ → Sk → ℕ → R
+taken c now s sk t = cond (eqb sk.3 2 && eqb t (length sk.0))
+    (credit s 1 t ++ (complete (with_rqs c (take_q s t c.1)) s now).0, (complete (with_rqs c (take_q s t c.1)) s now).1)
+    (credit s (cond (eqb sk.3 2) 1 0) t, with_rqs c (take_q s t c.1))
+
+-- consume: s's streaming handler takes up to k of its bytes; they go back to both windows (the stream's
+-- while the client may still send on it). (bytes taken, frames, next state).
+abbrev pub consume : C → ℕ → ℕ → ℕ → List ℕ × R
+consume c now s k = cond (ltb 0 (sk_of s c.1).3)
+    (take k (sk_of s c.1).0, taken c now s (sk_of s c.1) (length (take k (sk_of s c.1).0))) ([], ([], c))
+
+-- The streams whose handlers have bytes to take.
+abbrev pub sinks : List Rq → List ℕ
+sinks [] = []
+sinks (q ∷ qs) = cond (ltb 0 q.4.3 && ltb 0 (length q.4.0)) (q.0 ∷ []) [] ++ sinks qs
 
 -- ---- Sending the content (§5.2, §6.9: window-respected through the engine's grant) ----
 
@@ -419,8 +550,13 @@ flush st (p ∷ ps) = cond (eqb (grant st p.0 (length p.1)).0 0)
     (flush1 p (grant st p.0 (length p.1)).0 (sent_st p (grant st p.0 (length p.1))) (flush (sent_st p (grant st p.0 (length p.1))) ps))
 
 -- Drop what belongs to closed streams, then send what the windows allow.
+-- What handlers of closed streams held goes back to the connection.
+abbrev pub dead_wu : St → List Rq → List Fr
+dead_wu st [] = []
+dead_wu st (q ∷ qs) = cond (sendable (look q.0 st.9).0) [] (cwun (length q.4.0)) ++ dead_wu st qs
+
 abbrev pub pump : C → R
-pump c = ((flush c.0 (live_p c.0 c.2)).0,
+pump c = (dead_wu c.0 c.1 ++ (flush c.0 (live_p c.0 c.2)).0,
     ((flush c.0 (live_p c.0 c.2)).1, live_q c.0 c.1, (flush c.0 (live_p c.0 c.2)).2, c.3, c.4, c.5, c.6, c.7, c.8, c.9))
 
 -- ---- A site's files (D7): the host's lookups and pieces ----
@@ -556,17 +692,49 @@ abbrev pub step : C → ℕ → List ℕ → ℕ × List Fr × C
 step c now m = cond (stale c m) (9 + (elim (frame_parse m) [ None ↦ 0 | Some v ↦ v.5 ]), (cut c PROTOCOL_ERROR).0, (cut c PROTOCOL_ERROR).1)
     (cond (eqb (recv c.0 m).0 0) (0, [], with_eng c (recv c.0 m).3)
       (cond (eqb (recv c.0 m).3.0 3) ((recv c.0 m).0, (recv c.0 m).1, with_eng c (recv c.0 m).3)
-        ((recv c.0 m).0, (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2)).0,
-          (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2)).1)))
+        ((recv c.0 m).0, (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m)).0,
+          (tail (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m)).1)))
 
 -- §6.5.3: our SETTINGS not acknowledged within SETTINGS_WAIT seconds is a connection error
 -- SETTINGS_TIMEOUT. The caller asks at its deadlines.
 abbrev pub SETTINGS_WAIT : ℕ
 SETTINGS_WAIT = 5
 
+-- D15: a body (not yet ended) gets BODY_WAIT seconds from its head, and one more per 16384 bytes.
+abbrev pub BODY_WAIT : ℕ
+BODY_WAIT = 30
+
+abbrev pub CANCEL : ℕ
+CANCEL = 8
+
+abbrev pub overdue : ℕ → Rq → Bool
+overdue now q = not (eqb q.4.3 2) && ltb (q.4.1 + BODY_WAIT + q.4.2 / 16384) now
+
+abbrev pub late : ℕ → List Rq → List Rq
+late now [] = []
+late now (q ∷ qs) = cond (overdue now q) (q ∷ []) [] ++ late now qs
+
+abbrev pub on_time : ℕ → List Rq → List Rq
+on_time now [] = []
+on_time now (q ∷ qs) = cond (overdue now q) [] (q ∷ []) ++ on_time now qs
+
+abbrev pub rsts : List Rq → List Fr
+rsts [] = []
+rsts (q ∷ qs) = f_rst q.0 CANCEL ∷ (cwun (length q.4.0) ++ rsts qs)
+
+abbrev pub drops : List Rq → St → St
+drops [] st = st
+drops (q ∷ qs) st = drops qs (drop_strm q.0 st)
+
+-- Overdue bodies: RST_STREAM CANCEL (§8.1, a server that no longer wants the request), each followed by
+-- what its handler held, given back to the connection; their requests dropped.
+abbrev pub cancel : C → ℕ → R
+cancel c now = (rsts (late now c.1),
+    (drops (late now c.1) c.0, on_time now c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, c.9))
+
 abbrev pub expire : C → ℕ → R
 expire c now = cond (eqb c.0.7 0 && (eqb c.0.0 1 || eqb c.0.0 2) && leb c.6 now && leb SETTINGS_WAIT (now - c.6))
-    (cut c SETTINGS_TIMEOUT) ([], c)
+    (cut c SETTINGS_TIMEOUT) (cond (eqb c.0.0 1 || eqb c.0.0 2) (cancel c now) ([], c))
 
 -- The idle deadline (H6): past the preface, GOAWAY NO_ERROR with the highest stream id seen, then the
 -- connection is closed (§6.8: one GOAWAY, see HTTP2-PLAN.md H6 status). Before the preface, or closed: nothing.
@@ -580,6 +748,9 @@ rb r = (render_all r.0, r.1)
 
 abbrev pub sb : ℕ × List Fr × C → ℕ × List ℕ × C
 sb o = (o.0, render_all o.1, o.2)
+
+abbrev pub cb : List ℕ × R → List ℕ × List ℕ × C
+cb o = (o.0, render_all o.1.0, o.1.1)
 
 abbrev pub fpre : List Fld → Option (List Fld) → Option (List Fld)
 fpre o None = None

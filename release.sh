@@ -2,30 +2,49 @@
 # Release build of tlsweb from one committed revision, with the evidence that its exact bytes passed.
 #   ./release.sh          HEAD, refused if the working tree is dirty
 #   ./release.sh REV      any commit (the working tree is not read)
+#   --controls FILE       the negative-control summary to cite (controls.sh's summary.txt)
+#   --controls none       cite none (CI: the controls workflow runs them and gates on its own)
+#   (no --controls)       the newest logs/controls-*/summary.txt of this checkout, as before
 # Output: out/release/<rev>/tlsweb, web, logs/ and evidence.txt (written only when everything passed).
+# The same script runs on the Mac (one Docker host, behind lock.sh) and on a GitHub runner.
+# Toolchain: toolchain/pin.env through tools/toolchain.sh; RW_JOBS sets Bazel's --jobs (default 6).
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ $# -gt 1 ]]; then echo "usage: $0 [REV]" >&2; exit 2; fi
+usage() { echo "usage: $0 [--controls SUMMARY|none] [REV]" >&2; exit 2; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --controls) [[ $# -ge 2 ]] || usage; RW_CONTROLS="$2"; shift 2 ;;
+        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        -*) usage ;;
+        *) break ;;
+    esac
+done
+if [[ $# -gt 1 ]]; then usage; fi
+if [[ -n "${RW_CONTROLS:-}" && "$RW_CONTROLS" != none ]]; then
+    [[ -f "$RW_CONTROLS" ]] || { echo "release: no controls summary at $RW_CONTROLS" >&2; exit 2; }
+    RW_CONTROLS="$(cd "$(dirname "$RW_CONTROLS")" && pwd)/$(basename "$RW_CONTROLS")"
+fi
+export RW_CONTROLS="${RW_CONTROLS:-}"
 if [[ $# -eq 0 && -n "$(git status --porcelain)" ]]; then
     echo "release: the working tree is dirty; commit first or name a revision" >&2; exit 2
 fi
 rev="$(git rev-parse --verify "${1:-HEAD}^{commit}")"
-# Pin the revision now: the queued rerun gets it as its argument.
+# Pin the revision now: the queued rerun gets it as its argument (and --controls through RW_CONTROLS).
 set -- "$rev"
 source ./lock.sh
 
-toolchain=3237c1496bb7566637d2bacf51c67d8c984d4e56
-image=rattle-web-check:3237c14
-volume=rattle-web-local-3237c14
+source tools/toolchain.sh
+toolchain=$RATTLE_REV
+image=$CHECK_IMAGE
 # Suites that need /certs empty and writable (they make their own keys); the others get a fresh cert.
 empty_certs=" tlsweb_ticketkey "
 # Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
 # need a running server and are run by another script (not_alone).
-required="tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_hosts_sites"
+required="tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_hosts_sites"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
-h2image=rattle-h2tools:local
+h2image=$H2_IMAGE
 
 dir="out/release/$rev"
 work="out/release/.work-$$"
@@ -50,13 +69,9 @@ for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py mis
 
 # Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
 docker exec rw-dev bash -c 'cd /build/rattle && bazel --output_user_root=/build/cache shutdown' >/dev/null 2>&1 || true
-docker build -q -t "$image" - < "$work/snap/Dockerfile.prebuilt" >/dev/null
-docker build -q -t "$h2image" -f "$work/snap/tests/h2tools.Dockerfile" "$work/snap/tests" >/dev/null
-flags=(--rm --mount "type=volume,source=$volume,target=/build")
-if ! docker run "${flags[@]}" "$image" test -f /build/.ready; then
-    git -C upstream archive "$toolchain" | docker run "${flags[@]}" -i "$image" tar -xf - -C /build
-    docker run "${flags[@]}" "$image" touch /build/.ready
-fi
+tc_images "$work/snap"
+tc_volume
+flags=("${tc_flags[@]}")
 pkgs=(http tls tlsweb); [[ -d "$work/snap/h2" ]] && pkgs+=(h2)
 # FastCGI library: verdict build only; its PHP-FPM test waits for tlsweb integration (FCGI-PLAN.md F7).
 [[ -d "$work/snap/fcgi" ]] && pkgs+=(fcgi)
@@ -68,7 +83,7 @@ done
 targets="//http:http //tls:tls //web:web //tlsweb:tlsweb"; [[ -d "$work/snap/h2" ]] && targets+=" //h2:h2"
 [[ -d "$work/snap/fcgi" ]] && targets+=" //fcgi:fcgi"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
-bazel --batch --output_user_root=/build/cache build --jobs=6 --define checked=off $targets
+bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
 cmp bazel-bin/tlsweb/tlsweb bazel-bin/tlsweb/tlsweb.verdict" > "$dir/logs/build.log" 2>&1 \
     || { tail -20 "$dir/logs/build.log"; bad "build or verdict comparison (logs/build.log)"; mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
@@ -151,14 +166,21 @@ fi
 suite tlsweb_sni_certs tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/tlsweb_sni_certs.py /rel/tlsweb
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
-# Latest negative-control run, if any: logs/controls-*/summary.txt of this checkout (./controls.sh).
-ctl="$(ls -t logs/controls-*/summary.txt 2>/dev/null | head -1 || true)"
+# Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.
+if [[ "$RW_CONTROLS" == none ]]; then
+    ctl=""
+    note "controls_summary: none (--controls none: not part of this run)"
+elif [[ -n "$RW_CONTROLS" ]]; then
+    ctl="$RW_CONTROLS"
+else
+    ctl="$(ls -t logs/controls-*/summary.txt 2>/dev/null | head -1 || true)"
+    [[ -n "$ctl" ]] || note "controls_summary: none found (logs/controls-*/summary.txt)"
+fi
 if [[ -n "$ctl" ]]; then
     r=$(sed -n 's/^refused: //p' "$ctl"); s=$(sed -n 's/^survived: //p' "$ctl"); h=$(sed -n 's/^harness: \([0-9]*\)$/\1/p' "$ctl")
-    note "controls_summary: $ctl (${r:-?} refused, ${s:-?} survived, ${h:-?} harness errors, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
+    at=$(sed -n '1s/.* at \([0-9a-f+dirty]*\)$/\1/p' "$ctl")
+    note "controls_summary: $ctl (${r:-?} refused, ${s:-?} survived, ${h:-?} harness errors, at ${at:-?}, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
     [[ "${s:-x}" == 0 && "${h:-x}" == 0 ]] || bad "controls in $ctl: ${s:-?} survived, ${h:-?} harness errors"
-else
-    note "controls_summary: none found (logs/controls-*/summary.txt)"
 fi
 
 # Every field must be there before the evidence counts.

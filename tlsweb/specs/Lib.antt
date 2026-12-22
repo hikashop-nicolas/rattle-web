@@ -1,4 +1,5 @@
 pub from Rattle.http.specs use rstate, answer, stop, served, keep, cont, r100, secs_of
+pub from Rattle.http.specs use Bs, bfeed, blive, stream_max, sink_head, sstart, sink_out
 pub from Rattle.http.specs.Site use conf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info, route, sinf, Loc, Lc, psplit, locs_ok,
     Ht, Hs, hroute, ht_names, conf_good, hs_ok, site_ix, sview, cert_file, cert_ok
 from Rattle.http.specs use Resp
@@ -6,7 +7,7 @@ from Rattle.tls.specs use hello_of, keys_of, ap_in_t as ap_in, pem_der, p256_key
 pub from Rattle.tls.specs use sni_rec
 pub from Rattle.tls.specs use ap_out_t as ap_out, ap_alert_t as ap_alert, alpn_alert, alpn_rec, alpn_refused
 pub from Rattle.tls.specs use vals
-from Rattle.h2.specs.Serve use C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset
+from Rattle.h2.specs.Serve use C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume
 pub from Rattle.h2.specs.Serve use Wq, next_want, want, wants
 from Rattle.std.specs.System.Linux use Appends, request as syscall
 pub from Rattle.std.specs.System.Linux use is_string
@@ -283,6 +284,9 @@ pub data Stage : Type 0 where
   -- The same, with what is left of the response, whether the connection stays open, and where the rest
   -- of a file comes from.
   rep : List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → Src → Stage
+  -- The test sink (BODIES-PLAN.md D16): the ClientHello record, the keys and record numbers, the decoder's state, and the
+  -- opened bytes it has not used yet.
+  sink : List ℕ → List ℕ → List ℕ → ℕ → ℕ → Bs → List ℕ → Stage
   bye : Stage
   -- HTTP/2 (ALPN h2, RFC 9113 3.2): the keys and record numbers, the serve layer's state (h2 crate),
   -- the opened bytes it has not used yet, and the bytes it gave that are not sent yet.
@@ -315,6 +319,11 @@ h2first site rec = cond (eqb site.0 0) cstart (cstart_site (cview site rec))
 -- D7: the reply on stream s that the serve layer sends for a site, r with src.2 bytes of the file to follow.
 abbrev pub filed2 : C → ℕ → Resp → Src → List ℕ × C
 filed2 g s r src = rb (fanswer (next_want g).1 s r src)
+
+-- BODIES-PLAN.md D14: the streaming handler of stream s takes up to k of its bytes at clock reading t;
+-- what the serve layer gives for it (window updates, its reply once the body is over).
+abbrev pub took2 : C → ℕ → ℕ → ℕ → List ℕ × C
+took2 g t s k = rb (consume g t s k).1
 
 -- A piece read for stream s (D5): its DATA, or RST_STREAM when it could not be read.
 abbrev pub piece2 : C → ℕ → Option (List ℕ) → List ℕ × C
@@ -428,6 +437,26 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
   -- Any other end of a connection with keys starts with close_notify (RFC 9112 9.8, RFC 8446 6.1).
   notify : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib ib2 : List ℕ)
     → Move chain d site fd now (reading (req rec c s cs ss head pend)) ib now (writing bye (ap_alert s ss)) ib2
+  -- The test sink, without a site (D16): a full head that asks for it hands its content to the
+  -- streaming decoder (D11), at most 48 KiB of it held at once.
+  sunk : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (p : (ℕ × ℕ) × List ℕ)
+    → full head ≡ true → site.0 ≡ 0 → sink_head head ≡ Some p → length (p.1 ++ pend) ≤ 49152
+    → Move chain d site fd now (reading (req rec c s cs ss head pend)) ib now (reading (sink rec c s cs ss (sstart p.0) (p.1 ++ pend))) ib
+  -- The sink takes at most k content bytes (D12); the rest stays.
+  sinkfed : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (bs : Bs) (buf ib : List ℕ) (k : ℕ)
+    → Move chain d site fd now (reading (sink rec c s cs ss bs buf)) ib
+        now (reading (sink rec c s cs ss (bfeed stream_max bs buf k).0 (drop (bfeed stream_max bs buf k).2 buf))) ib
+  -- The next record only once those bytes are used (D13).
+  sinkopen : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (bs : Bs) (ib m : List ℕ)
+    → ready ib ≡ true → blive bs ≡ true → cs < seq_cap
+    → ap_in c cs (take 5 (rec_of ib)) (drop 5 (rec_of ib)) ≡ Some m → length m ≤ 16640
+    → Move chain d site fd now (reading (sink rec c s cs ss bs [])) ib now (reading (sink rec c s (cs + 1) ss bs m)) (rest_of ib)
+  -- Once the decoder stops: 204, 413 or 400 at clock reading t, then close_notify.
+  sinkdone : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (bs : Bs) (buf ib : List ℕ) (t : ℕ)
+    → blive bs ≡ false → Ticked prev now t
+    → Move chain d site fd prev (reading (sink rec c s cs ss bs buf)) ib now (writing (rep rec c s cs ss (sink_out t bs) false [] no_src) []) ib
+  sinknotify : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (bs : Bs) (buf ib ib2 : List ℕ)
+    → Move chain d site fd now (reading (sink rec c s cs ss bs buf)) ib now (writing bye (ap_alert s ss)) ib2
   -- HTTP/2: an application data record, opened into the serve layer's buffer while it is open
   -- (after its GOAWAY nothing more is read, RFC 9113 5.4.1).
   h2open : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib m : List ℕ)
@@ -463,29 +492,35 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
     → g.0.0 ≢ 3 → want g ≡ Some p → Piece site p.1 prev now got
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
         now (reading (h2s c s cs ss (piece2 g p.0 got).1 buf (out ++ (piece2 g p.0 got).0))) ib
+  -- D14: a streaming handler takes up to k bytes of stream w at clock reading t.
+  h2took : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t w k : ℕ)
+    → g.0.0 ≢ 3 → Ticked prev now t
+    → Move chain d site fd prev (reading (h2s c s cs ss g buf out)) ib
+        now (reading (h2s c s cs ss (took2 g t w k).1 buf (out ++ (took2 g t w k).0))) ib
   -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1), for a reason above.
   h2notify : (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib ib2 : List ℕ)
     → Quit2 g ss out
     → Move chain d site fd now (reading (h2s c s cs ss g buf out)) ib now (writing h2bye (ap_alert s ss)) ib2
 
--- A connection between events, as the code holds it (tag 1, 2, 3, 4: hello, fin, req, h2s).
+-- A connection between events, as the code holds it (tag 1, 2, 3, 4: hello, fin, req, h2s; tag 3 with a
+-- decoder of kind other than 0 in bs: the sink).
 -- An HTTP/2 connection keeps its unused bytes in pend and what waits to go out in head.
 -- Tags 5 to 8 wait for the socket to take a record: 5 a response (its rest in head, keep in x),
 -- 6 close_notify, 7 the end of an HTTP/2 connection, 8 HTTP/2 output (as tag 4).
-abbrev pub stage_of : ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Stage
-stage_of tag x rr rec t4 c s cs ss head pend g src =
+abbrev pub stage_of : ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Bs → Stage
+stage_of tag x rr rec t4 c s cs ss head pend g src bs =
   cond (eqb tag 1) (hello rr) (cond (eqb tag 2) (fin rr rec t4 x) (cond (eqb tag 4) (h2s c s cs ss g pend head)
     (cond (eqb tag 5) (rep rec c s cs ss head x pend src) (cond (eqb tag 6) bye (cond (eqb tag 7) h2bye
-      (cond (eqb tag 8) (h2s c s cs ss g pend head) (req rec c s cs ss head pend)))))))
+      (cond (eqb tag 8) (h2s c s cs ss g pend head) (cond (eqb bs.0 0) (req rec c s cs ss head pend) (sink rec c s cs ss bs pend))))))))
 
 -- Unsent bytes a slot keeps: what is left of one record (2^14 bytes of data and its overhead).
 abbrev pub wcap : ℕ
 wcap = 16640
 
 -- The phase of a slot between events: reading (tags 1 to 4), or with wb, the rest of a record, to write.
-abbrev pub phase_of : ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → List ℕ → Phase
-phase_of tag x rr rec t4 c s cs ss head pend g src wb =
-  cond (leb tag 4) (reading (stage_of tag x rr rec t4 c s cs ss head pend g src)) (writing (stage_of tag x rr rec t4 c s cs ss head pend g src) wb)
+abbrev pub phase_of : ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Bs → List ℕ → Phase
+phase_of tag x rr rec t4 c s cs ss head pend g src bs wb =
+  cond (leb tag 4) (reading (stage_of tag x rr rec t4 c s cs ss head pend g src bs)) (writing (stage_of tag x rr rec t4 c s cs ss head pend g src bs) wb)
 
 -- What holds of a live connection between moves: the keys have their size, the head is not full.
 abbrev pub Sound : ℕ → List ℕ → List ℕ → ℕ → List ℕ → Type 0 → Type 0
@@ -502,9 +537,10 @@ Waits tag c s cs wb K = (0 < length wb) × (length wb ≤ wcap) × (5 ≤ tag) �
 abbrev pub Sound3 : ℕ → ℕ → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Type 0 → Type 0
 Sound3 r tag c s cs head wb K = cond (eqb r 3) (Waits tag c s cs wb K) (Sound tag c s cs head K)
 
--- And between events: a free slot, a sound connection waiting for bytes, or one waiting for the socket.
+-- And between events: a free slot, a sound connection waiting for bytes (or a paused sink with a record
+-- waiting, BODIES-PLAN.md D13), or one waiting for the socket.
 abbrev pub Calm : ℕ → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0 → Type 0
-Calm tag c s cs head ib wb K = (eqb tag 0 ≡ true) ⊎ (Sound tag c s cs head K × (ready ib ≡ false) × (fits ib ≡ true))
+Calm tag c s cs head ib wb K = (eqb tag 0 ≡ true) ⊎ (Sound tag c s cs head K × (fits ib ≡ true))
   ⊎ Waits tag c s cs wb K
 
 
@@ -529,6 +565,7 @@ WMid site (flight rr rec t4) prev now = (true ≡ false)
 WMid site (fin rr rec t4 x) prev now = (true ≡ false)
 WMid site (req rec c s cs ss head pend) prev now = (true ≡ false)
 WMid site (rep rec c s cs ss rest k pend src) prev now = (rest ≡ []) × (0 < src.2) × PiecePart site src prev now
+WMid site (sink rec c s cs ss bs buf) prev now = (true ≡ false)
 WMid site bye prev now = (true ≡ false)
 WMid site (h2s c s cs ss g buf out) prev now = (true ≡ false)
 WMid site h2bye prev now = (true ≡ false)
@@ -540,6 +577,7 @@ RMid site (fin rr rec t4 x) prev now = (true ≡ false)
 RMid site (req rec c s cs ss head pend) prev now = (r : Req) × (t : ℕ) × (full head ≡ true) × (site.0 ≢ 0) × (site_req (cview site rec) head ≡ Some r)
     × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (sway site r.4 r.0).0 (sway site r.4 r.0).1 mid now))
 RMid site (rep rec c s cs ss rest k pend src) prev now = (true ≡ false)
+RMid site (sink rec c s cs ss bs buf) prev now = (true ≡ false)
 RMid site bye prev now = (true ≡ false)
 RMid site (h2s c s cs ss g buf out) prev now = (g.0.0 ≢ 3)
     × (((w : Wq) × (t : ℕ) × (site.0 ≢ 0) × ((next_want g).0 ≡ Some w)
@@ -568,6 +606,7 @@ keyless (flight rr rec t4) = true
 keyless (fin rr rec t4 x) = true
 keyless (req rec c s cs ss head pend) = false
 keyless (rep rec c s cs ss rest k pend src) = false
+keyless (sink rec c s cs ss bs buf) = false
 keyless bye = true
 keyless (h2s c s cs ss g buf out) = false
 keyless h2bye = true
@@ -579,6 +618,7 @@ wquiet (flight rr rec t4) left = true
 wquiet (fin rr rec t4 x) left = true
 wquiet (req rec c s cs ss head pend) left = false
 wquiet (rep rec c s cs ss rest k pend src) left = leb seq_cap ss && eqb (length left) 0
+wquiet (sink rec c s cs ss bs buf) left = false
 wquiet bye left = eqb (length left) 0
 wquiet (h2s c s cs ss g buf out) left = leb seq_cap ss && eqb (length left) 0
 wquiet h2bye left = eqb (length left) 0
@@ -879,8 +919,8 @@ Unheld fd w = (j : ℕ) (ph : Phase) (ib : List ℕ) → ¬ (get_or w j free ≡
 abbrev pub slot_of : ℕ → ℕ → Stage → List ℕ → Live
 slot_of tag fd st ib = cond (eqb tag 0) free (live fd (reading st) ib)
 
-abbrev pub model : ℕ → ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → List ℕ → List ℕ → Live
-model tag fd x rr rec t4 c s cs ss head pend g src ib wb = cond (eqb tag 0) free (live fd (phase_of tag x rr rec t4 c s cs ss head pend g src wb) ib)
+abbrev pub model : ℕ → ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Bs → List ℕ → List ℕ → Live
+model tag fd x rr rec t4 c s cs ss head pend g src bs ib wb = cond (eqb tag 0) free (live fd (phase_of tag x rr rec t4 c s cs ss head pend g src bs wb) ib)
 
 -- A property of every item of a list.
 unfoldable pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
@@ -1038,6 +1078,11 @@ took (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (closing _ _ _ _ _ _ _ _ _) = []
 took (kept _ _ _ _ _ _ _ _ _) = []
 took (notify _ _ _ _ _ _ _ _ _) = []
+took (sunk _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (sinkfed _ _ _ _ _ _ _ _ _) = []
+took (sinkopen _ _ _ _ _ _ _ m _ _ _ _ _) = m
+took (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (sinknotify _ _ _ _ _ _ _ _ _) = []
 took (h2open _ _ _ _ _ _ _ _ _ m _ _ _ _) = m
 took (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1045,6 +1090,7 @@ took (h2back _ _ _ _ _ _ _ _ _) = []
 took (h2idle _ _ _ _ _ _ _ _ _) = []
 took (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- What a step put in the server's records as a response (not the 100, not close_notify).
@@ -1073,6 +1119,11 @@ gave (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (closing _ _ _ _ _ _ _ _ _) = []
 gave (kept _ _ _ _ _ _ _ _ _) = []
 gave (notify _ _ _ _ _ _ _ _ _) = []
+gave (sunk _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (sinkfed _ _ _ _ _ _ _ _ _) = []
+gave (sinkopen _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (sinknotify _ _ _ _ _ _ _ _ _) = []
 gave (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2sent _ _ _ _ _ _ _ out _ _ _) = take 16384 out
@@ -1080,6 +1131,7 @@ gave (h2back _ _ _ _ _ _ _ _ _) = []
 gave (h2idle _ _ _ _ _ _ _ _ _) = []
 gave (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- The clock reading a step took, if any.
@@ -1108,6 +1160,11 @@ tick (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (closing _ _ _ _ _ _ _ _ _) = []
 tick (kept _ _ _ _ _ _ _ _ _) = []
 tick (notify _ _ _ _ _ _ _ _ _) = []
+tick (sunk _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (sinkfed _ _ _ _ _ _ _ _ _) = []
+tick (sinkopen _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (sinkdone _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
+tick (sinknotify _ _ _ _ _ _ _ _ _) = []
 tick (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2fed _ _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
 tick (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1115,6 +1172,7 @@ tick (h2back _ _ _ _ _ _ _ _ _) = []
 tick (h2idle _ _ _ _ _ _ _ _ _) = []
 tick (h2filed _ _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _) = [ t ]
 tick (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (h2took _ _ _ _ _ _ _ _ _ _ t _ _ _ _) = [ t ]
 tick (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
 
 -- All the client's request bytes a run of steps opened, and all the response bytes it sent.
@@ -1140,6 +1198,7 @@ owed_s (flight rr rec t4) = []
 owed_s (fin rr rec t4 x) = []
 owed_s (req rec c s cs ss head pend) = []
 owed_s (rep rec c s cs ss rest k pend src) = rest
+owed_s (sink rec c s cs ss bs buf) = []
 owed_s bye = []
 owed_s (h2s c s cs ss g buf out) = out
 owed_s h2bye = []
@@ -1152,11 +1211,13 @@ owed (writing st left) = owed_s st
 -- A reply a to request h at clock reading t on a connection whose ClientHello record is rec, with n
 -- bytes of a file still to come: the http crate's (no site, or a request the site does not answer),
 -- or a site's head after a lookup, then at most the file's bytes the head counts (fewer when the file
--- can no longer be read: the connection then ends). The hosts it may name are rec's (HOSTS-PLAN.md H12).
+-- can no longer be read: the connection then ends), or without a site the test sink's (D16), after which
+-- the connection ends. The hosts it may name are rec's (HOSTS-PLAN.md H12).
 abbrev pub Ans : Site → List ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
 Ans site rec t h a n = ((a ≡ served (cview site rec) t h) × (n ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req (cview site rec) h ≡ None)))
   ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (site.0 ≢ 0) × (site_req (cview site rec) h ≡ Some r)
     × (a ≡ (fhead site t r inf).0 ++ body) × (length body + n ≤ (fhead site t r inf).2))
+  ⊎ ((bs : Bs) × (p : (ℕ × ℕ) × List ℕ) × (a ≡ sink_out t bs) × (n ≡ 0) × (site.0 ≡ 0) × (sink_head h ≡ Some p))
 
 -- Replies ys, one to each request of hs, the i-th at the i-th clock reading of ts.
 unfoldable pub Fits : Site → List ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Type 0
@@ -1182,6 +1243,8 @@ pub data Act : Type 0 where
   -- D7: a site's reply on stream s after the lookup at clock reading t; a piece of a file (None: unreadable).
   filed : ℕ → ℕ → Resp → Src → Act
   pieced : ℕ → Option (List ℕ) → Act
+  -- D14: a streaming handler took up to k bytes of stream s at clock reading t.
+  taken : ℕ → ℕ → ℕ → Act
 
 -- One act on (state, unused bytes): the bytes it gives, the next state and unused bytes.
 abbrev pub act : C → List ℕ → Act → List ℕ × C × List ℕ
@@ -1190,6 +1253,7 @@ act g buf (stepped t) = ((fed2 g t buf).1, (fed2 g t buf).2, drop (fed2 g t buf)
 act g buf idled = ((idle2 g).0, (idle2 g).1, buf)
 act g buf (filed t s r src) = cond (eqb g.0.0 3) ([], g, buf) ((filed2 g s r src).0, (filed2 g s r src).1, buf)
 act g buf (pieced s gt) = cond (eqb g.0.0 3) ([], g, buf) ((piece2 g s gt).0, (piece2 g s gt).1, buf)
+act g buf (taken t s k) = cond (eqb g.0.0 3) ([], g, buf) ((took2 g t s k).0, (took2 g t s k).1, buf)
 
 -- Acts in order, from a state and unused bytes: all the bytes given, the last state and unused bytes.
 unfoldable pub h2run : C → List ℕ → List Act → List ℕ × C × List ℕ
@@ -1205,6 +1269,7 @@ gots (stepped t ∷ xs) = gots xs
 gots (idled ∷ xs) = gots xs
 gots (filed t s r src ∷ xs) = gots xs
 gots (pieced s gt ∷ xs) = gots xs
+gots (taken t s k ∷ xs) = gots xs
 
 unfoldable pub clocks : List Act → List ℕ
 clocks [] = []
@@ -1213,6 +1278,7 @@ clocks (stepped t ∷ xs) = t ∷ clocks xs
 clocks (idled ∷ xs) = clocks xs
 clocks (filed t s r src ∷ xs) = t ∷ clocks xs
 clocks (pieced s gt ∷ xs) = clocks xs
+clocks (taken t s k ∷ xs) = t ∷ clocks xs
 
 -- What the server sent on an HTTP/2 connection, with what still waits, is the start of what the
 -- serve layer gave, from its first state, for the bytes the client sent (i) in order, its steps and a
@@ -1227,6 +1293,7 @@ h2_stage (flight rr rec t4) = false
 h2_stage (fin rr rec t4 x) = false
 h2_stage (req rec c s cs ss head pend) = false
 h2_stage (rep rec c s cs ss rest k pend src) = false
+h2_stage (sink rec c s cs ss bs buf) = false
 h2_stage bye = false
 h2_stage (h2s c s cs ss g buf out) = true
 h2_stage h2bye = true

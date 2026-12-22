@@ -1,0 +1,48 @@
+# The pinned toolchain on a runner: Docker on /mnt, the Rattle tree, the check image and the build
+# volume, restored from the cache keyed on toolchain/pin.env and Dockerfile.prebuilt (or warmed
+# from scratch when the cache has no entry). Optionally the rw-dev container for the trials.
+name: Rattle toolchain
+description: Pinned Rattle compiler, Bazel and build volume
+inputs:
+  devbox:
+    description: Also start the rw-dev container
+    default: "false"
+  save:
+    description: Save the warmed build volume to the cache on a miss
+    default: "false"
+  lookup-only:
+    description: Only make sure the cache has an entry (warm and save it if not)
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: |
+        sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/rw-cache
+        echo "key=rw-build-${{ hashFiles('toolchain/pin.env', 'Dockerfile.prebuilt') }}-v1" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: /mnt/rw-cache/build.tar.zst
+        key: ${{ steps.key.outputs.key }}
+        lookup-only: ${{ inputs.lookup-only }}
+    - name: Toolchain
+      if: inputs.lookup-only != 'true' || steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        tools/ci-setup.sh docker
+        tools/toolchain.sh upstream
+        f=/mnt/rw-cache/build.tar.zst
+        if [[ -f $f ]]; then tools/ci-setup.sh restore "$f"; else tools/ci-setup.sh warm "$f"; fi
+    - if: inputs.save == 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: /mnt/rw-cache/build.tar.zst
+        key: ${{ steps.key.outputs.key }}
+    - name: rw-dev
+      if: inputs.devbox == 'true'
+      shell: bash
+      run: |
+        rm -f /mnt/rw-cache/build.tar.zst
+        tools/toolchain.sh devbox

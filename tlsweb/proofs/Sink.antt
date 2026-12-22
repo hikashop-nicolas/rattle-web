@@ -1,0 +1,84 @@
+-- BODIES-PLAN.md D13 over the records: a paused sink cannot make the server hold more. The sink holds
+-- at most 48 KiB of opened bytes (sunk, sinkfed), opens the next record only once they are used
+-- (sinkopen), and the reads (more, again, hangup) need no whole record waiting and a record that fits:
+-- so a sink connection holds at most 48 KiB, one record and the start of the next, whatever its
+-- handler does, while the client's further bytes wait in the kernel (TCP flow control).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≤◌, ℕ, length, refl
+from native.List use drop, length-drop
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.tlsweb.specs use Chains, Keys, Seg, stay, step, Move, Phase, Stage, fresh, reading, writing, Site, Bs, bfeed, stream_max
+from Rattle.tlsweb.specs use hello, flight, fin, req, rep, sink, bye, h2s, h2bye
+from Rattle.tlsweb.specs use random, more, again, hangup, sent, replied, refused, flown, skipped, keyed, keyed2, opened, fed, continued, resumed, answered, fanswered, chunk, fpiece, fbroke, closing, kept, notify, sunk, sinkfed, sinkopen, sinkdone, sinknotify, h2open, h2fed, h2sent, h2back, h2idle, h2filed, h2piece, h2took, h2notify
+
+-- The opened bytes a sink holds (none in another stage).
+unfoldable pub held_s : Stage → ℕ
+held_s (hello rr) = 0
+held_s (flight rr rec t4) = 0
+held_s (fin rr rec t4 x) = 0
+held_s (req rec c s cs ss head pend) = 0
+held_s (rep rec c s cs ss rest k pend src) = 0
+held_s (sink rec c s cs ss bs buf) = length buf
+held_s bye = 0
+held_s (h2s c s cs ss g buf out) = 0
+held_s h2bye = 0
+
+unfoldable pub held_p : Phase → ℕ
+held_p fresh = 0
+held_p (reading st) = held_s st
+held_p (writing st left) = held_s st
+
+pub move-held : {ch : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → (m : Move ch d site fd a p i b p2 i2) → held_p p ≤ 49152 → held_p p2 ≤ 49152
+unfolding held_p held_s
+move-held (random _ _ _ _ _ _ _) h = grind (h)
+move-held (more _ _ _ _ _ _ _ _) h = grind (h)
+move-held (again _ _ _ _ _ _ _ _) h = grind (h)
+move-held (hangup _ _ _ _ _ _ _ _) h = grind (h)
+move-held (sent _ _ _ _ _ _) h = grind (h)
+move-held (replied _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (refused _ _ _ _ _) h = grind (h)
+move-held (flown _ _ _ _ _) h = grind (h)
+move-held (skipped _ _ _ _ _ _ _) h = grind (h)
+move-held (keyed _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (keyed2 _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (opened _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (fed _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (continued _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (resumed _ _ _ _ _ _ _ _) h = grind (h)
+move-held (answered _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (chunk _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (fbroke _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (closing _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (kept _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (notify _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (sunk _ _ _ _ _ _ _ _ _ _ _ _ L) h = grind (L)
+move-held (sinkfed _ c s cs ss bs buf ib k) h = grind (h, length-drop (bfeed stream_max bs buf k).2 buf)
+move-held (sinkopen _ _ _ _ _ _ _ _ _ _ _ _ L) h = grind (L)
+move-held (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (sinknotify _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2sent _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2back _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2idle _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+move-held (h2notify _ _ _ _ _ _ _ _ _ _ _) h = grind (h)
+
+pub seg-held : {ch : Chains} {d : Keys} {site : Site} {fd : ℕ} {a b : List Exchange} {p : Phase} {i : List ℕ}
+    → Seg ch d site fd a fresh [] b p i → held_p p ≤ 49152
+unfolding held_p
+seg-held stay = grind
+seg-held (step _ _ _ _ _ _ g m) = move-held m (seg-held g)
+
+-- D13: on any connection, the sink holds at most 48 KiB of opened bytes, however slowly its handler
+-- takes them.
+pub sink-held : {ch : Chains} {d : Keys} {site : Site} {fd : ℕ} {a b : List Exchange} {i : List ℕ}
+    {rec c s : List ℕ} {cs ss : ℕ} {bs : Bs} {buf : List ℕ}
+    → Seg ch d site fd a fresh [] b (reading (sink rec c s cs ss bs buf)) i → length buf ≤ 49152
+unfolding held_p held_s
+sink-held g = seg-held g

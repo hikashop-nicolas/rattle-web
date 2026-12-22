@@ -10,7 +10,7 @@ from Rattle.h2.specs.Hpack use hdecode, hlit_enc
 from Rattle.http.specs use w_hsts
 from native.List use get_or
 from RattleGenerated.Prelude use take
-from Rattle.h2.specs.Serve use C, cstart, step, expire, h2_answer, h2_fields, h2_resp, henc, size_update, hts_of, Fld
+from Rattle.h2.specs.Serve use C, cstart, step, expire, h2_answer, h2_fields, h2_resp, henc, size_update, hts_of, Fld, consume
 
 -- Frames fed one per call at time T; what was sent, and the state after.
 abbrev pub T : ℕ
@@ -268,3 +268,38 @@ case-sts-field = refl
 pub case-reply-sts : get_or (h2_fields (h2_resp T 0 false)) 3 ([], [])
     ≡ ([ 115, 116, 114, 105, 99, 116, 45, 116, 114, 97, 110, 115, 112, 111, 114, 116, 45, 115, 101, 99, 117, 114, 105, 116, 121 ], w_hsts)
 case-reply-sts = refl
+
+-- ---- The test sink (BODIES-PLAN.md D14, D16) ----
+
+-- POST /.rattle/sink: 131 :method POST, 135 :scheme https, :path as a literal (4, then 13 bytes).
+abbrev pub sink_block : List ℕ
+sink_block = [ 131, 135, 4, 13, 47, 46, 114, 97, 116, 116, 108, 101, 47, 115, 105, 110, 107 ]
+
+-- Its DATA is kept for the handler: no WINDOW_UPDATE on arrival.
+pub case-sink-held : sent cstart (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 0 1 [ 1, 2, 3 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-sink-held = refl
+
+-- The handler takes 2 bytes: both windows get exactly those 2 back.
+pub case-sink-take : (consume (after cstart (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 0 1 [ 1, 2, 3 ] ∷ []))) T 1 2).1.0
+    ≡ f_wu 0 2 ∷ f_wu 1 2 ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-sink-take = refl
+
+pub case-sink-bytes : (consume (after cstart (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 0 1 [ 1, 2, 3 ] ∷ []))) T 1 2).0
+    ≡ [ 1, 2 ]
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-sink-bytes = refl
+
+-- After END_STREAM the last bytes go back to the connection only, and the reply (204) follows.
+pub case-sink-end : (consume (after cstart (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 1 1 [ 1, 2, 3 ] ∷ []))) T 1 9).1.0
+    ≡ f_wu 0 3 ∷ reply_head 1 5 2 false ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-sink-end = refl
+
+-- With a site, the same request is not streamed: its DATA goes back at once.
+pub case-sink-site : sent (Rattle.h2.specs.Serve.cstart_site []) (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 0 1 [ 1, 2, 3 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ f_wu 0 3 ∷ f_wu 1 3 ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-sink-site = refl

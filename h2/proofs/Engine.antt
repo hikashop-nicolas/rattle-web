@@ -9,7 +9,7 @@ from std.Path use ap, sym, ◌∙◌
 from Rattle.h2.specs use END_HEADERS, Fr, render, render_all, b2, b4, frame_parse, f_len, payload, flag, be4, MAX_FRAME, END_STREAM, MAX_STREAMS, body_of, HEADERS, CONTINUATION, DATA, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE, ACK, STREAM_CLOSED
 from Rattle.h2.specs.Engine use
     init_of, settle, settle_b, hbytes, obytes, Hr, St, Out, recv, on_parsed, dispatch, on_data, on_headers, on_cont,
-    on_rst, on_settings, on_ping, on_window, f_goaway, f_settings, none, Strm, put, grant, grant_n, avail, look, cwu, swu, f_wu, BIAS, MAX_WINDOW,
+    on_rst, on_settings, on_ping, on_window, f_goaway, f_settings, none, Strm, put, grant, grant_n, avail, look, cwu, swu, cwun, swun, pad_n, f_wu, BIAS, MAX_WINDOW,
     shifted, shift_ok, wins_ok, ids_le, bounded, calm, calm_fr, MAX_BLOCK, block, hdr_new, hdr_trail,
     settle, with_ph, drop_strm, f_rst, with_tl, new_window, ended, endf, empty_block, start, Ev, err_of, bad, ret, P_INBLOCK, P_FIRST, P_IDLE, P_EVEN,
     f_pong, f_ack, clamp, MAX_PINGS, MAX_SETTINGS, MAX_RECENT, note_reset, recent, late_st, empty_data
@@ -142,18 +142,17 @@ window-debited st s want h =
       look-put s (look s st.9).0 ((look s st.9).1 - grant_n st s want) st.9 live live in
     (l, grind (l, h))
 
--- window-replenished: every DATA frame that does not end the connection is given back to the
--- connection window at once, read or refused; an accepted one that does not end its stream, to the
--- stream's window too. (Our receive windows never shrink, so no client is left waiting on us.)
-pub window-replenished : (st : St) (fl s : ℕ) (p : List ℕ) → 0 < length p → (on_data st fl s p).0 ≢ 3
-    → (rest : List Fr) × ((on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ rest)
-window-replenished st fl s p hn h3 =
-    (cond (eqb (look s st.9).0 0 || eqb (look s st.9).0 2) [] (swu fl s p), grind (hn, h3))
+-- window-refused: every DATA frame that does not end the connection and reaches no handler (its
+-- stream closed, or reset lately) is given back to the connection window at once.
+pub window-refused : (st : St) (fl s : ℕ) (p : List ℕ) → 0 < length p → (on_data st fl s p).0 ≢ 3
+    → eqb (on_data st fl s p).3.0 4 ≡ false → (on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ []
+window-refused st fl s p hn h3 h4 = grind (hn, h3, h4)
 
-pub window-replenished-stream : (st : St) (fl s : ℕ) (p : List ℕ) → 0 < length p → (on_data st fl s p).0 ≡ 0
-    → flag fl END_STREAM ≡ false → (look s st.9).0 ≢ 0
-    → (on_data st fl s p).2 ≡ f_wu 0 (length p) ∷ f_wu s (length p) ∷ []
-window-replenished-stream st fl s p hn h0 he hl = grind (hn, h0, he, hl)
+-- window-padding (BODIES-PLAN.md D14): DATA that reaches its request gives back on arrival only its
+-- padding; the data itself is given back when the handler takes it (Serve, credit-taken).
+pub window-padding : (st : St) (fl s : ℕ) (p : List ℕ) → eqb (on_data st fl s p).3.0 4 ≡ true
+    → (on_data st fl s p).2 ≡ cwun (pad_n fl p) ++ swun fl s (pad_n fl p)
+window-padding st fl s p h4 = grind (h4)
 
 -- And DATA reaches on_data once the connection runs and no field block is open.
 pub data-dispatched : (st : St) (fl s : ℕ) (p : List ℕ) → st.1 ≡ 0 → eqb st.0 1 ≡ false

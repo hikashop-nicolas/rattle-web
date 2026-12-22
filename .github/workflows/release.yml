@@ -1,0 +1,106 @@
+# What ./release.sh checks on the Mac, on GitHub runners, as parallel jobs on the same pinned
+# toolchain: the fast trials (*dev.sh), ./check.sh, and ./release.sh itself (verified builds and
+# verdicts, the byte-identical check, every suite and h2spec, evidence.txt). Negative controls run
+# in controls.yml; here release.sh cites none (--controls none). See docs/ci.md.
+name: Release check
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+env:
+  RW_JOBS: "4"
+jobs:
+  toolchain:
+    # Branches of this repository run on push; pull requests only from forks.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          lookup-only: "true"
+          save: "true"
+
+  trials:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+        with:
+          devbox: "true"
+      - name: Trials
+        run: |
+          mkdir -p logs/trials; fail=0
+          for t in dev webdev tlsdev h2dev fcgidev tlswebdev; do
+            [[ -x ./$t.sh ]] || continue
+            start=$(date +%s)
+            if ./$t.sh > logs/trials/$t.log 2>&1 && grep -qE '^[^ ]+ passes its trial' logs/trials/$t.log; then r=pass; else r=FAIL; fail=1; tail -30 logs/trials/$t.log; fi
+            echo "$t.sh: $r ($(( $(date +%s) - start ))s)" | tee -a logs/trials/summary.txt
+          done
+          { echo '### Trials'; echo '```'; cat logs/trials/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: trials-${{ github.sha }}
+          path: logs/trials/
+          retention-days: 30
+
+  check:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: ./check.sh
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          ./check.sh 2>&1 | tee logs/check.log
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: check-${{ github.sha }}
+          path: logs/check.log
+          retention-days: 30
+
+  release:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: ./release.sh --controls none
+        run: |
+          rm -f /mnt/rw-cache/build.tar.zst
+          ./release.sh --controls none
+      - name: Evidence
+        if: always()
+        run: |
+          for f in out/release/*/evidence*.txt; do [[ -f $f ]] || continue; echo "== $f"; cat "$f"; done
+          { echo '### Release evidence'; echo '```'; cat out/release/*/evidence*.txt 2>/dev/null || echo 'no evidence written'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload evidence, logs and binaries
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-${{ github.sha }}
+          path: out/release/
+          if-no-files-found: warn
+          retention-days: 30

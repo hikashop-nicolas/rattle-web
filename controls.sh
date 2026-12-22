@@ -1,6 +1,10 @@
 #!/bin/bash
 # Negative controls: each mutation must make the checker refuse.
-# Usage: ./controls.sh [--log-dir DIR] [FILE]   (FILE defaults to controls.txt)
+# Usage: ./controls.sh [--log-dir DIR] [--lines SPEC] [--slice K/N] [FILE]   (FILE defaults to controls.txt)
+#   --lines SPEC  only the controls on these lines of FILE, e.g. "12,40-55" (ids stay L<line>-<hash>)
+#   --slice K/N   only the K-th of N slices (1 <= K <= N) of the selected controls, after a stable
+#                 sort by trial so that a slice needs few trials; the N slices cover every control
+#                 once (CI shards; tools/controls-merge.sh joins their results.tsv)
 # Lines in FILE: [prefix: ]<old text> ||| <new text> ("\n" for a newline). The prefix picks the
 # file and the trial (table below); no prefix means http/src/lib.rt with dev.sh.
 # To add a source file, add one row to the table.
@@ -41,15 +45,23 @@ targets=("|          http/src/lib.rt       ./dev.sh"
 
 die() { echo "controls: setup failed: $*" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd)"
-logdir=""
+logdir=""; lines=""; slice=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --log-dir) [[ $# -ge 2 ]] || die "--log-dir needs a directory"; logdir="$2"; shift 2 ;;
-        -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+        --lines) [[ $# -ge 2 ]] || die "--lines needs a list"; lines="$2"; shift 2 ;;
+        --slice) [[ $# -ge 2 ]] || die "--slice needs K/N"; slice="$2"; shift 2 ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) break ;;
     esac
 done
 [[ $# -le 1 ]] || die "too many arguments"
+[[ -z "$lines" || "$lines" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "--lines takes N or N-M, comma-separated: $lines"
+if [[ -n "$slice" ]]; then
+    [[ "$slice" =~ ^([0-9]+)/([0-9]+)$ ]] || die "--slice takes K/N: $slice"
+    sk=${BASH_REMATCH[1]}; sn=${BASH_REMATCH[2]}
+    [[ $sn -ge 1 && $sk -ge 1 && $sk -le $sn ]] || die "--slice needs 1 <= K <= N: $slice"
+fi
 root="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" || die "$here is not in a git checkout"
 ctl="${1:-controls.txt}"
 [[ -f "$ctl" || "$ctl" == /* ]] || ctl="$root/$ctl"
@@ -188,9 +200,42 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     printf '%s\t%s\t%s\t%s\n' "$id" "$file" "$check" "$line" >> "$work/plan"
     [[ " $trials " == *" $check "* ]] || trials="$trials $check"
 done < "$work/controls.txt"
+# Selection: --lines keeps the listed lines, --slice a contiguous K-th of the plan sorted by trial.
+if [[ -n "$lines$slice" ]]; then
+    RW_LINES="$lines" RW_SLICE="$slice" python3 -c '
+import os, sys
+plan = [l for l in open(sys.argv[1]).read().split("\n") if l]
+spec = os.environ["RW_LINES"]
+if spec:
+    keep = set()
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        keep.update(range(int(a), int(b or a) + 1))
+    plan = [l for l in plan if int(l.split("\t")[0][1:].split("-")[0]) in keep]
+if os.environ["RW_SLICE"]:
+    k, n = map(int, os.environ["RW_SLICE"].split("/"))
+    plan.sort(key=lambda l: l.split("\t")[2])  # stable: file order within a trial
+    plan = plan[(k - 1) * len(plan) // n : k * len(plan) // n]
+open(sys.argv[1], "w").write("".join(l + "\n" for l in plan))
+' "$work/plan" || die "selection failed"
+    trials=""
+    while IFS=$'\t' read -r _ _ check _; do
+        [[ " $trials " == *" $check "* ]] || trials="$trials $check"
+    done < "$work/plan"
+fi
+sel=""
+[[ -n "$lines" ]] && sel="$sel lines $lines"
+[[ -n "$slice" ]] && sel="$sel slice $slice"
 total=$(wc -l < "$work/plan" | tr -d ' ')
-[[ "$total" -gt 0 ]] || die "no controls in $ctl"
-echo "controls: $total controls from $ctl at $rev; logs in $logdir"
+if [[ "$total" -eq 0 ]]; then
+    [[ -n "$sel" ]] || die "no controls in $ctl"
+    # An empty selection (a slice past the end, lines without controls) is not a failure.
+    printf 'id\toutcome\tkind\tfile\ttrial\trevision\treason\n' > "$logdir/results.tsv"
+    printf 'controls: 0 from %s (%s) at %s\nrefused: 0\nsurvived: 0\nharness: 0\nrefused by compile errors only: 0\n' \
+        "$ctl" "${sel# }" "$rev" > "$logdir/summary.txt"
+    cat "$logdir/summary.txt"; exit 0
+fi
+echo "controls: $total controls from $ctl${sel:+ (${sel# })} at $rev; logs in $logdir"
 
 # --- baseline: every needed trial passes unmutated -----------------------------------------
 for check in $trials; do
@@ -240,7 +285,7 @@ done < "$work/plan"
 
 # --- summary -------------------------------------------------------------------------------
 {
-    echo "controls: $total from $ctl at $rev"
+    echo "controls: $total from $ctl${sel:+ (${sel# })} at $rev"
     for o in refused survived harness; do
         echo "$o: $(awk -F'\t' -v o="$o" 'NR > 1 && $2 == o' "$logdir/results.tsv" | wc -l | tr -d ' ')"
     done
