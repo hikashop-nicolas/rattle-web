@@ -86,27 +86,36 @@ fn sep(out: &mut Vec<u8>, n: &[u8])
     }
 }
 
-// acc with the pair (n, v) added: joined to the pair named n if there is one, else at the end.
+// Where the pair named n is, the length when there is none.
 #[total]
-fn put_field(acc: &[(Vec<u8>, Vec<u8>)], n: &[u8], v: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)>
-    ensures { result ≡ G.put_field acc.now (n.now, v.now) }
+fn slot_of(acc: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> usize
+    ensures { result ≡ G.slot_of acc.now n.now }
 {
-    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut found = false;
-    for q in acc {
-        let k = crate::copy(q.0.as_slice(), 0, q.0.len());
-        let mut j = crate::copy(q.1.as_slice(), 0, q.1.len());
-        if !found && q.0.as_slice() == n {
-            sep(&mut j, q.0.as_slice());
-            j.extend_from_copies(v);
-            found = true;
+    let mut i: usize = 0;
+    let mut rest = acc;
+    while let Some((q, tail)) = rest.split_first() {
+        if q.0.as_slice() == n {
+            return i;
         }
-        out.push((k, j));
+        i += 1;
+        rest = tail;
     }
-    if !found {
-        out.push((crate::copy(n, 0, n.len()), crate::copy(v, 0, v.len())));
+    i
+}
+
+// The pair (n, v) added to acc in place: joined to the pair named n if there is one, else at the end.
+#[total]
+fn put_field(acc: &mut Vec<(Vec<u8>, Vec<u8>)>, n: &[u8], v: &[u8])
+    ensures { acc.new ≡ G.put_field acc.old (n.now, v.now) }
+{
+    let i = slot_of(acc.as_slice(), n);
+    if i < acc.len() {
+        let q = &mut acc[i];
+        sep(&mut q.1, n);
+        q.1.extend_from_copies(v);
+    } else {
+        acc.push((crate::copy(n, 0, n.len()), crate::copy(v, 0, v.len())));
     }
-    out
 }
 
 // The HTTP_* pairs of the request fields fs, duplicates merged (D8, D9).
@@ -118,7 +127,7 @@ pub fn heads(fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
     for f in fs {
         if keep(f.0.as_slice()) {
             let x = cgi_name(f.0.as_slice());
-            acc = put_field(acc.as_slice(), x.as_slice(), f.1.as_slice());
+            put_field(&mut acc, x.as_slice(), f.1.as_slice());
         }
     }
     acc
