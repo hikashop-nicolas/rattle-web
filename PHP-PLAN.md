@@ -210,7 +210,8 @@ Every decision was settled with the owner on 2026-12-21.
   without the empty STDIN record, so PHP never runs a script on a truncated body as if it were whole
   (`no-truncated-body`). PHP then sees an error reading STDIN; FPM ends the request.
 - **D17. Expect: 100-continue.** The 100 is sent once the FPM connection is open and the opening
-  written, not on the head: a down FPM gets its 502 before the client uploads.
+  written, not on the head: a down FPM gets its 502 before the client uploads. Amendment (owner, 2026-12-22, O8):
+  for a body of at most 16384 bytes the 100 still goes out on the head, before FPM is tried.
 - **D18. A reply before the body ends.** FPM may answer before reading all of STDIN (a script that
   ignores its body). STDOUT is read while STDIN is still written. When END_REQUEST arrives first:
   HTTP/1.1 sends the reply with `Connection: close` and closes after it (the rest of the body is never
@@ -295,8 +296,8 @@ Every decision was settled with the owner on 2026-12-21.
   runs the script, so this binds only a stalled FPM.
 - **D28. Limits on concurrency** (decided 2026-12-21). At most 64 upstreams per process (tlsweb runs several
   copies on the port, so per copy) and 4 per HTTP/2 connection. A request over a limit waits: an
-  HTTP/1.1 slot keeps its head with nothing read past it, an HTTP/2 stream stays parked, in arrival
-  order; after 5 s of waiting it gets 503. Descriptors: 256 clients + 64 upstreams + the listening
+  HTTP/1.1 slot keeps its head with nothing read past it, an HTTP/2 stream stays parked; places go by
+  slot, not by arrival (amended by the owner, 2026-12-22, O10); after 5 s of waiting it gets 503. Descriptors: 256 clients + 64 upstreams + the listening
   socket and epoll stay far under the default 1024.
 - **D29. Memory per connection.** BODIES-PLAN.md D17's bound, plus, per upstream: the PARAMS
   (at most 32768 bytes: they come from a head of at most 8192 bytes, each field costing at most 13
@@ -455,20 +456,20 @@ one, else a plain 404 (D8, amended). Joomla aliases may be up to 400 characters,
 and no file can have such a name. ELOOP and EXDEV stay a plain 404. A too-long name ending in `.php` is a missing
 script, never sent to PHP. This is not what P4 had recommended (a plain 404 for all three).
 
-## Open decisions (raised by P4, for the owner)
+## Decisions settled with the owner after P4 (2026-12-22)
+
+All five as recommended:
 
 - **O8. `Expect: 100-continue` with a small body.** The reader holds a body of at most 16384 bytes whole before it
-  looks at the site, so that 100 still goes out on the head, before FPM is tried; D17 holds above that size.
-  Recommendation: keep it (the client loses at most 16 KiB of upload when FPM is down).
+  looks at the site, so that 100 goes out on the head, before FPM is tried (D17, amended); D17 holds above that size.
+  The client loses at most 16 KiB of upload when FPM is down.
 - **O9. A streamed body closes the connection.** After a body over 16384 bytes the reply says `Connection: close`,
-  so nothing is ever mistaken for a next request. Recommendation: keep it for HTTP/1.1; HTTP/2 has no such cost.
-- **O10. Waiting for a place at PHP goes by slot, not by arrival.** D28 says arrival order. The wait is at most 5 s
-  either way, and a queue would add state to prove. Recommendation: keep slot order.
+  so nothing is ever mistaken for a next request. HTTP/1.1 only; HTTP/2 has no such cost.
+- **O10. Waiting for a place at PHP goes by slot, not by arrival** (D28, amended). The wait is at most 5 s either way.
 - **O11. PHP sites over HTTP/2 until P5.** Every request to a site with PHP gets 404 over HTTP/2, its static files
-  too, so no source can leak and no page comes without its files. Recommendation: do not configure `php` on a
-  live site before P5.
+  too, so no source can leak and no page comes without its files. No `php` line on a live site before P5.
 - **O12. A client that half-closes its side** (FIN after the request) while PHP runs ends the request, as D25 of
-  FCGI-PLAN.md has it for a client that goes away. Browsers and curl do not half-close. Recommendation: keep it.
+  FCGI-PLAN.md has it for a client that goes away.
 
 ## Progress
 
@@ -596,3 +597,11 @@ script, never sent to PHP. This is not what P4 had recommended (a plain 404 for 
   16000-byte records. `tests/tlsweb_php.py` bounds both ratios (161 checks). Not done: records already read could share one
   TLS record, which would cut most of this cost; it would also lift a limit, since a reply of more than 1048576 small
   records is cut at the connection's record limit.
+- 2026-12-22: P4 merged; O8 to O12 decided by the owner, all as recommended, so no code changed for them. The release
+  check passes on the branch (159 PHP checks, h2spec 146 of 146), and all 74 controls of P4 are refused by a proof. On
+  the demos box, sites without PHP, against the build before it: HTTP/1.1 keep-alive 25,500 req/s (25,700), with
+  AES-128-GCM forced 25,500 (23,600), full handshakes 249/s (222), resumed 1,164/s (1,280). HTTP/2 was low in that round
+  (48,700 against 57,700), so it was run again with the builds alternating, five runs each: 62,400 req/s against 63,900,
+  less than the spread between runs of one build. PHP itself is not benchmarked yet (P7). Not deployed.
+  Left for P5: a contract for the slot's `wait` flag. Without one, a mutant that clears it renews the 5 s wait (D28)
+  without end and is caught only by the 503 check of `tests/tlsweb_php.py`.
