@@ -499,6 +499,11 @@ All as recommended (O13 during P5):
 - **O22. `SERVER_SOFTWARE`.** WordPress offers clean addresses among its ready-made permalink choices only for servers it knows
   by name (nginx, Apache, Caddy, IIS). Recommended: keep `rattle-web` (D11) rather than claim to be another server; the
   README of the rig says what to do (a custom structure, or the filter `got_url_rewrite`).
+- **O23. Many small flushed pieces.** Since TCP_NODELAY each piece PHP flushes leaves in its own packet over HTTP/1.1: a script
+  that flushes 2,000 pieces of 100 bytes went from 51 to 53 replies a second to 34 to 35 (4 connections, demos box), at 37 ms of
+  CPU a reply instead of 24; over HTTP/2 nothing changed. Pages that flush a few times do not notice. Idea for later: put
+  the pieces already waiting on the FastCGI socket into one record and one write, never waiting for more. The head and the
+  body of a small reply in one write is the same kind of gain.
 
 ## Progress
 
@@ -697,6 +702,9 @@ All as recommended (O13 during P5):
     rule no case needs, fails. tlsweb over HTTP/1.1 against itself over HTTP/2: 0. The broken nginx is still caught (89 cases), and so is
     tlsweb without its `front` lines (88).
   - `./rig.sh browser slot`: Chromium logs in, publishes, uploads and reads on both sites over both protocols. Two steps fail, both for O20.
-  - Static files over HTTP/2 against 21a9025, before O14, three alternating runs each: 1 KB 14922 req/s against 15132, 59 KB 541 against 557,
-    1 % and 3 % less, runs of one build being up to 4 % apart. The benchmark of PHP against nginx (rigs/php/bench) is still to come.
-  - What the applications need and tlsweb lacks is listed in the rig's README. Open: O20 to O22.
+  - Found with the rig, fixed on main: the last small write of an HTTP/1.1 reply waited for the client's delayed ACK (`HTTP-PLAN.md`, TCP_NODELAY).
+    A one-line script with 8 connections went from about 180 req/s to about 7500. Two checks in `tests/tlsweb_php.py` that the build before fails.
+  - Benchmark (rigs/php/README.md): a one-line script 8012 req/s over HTTP/1.1 and 9712 over HTTP/2, nginx 8774 and 9889; WordPress's home page 26.7
+    and 26.6, nginx 27.5 and 26.7. Static files over HTTP/2 against 21a9025, before O14, three alternating runs each: 1 KB 14922 req/s against
+    15132, 59 KB 541 against 557, 1 % and 3 % less, runs of one build being up to 4 % apart.
+  - What the applications need and tlsweb lacks is listed in the rig's README. Open: O20 to O23.

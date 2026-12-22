@@ -291,7 +291,20 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 throwaway containers on a private network without a published port, and removes them. DIR holds the rig's throwaway
 passwords: delete it afterwards. The images it pulls stay until removed by hand.
 
-No result is published yet.
+2026-12-22, a 4-core virtual server (Haswell), one round, 27 s each after a 2 s warm-up. The front server has one core and one
+worker, the same 8 PHP-FPM workers have two cores, the client one; 8 requests at a time; TLS_AES_128_GCM_SHA256; no failed request:
+
+| | nginx h1 | tlsweb h1 | nginx h2 | tlsweb h2 |
+|---|---|---|---|---|
+| a one-line script, requests per second | 8774 | 8012 | 9889 | 9712 |
+| mean time | 0.91 ms | 1.00 ms | 0.78 ms | 0.80 ms |
+| CPU of the front server per request | 0.11 ms | 0.12 ms | 0.09 ms | 0.10 ms |
+| WordPress's home page, requests per second | 27.5 | 26.7 | 26.7 | 26.6 |
+| mean time | 291 ms | 301 ms | 299 ms | 303 ms |
+| CPU of the front server per request | 1.8 ms | 7.8 ms | 1.6 ms | 8.0 ms |
+
+PHP decides the time of a WordPress page, so both fronts give the same within 3 %; tlsweb uses about 4 to 5 times nginx's CPU
+to send it. The CPU figures include the warm-up's requests, so they are a little high, for both alike.
 
 ## Limits
 
