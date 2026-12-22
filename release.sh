@@ -41,6 +41,8 @@ empty_certs=" tlsweb_ticketkey "
 # Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites"
+# Run by their own steps below, just as necessary.
+others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -64,7 +66,8 @@ note "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # Clean snapshot of the revision; everything below reads only this.
 git archive "$rev" | tar -xf - -C "$work/snap"
 for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
-[[ -f "$work/snap/tests/tlsweb_h2_run.sh" ]] || bad "tests/tlsweb_h2_run.sh missing at $rev"
+for t in $others; do [[ -f "$work/snap/tests/$t" ]] || bad "tests/$t missing at $rev"; done
+for d in h2 fcgi fcgiprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
 [[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
 
 # Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
@@ -72,16 +75,14 @@ docker exec rw-dev bash -c 'cd /build/rattle && bazel --output_user_root=/build/
 tc_images "$work/snap"
 tc_volume
 flags=("${tc_flags[@]}")
-pkgs=(http tls tlsweb); [[ -d "$work/snap/h2" ]] && pkgs+=(h2)
-# FastCGI library, which tlsweb uses for PHP.
-[[ -d "$work/snap/fcgi" ]] && pkgs+=(fcgi)
+# fcgi: the FastCGI library, which tlsweb uses for PHP; fcgiprobe: its test tool, never released.
+pkgs=(http tls h2 fcgi fcgiprobe tlsweb)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
-targets="//http:http //tls:tls //web:web //tlsweb:tlsweb"; [[ -d "$work/snap/h2" ]] && targets+=" //h2:h2"
-[[ -d "$work/snap/fcgi" ]] && targets+=" //fcgi:fcgi"
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
@@ -108,6 +109,8 @@ for b in tlsweb web; do
     note "${b}_sha256: $got"
 done
 sha="$(shasum -a 256 "$dir/tlsweb" | cut -d' ' -f1)"
+docker run "${flags[@]}" "$image" cat bazel-bin/fcgiprobe/fcgiprobe > "$work/fcgiprobe"
+chmod 755 "$work/fcgiprobe"
 
 # Each suite: its own container, no network, a fresh /certs, the exported bytes read-only.
 abs="$PWD"
@@ -156,30 +159,30 @@ else
     bad "h2spec: '${h2s:-no summary line}', want all of at least $h2spec_min passed"
 fi
 # A site's files over HTTP/2 (STATIC-PLAN.md S5), in the h2tools image for curl, nghttp and h2spec.
-[[ -f "$work/snap/tests/h2_static.py" ]] && suite h2_static tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_static.py /rel/tlsweb
+suite h2_static tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_static.py /rel/tlsweb
 # Locations over HTTP/2 (MAPPINGS-PLAN.md), the same way.
-[[ -f "$work/snap/tests/h2_mappings.py" ]] && suite h2_mappings tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_mappings.py /rel/tlsweb
+suite h2_mappings tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_mappings.py /rel/tlsweb
 # Sites by host name over HTTP/2 (HOSTS-PLAN.md), the same way.
-[[ -f "$work/snap/tests/h2_hosts_sites.py" ]] && suite h2_hosts_sites tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_hosts_sites.py /rel/tlsweb
+suite h2_hosts_sites tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_hosts_sites.py /rel/tlsweb
 # A certificate per site by server_name (HOSTS-PLAN.md H9 to H13): openssl s_client and curl, HTTP/1.1 and HTTP/2.
-[[ -f "$work/snap/tests/tlsweb_sni_certs.py" ]] || bad "tests/tlsweb_sni_certs.py missing at $rev"
 suite tlsweb_sni_certs tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/tlsweb_sni_certs.py /rel/tlsweb
-# PHP (PHP-PLAN.md P4): tlsweb and a real PHP-FPM, pinned by digest in the test, two containers sharing a socket.
-[[ -f "$work/snap/tests/tlsweb_php.py" ]] || bad "tests/tlsweb_php.py missing at $rev"
-if python3 "$work/snap/tests/tlsweb_php.py" "$dir/tlsweb" "" "$image" > "$dir/logs/tlsweb_php.log" 2>&1; then
-    note "suite tlsweb_php: pass ($(grep -c '^PASS' "$dir/logs/tlsweb_php.log" || true) passed, 0 failed) on tlsweb, logs/tlsweb_php.log"
-else
-    bad "suite tlsweb_php: $(grep -c '^FAIL' "$dir/logs/tlsweb_php.log" || true) failed on tlsweb, logs/tlsweb_php.log"
-    grep -E '^FAIL|Error|Traceback' "$dir/logs/tlsweb_php.log" | head -5 || true
-fi
-# HTTP/2 to PHP-FPM (P5), with h2spec on a site with PHP.
-[[ -f "$work/snap/tests/h2_php.py" ]] || bad "tests/h2_php.py missing at $rev"
-if python3 "$work/snap/tests/h2_php.py" "$dir/tlsweb" "" "$h2image" > "$dir/logs/h2_php.log" 2>&1; then
-    note "suite h2_php: pass ($(grep -c '^PASS' "$dir/logs/h2_php.log" || true) passed, 0 failed) on tlsweb, logs/h2_php.log"
-else
-    bad "suite h2_php: $(grep -c '^FAIL' "$dir/logs/h2_php.log" || true) failed on tlsweb, logs/h2_php.log"
-    grep -E '^FAIL|Error|Traceback' "$dir/logs/h2_php.log" | head -5 || true
-fi
+# A suite that runs on the host and starts its own containers, with a real PHP-FPM pinned by digest in the test.
+host_suite() { # name, what it tests, arguments...
+    local name=$1 on=$2 log="$dir/logs/$1.log" code pass failn
+    shift 2
+    set +e; python3 "$work/snap/tests/$name.py" "$@" > "$log" 2>&1; code=$?; set -e
+    pass=$(grep -c '^PASS' "$log" || true); failn=$(grep -c '^FAIL' "$log" || true)
+    if [[ $code -eq 0 && $failn -eq 0 && $pass -gt 0 ]]; then
+        note "suite $name: pass ($pass passed, 0 failed) on $on, logs/$name.log"
+    else
+        bad "suite $name: exit $code, $pass passed, $failn failed on $on, logs/$name.log"
+        grep -E '^FAIL|Error|Traceback' "$log" | head -5 || true
+    fi
+}
+# The fcgi crate alone (FCGI-PLAN.md F5), then PHP through tlsweb over HTTP/1.1 (PHP-PLAN.md P4) and HTTP/2 (P5, with h2spec).
+host_suite fcgi_fpm fcgiprobe "$work/fcgiprobe"
+host_suite tlsweb_php tlsweb "$dir/tlsweb" "" "$image"
+host_suite h2_php tlsweb "$dir/tlsweb" "" "$h2image"
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.
@@ -193,15 +196,15 @@ else
     [[ -n "$ctl" ]] || note "controls_summary: none found (logs/controls-*/summary.txt)"
 fi
 if [[ -n "$ctl" ]]; then
-    r=$(sed -n 's/^refused: //p' "$ctl"); s=$(sed -n 's/^survived: //p' "$ctl"); h=$(sed -n 's/^harness: \([0-9]*\)$/\1/p' "$ctl")
+    r=$(sed -n 's/^refused: //p' "$ctl"); s=$(sed -n 's/^survived: //p' "$ctl"); e=$(sed -n 's/^elsewhere: \([0-9]*\)$/\1/p' "$ctl"); h=$(sed -n 's/^harness: \([0-9]*\)$/\1/p' "$ctl")
     at=$(sed -n '1s/.* at \([0-9a-f+dirty]*\)$/\1/p' "$ctl")
-    note "controls_summary: $ctl (${r:-?} refused, ${s:-?} survived, ${h:-?} harness errors, at ${at:-?}, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
-    [[ "${s:-x}" == 0 && "${h:-x}" == 0 ]] || bad "controls in $ctl: ${s:-?} survived, ${h:-?} harness errors"
+    note "controls_summary: $ctl (${r:-?} refused, ${s:-?} survived, ${e:-?} elsewhere, ${h:-?} harness errors, at ${at:-?}, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
+    [[ "${s:-x}" == 0 && "${e:-x}" == 0 && "${h:-x}" == 0 ]] || bad "controls in $ctl: ${s:-?} survived, ${e:-?} elsewhere, ${h:-?} harness errors"
 fi
 
 # Every field must be there before the evidence counts.
 for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 controls_summary \
-         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite tlsweb_php" "suite h2_php" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
     grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
 done
 if [[ $fail -ne 0 ]]; then

@@ -87,6 +87,7 @@ class H2:
         for _ in range(200):
             s = socket.socket(); s.settimeout(wait)
             if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            s.bind(("127.0.0.2", 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
             try: s.connect(("127.0.0.1", 8443)); break
             except (ConnectionRefusedError, ConnectionResetError): s.close(); time.sleep(.05)
         self.t = c.wrap_socket(s, server_hostname=None)
@@ -236,7 +237,7 @@ def dispatch(web):
     e = json.loads(text("/env.php/in%20fo?a=1&b=%32", extra=[("proxy", "evil"), ("x-two", "1"), ("x-two", "2"), ("cookie", "k=v"), ("cookie", "l=w"), ("cookie", "m=x"), ("content-type", "text/x")]))
     want = {"SCRIPT_FILENAME": "/srv/www/env.php", "SCRIPT_NAME": "/env.php", "PATH_INFO": "/in fo", "QUERY_STRING": "a=1&b=%32",
             "REQUEST_URI": "/env.php/in%20fo?a=1&b=%32", "DOCUMENT_ROOT": "/srv/www", "SERVER_NAME": "localhost", "SERVER_PORT": "443",
-            "SERVER_PROTOCOL": "HTTP/2.0", "REMOTE_ADDR": "127.0.0.1", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
+            "SERVER_PROTOCOL": "HTTP/2.0", "REMOTE_ADDR": "127.0.0.2", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
             "GATEWAY_INTERFACE": "CGI/1.1", "HTTP_HOST": "localhost", "HTTP_COOKIE": "k=v; l=w; m=x"}
     for k, v in want.items(): check(f"param {k}", e.get(k) == v, e.get(k))
     check("param REMOTE_PORT", e.get("REMOTE_PORT", "").isdigit() and int(e["REMOTE_PORT"]) > 1023, e.get("REMOTE_PORT"))

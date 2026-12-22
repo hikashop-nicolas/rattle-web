@@ -164,6 +164,7 @@ def dial(rcvbuf=None):
         s.settimeout(90)
         if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         try:
+            s.bind(("127.0.0.2", 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
             s.connect(("127.0.0.1", 8443))
             return ctx.wrap_socket(s, server_hostname=None)
         except (ConnectionRefusedError, ConnectionResetError):
@@ -401,7 +402,7 @@ def dispatch(web):
     e = json.loads(text("/env.php/in%20fo?a=1&b=%32", extra="Proxy: evil\r\nX-Two: 1\r\nX-Two: 2\r\nCookie: k=v\r\nContent-Type: text/x\r\n"))
     want = {"SCRIPT_FILENAME": "/srv/www/env.php", "SCRIPT_NAME": "/env.php", "PATH_INFO": "/in fo", "QUERY_STRING": "a=1&b=%32",
             "REQUEST_URI": "/env.php/in%20fo?a=1&b=%32", "DOCUMENT_ROOT": "/srv/www", "SERVER_NAME": "localhost", "SERVER_PORT": "443",
-            "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "127.0.0.1", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
+            "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "127.0.0.2", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
             "GATEWAY_INTERFACE": "CGI/1.1", "HTTP_HOST": "localhost", "HTTP_COOKIE": "k=v"}
     for k, v in want.items(): check(f"param {k}", e.get(k) == v, e.get(k))
     check("param REMOTE_PORT", e.get("REMOTE_PORT", "").isdigit() and int(e["REMOTE_PORT"]) > 1023, e.get("REMOTE_PORT"))
