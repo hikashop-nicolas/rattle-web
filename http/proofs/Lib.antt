@@ -27,17 +27,17 @@ pub mod Bodies
 pub mod Stream
 pub mod Target
 
-from RattleGenerated.Prelude use inl, inr, None, Some, Option, List, Bool, [], true, false, length, eqb, cond, ℕ, ◌+◌, ◌≡◌, ◌++◌, ◌∷◌, ◌&&◌, refl, ltb, ◌<◌, ◌-◌
+from RattleGenerated.Prelude use inl, inr, None, Some, Option, List, Bool, [], true, false, length, eqb, cond, ℕ, ◌+◌, ◌≡◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌≤◌, ◌*◌, ◌/◌, ◌%◌, ◌⊎◌, refl, ltb, ◌<◌, ◌-◌
 from Prim.Native.Nat use suc, zero
 from native.List use length-append
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_elements
 from std.List use append-nil, append_assoc
 from Rattle.http.specs use shift, sts_fields, sts_bytes
-from Rattle.http.crate.needs use first_bytes-returns-goal, step-returns-goal, year_walk-loop-f-init-goal, reply_for-returns-goal
+from Rattle.http.crate.needs use first_bytes-returns-goal, step-returns-goal, year_walk-loop-f-init-goal, reply_for-returns-goal, cont_at-returns-then-st-len-goal, years_days-returns-goal
 from Rattle.http.crate.proofs.Response use render-reply
 from Rattle.http.crate.proofs.Bodies use take-all
-from Rattle.http.crate.proofs.Reader use reader-step, reader-stop, snoc-view, all_crlf-snoc
-from Rattle.http.specs use rstate, rnext, chop, lastb, stop, field_lines, year_walk, month_walk, years_days, months_days, month_from, ydays, mlen, month_name, at3, eq_bytes, year_fuel
+from Rattle.http.crate.proofs.Reader use split-append, reader-step, reader-stop, snoc-view, all_crlf-snoc
+from Rattle.http.specs use split_head, parse_head, cont, early, framing, rstate, rnext, chop, lastb, stop, field_lines, year_walk, month_walk, years_days, months_days, month_from, ydays, mlen, month_name, at3, eq_bytes, year_fuel
 from std.Path use ap, sym, ◌∙◌
 from Rattle.http.crate.proofs.Grammar use rtrim-snoc-ows, rtrim-snoc-keep, ctrim-snoc-sep, ctrim-snoc-keep, rfind-snoc-hit, rfind-snoc-miss
 
@@ -96,6 +96,61 @@ fuel-8100 = refl
 
 pub year_walk-loop-f-init {𝓁} : year_walk-loop-f-init-goal {𝓁}
 year_walk-loop-f-init known = (rw (fuel-8100) refl, grind, grind)
+
+-- The state says when the head has just ended: elsewhere cont is false.
+pub cont-phase : (xs : List ℕ) → ¬ ((rstate xs).0 ≡ 1) → ¬ ((rstate xs).0 ≡ 2) → cont xs ≡ false
+cont-phase xs h1 h2 = go (split_head xs) refl
+  where
+    go2 : (hr : List ℕ × List ℕ) → split_head xs ≡ Some hr
+      → (p : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hr.0 ≡ p → cont xs ≡ false
+    go2 hr e None p = grind (e, p)
+    go2 hr e (Some q) p = grind (e, p, h1, h2)
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → cont xs ≡ false
+    go None e = grind (e)
+    go (Some hr) e = go2 hr e (parse_head hr.0) refl
+
+pub cont-later : (xs : List ℕ) → ¬ ((rstate xs).2 ≡ length xs) → cont xs ≡ false
+cont-later xs h = go (split_head xs) refl
+  where
+    go2 : (hr : List ℕ × List ℕ) → split_head xs ≡ Some hr → length xs ≡ length hr.0 + length hr.1
+      → (p : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hr.0 ≡ p → cont xs ≡ false
+    go2 hr e len None p = grind (e, p)
+    go2 hr e len (Some q) p = grind (e, p, len, h)
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → cont xs ≡ false
+    go None e = grind (e)
+    go (Some hr) e = go2 hr e (ap length (split-append [] xs hr.0 hr.1 e) ∙ length-append hr.0 hr.1) (parse_head hr.0) refl
+
+pub cont_at-returns-then-st-len {𝓁} : cont_at-returns-then-st-len-goal {𝓁}
+cont_at-returns-then-st-len k = sym (cont-later k.args.xs.now
+    (λ e. k.if-st-len.is (ap (λ s. s.2) k.requires ∙ e ∙ sym k.len.ensures.value)))
+
+pub leap-step : (y : ℕ) → 1 ≤ y → ydays y + (y - 1) / 4 + (y - 1) / 400 + y / 100 ≡ 365 + y / 4 + y / 400 + (y - 1) / 100
+leap-step y h =
+    let a : ((y % 4 ≡ 0) × (y / 4 ≡ suc ((y - 1) / 4))) ⊎ ((0 < y % 4) × (y / 4 ≡ (y - 1) / 4)) = omega in
+    let b : ((y % 100 ≡ 0) × (y / 100 ≡ suc ((y - 1) / 100))) ⊎ ((0 < y % 100) × (y / 100 ≡ (y - 1) / 100)) = omega in
+    let c : ((y % 400 ≡ 0) × (y / 400 ≡ suc ((y - 1) / 400))) ⊎ ((0 < y % 400) × (y / 400 ≡ (y - 1) / 400)) = omega in
+    let d : y % 400 ≡ 0 → y % 100 ≡ 0 = λ e. omega in
+    let g : y % 100 ≡ 0 → y % 4 ≡ 0 = λ e. omega in
+    grind (a, b, c, d, g)
+
+-- Whole years in closed form: the leap years up to z + n - 1, less those up to z - 1.
+pub years-closed : (n z : ℕ) → 1 ≤ z
+    → years_days n z + (z - 1) / 4 + (z - 1) / 400 + (z + n - 1) / 100 ≡ 365 * n + (z + n - 1) / 4 + (z + n - 1) / 400 + (z - 1) / 100
+years-closed zero z h = grind
+years-closed (suc n) z h = 
+    let i = years-closed n (z + 1) omega in
+    let l = leap-step z h in
+    let p : z + 1 - 1 ≡ z = omega in
+    let q : z + 1 + n - 1 ≡ z + suc n - 1 = omega in
+    omega (rw (p, q) at i, l)
+
+pub years_days-returns {𝓁} : years_days-returns-goal {𝓁}
+years_days-returns k =
+    let y = k.args.y in
+    let c = years-closed (y - 1970) 1970 omega in
+    let e : 1970 + (y - 1970) - 1 ≡ y - 1 = omega (k.requires) in
+    let m : (y - 1) / 100 ≤ (y - 1) / 4 = omega in
+    omega (rw (e) at c, m, k.l.is, k.requires)
 
 -- The closing reply equals its spec for every k, by render-reply.
 pub reply_for-returns {𝓁} : reply_for-returns-goal {𝓁}
