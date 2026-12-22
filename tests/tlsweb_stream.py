@@ -82,10 +82,12 @@ def sink(extra, te=False):
 # 1. A 16 MiB body sent as fast as the socket allows: the sink takes 1 MiB a second, so the server stops
 # reading; the bytes wait in the server's kernel receive queue, the client's sends block, and after
 # 3 s far less than the body has gone (at most what the sink took, the kernel buffers and 48 KiB held).
+# How full the queue gets says little (a server that never pauses peaks at 95 KB too); how long waiting bytes
+# lie untouched does: 2.0 to 2.3 s of the 3 s here, 0 for a body the sink does not pace.
 N = 16 * MiB
 t = connect(sndbuf=65536)
 t.sendall(sink(b"Content-Length: %d\r\n" % N))
-st = {"sent": 0, "rxq": 0}
+st = {"sent": 0}
 def send_all():
     piece = b"x" * 65536
     try:
@@ -95,14 +97,19 @@ def send_all():
         st["err"] = repr(e)
 th = threading.Thread(target=send_all); t0 = time.time(); th.start()
 c0 = cpu()
+q0, since, unread = 0, t0, 0.0
 while time.time() - t0 < 3:
-    st["rxq"] = max(st["rxq"], server_rxq()); time.sleep(0.01)
+    q, now = server_rxq(), time.time()
+    if q != q0 or q == 0:
+        if q0 and now - since >= 0.05: unread += now - since
+        q0, since = q, now
+    time.sleep(0.005)
 at3, c3 = st["sent"], cpu()
 th.join(60)
 r = rest(t, 30); el = time.time() - t0
 t.close()
 check("16 MiB to the sink: 204 once the content ended", codes(r) == b"204" and "err" not in st, (r[:80], st.get("err")))
-check("16 MiB to the sink: the server stopped reading (its receive queue filled)", st["rxq"] >= 64 * 1024, "peak %d" % st["rxq"])
+check("16 MiB to the sink: the server stopped reading (bytes lay unread in its queue for 1 s of 3)", unread >= 1, "%.2f s" % unread)
 check("16 MiB to the sink: after 3 s the client could send at most 11 MiB", at3 <= 11 * MiB, "%d sent" % at3)
 check("16 MiB to the sink: it took the sink's pace (at least 12 s)", el >= 12, "%.1f s" % el)
 check("16 MiB to the sink: no busy loop while paused (under 1 s of CPU in 3 s)", c3 - c0 < 1.0, "%.2f s" % (c3 - c0))
