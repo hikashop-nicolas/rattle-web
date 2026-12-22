@@ -176,13 +176,20 @@ Every decision was settled with the owner on 2026-12-21.
 - **D31. `body_max SIZE`.** In a PHP site block, at most once: a decimal number of bytes with an
   optional `k`, `m` or `g` suffix (powers of 1024), at least 1. Applies to requests dispatch sends
   to PHP; files keep `body_max` 16384 of BODIES-PLAN.md D1.
-- **D14. Unknown lengths get 411** (decided 2026-12-21). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
+- **D14. Unknown lengths get 411** (decided 2026-12-21; amended by the owner, 2026-12-22, O5). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
   ignores a body without it, so a chunked HTTP/1.1 body, or HTTP/2 DATA without `content-length` and
   without END_STREAM on HEADERS, cannot be streamed. Default: 411 Length Required before content, on
   both protocols (HTTP/2: the stream gets a 411 reply and the rest of its DATA is counted, credited and
   dropped, as at the cap today). Browsers and curl send a length for forms, `fetch` and uploads; nginx
   instead buffers the whole body to a file. The alternative is buffering in memory up to a small cap
   (for example 1 MiB) to learn the length.
+  Amendment: an HTTP/1.1 chunked body of at most 16384 bytes, which the reader already holds whole, goes to PHP
+  decoded, with its decoded length as `CONTENT_LENGTH` (0 for an empty one); 411 stays only for a chunked body over
+  16384 bytes. The 16384 bytes are counted as sent, chunk sizes, CRLFs and trailers included, since that is where
+  the reader stops (`body_max` of the http crate): in one chunk that is 16371 bytes of content, and 16384 bytes of
+  content get 411. The site's own `body_max` still applies, to the decoded length: over it the reply is 413, also
+  when `body_max` is below 16384 (`len-cap`). A chunked body that does not end within 16384 bytes gets 411
+  whatever `body_max` is, since its length is never known. A malformed one gets 400.
 - **D15. STDIN in step with the client.** `fcgi::client::request(p, b)` renders the whole request at
   once; P1 splits it into `opening(p)` (BEGIN_REQUEST and the PARAMS stream), `stdin(c)` (one
   STDIN record, `0 < |c| ≤ 16384`) and `stdin_end` (the empty one), and restates `request-order` over
@@ -337,8 +344,9 @@ FCGI-PLAN.md, and D10.
     static file: 405; OPTIONS on a path: PHP's reply;
   - params: a script that prints `$_SERVER` as JSON, each value of D11 checked, `HTTP_PROXY` absent,
     duplicate fields merged, HTTP/2 cookie crumbs joined, `:authority` as `HTTP_HOST`;
-  - bodies: 0, 1, 16383, 16384, 16385 bytes, 1 MiB, 8 MiB (SHA-256 echoed by PHP); chunked: 411;
-    over a site's `body_max`: 413 without FPM seeing a request; a 100 MiB body with no `body_max` reaches PHP; `Expect: 100-continue` with FPM down: 502 and no
+  - bodies: 0, 1, 16383, 16384, 16385 bytes, 1 MiB, 8 MiB (SHA-256 echoed by PHP); chunked (D14): a
+    small one, an empty one (`CONTENT_LENGTH` 0) and exactly 16384 bytes as sent reach PHP decoded, 16385: 411,
+    over a `body_max` below 16384: 413; over a site's `body_max`: 413 without FPM seeing a request; a 100 MiB body with no `body_max` reaches PHP; `Expect: 100-continue` with FPM down: 502 and no
     100; a client cut mid-body: PHP never logs a complete request; a script that answers without
     reading a 4 MiB body;
   - backpressure: PHP reading STDIN slowly (the client's sends stall, the server's memory stays flat),
@@ -425,15 +433,12 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
 - **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Decided:
   P4 reads them with the wiring, in the same separate pass as the PHP lines.
 
-## Open decisions (raised by P4, for the owner)
+## Decision settled with the owner (2026-12-22)
 
-- **O5. A small chunked body the reader already holds.** D14 answers 411 to a body of unknown length.
-  Today's HTTP/1.1 reader reads a chunked body of at most 16384 bytes whole into the head before any
-  dispatch (BODIES-PLAN.md D1), so for those the decoded length is known when PHP is chosen.
-  Recommendation: send them to PHP with that length as `CONTENT_LENGTH` (`curl -T -` and some clients
-  chunk small uploads), and keep 411 only for a chunked body over 16384 bytes, whose length is not known
-  before streaming. The alternative is 411 for every chunked body, as D14 reads, which is simpler to state
-  and to test.
+O5: a chunked body of at most 16384 bytes, which the reader already holds whole, goes to PHP with its decoded
+length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (D14, amended).
+
+## Open decisions (raised by P4, for the owner)
 
 - **O6. `Content-Length` on a 204.** D32 passes PHP's `Content-Length` unchecked on HEAD, 204 and 304.
   RFC 9110 8.6 forbids a server to send it on a 204 (HEAD and 304 may carry it). Recommendation: drop it on
@@ -511,3 +516,8 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
   18 MiB in chunks included: 126 of 126 checks. Left for P4: the upstream in the trace model with its goals, the
   lookups `dispatch` needs (the path, each index name, the front script), the `pready` gate's removal, the fcgi crate in
   tlsweb's deps, `tests/tlsweb_php.py`. Open decisions O5, O6, O7.
+- 2026-12-22: O5 decided by the owner (D14 amended) and in the code: `preq::HELD` is gone, `php_len` gives a chunked
+  body the reader holds whole its decoded length, under the site's cap. `chunked-whole` (it goes to PHP only when read
+  to its end, `CONTENT_LENGTH` being the length of the decoded bytes) and `chunked-late` (411 otherwise) replace
+  `no-chunked`; `len-cap` covers it. `tests/fcgi_fpm.py` has the sizes against PHP-FPM through the probe;
+  `tests/tlsweb_php.py` gets the same cases with the upstream. Open decisions: O6, O7.

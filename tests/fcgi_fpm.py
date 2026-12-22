@@ -293,9 +293,34 @@ def h1_cases(fpm):
     check("h1 body over the cap: 413", run("POST /sha.php HTTP/1.1", "sha.php", extra=n, body=data, cap=19999)[0].status == 413)
     big = "Content-Length: 99999999999999999999\r\n"
     check("h1 length past 2^63: 413", run("POST /sha.php HTTP/1.1", "sha.php", extra=big)[0].status == 413)
+    # Chunked (D14, O5): at most 16384 bytes as sent, sizes and CRLFs included, go to PHP decoded.
     te = "Transfer-Encoding: chunked\r\n"
-    rep, got, _ = run("POST /sha.php HTTP/1.1", "sha.php", extra=te, body=b"3\r\nabc\r\n0\r\n\r\n")
-    check("h1 chunked body: 411 (D14)", rep.status == 411 and rep.reason == "Length Required", rep.status)
+
+    def chunked(n, size=8192):
+        b = bytes((i * 3 + 7) % 256 for i in range(n))
+        return b, b"".join(b"%x\r\n%s\r\n" % (len(b[i:i + size]), b[i:i + size]) for i in range(0, n, size)) + b"0\r\n\r\n"
+
+    def post(wire, **kw):
+        # What the reader holds: it stops at 16384 bytes of a chunked body.
+        return run("POST /sha.php HTTP/1.1", "sha.php", extra=te, body=wire[:16384], **kw)
+
+    def whole(name, n, size, sent, **kw):
+        b, wire = chunked(n, size)
+        rep, got, _ = post(wire, **kw)
+        check(f"h1 chunked, {name}", len(wire) == sent and rep.status == 200
+              and got.decode() == hashlib.sha256(b).hexdigest() + f":{n}", (len(wire), rep.status, got))
+
+    whole("3 bytes", 3, 8192, 13)
+    whole("empty: CONTENT_LENGTH 0", 0, 8192, 5)
+    whole("16384 bytes as sent", 16371, 16371, 16384)
+    b, wire = chunked(16372, 16372)
+    rep, _, _ = post(wire)
+    check("h1 chunked, 16385 bytes as sent: 411", len(wire) == 16385 and rep.status == 411
+          and rep.reason == "Length Required", (len(wire), rep.status))
+    check("h1 chunked, 16384 bytes decoded (more as sent): 411", post(chunked(16384, 16384)[1])[0].status == 411)
+    whole("decoded length at body_max", 1000, 100, 1065, cap=1000)
+    check("h1 chunked, decoded length over body_max: 413", post(chunked(1001, 100)[1], cap=1000)[0].status == 413)
+    check("h1 chunked, malformed: 400", post(b"zz\r\n")[0].status == 400)
     check("h1 bad Content-Length: 400",
           run("POST /sha.php HTTP/1.1", "sha.php", extra="Content-Length: 1, 2\r\n")[0].status == 400)
 

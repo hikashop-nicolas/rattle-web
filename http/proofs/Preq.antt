@@ -6,8 +6,8 @@ from RattleGenerated.Prelude use
 from native.List use get_or
 from std.List use append-nil
 from Rattle.http.specs use find, origin_form, target_of, before_query, named_host, allows, host_name, count_named, w_host, ieq,
-    route_path
-from Rattle.http.specs.Preq use php_ok, uri_of, from_q, desc, Place, no_host, php_fields, php_len, ch_len, cl_len
+    route_path, cscan, cinit, framing, w_transfer_encoding
+from Rattle.http.specs.Preq use php_ok, uri_of, from_q, desc, Place, no_host, php_fields, php_len, ch_len, cl_len, php_held
 
 -- fcgi's params takes 18 values.
 pub desc-18 : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (f : ℕ × ℕ) (p : Place) → length (desc rl fs f p) ≡ 18
@@ -47,12 +47,20 @@ pub one-host : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (a : List ℕ)
     → php_fields rl fs ≡ (w_host, a) ∷ no_host fs
 one-host rl fs a e = grind (e)
 
--- D13, D31: a length given to PHP is at most the site's cap.
-pub len-cap : (held : Bool) (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
-    → eqb (php_len held cap rl fs b).0 3 ≡ false → (php_len held cap rl fs b).1 ≤ cap
-len-cap held cap rl fs b h = grind (h)
+-- D13, D31: a length given to PHP is at most the site's cap, a chunked body's decoded length included.
+pub len-cap : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (php_len cap rl fs b).0 3 ≡ false → (php_len cap rl fs b).1 ≤ cap
+len-cap cap rl fs b h = grind (h)
 
--- D14: with held false no chunked body goes to PHP.
-pub no-chunked : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
-    → eqb (php_len false cap rl fs b).0 2 ≡ false
-no-chunked cap rl fs b = grind
+-- D14: a chunked body goes to PHP only when it was read to its end, and CONTENT_LENGTH is then the length of
+-- the decoded bytes PHP gets.
+pub chunked-whole : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (php_len cap rl fs b).0 2 ≡ true
+    → ((cscan cinit b).0 ≡ 5) × ((php_len cap rl fs b).1 ≡ length (php_held (php_len cap rl fs b) b))
+chunked-whole cap rl fs b h = grind (h)
+
+-- D14: one that is neither complete nor malformed in what the reader holds gets 411.
+pub chunked-late : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (count_named fs w_transfer_encoding) 0 ≡ false → eqb (framing rl fs).0 2 ≡ true
+    → eqb (cscan cinit b).0 5 ≡ false → eqb (cscan cinit b).0 6 ≡ false → php_len cap rl fs b ≡ (3, 411)
+chunked-late cap rl fs b t f h5 h6 = grind (t, f, h5, h6)
