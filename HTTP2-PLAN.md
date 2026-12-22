@@ -270,6 +270,13 @@ Read: the target is met. Our HTTP/2 now costs about half of our HTTP/1.1 per req
 
 Not pointed at by the numbers: the D4 dynamic table (header bytes on the wire are not what costs; the encoder's CPU is) and frame batching (one step's frames already share records; the kernel and record writing are a few percent of the HTTP/2 profile). The coordinator's demos-box run is still to be done.
 
+### Header lists past the limit (2026-12-22, branch perf/hpack-limit)
+
+Decision D6. The reply specs are unchanged; the decoder's contracts say what is kept.
+- **Requests**: `hpack::decode` takes the limit and returns whether the list passed it, with the fields only when it did not (`cres`, `capped`). From the field that passes the limit on, `skip` reads the rest of the block (`skimmed`): a field is copied only if it enters the table.
+- **Trailers and refused streams** never need their fields, so they go through `skip` alone. Trailers still have no limit of their own, and each field must still obey the field rules. `skip` keeps a mark per table entry (`marked`), so an entry named many times is checked once.
+- **Tests**: lists of 8192 and 8193 octets, a list far past the limit whose last fields later requests use by index, four malformed ends after the limit, and long trailers (`tests/tlsweb_h2cases.py`); memory and time in `tests/tlsweb_cost.py`.
+
 ### Close proofs (2026-12-21, branch h2/close-proofs)
 
 H6 left T-038, T-044, T-045, T-120, T-211 (and H7 T-121) Tested because the trace spec let close_notify come from any HTTP/2 state. Now the order of events at the end of a connection is in the spec and proved; T-044, T-045, T-120, T-121, T-211 are Proved.
@@ -306,5 +313,6 @@ Taken on 2026-12-20:
 - **D1. Straight to TLS.** HTTP/2 is built for tlsweb with ALPN; no h2c test binary (h2c Excluded, see above). Tested with h2spec over TLS on a local tlsweb.
 - **D2. Refactor the semantics onto `Req`.** Both versions build the same request record; the Phase 5 proofs are restated on it once (phase H2).
 - **D3. Limits as proposed:** 100 streams (§6.5.2 recommends at least 100; nginx uses 128), 8192-byte header list, 16384-byte frames and bodies, default windows and HPACK table, flood counters ending in GOAWAY ENHANCE_YOUR_CALM, all spec constants.
+- **D6. A header list past the limit is not built** (decided by the owner on 2026-12-22): once a block's fields pass the 8192 octets of §6.5.2 (name, value and 32 per field), decoding keeps none of them, but reads the block to its end for its effect on the dynamic table. The table stays in step, a malformed block is still a COMPRESSION_ERROR and the reply is still 431; only the memory and time change.
 - **D4. Our reply headers at nginx's level:** static-table indexes and Huffman-coded literals, never added to the dynamic table, proved per reply by round trip against the decoder spec (phase H4). Full HPACK (our fields in the dynamic table, so later replies on a connection refer to them by index, as h2o does) stays a performance item after H7, done only if h2load shows header bytes matter; the proof would then cover the whole connection (our copy of the client's table equals the client's). Note: the first draft wrongly said nginx uses the dynamic table; its encoder does not.
 - **D5. Malformed requests get RST_STREAM PROTOCOL_ERROR only** (§8.1.1: bad pseudo-headers, uppercase names, connection-specific fields, Content-Length not matching the DATA), the strict side as in Open decision 2 of `HTTP-PLAN.md`. Everything that passes the HTTP/2 rules gets the same replies as HTTP/1.1 (400 for a bad authority, 404, 405, 413, 421...). `Expect: 100-continue` is ignored over HTTP/2.

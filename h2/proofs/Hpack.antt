@@ -2,12 +2,13 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
-    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+    ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌^◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
 from native.List use get_or
 from Rattle.core.specs.Lemmas.Auto use with_lists, with_elements
 from std.List use append-nil, append_assoc
-from Rattle.h2.specs.Hpack use icont, leq, sfind_from, nfind_from, STATIC, hencode, henc_field, hcont, hint, fit, tsize, esize, Field, ibound, hblock, hnext, hrep, dpre, fcons, Decoded
-from native.List use get_elem?, take-append-drop, length-append
+from Rattle.h2.specs.Hpack use icont, leq, sfind_from, nfind_from, STATIC, hencode, henc_field, hcont, hint, fit, tsize, esize, Field, ibound, hblock, hnext, hrep, dpre, fcons, Decoded, over, capped, cres
+from Rattle.h2.specs.Serve use sres, skimmed, marked, fine_name, fine_rest
+from native.List use get_elem?, set, take-append-drop, length-append
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
 from std.Path use ap, sym, ◌∙◌
 from Rattle.h2.crate.proofs.HpackHuffman use msb-zero, msb-pos, msb-snoc, hbits-nil, hbits-cons, octets-msb8, hpad-msb8, hpad-one, hpad-8, hlen-le
@@ -83,6 +84,61 @@ dpre-nil (Some d) = refl
 pub dpre-fcons : (o : List Field) (e : Field) (d : Option Decoded) → dpre o (fcons e d) ≡ dpre (o ++ [ e ]) d
 dpre-fcons o e None = refl
 dpre-fcons o e (Some d) = grind (append_assoc o [ e ] d.0)
+
+-- ---- Marks on the table's entries ----
+
+pub marked-fit : (g : List (Bool × Bool)) (x : ℕ) (t : List Field) → marked g t ≡ true → marked g (fit x t) ≡ true
+marked-fit [] x t h = refl
+marked-fit (b ∷ g) x [] h = grind (fit-nil x)
+marked-fit (b ∷ g) x (e ∷ t) h = grind (h, fit-cons x e t, marked-fit g (x - esize e) t)
+
+pub marked-take : (k : ℕ) (g : List (Bool × Bool)) (t : List Field) → marked g t ≡ true → marked (take k g) t ≡ true
+marked-take zero g t h = grind
+marked-take (suc k) [] t h = refl
+marked-take (suc k) (b ∷ g) [] h = refl
+marked-take (suc k) (b ∷ g) (e ∷ t) h = grind (h, marked-take k g t)
+
+-- What entry k's marks say of it, and a mark that holds may be put there.
+pub marked-at : (k : ℕ) (g : List (Bool × Bool)) (t : List Field) (b : Bool × Bool) (e : Field) → marked g t ≡ true
+    → get_elem? g k ≡ Some b → get_elem? t k ≡ Some e → ((not b.0 || fine_name e.0) ≡ true) × ((not b.1 || fine_rest e) ≡ true)
+marked-at k [] t b e h p q = absurd (grind (p))
+marked-at k (c ∷ g) [] b e h p q = absurd (grind (q))
+marked-at zero (c ∷ g) (d ∷ t) b e h p q = (grind (h, p, q), grind (h, p, q))
+marked-at (suc k) (c ∷ g) (d ∷ t) b e h p q = marked-at k g t b e (grind (h)) (grind (p)) (grind (q))
+
+pub marked-set : (k : ℕ) (g : List (Bool × Bool)) (t : List Field) (b : Bool × Bool) (e : Field) → marked g t ≡ true
+    → get_elem? t k ≡ Some e → (not b.0 || fine_name e.0) ≡ true → (not b.1 || fine_rest e) ≡ true → marked (set g k b) t ≡ true
+marked-set k [] t b e h q u v = grind
+marked-set k (c ∷ g) [] b e h q u v = absurd (grind (q))
+marked-set zero (c ∷ g) (d ∷ t) b e h q u v = grind (h, q, u, v)
+marked-set (suc k) (c ∷ g) (d ∷ t) b e h q u v = grind (h, marked-set k g t b e (grind (h)) (grind (q)) u v)
+
+pub marked-new : (n x : ℕ) (a r : Bool) (g : List (Bool × Bool)) (e : Field) (t : List Field) → marked g t ≡ true
+    → a ≡ fine_name e.0 → r ≡ fine_rest e → marked (take n ((a , r) ∷ g)) (fit x (e ∷ t)) ≡ true
+marked-new n x a r g e t h p q =
+    marked-take n ((a , r) ∷ g) (fit x (e ∷ t)) (marked-fit ((a , r) ∷ g) x (e ∷ t) (grind (h, p, q)))
+
+-- Past the cap no later field brings the list back under it.
+pub over-past : (cap acc : ℕ) (fs : List Field) → cap < acc → over cap acc fs ≡ true
+over-past cap acc [] h = grind (h)
+over-past cap acc (f ∷ fs) h = grind (h)
+
+pub over-field : (cap acc : ℕ) (f : Field) (fs : List Field)
+    → ((cap < length f.0) ⊎ (cap < length f.1)) ⊎ (cap < acc + length f.0 + length f.1 + 32) → over cap acc (f ∷ fs) ≡ true
+over-field cap acc f fs (inl (inl h)) = grind (h)
+over-field cap acc f fs (inl (inr h)) = grind (h)
+over-field cap acc f fs (inr h) = grind (h, over-past cap (acc + length f.0 + length f.1 + 32) fs h)
+
+-- A block whose field f passes the cap, its rest d read by skip: decode's result.
+pub capped-past : (cap acc : ℕ) (o : List Field) (f : Field) (d h : Option Decoded) (b : Bool) (t : List Field) (x : ℕ)
+    → sres (Some b) t x ≡ skimmed false d → dpre o (fcons f d) ≡ h
+    → ((r : List Field) → over cap 0 (o ++ r) ≡ over cap acc r)
+    → ((cap < length f.0) ⊎ (cap < length f.1)) ⊎ (cap < acc + length f.0 + length f.1 + 32)
+    → cres (Some (true, [])) t x ≡ capped cap h
+capped-past cap acc o f None h b t x s e i p = absurd (grind (s))
+capped-past cap acc o f (Some d) h b t x s e i p =
+    let v : over cap 0 (o ++ (f ∷ d.0)) ≡ true = i (f ∷ d.0) ∙ over-field cap acc f d.0 p in
+    grind (s, sym e, v)
 
 -- ---- Our encoder ----
 

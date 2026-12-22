@@ -73,19 +73,37 @@ fn hp_ok(h: &Hp) -> bool
     h.1 <= h.2 && h.2 <= 4096 && hsz(h.0.as_slice()) == h.1
 }
 
-// HPACK HOOK: the fields of a complete block and the table after it; None a COMPRESSION_ERROR.
+// HPACK HOOK: a complete block's fields, unless their list is oversized, and the table after it;
+// None a COMPRESSION_ERROR.
 #[total]
-fn decode(hp: Hp, m: &[u8]) -> (Option<Vec<Fld>>, Hp)
-    ensures { result ≡ S.decode hp m.now }
+fn decode(hp: Hp, m: &[u8]) -> (Option<(bool, Vec<Fld>)>, Hp)
+    ensures { result ≡ S.trim (S.decode hp m.now) }
 {
     if !(m.len() < 4294967296 && hp_ok(&hp)) { return (None, (Vec::new(), 0, 0)); }
     let (es, sz, mx) = hp;
     let mut t = hpack::Table { entries: es, size: sz, max: mx };
-    match hpack::decode(&mut t, m) {
+    match hpack::decode(&mut t, m, MAX_LIST) {
         None => (None, (Vec::new(), 0, 0)),
-        Some(fs) => {
+        Some(r) => {
             let hpack::Table { entries, size, max } = t;
-            (Some(fs), (entries, size, max))
+            (Some(r), (entries, size, max))
+        }
+    }
+}
+
+// decode without the fields: with chk, whether they are all regular ones.
+#[total]
+fn skim(hp: Hp, m: &[u8], chk: bool) -> (Option<bool>, Hp)
+    ensures { result ≡ S.skim chk (S.decode hp m.now) }
+{
+    if !(m.len() < 4294967296 && hp_ok(&hp)) { return (None, (Vec::new(), 0, 0)); }
+    let (es, sz, mx) = hp;
+    let mut t = hpack::Table { entries: es, size: sz, max: mx };
+    match hpack::skip(&mut t, m, 0, m.len(), false, chk) {
+        None => (None, (Vec::new(), 0, 0)),
+        Some(r) => {
+            let hpack::Table { entries, size, max } = t;
+            (Some(r), (entries, size, max))
         }
     }
 }
@@ -151,11 +169,24 @@ fn conn_name(n: &[u8]) -> bool
 }
 
 #[total]
-fn regular_ok(f: &Fld) -> bool
-    ensures { result ≡ S.regular_ok f.now }
+pub fn fine_name(n: &[u8]) -> bool
+    ensures { result ≡ S.fine_name n.now }
 {
-    name_ok(f.0.as_slice()) && value_ok(f.1.as_slice()) && !conn_name(f.0.as_slice())
-        && (!(f.0.as_slice() == b"te") || f.1.as_slice() == b"trailers")
+    name_ok(n) && !conn_name(n)
+}
+
+#[total]
+pub fn fine_rest(n: &[u8], v: &[u8]) -> bool
+    ensures { result ≡ S.fine_rest (n.now, v.now) }
+{
+    value_ok(v) && (!(n == b"te") || v == b"trailers")
+}
+
+#[total]
+fn regular(n: &[u8], v: &[u8]) -> bool
+    ensures { result ≡ S.regular_ok (n.now, v.now) }
+{
+    fine_name(n) && fine_rest(n, v)
 }
 
 #[total]
@@ -164,7 +195,7 @@ fn regulars(fs: &[Fld]) -> bool
 {
     let mut rest = fs;
     while let Some((f, tail)) = rest.split_first() {
-        if !regular_ok(f) { return false; }
+        if !regular(f.0.as_slice(), f.1.as_slice()) { return false; }
         rest = tail;
     }
     true
@@ -336,20 +367,6 @@ fn h2_want(ns: &[Vec<u8>], fs: &[Fld], blen: usize) -> Option<(Vec<u8>, bool, Ve
             Some((p, m == b"HEAD", h))
         }
     }
-}
-
-#[total]
-fn big_list(fs: &[Fld]) -> bool
-    ensures { result ≡ S.big_list fs.now }
-{
-    let mut acc: usize = 0;
-    let mut rest = fs;
-    while let Some((f, tail)) = rest.split_first() {
-        if acc > MAX_LIST || f.0.len() > MAX_LIST || f.1.len() > MAX_LIST { return true; }
-        acc = acc + f.0.len() + f.1.len() + 32;
-        rest = tail;
-    }
-    acc > MAX_LIST
 }
 
 // ---- The reply (h2_render) ----
@@ -606,12 +623,10 @@ fn complete(c: Conn, s: usize, now: u64) -> (Vec<u8>, Conn)
 }
 
 #[total]
-fn open_rq(c: Conn, now: u64, s: usize, end: usize, fs: Vec<Fld>) -> (Vec<u8>, Conn)
-    ensures { result ≡ S.rb (S.open_rq c now s end fs) }
+fn open_rq(c: Conn, now: u64, s: usize, end: usize, big: bool, kept: Vec<Fld>) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.open_kept c now s end big kept) }
 {
-    let big = big_list(fs.as_slice());
     let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
-    let kept = if big { Vec::new() } else { fs };
     let mode = if sink_req(&fz, kept.as_slice()) { 1 } else { 0 };
     let mut q2 = q;
     q2.push((s, big, kept, 0, (Vec::new(), now, 0, mode)));
@@ -619,9 +634,19 @@ fn open_rq(c: Conn, now: u64, s: usize, end: usize, fs: Vec<Fld>) -> (Vec<u8>, C
     if end == 1 { complete(c2, s, now) } else { (Vec::new(), c2) }
 }
 
+// The block of the connection, read by skim.
 #[total]
-fn dec_c(c: Conn) -> (Option<Vec<Fld>>, Conn)
-    ensures { result ≡ S.dec_c c }
+fn skim_c(c: Conn, chk: bool) -> (Option<bool>, Conn)
+    ensures { result ≡ ((S.skim chk (S.decode c.8 c.0.10)).0, (S.dec_c c).1) }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (r, hp2) = skim(hp, e.10.as_slice(), chk);
+    (r, (e, q, p, enc, due, seen, t0, top, hp2, fz))
+}
+
+#[total]
+fn dec_c(c: Conn) -> (Option<(bool, Vec<Fld>)>, Conn)
+    ensures { result ≡ ((S.trim (S.decode c.8 c.0.10)).0, (S.dec_c c).1) }
 {
     let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     let (r, hp2) = decode(hp, e.10.as_slice());
@@ -636,7 +661,7 @@ fn on_block(c: Conn, now: u64, s: usize, end: usize) -> (Vec<u8>, Conn)
     let (r, c2) = dec_c(c);
     match r {
         None => cut(c2, 9),
-        Some(fs) => { if top < s { open_rq(c2, now, s, end, fs) } else { (Vec::new(), c2) } }
+        Some((big, kept)) => { if top < s { open_rq(c2, now, s, end, big, kept) } else { (Vec::new(), c2) } }
     }
 }
 
@@ -644,10 +669,10 @@ fn on_block(c: Conn, now: u64, s: usize, end: usize) -> (Vec<u8>, Conn)
 fn on_trailers(c: Conn, now: u64, s: usize, end: usize) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.on_trailers c now s end) }
 {
-    let (r, c2) = dec_c(c);
+    let (r, c2) = skim_c(c, true);
     match r {
         None => cut(c2, 9),
-        Some(fs) => { if end == 1 && regulars(fs.as_slice()) { finish_rq(c2, s, now) } else { malformed(c2, s) } }
+        Some(ok) => { if end == 1 && ok { finish_rq(c2, s, now) } else { malformed(c2, s) } }
     }
 }
 
@@ -655,7 +680,7 @@ fn on_trailers(c: Conn, now: u64, s: usize, end: usize) -> (Vec<u8>, Conn)
 fn on_refused(c: Conn) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.on_refused c) }
 {
-    let (r, c2) = dec_c(c);
+    let (r, c2) = skim_c(c, false);
     match r {
         None => cut(c2, 9),
         Some(_) => (Vec::new(), c2),
