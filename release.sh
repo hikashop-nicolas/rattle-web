@@ -172,6 +172,14 @@ else
     bad "suite tlsweb_php: $(grep -c '^FAIL' "$dir/logs/tlsweb_php.log" || true) failed on tlsweb, logs/tlsweb_php.log"
     grep -E '^FAIL|Error|Traceback' "$dir/logs/tlsweb_php.log" | head -5 || true
 fi
+# HTTP/2 to PHP-FPM (P5), with h2spec on a site with PHP.
+[[ -f "$work/snap/tests/h2_php.py" ]] || bad "tests/h2_php.py missing at $rev"
+if python3 "$work/snap/tests/h2_php.py" "$dir/tlsweb" "" "$h2image" > "$dir/logs/h2_php.log" 2>&1; then
+    note "suite h2_php: pass ($(grep -c '^PASS' "$dir/logs/h2_php.log" || true) passed, 0 failed) on tlsweb, logs/h2_php.log"
+else
+    bad "suite h2_php: $(grep -c '^FAIL' "$dir/logs/h2_php.log" || true) failed on tlsweb, logs/h2_php.log"
+    grep -E '^FAIL|Error|Traceback' "$dir/logs/h2_php.log" | head -5 || true
+fi
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.
@@ -193,7 +201,7 @@ fi
 
 # Every field must be there before the evidence counts.
 for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 controls_summary \
-         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite tlsweb_php" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite tlsweb_php" "suite h2_php" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
     grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
 done
 if [[ $fail -ne 0 ]]; then

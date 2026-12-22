@@ -277,6 +277,40 @@ def bodies(web):
         s = t.head("/noread.php", "POST", end=False, length=4 << 20); n = t.data(s, b"z" * (4 << 20)); r = t.st[s]; t.run(r.over)
         check("a script that answers without reading", r.code == 200 and bytes(r.body) == b"did not read" and r.end, r)
         r = t.ask("/hello.php"); check("the connection goes on after it", bytes(r.body) == b"hello from php", r)
+    # ---- no content-length (O13) ----
+    with H2() as t:
+        def bare(b, piece=16384, path="/sha.php", gap=False, **k):
+            s = t.head(path, "POST", end=False, **k); r = t.st[s]
+            if gap: t.data(s, b, end=False, piece=piece); t.rest(.3); t.t.sendall(frame(0, 1, s))
+            elif b: t.data(s, b, piece=piece)
+            else: t.t.sendall(frame(0, 1, s))
+            t.run(r.over); return r
+        for n in (0, 1, 1000, 16384):
+            b = os.urandom(n); r = bare(b)
+            check(f"{n} bytes without a length", r.code == 200 and bytes(r.body) in ((sums(b),) if n else (sums(b), sums(b)[:-1] + b"-")) and whole(r), r)
+        b = os.urandom(9000); r = bare(b, piece=10); check("the same in frames of 10 bytes", bytes(r.body) == sums(b), r)
+        b = os.urandom(16384); r = bare(b, gap=True); check("the end in a frame of its own, later", bytes(r.body) == sums(b), r)
+        r = bare(b"z" * 16385); check("16385 bytes without a length are 411", r.code == 411, r)
+        r = bare(b"z" * 60000); check("60000 without a length too", r.code == 411, r)
+        r = bare(b"z" * 10000, host="small.example.com"); check("body_max bytes without a length", r.code == 200, r)
+        r = bare(b"abc", path="/style.css"); check("no length, to a file: 405", r.code == 405, r)
+        s = t.head("/sha.php", "POST", end=False); t.data(s, b"abc", end=False); t.rest(.5); r = t.st[s]
+        check("nothing before its end", not r.frames and not r.over(), r)
+        q = t.ask("/hello.php"); check("other streams go on meanwhile", bytes(q.body) == b"hello from php", q)
+        t.t.sendall(frame(0, 1, s, b"def")); t.run(r.over); check("then all of it", bytes(r.body) == sums(b"abcdef"), r)
+        s = [t.head("/sha.php", "POST", end=False) for _ in range(20)]
+        for x in s: t.data(x, b"%d" % x, end=False)
+        for x in s[::2]: t.reset(x)
+        for x in s[1::2]: t.t.sendall(frame(0, 1, x))
+        t.run(lambda: all(t.st[x].over() for x in s[1::2]))
+        check("twenty at once, half of them reset", all(bytes(t.st[x].body) == sums(b"%d" % x) for x in s[1::2]), [t.st[x] for x in s[1::2]])
+        for f in ("count", "got"):
+            if os.path.exists("/run/fpm/" + f): os.unlink("/run/fpm/" + f)
+        r = bare(b"z" * 10001, host="small.example.com", path="/count.php")
+        check("over body_max without a length is 413", r.code == 413 and not os.path.exists("/run/fpm/count"), r)
+        s = t.head("/count.php", "POST", end=False); t.data(s, b"z" * 77, end=False); t.reset(s); t.rest(.3)
+        s = t.head("/count.php", "POST", end=False); t.data(s, b"z" * 78, end=False); t.rest(.3)
+    time.sleep(.5); check("a body cut short without a length never reaches PHP", not os.path.exists("/run/fpm/count"), "ran")
     # Two uploads at once, and a file meanwhile.
     with H2() as t:
         b = [os.urandom(200000), os.urandom(200000)]; s = [t.head("/sha.php", "POST", end=False, length=200000) for _ in b]
@@ -465,6 +499,15 @@ def places(web):
         check("then the idle rule holds again", t.goaway is not None and t.goaway[1] == 0 and 7 <= w <= 15, (w, t.goaway))
 
 
+def stalled(web):
+    """A body without a length that never ends: the server lets go of it, and does not spin meanwhile."""
+    with H2(wait=90) as t:
+        s = t.head("/sha.php", "POST", end=False); t.data(s, b"abc", end=False); r = t.st[s]
+        a = cpu(web.pid); t0 = time.time(); t.run(lambda: r.over() or t.closed, 60); d = time.time() - t0
+        check("a body without a length that never ends is let go of", (r.over() or t.closed) and d < 45, (d, r))
+        check("no CPU while it waits", cpu(web.pid) - a < 300, cpu(web.pid) - a)
+
+
 def spec(web):
     for args, name in ((["-P", "/style.css"], "a file of a PHP site"), (["-P", "/hello.php"], "a script")):
         p = subprocess.run(["h2spec", "-t", "-k", "-h", "127.0.0.1", "-p", "8443", "-o", "3", *args], capture_output=True, timeout=300, env=dict(os.environ, GODEBUG="tls13=1"))
@@ -473,7 +516,7 @@ def spec(web):
         if m: print(m.group(0), flush=True)
 
 
-PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "streams": streams, "places": places, "spec": spec}
+PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "streams": streams, "places": places, "stalled": stalled, "spec": spec}
 
 
 if __name__ == "__main__":
