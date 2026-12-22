@@ -1135,7 +1135,13 @@ fn h2_step(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
     }
     match h2::serve::want(&k.h2) {
         None => {}
-        Some(_) => return h2_piece(k, chain, d, site),
+        Some(_) => {
+            // PHP's bytes and pieces of files take turns, so that neither holds up the other.
+            if k.wait || !h2php::able(&k.h2, &k.ph.0) {
+                k.wait = false;
+                return h2_piece(k, chain, d, site);
+            }
+        }
     }
     if k.head.len() > 0 {
         return h2_flush(k, chain, d, site);
@@ -1776,7 +1782,9 @@ fn h2_start(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         return 0;
     }
     k.until = later(now);
-    if r == 3 { 1 } else { 0 }
+    // Those that are at PHP have a turn next.
+    let w: u8 = if r == 3 { 1 } else { 0 };
+    if k.ph.0.len() > 0 { w + 4 } else { w }
 }
 
 // D14, D15 on HTTP/2: a serve step at a clock reading (late bodies reset, as the SETTINGS timeout), then
@@ -2215,9 +2223,9 @@ fn send_waiting(conns: &mut Vec<Conn>, i: usize, n: usize, ep: u32, now: u64, ch
     let fd = conns[i].fd;
     let had = conns[i].ph.0.len();
     let w = h2_start(&mut conns[i], chain, d, site, now, n);
-    watch(ep, fd, w);
     let t = conns[i].tag;
     if t == 4 || t == 8 { enlist(ep, &conns[i], had); }
+    rewatch(ep, fd, &conns[i], w);
 }
 
 // Every parked request that is new, that waited too long, or that finds a place at PHP: at most 64 there.
