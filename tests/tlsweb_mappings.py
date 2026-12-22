@@ -153,5 +153,13 @@ refused("folder with ..", "root /srv/site\nlocation /docs /srv/../etc\n", 2, "lo
 refused("one value", "root /srv/site\nlocation /docs\n", 2, "location: expected a prefix and a folder")
 refused("three values", "root /srv/site\nlocation /docs /srv/docs /srv/api\n", 2, "location: expected a prefix and a folder")
 refused("location before a bad line still names that line", "location /docs /srv/docs\nroot /srv/site\nlisten 80\n", 3, "unknown directive")
+# PHP lines (PHP-PLAN.md P4): their own reasons with their line; not served yet, so the server does not start.
+refused("a relative php socket", "root /srv/site\nphp fpm.sock\n", 2, "php: the socket is an absolute path")
+refused("front without php", "root /srv/site\nfront / /index.php\n", 2, "front, static and body_max need a php line")
+refused("server_port out of range", "root /srv/site\nserver_port 65536\n", 2, "server_port: one port")
+refused("five index names", "root /srv/site\nindex a b c d e\n", 2, "index: one to four plain file names")
+refused("php, not served yet", "root /srv/site\nphp /run/fpm/php.sock\n", 0, "php and several index names are not served yet")
+refused("php in a host site", "root /srv/site\nhost a.example.com\nroot /srv/docs\nphp /run/fpm/php.sock\n", 0, "not served yet")
+refused("two index names, not served yet", "root /srv/site\nindex index.html a.html\n", 0, "not served yet")
 os.remove("/config/rattle.conf")
 sys.exit(fail)

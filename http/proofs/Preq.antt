@@ -1,0 +1,58 @@
+-- A request for PHP (PHP-PLAN.md D11 to D14): what its CGI values and length guarantee.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl
+from native.List use get_or
+from std.List use append-nil
+from Rattle.http.specs use find, origin_form, target_of, before_query, named_host, allows, host_name, count_named, w_host, ieq,
+    route_path
+from Rattle.http.specs.Preq use php_ok, uri_of, from_q, desc, Place, no_host, php_fields, php_len, ch_len, cl_len
+
+-- fcgi's params takes 18 values.
+pub desc-18 : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (f : ℕ × ℕ) (p : Place) → length (desc rl fs f p) ≡ 18
+desc-18 rl fs f p = refl
+
+take-drop : (i : ℕ) (t : List ℕ) → take i t ++ drop i t ≡ t
+take-drop zero t = refl
+take-drop (suc i) [] = refl
+take-drop (suc i) (x ∷ t) = grind (take-drop i t)
+
+-- REQUEST_URI is an origin-form target as received, byte for byte.
+uri-go : (t : List ℕ) (o : Option ℕ) → find 63 t ≡ o → origin_form t ≡ true → uri_of t ≡ t
+uri-go [] o e h = absurd (grind (h))
+uri-go (c ∷ r) None e h = grind (e, h, append-nil (c ∷ r))
+uri-go (c ∷ r) (Some zero) e h = absurd (grind (e, h))
+uri-go (c ∷ r) (Some (suc i)) e h = grind (e, h, take-drop (suc i) (c ∷ r))
+
+pub uri-origin : (t : List ℕ) → origin_form t ≡ true → uri_of t ≡ t
+uri-origin t h = uri-go t (find 63 t) refl h
+
+-- D12: the authority of a request that may go to PHP names a host the connection serves.
+pub php-host : (ns : List (List ℕ)) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (a : List ℕ)
+    → php_ok ns rl fs ≡ true → named_host rl fs ≡ Some a → allows ns (host_name a) ≡ true
+php-host ns rl fs a h e = grind (h, e)
+
+no-host-step : (f : List ℕ × List ℕ) (fs : List (List ℕ × List ℕ)) (b : Bool) → ieq f.0 w_host ≡ b
+    → count_named (no_host fs) w_host ≡ 0 → count_named (no_host (f ∷ fs)) w_host ≡ 0
+no-host-step f fs true e h = grind (e, h)
+no-host-step f fs false e h = grind (e, h)
+
+-- O1: PHP gets that authority as Host, and no other Host field.
+pub no-host : (fs : List (List ℕ × List ℕ)) → count_named (no_host fs) w_host ≡ 0
+no-host [] = refl
+no-host (f ∷ fs) = no-host-step f fs (ieq f.0 w_host) refl (no-host fs)
+
+pub one-host : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (a : List ℕ) → named_host rl fs ≡ Some a
+    → php_fields rl fs ≡ (w_host, a) ∷ no_host fs
+one-host rl fs a e = grind (e)
+
+-- D13, D31: a length given to PHP is at most the site's cap.
+pub len-cap : (held : Bool) (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (php_len held cap rl fs b).0 3 ≡ false → (php_len held cap rl fs b).1 ≤ cap
+len-cap held cap rl fs b h = grind (h)
+
+-- D14: with held false no chunked body goes to PHP.
+pub no-chunked : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ)
+    → eqb (php_len false cap rl fs b).0 2 ≡ false
+no-chunked cap rl fs b = grind

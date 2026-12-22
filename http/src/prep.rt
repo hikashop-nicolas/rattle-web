@@ -1,0 +1,199 @@
+// The reply to a request PHP answers, over HTTP/1.1 (PHP-PLAN.md D19, D20, D22, D24, D32). Pure; each
+// function is proved equal to its spec in specs/Prep.antt (R below).
+
+use crate::{put, imf, stamp, hsts};
+use crate::site::{decs, render, front, field, close_field};
+
+ghost { use Rattle.http.specs.Prep as R };
+ghost { use Rattle.http.specs.Site as S };
+
+// ---- Status line (D19) ----
+
+#[total]
+fn reason2(k: usize) -> &'static [u8]
+    ensures { result.now ≡ R.reason2 k }
+{
+    if k == 200 { b"OK" }
+    else if k == 201 { b"Created" }
+    else if k == 202 { b"Accepted" }
+    else if k == 203 { b"Non-Authoritative Information" }
+    else if k == 204 { b"No Content" }
+    else if k == 205 { b"Reset Content" }
+    else if k == 206 { b"Partial Content" } else { b"" }
+}
+
+#[total]
+fn reason3(k: usize) -> &'static [u8]
+    ensures { result.now ≡ R.reason3 k }
+{
+    if k == 300 { b"Multiple Choices" }
+    else if k == 301 { b"Moved Permanently" }
+    else if k == 302 { b"Found" }
+    else if k == 303 { b"See Other" }
+    else if k == 304 { b"Not Modified" }
+    else if k == 307 { b"Temporary Redirect" }
+    else if k == 308 { b"Permanent Redirect" } else { b"" }
+}
+
+#[total]
+fn reason4(k: usize) -> &'static [u8]
+    ensures { result.now ≡ R.reason4 k }
+{
+    if k == 400 { b"Bad Request" }
+    else if k == 401 { b"Unauthorized" }
+    else if k == 402 { b"Payment Required" }
+    else if k == 403 { b"Forbidden" }
+    else if k == 404 { b"Not Found" }
+    else if k == 405 { b"Method Not Allowed" }
+    else if k == 406 { b"Not Acceptable" }
+    else if k == 408 { b"Request Timeout" }
+    else if k == 409 { b"Conflict" }
+    else if k == 410 { b"Gone" }
+    else if k == 411 { b"Length Required" }
+    else if k == 412 { b"Precondition Failed" }
+    else if k == 413 { b"Content Too Large" }
+    else if k == 414 { b"URI Too Long" }
+    else if k == 415 { b"Unsupported Media Type" }
+    else if k == 416 { b"Range Not Satisfiable" }
+    else if k == 417 { b"Expectation Failed" }
+    else if k == 422 { b"Unprocessable Content" }
+    else if k == 429 { b"Too Many Requests" } else { b"" }
+}
+
+#[total]
+fn reason5(k: usize) -> &'static [u8]
+    ensures { result.now ≡ R.reason5 k }
+{
+    if k == 500 { b"Internal Server Error" }
+    else if k == 501 { b"Not Implemented" }
+    else if k == 502 { b"Bad Gateway" }
+    else if k == 503 { b"Service Unavailable" }
+    else if k == 504 { b"Gateway Timeout" }
+    else if k == 505 { b"HTTP Version Not Supported" } else { b"" }
+}
+
+#[total]
+fn reason_txt(k: usize) -> &'static [u8]
+    ensures { result.now ≡ R.reason_txt k }
+{
+    if k < 300 { reason2(k) } else if k < 400 { reason3(k) } else if k < 500 { reason4(k) } else { reason5(k) }
+}
+
+#[total]
+fn code3(k: usize) -> [u8; 3]
+    ensures { result ≡ R.code3 k }
+{
+    [48 + (k / 100 % 10) as u8, 48 + (k / 10 % 10) as u8, 48 + (k % 10) as u8]
+}
+
+// ---- Framing (D22, D32) ----
+
+// (0, 0) no body, (1, n) n bytes, (2, 0) chunked, (3, 0) up to the close; c is PHP's Content-Length.
+#[total]
+pub fn rframe(v11: bool, hd: bool, k: usize, c: (usize, usize)) -> (u8, usize)
+    ensures { result ≡ R.rframe v11 hd k c }
+{
+    if hd || k == 204 || k == 304 { return (0, 0); }
+    if c.0 == 1 { return (1, c.1); }
+    if v11 { (2, 0) } else { (3, 0) }
+}
+
+#[total]
+pub fn rkeep(keep: bool, f: (u8, usize)) -> bool
+    ensures { result ≡ R.rkeep keep f }
+{
+    keep && f.0 != 3
+}
+
+#[total]
+fn te_field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, f: (u8, usize))
+    ensures { fs.new ≡ fs.old ++ R.te_field f }
+{
+    if f.0 == 2 { field(fs, b"Transfer-Encoding", b"chunked"); }
+}
+
+#[total]
+fn own_fields(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, now: u64, keep: bool, f: (u8, usize))
+    ensures { fs.new ≡ fs.old ++ R.own_fields now keep f }
+{
+    field(fs, b"Date", imf(stamp(now)).as_slice());
+    field(fs, b"Strict-Transport-Security", hsts());
+    te_field(fs, f);
+    close_field(fs, !rkeep(keep, f));
+}
+
+// The head of PHP's reply: status k, its reason phrase r, the fields it passes, the framing f.
+#[total]
+pub fn php_head(now: u64, keep: bool, k: usize, r: Option<Vec<u8>>, fs: Vec<(Vec<u8>, Vec<u8>)>, f: (u8, usize)) -> Vec<u8>
+    ensures { result ≡ R.php_head now keep k r fs f }
+{
+    let mut all = fs;
+    own_fields(&mut all, now, keep, f);
+    let c = code3(k);
+    match r {
+        None => render(&c, reason_txt(k), all.as_slice(), b""),
+        Some(v) => render(&c, v.as_slice(), all.as_slice(), b""),
+    }
+}
+
+// ---- Chunks (D22) ----
+
+#[total]
+fn hexd(d: usize) -> u8
+    requires { d < 16 }
+    ensures { result ≡ S.digc d }
+{
+    if d < 10 { 48 + d as u8 } else { 87 + d as u8 }
+}
+
+// Appends c as one chunk.
+#[total]
+pub fn chunk(out: &mut Vec<u8>, c: &[u8])
+    ensures { out.new ≡ out.old ++ R.chunk c.now }
+{
+    let n = c.len();
+    out.push(hexd(n / 4096 % 16));
+    out.push(hexd(n / 256 % 16));
+    out.push(hexd(n / 16 % 16));
+    out.push(hexd(n % 16));
+    out.push(13);
+    out.push(10);
+    put(out, c);
+    out.push(13);
+    out.push(10);
+}
+
+// last-chunk and the empty trailer.
+#[total]
+pub fn last_chunk(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ R.last_chunk }
+{
+    put(out, b"0\r\n\r\n");
+}
+
+// ---- The server's own replies for PHP (400, 411, 413, 501 to 504; D13, D14, D24) ----
+
+#[total]
+fn own_text(k: usize) -> Vec<u8>
+    ensures { result ≡ R.own_text k }
+{
+    let mut v: Vec<u8> = Vec::new();
+    put(&mut v, reason_txt(k));
+    v.push(46);
+    v.push(10);
+    v
+}
+
+#[total]
+pub fn own_reply(now: u64, close: bool, hd: bool, k: usize) -> Vec<u8>
+    ensures { result ≡ R.own_reply now close hd k }
+{
+    let t = own_text(k);
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    front(&mut fs, true, imf(stamp(now)).as_slice(), false);
+    field(&mut fs, b"Content-Type", b"text/plain");
+    field(&mut fs, b"Content-Length", decs(t.len() as u64).as_slice());
+    close_field(&mut fs, close);
+    let c = code3(k);
+    render(&c, reason_txt(k), fs.as_slice(), if hd { b"" } else { t.as_slice() })
+}

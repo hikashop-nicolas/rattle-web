@@ -5,6 +5,9 @@
 //   out: result (end | fail | eof | io | input), reason, app, proto, stdout_len, trailing, split,
 //        kind, status, sent, phrase, clen, clen_n, F:<name> (reply fields), P:<name> (fields passed
 //        on), body, stderr; for values: vkind, V:<name>
+//   mode h1 (PHP-PLAN.md P4): req (an HTTP/1.x request as read), N (names the connection serves), root,
+//        script (its segments), info, port, peer, local, cap; the description, fields and reply come from
+//        http::preq and http::prep; out: wire (the whole reply), http (refused when it may not go to PHP)
 // The library calls are proved; this I/O shell has no proof.
 #![targets("x86_64-linux")]
 
@@ -224,6 +227,103 @@ fn send_streamed(fd: u32, params: &[u8], body: &[u8]) -> bool {
     io::write_all(fd, e.as_slice()).is_ok()
 }
 
+// A job's value named n, empty without one.
+#[unconfined]
+fn value(ps: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> Vec<u8> {
+    for p in ps {
+        if p.0.as_slice() == n { return fcgi::copy(p.1.as_slice(), 0, p.1.len()); }
+    }
+    Vec::new()
+}
+
+// Every value named n.
+#[unconfined]
+fn all_of(ps: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for p in ps {
+        if p.0.as_slice() == n { out.push(fcgi::copy(p.1.as_slice(), 0, p.1.len())); }
+    }
+    out
+}
+
+#[unconfined]
+fn number(v: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for &c in v {
+        if c >= 48 && c <= 57 && n < 100000000000000000 { n = n * 10 + (c - 48) as usize; }
+    }
+    n
+}
+
+const NOW: u64 = 1800000000;
+
+// PHP's reply as tlsweb will send it over HTTP/1.1: the head, then the body whole, in chunks, or to the close.
+#[unconfined]
+fn h1_reply(got: &[(Vec<u8>, Vec<u8>)], v11: bool, keep: bool, hd: bool) -> Vec<u8> {
+    if value(got, b"result").as_slice() != b"end" || value(got, b"split").as_slice() != b"1"
+        || value(got, b"fields").as_slice() == b"bad" || value(got, b"clen").as_slice() == b"2" {
+        return http::prep::own_reply(NOW, !keep, hd, 502);
+    }
+    let k = number(value(got, b"sent").as_slice());
+    let c = (number(value(got, b"clen").as_slice()), number(value(got, b"clen_n").as_slice()));
+    let f = http::prep::rframe(v11, hd, k, c);
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut phrase: Option<Vec<u8>> = None;
+    for p in got {
+        let n = p.0.as_slice();
+        if n == b"phrase" { phrase = Some(fcgi::copy(p.1.as_slice(), 0, p.1.len())); }
+        if n.len() >= 2 && n[0] == 80 && n[1] == 58 {
+            fs.push((fcgi::copy(n, 2, n.len() - 2), fcgi::copy(p.1.as_slice(), 0, p.1.len())));
+        }
+    }
+    let mut w = http::prep::php_head(NOW, keep, k, phrase, fs, f);
+    let body = value(got, b"body");
+    if f.0 == 0 { return w; }
+    if f.0 != 2 { w.extend_from_copies(body.as_slice()); return w; }
+    let mut rest = body.as_slice();
+    while rest.len() > 0 {
+        let n = if rest.len() > 16376 { 16376 } else { rest.len() };
+        let (a, b) = rest.split_at(n);
+        http::prep::chunk(&mut w, a);
+        rest = b;
+    }
+    http::prep::last_chunk(&mut w);
+    w
+}
+
+#[unconfined]
+fn h1(fd: u32, ps: &[(Vec<u8>, Vec<u8>)], out: &mut Vec<u8>) {
+    let ns = all_of(ps, b"N");
+    let req = value(ps, b"req");
+    let Some((rl, fields, held)) = http::preq::php_req(ns.as_slice(), req.as_slice()) else {
+        put(out, b"http", b"refused");
+        return;
+    };
+    let cap = number(value(ps, b"cap").as_slice());
+    let r = rl.as_slice();
+    let hd = r.starts_with(b"HEAD ");
+    let v11 = r.len() > 0 && r[r.len() - 1] == 49;
+    let keep = http::preq::php_keep(r, fields.as_slice());
+    let f = http::preq::php_len(http::preq::HELD, cap, r, fields.as_slice(), held.as_slice());
+    if f.0 == 3 {
+        let w = http::prep::own_reply(NOW, true, hd, f.1);
+        put(out, b"wire", w.as_slice());
+        return;
+    }
+    let place = (value(ps, b"root"), all_of(ps, b"script"), value(ps, b"info"), value(ps, b"host"),
+        number(value(ps, b"port").as_slice()), value(ps, b"peer"), value(ps, b"local"));
+    let d = http::preq::desc(r, fields.as_slice(), f, &place);
+    let pf = http::preq::php_fields(r, fields.as_slice());
+    let params = fcgi::cgi::params(d.as_slice(), true, pf.as_slice());
+    let body = http::preq::php_held(f, held.as_slice());
+    if !send_streamed(fd, params.as_slice(), body.as_slice()) { put(out, b"result", b"io"); return; }
+    let mut raw: Vec<u8> = Vec::new();
+    reply(fd, &mut raw);
+    let Some(got) = fcgi::nv_list(raw.as_slice()) else { put(out, b"result", b"input"); return; };
+    let w = h1_reply(got.as_slice(), v11, keep, hd);
+    put(out, b"wire", w.as_slice());
+}
+
 #[unconfined]
 fn main() -> u8 {
     let mut out: Vec<u8> = Vec::new();
@@ -252,6 +352,8 @@ fn main() -> u8 {
     let Some(fd) = connect(sock.as_slice()) else { put(&mut out, b"result", b"io"); return finish(&out); };
     if mode.as_slice() == b"values" {
         values(fd, &mut out);
+    } else if mode.as_slice() == b"h1" {
+        h1(fd, ps.as_slice(), &mut out);
     } else {
         let params = fcgi::cgi::params(d.as_slice(), https, fs.as_slice());
         let sent = if whole {

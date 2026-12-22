@@ -60,9 +60,10 @@ is at most 255 bytes.
 
 ## PHP sites (PHP-PLAN.md)
 
-Not served yet: until PHP-PLAN.md phase P4 wires them into tlsweb, the server refuses `php`, `front`,
-`static`, `body_max` and `server_port` as unknown directives, and `index` with more than one name. The http crate already reads and
-checks them (P2) and decides what serves each request (P3); this section is the format they will have.
+Not served yet: until PHP-PLAN.md phase P4 is complete, the server reads and checks these lines, then
+refuses to start when a site has a `php` line or more than one `index` name (`php and several index names are
+not served yet`), so no script's source is ever sent as a file. `server_port` alone is accepted. This section
+is the format they will have.
 
 A site block is the default site (the lines before the first `host` line) or a `host` block. In each:
 

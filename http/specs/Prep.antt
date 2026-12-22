@@ -1,0 +1,127 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌||◌, ◌∷◌
+from text.TextBytes use bytes
+from Rattle.http.specs use render, imf, stamp, w_sts, w_hsts
+from Rattle.http.specs.Site use digc, decs, front, close_field, content, w_ct, w_cl, w_text_plain
+
+-- The reply to a request PHP answers, over HTTP/1.1 (PHP-PLAN.md D19, D20, D22, D24, D32). Pure.
+
+-- ---- Status line (D19) ----
+
+-- The server's reason phrases (RFC 9110 15, RFC 6585 4), empty for the codes it does not know.
+abbrev pub reason2 : ℕ → List ℕ
+reason2 k = cond (eqb k 200) (bytes "OK")
+    (cond (eqb k 201) (bytes "Created")
+    (cond (eqb k 202) (bytes "Accepted")
+    (cond (eqb k 203) (bytes "Non-Authoritative Information")
+    (cond (eqb k 204) (bytes "No Content")
+    (cond (eqb k 205) (bytes "Reset Content")
+    (cond (eqb k 206) (bytes "Partial Content") []))))))
+
+abbrev pub reason3 : ℕ → List ℕ
+reason3 k = cond (eqb k 300) (bytes "Multiple Choices")
+    (cond (eqb k 301) (bytes "Moved Permanently")
+    (cond (eqb k 302) (bytes "Found")
+    (cond (eqb k 303) (bytes "See Other")
+    (cond (eqb k 304) (bytes "Not Modified")
+    (cond (eqb k 307) (bytes "Temporary Redirect")
+    (cond (eqb k 308) (bytes "Permanent Redirect") []))))))
+
+abbrev pub reason4 : ℕ → List ℕ
+reason4 k = cond (eqb k 400) (bytes "Bad Request")
+    (cond (eqb k 401) (bytes "Unauthorized")
+    (cond (eqb k 402) (bytes "Payment Required")
+    (cond (eqb k 403) (bytes "Forbidden")
+    (cond (eqb k 404) (bytes "Not Found")
+    (cond (eqb k 405) (bytes "Method Not Allowed")
+    (cond (eqb k 406) (bytes "Not Acceptable")
+    (cond (eqb k 408) (bytes "Request Timeout")
+    (cond (eqb k 409) (bytes "Conflict")
+    (cond (eqb k 410) (bytes "Gone")
+    (cond (eqb k 411) (bytes "Length Required")
+    (cond (eqb k 412) (bytes "Precondition Failed")
+    (cond (eqb k 413) (bytes "Content Too Large")
+    (cond (eqb k 414) (bytes "URI Too Long")
+    (cond (eqb k 415) (bytes "Unsupported Media Type")
+    (cond (eqb k 416) (bytes "Range Not Satisfiable")
+    (cond (eqb k 417) (bytes "Expectation Failed")
+    (cond (eqb k 422) (bytes "Unprocessable Content")
+    (cond (eqb k 429) (bytes "Too Many Requests") []))))))))))))))))))
+
+abbrev pub reason5 : ℕ → List ℕ
+reason5 k = cond (eqb k 500) (bytes "Internal Server Error")
+    (cond (eqb k 501) (bytes "Not Implemented")
+    (cond (eqb k 502) (bytes "Bad Gateway")
+    (cond (eqb k 503) (bytes "Service Unavailable")
+    (cond (eqb k 504) (bytes "Gateway Timeout")
+    (cond (eqb k 505) (bytes "HTTP Version Not Supported") [])))))
+
+abbrev pub reason_txt : ℕ → List ℕ
+reason_txt k = cond (ltb k 300) (reason2 k) (cond (ltb k 400) (reason3 k) (cond (ltb k 500) (reason4 k) (reason5 k)))
+
+-- A status under 1000 as three digits.
+abbrev pub code3 : ℕ → List ℕ
+code3 k = [ 48 + k / 100 % 10, 48 + k / 10 % 10, 48 + k % 10 ]
+
+-- PHP's reason phrase when it gave a valid one, else the table's.
+abbrev pub php_reason : ℕ → Option (List ℕ) → List ℕ
+php_reason k r = elim r [ None ↦ reason_txt k | Some v ↦ v ]
+
+-- ---- Framing (D22, D32) ----
+
+-- HEAD, 204 and 304 have a head only.
+abbrev pub headonly : Bool → ℕ → Bool
+headonly hd k = hd || eqb k 204 || eqb k 304
+
+-- How the body is framed: (0, 0) no body, (1, n) PHP's Content-Length n, (2, 0) chunked, (3, 0) up to the close
+-- (HTTP/1.0). c is PHP's Content-Length as fcgi reads it: (1, n), or (0, 0) for none.
+abbrev pub rframe : Bool → Bool → ℕ → ℕ × ℕ → ℕ × ℕ
+rframe v11 hd k c = cond (headonly hd k) (0, 0) (cond (eqb c.0 1) (1, c.1) (cond v11 (2, 0) (3, 0)))
+
+abbrev pub w_te : List ℕ
+w_te = bytes "Transfer-Encoding"
+
+abbrev pub te_field : ℕ × ℕ → List (List ℕ × List ℕ)
+te_field f = cond (eqb f.0 2) [ (w_te, bytes "chunked") ] []
+
+-- Whether the connection stays open after a reply framed as f.
+abbrev pub rkeep : Bool → ℕ × ℕ → Bool
+rkeep keep f = keep && not (eqb f.0 3)
+
+-- The server's own fields, after PHP's.
+abbrev pub own_fields : ℕ → Bool → ℕ × ℕ → List (List ℕ × List ℕ)
+own_fields now keep f = (bytes "Date", imf (stamp now)) ∷ ((w_sts, w_hsts) ∷ (te_field f ++ close_field (not (rkeep keep f))))
+
+-- The head: status k, PHP's reason r, the fields fs PHP passes, the framing f.
+abbrev pub php_head : ℕ → Bool → ℕ → Option (List ℕ) → List (List ℕ × List ℕ) → ℕ × ℕ → List ℕ
+php_head now keep k r fs f = render (code3 k, php_reason k r, fs ++ own_fields now keep f, [])
+
+-- ---- Chunks (D22) ----
+
+-- A length under 65536 as four hexadecimal digits.
+abbrev pub hex4 : ℕ → List ℕ
+hex4 n = [ digc (n / 4096 % 16), digc (n / 256 % 16), digc (n / 16 % 16), digc (n % 16) ]
+
+-- One chunk: its size line, the bytes, CRLF.
+abbrev pub chunk : List ℕ → List ℕ
+chunk c = hex4 (length c) ++ (13 ∷ (10 ∷ (c ++ [ 13, 10 ])))
+
+abbrev pub chunks : List (List ℕ) → List ℕ
+chunks [] = []
+chunks (c ∷ cs) = chunk c ++ chunks cs
+
+-- last-chunk and the empty trailer: sent only after a normal end (D24).
+abbrev pub last_chunk : List ℕ
+last_chunk = [ 48, 13, 10, 13, 10 ]
+
+-- ---- The server's own replies for PHP (400, 411, 413, 501 to 504; D13, D14, D24) ----
+
+abbrev pub own_text : ℕ → List ℕ
+own_text k = reason_txt k ++ [ 46, 10 ]
+
+abbrev pub own_reply : ℕ → Bool → Bool → ℕ → List ℕ
+own_reply now close hd k = render (code3 k, reason_txt k,
+    front true (imf (stamp now)) false ++ ([ (w_ct, w_text_plain), (w_cl, decs (length (own_text k))) ] ++ close_field close),
+    content hd (own_text k))

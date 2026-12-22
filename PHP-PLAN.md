@@ -435,6 +435,16 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
   before streaming. The alternative is 411 for every chunked body, as D14 reads, which is simpler to state
   and to test.
 
+- **O6. `Content-Length` on a 204.** D32 passes PHP's `Content-Length` unchecked on HEAD, 204 and 304.
+  RFC 9110 8.6 forbids a server to send it on a 204 (HEAD and 304 may carry it). Recommendation: drop it on
+  a 204 only. Until decided the code follows D32 as written (`rframe` sends no body in either case, so only
+  the field differs).
+- **O7. A path over the kernel's name limit.** `openat2` answers ENAMETOOLONG for a segment over 255 bytes, ELOOP
+  for a symbolic link and EXDEV for a way out of the root. D8 sends only a missing path (ENOENT, ENOTDIR) to the
+  front controller, so these three are now kind 6 and stay a plain 404. nginx's `try_files` would pass a very
+  long segment to the CMS, which also answers 404 or finds a long title's address. Recommendation: keep the
+  404 (WordPress cuts slugs at 200 bytes); the alternative is ENAMETOOLONG as kind 4.
+
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
@@ -486,3 +496,18 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
   lookup among upstreams, `Ans` gaining PHP's reply for `InOrder`, the 60 s deadline in Deadline.antt,
   the 64-upstream cap; and `tests/tlsweb_php.py`. The fcgi crate joins tlsweb's deps (BUILD, the dev and
   verdict scripts, release.sh). Open decision O5.
+- 2026-12-22: P4, the pure parts (before the upstream). New modules, each function proved equal to its spec:
+  `http/src/preq.rt` (`php_req`: which requests may go to PHP, every method but TRACE and CONNECT; `php_len`:
+  413 over the cap, 411, 400, 501; `desc`: D11's 18 values; `php_fields`: O1's Host) with `php-host`, `len-cap`,
+  `uri-origin`, `desc-18`, `no-host`, `one-host`, `no-chunked`; `http/src/prep.rt` (`rframe`, `php_head`, `chunk`,
+  `last_chunk`, `own_reply` for 400 to 504) with `head-wf`, `te-once`, `te-only`, `close-ends`, `chunks-exact` (the
+  chunks decode to exactly PHP's bytes), `chunks-done`, `chunks-open` (without the last chunk the body has not
+  ended). O5 is one constant, `preq::HELD` (false: 411, as D14); the proofs cover both values. The refused lookups
+  (EXDEV, ENAMETOOLONG, ELOOP) are kind 6, their 404 unchanged. `fcgi::cgi::heads` merges fields in place instead of
+  copying the list for every field. The site parser leaves the PHP lines to `pconf`; tlsweb runs it at start and
+  keeps each site's options (`Site`'s fifth part), and `pready` refuses a config with a `php` line or several index
+  names until PHP is served (`ready-plain`: what starts is dispatched as before). `tests/fcgi_fpm.py` sends raw
+  HTTP/1.x requests through these functions to a real PHP-FPM and reads the replies with Python's `http.client`,
+  18 MiB in chunks included: 126 of 126 checks. Left for P4: the upstream in the trace model with its goals, the
+  lookups `dispatch` needs (the path, each index name, the front script), the `pready` gate's removal, the fcgi crate in
+  tlsweb's deps, `tests/tlsweb_php.py`. Open decisions O5, O6, O7.

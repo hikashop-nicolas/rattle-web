@@ -1,0 +1,268 @@
+// A request for PHP (PHP-PLAN.md D11 to D14): what the server reads from its head, and the values of
+// fcgi's params. Pure; each function is proved equal to its spec in specs/Preq.antt (Q below).
+
+use crate::{put, byte_at, find_byte, parts, route_path, host_ok, expect_bad, misdirected_req, named_host, conn_ok, framing,
+    count_named, first_named, cl_value, cscan_all, dechunk, first_bytes, split_head, parse_head, ieq};
+use crate::site::{decs, low};
+use crate::php::{dval, slashed};
+
+ghost { use Rattle.http.specs.Preq as Q };
+ghost { use Rattle.http.specs.Site as S };
+ghost { use Rattle.http.specs.Php as P };
+ghost { from native.List use get_or };
+
+// O5: whether a chunked body the reader holds whole goes to PHP (else 411, as D14).
+pub const HELD: bool = false;
+
+// (root, script segments, PATH_INFO, host name, server_port, the peer's address, our address).
+pub type Place = (Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>, usize, Vec<u8>, Vec<u8>);
+
+#[total]
+fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// ---- Which requests may go to PHP ----
+
+#[total]
+fn pmeth(m: &[u8]) -> bool
+    ensures { result ≡ Q.pmeth m.now }
+{
+    !(m == b"TRACE" || m == b"CONNECT")
+}
+
+#[total]
+fn has_path(t: &[u8]) -> bool
+    ensures { result ≡ elim (specs.route_path t.now) [ None ↦ false | Some _ ↦ true ] }
+{
+    match route_path(t) { None => false, Some(_) => true }
+}
+
+#[total]
+fn php_ok(ns: &[Vec<u8>], rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Q.php_ok ns.now rl.now fields.now }
+{
+    let (m, t, v) = parts(rl);
+    byte_at(v, 5) == b'1' && host_ok(fields, byte_at(v, 7) != b'0') && !expect_bad(rl, fields) && pmeth(m) && has_path(t)
+        && !misdirected_req(ns, true, m, t, named_host(rl, fields), fields)
+}
+
+// The request line, the fields and the bytes after the head of a request that may go to PHP.
+#[total]
+pub fn php_req(ns: &[Vec<u8>], xs: &[u8]) -> Option<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)>
+    ensures { result ≡ Q.php_req ns.now xs.now }
+{
+    match split_head(xs) {
+        None => None,
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => None,
+            Some((rl, fields)) => {
+                if !php_ok(ns, rl.as_slice(), fields.as_slice()) { return None; }
+                Some((rl, fields, bytes(b)))
+            }
+        },
+    }
+}
+
+#[total]
+pub fn php_keep(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Q.php_keep rl.now fields.now }
+{
+    byte_at(parts(rl).2, 7) == b'1' && conn_ok(fields)
+}
+
+// ---- The target, raw (D11) ----
+
+#[total]
+fn from_q(t: &[u8]) -> &[u8]
+    ensures { result.now ≡ Q.from_q t.now }
+{
+    match find_byte(t, b'?') { None => t.split_at(0).0, Some(i) => t.split_at(i).1 }
+}
+
+#[total]
+fn query_of(t: &[u8]) -> &[u8]
+    ensures { result.now ≡ Q.query_of t.now }
+{
+    let q = from_q(t);
+    match q.split_first() { None => q, Some((_, r)) => r }
+}
+
+#[total]
+fn uri_of(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ Q.uri_of t.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    match route_path(t) {
+        None => {}
+        Some(p) => {
+            if p.len() == 0 { v.push(47); } else { put(&mut v, p); }
+            put(&mut v, from_q(t));
+        }
+    }
+    v
+}
+
+// ---- The content's length (D13, D14, D31) ----
+
+#[total]
+fn cl_len(cap: usize, v: Option<Vec<u8>>) -> (u8, usize)
+    ensures { result ≡ Q.cl_len cap v }
+{
+    match v {
+        None => (3, 400),
+        Some(v) => {
+            let d = dval(v.as_slice());
+            if d.0 && d.1 <= cap { (1, d.1) } else { (3, 413) }
+        }
+    }
+}
+
+#[total]
+fn ch_len(held: bool, cap: usize, b: &[u8]) -> (u8, usize)
+    ensures { result ≡ Q.ch_len held cap b.now }
+{
+    let s = cscan_all(b);
+    if s.0 == 6 { return (3, 400); }
+    if !(held && s.0 == 5) { return (3, 411); }
+    let n = dechunk(b).len();
+    if n <= cap { (2, n) } else { (3, 413) }
+}
+
+// (0, 0) no content, (1, n) n bytes declared, (2, n) n decoded bytes held, (3, s) the reply is status s.
+#[total]
+pub fn php_len(held: bool, cap: usize, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> (u8, usize)
+    ensures { result ≡ Q.php_len held cap rl.now fields.now b.now }
+{
+    if count_named(fields, b"transfer-encoding") == 0 {
+        if count_named(fields, b"content-length") == 0 { return (0, 0); }
+        return cl_len(cap, cl_value(fields));
+    }
+    let f = framing(rl, fields);
+    if f.0 == 2 { return ch_len(held, cap, b); }
+    (3, if f.1 == 6 { 501 } else { 400 })
+}
+
+// The content bytes held with the head.
+#[total]
+pub fn php_held(f: (u8, usize), b: &[u8]) -> Vec<u8>
+    ensures { result ≡ Q.php_held f b.now }
+{
+    if f.0 == 1 { return first_bytes(b, f.1); }
+    if f.0 == 2 { return dechunk(b); }
+    Vec::new()
+}
+
+// ---- The description of fcgi's params (D11) ----
+
+#[total]
+fn dec_at(a: &[u8], i: usize) -> Vec<u8>
+    ensures { result ≡ S.decs (get_or a.now i 0) }
+{
+    decs(byte_at(a, i) as u64)
+}
+
+#[total]
+fn ip4(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ Q.ip4 a.now }
+{
+    let mut v = dec_at(a, 4);
+    v.push(46);
+    put(&mut v, dec_at(a, 5).as_slice());
+    v.push(46);
+    put(&mut v, dec_at(a, 6).as_slice());
+    v.push(46);
+    put(&mut v, dec_at(a, 7).as_slice());
+    v
+}
+
+#[total]
+fn port4(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ Q.port4 a.now }
+{
+    decs(byte_at(a, 2) as u64 * 256 + byte_at(a, 3) as u64)
+}
+
+#[total]
+fn sname(h: &[u8]) -> Vec<u8>
+    ensures { result ≡ Q.sname h.now }
+{
+    if h.len() == 0 { bytes(b"localhost") } else { low(h) }
+}
+
+#[total]
+fn ctype_v(fields: &[(Vec<u8>, Vec<u8>)], f: (u8, usize)) -> Vec<u8>
+    ensures { result ≡ Q.ctype_v fields.now f }
+{
+    if f.0 == 0 { return Vec::new(); }
+    match first_named(fields, b"content-type") { None => Vec::new(), Some(v) => bytes(v) }
+}
+
+#[total]
+fn clen_v(f: (u8, usize)) -> Vec<u8>
+    ensures { result ≡ Q.clen_v f }
+{
+    if f.0 == 0 { Vec::new() } else { decs(f.1 as u64) }
+}
+
+#[total]
+fn script_file(root: &[u8], ss: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ root.now ++ P.slashed ss.now }
+{
+    let mut v = bytes(root);
+    put(&mut v, slashed(ss).as_slice());
+    v
+}
+
+// The 18 values, in the order fcgi's params takes them.
+#[total]
+pub fn desc(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], f: (u8, usize), p: &Place) -> Vec<Vec<u8>>
+    ensures { result ≡ Q.desc rl.now fields.now f p.now }
+{
+    let (m, t, ver) = parts(rl);
+    let ss = p.1.as_slice();
+    let mut d: Vec<Vec<u8>> = Vec::new();
+    d.push(bytes(m));
+    d.push(script_file(p.0.as_slice(), ss));
+    d.push(slashed(ss));
+    d.push(bytes(p.2.as_slice()));
+    d.push(bytes(query_of(t)));
+    d.push(uri_of(t));
+    d.push(bytes(p.0.as_slice()));
+    d.push(sname(p.3.as_slice()));
+    d.push(decs(p.4 as u64));
+    d.push(bytes(ver));
+    d.push(ip4(p.5.as_slice()));
+    d.push(port4(p.5.as_slice()));
+    d.push(ctype_v(fields, f));
+    d.push(clen_v(f));
+    d.push(bytes(b"https"));
+    d.push(ip4(p.6.as_slice()));
+    d.push(slashed(ss));
+    d.push(bytes(b"200"));
+    d
+}
+
+// O1: the fields PHP gets, Host being the checked authority alone.
+#[total]
+pub fn php_fields(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ Q.php_fields rl.now fields.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    match named_host(rl, fields) {
+        None => {}
+        Some(a) => out.push((bytes(b"host"), bytes(a))),
+    }
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if !ieq(f.0.as_slice(), b"host") {
+            out.push((bytes(f.0.as_slice()), bytes(f.1.as_slice())));
+        }
+        rest = tail;
+    }
+    out
+}

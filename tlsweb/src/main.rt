@@ -8,8 +8,9 @@ use tls::secret::Secret8;
 
 // The site of static files: the default site's root folder descriptor (0: none, the built-in page), index
 // name, and locations as (prefix segments, folder descriptor) (MAPPINGS-PLAN.md M5), then the host sites
-// as (names, root descriptor, index, locations) (HOSTS-PLAN.md H5).
-type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>);
+// as (names, root descriptor, index, locations) (HOSTS-PLAN.md H5), then every site's PHP options (block 0
+// the default site's) and server_port (PHP-PLAN.md D1, D30).
+type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize));
 
 // The test sink (BODIES-PLAN.md D16): what its handlers take a second per connection, what it holds at once.
 const SINK_RATE: u64 = 1048576;
@@ -273,7 +274,7 @@ fn configure() -> Option<Site>
     let b = match slurp(b"/config/rattle.conf\0", &mut gone) {
         None => {
             if gone {
-                return Some((0, Vec::new(), Vec::new(), Vec::new()));
+                return Some((0, Vec::new(), Vec::new(), Vec::new(), (Vec::new(), 443)));
             }
             return None;
         }
@@ -282,6 +283,12 @@ fn configure() -> Option<Site>
     let c = http::site::conf(b.as_slice());
     if c.1 != 0 {
         let m = http::site::conf_msg(c.1, c.2);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    let q = http::php::pready(b.as_slice());
+    if q.1 != 0 {
+        let m = http::php::p_msg(q.1, q.2);
         let _ = io::write(2, m.as_slice());
         return None;
     }
@@ -308,7 +315,7 @@ fn configure() -> Option<Site>
         }
         Some(t) => t,
     };
-    Some((raw as u32, copy(c.3.2.as_slice()), locs, hosts))
+    Some((raw as u32, copy(c.3.2.as_slice()), locs, hosts, (q.3, q.5)))
 }
 
 // The first record of the inbox, once whole (5.1), taken out of it.
@@ -1056,12 +1063,13 @@ fn h2_step(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
 
 // ---- A site's files (STATIC-PLAN.md D4, D5) ----
 
-// What openat2's error answers: 404, 403, else 500 (D6).
+// What openat2's error answers: 404 (4 missing, 6 refused by the lookup itself), 403, else 500 (D6).
 #[total]
 fn err_kind(r: isize) -> u8
     ensures { result ≡ specs.err_kind r }
 {
-    if r == -2 || r == -20 || r == -18 || r == -36 || r == -40 { return 4; }
+    if r == -2 || r == -20 { return 4; }
+    if r == -18 || r == -36 || r == -40 { return 6; }
     if r == -1 || r == -13 { return 3; }
     5
 }
