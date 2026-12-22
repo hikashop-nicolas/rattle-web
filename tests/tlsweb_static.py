@@ -134,6 +134,22 @@ try:
         check("absolute form " + a.decode(), code(r) in (b"400", b"404") and b"outside" not in r, head_of(r))
     r = ask(get(b"/docs\\index.html"))
     check("raw backslash", code(r) in (b"400", b"404"), head_of(r))
+    # One request after the other on one connection: a reply whose last small write waited for the client's delayed
+    # ACK took 40 ms. Segments as on Ethernet; the next request goes out only once the reply is whole.
+    for n in (100, 4000, 17000, 33000):
+        write(ROOT + "/n%d.bin" % n, b"n" * n)
+        s = socket.socket(); s.settimeout(10); s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1400)
+        s.connect(("127.0.0.1", 8443)); took, whole = [], 0
+        with ctx.wrap_socket(s, server_hostname="localhost") as t:
+            for _ in range(40):
+                at = time.monotonic(); t.sendall(b"GET /n%d.bin HTTP/1.1\r\nHost: localhost\r\n\r\n" % n); r = b""
+                while b"\r\n\r\n" not in r or len(body_of(r)) < n:
+                    d = t.recv(65536)
+                    if not d: break
+                    r += d
+                whole += body_of(r) == b"n" * n; took.append(time.monotonic() - at)
+        ms = sorted(took)[20] * 1000
+        check("%d bytes, 40 times on one connection, none waits" % n, whole == 40 and ms < 20, "median %.1f ms" % ms)
     # A file that changes while it is sent: the reply stops (close_notify) without the rest.
     write(ROOT + "/grow.bin", b"x" * 40_000_000)
     s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
