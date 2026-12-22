@@ -456,7 +456,7 @@ struct Conn {
 
 #[total]
 fn vacant() -> Conn
-    ensures { (result.tag ≡ 0) × (result.inbox ≡ []) }
+    ensures { (result.tag ≡ 0) × (result.inbox ≡ []) × (result.most ≡ 0) }
 {
     Conn {
         fd: 0, tag: 0, x: false, rr: Vec::new(), rec: Vec::new(), t4: Vec::new(), c: Vec::new(), s: Vec::new(), kc: tls::no_keys(), ks: tls::no_keys(),
@@ -480,7 +480,7 @@ fn start(fd: u32, until: u64, peer: &[u8], local: &[u8], chain: &[Vec<Vec<u8>>],
     }
     ensures {
         elim result [
-          Some k ↦ (k.fd ≡ fd) × (k.tag ≡ 1) × (k.inbox ≡ []) × (k.until ≡ until)
+          Some k ↦ (k.fd ≡ fd) × (k.tag ≡ 1) × (k.inbox ≡ []) × (k.until ≡ until) × (k.most ≡ 0)
         | None ↦ ⊤ ]
     }
 {
@@ -2011,15 +2011,17 @@ fn enroll(ep: u32, f: u32) -> bool
     linux::epoll_ctl_add(ep, 1, f, Some(&uevent(f))) == 0
 }
 
-// The slots with a request at PHP.
+// The requests that may be at PHP: one of an HTTP/1.1 slot, the share of an HTTP/2 connection.
 #[total]
 fn links(conns: &[Conn]) -> usize
-    ensures { (result < 64) → specs.fpm_count (specs.map (λ k. k.tag) conns.now) < 64 }
+    ensures { (result < 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.now) < 64 }
 {
     let mut n = 0;
     let mut rest = conns;
     while let Some((k, tail)) = rest.split_first() {
-        if k.tag >= 9 && n < 65536 { n += 1; }
+        let one: usize = if k.tag >= 9 { 1 } else { 0 };
+        let most = if k.most < 65536 { k.most } else { 65536 };
+        if n < 65536 { n += one + most; }
         rest = tail;
     }
     n
@@ -2052,6 +2054,23 @@ fn watch(ep: u32, fd: u32, w: u8)
     }
 }
 
+// watch, and with w 4 or more, the slot's connections to PHP-FPM too: their next events come at once.
+#[never_panics]
+fn rewatch(ep: u32, fd: u32, k: &Conn, w: u8)
+    always io { specs.Own (specs.Rewatched ep io.old) io.log }
+    ensures io { specs.Rewatched ep io.old io.new }
+{
+    watch(ep, fd, w % 4);
+    if w >= 4 {
+        if k.tag >= 9 { watch(ep, k.up.0, 4); }
+        let mut rest = k.ph.0.as_slice();
+        while let Some((u, tail)) = rest.split_first() {
+            watch(ep, u.1.0, 4);
+            rest = tail;
+        }
+    }
+}
+
 // A new connection on the listening socket: a slot, epoll, then start.
 #[never_panics]
 fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site)
@@ -2059,7 +2078,7 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec
     always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old) io.log }
     ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) io.new }
     ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
-    ensures { (specs.fpm_count (specs.map (λ k. k.tag) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. k.tag) conns.new) ≤ 64 }
+    ensures { (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
 {
     let mut pa = [0u8; 128];
     let mut pl = [128u8, 0, 0, 0];
@@ -2105,12 +2124,11 @@ fn touch(conns: &mut Vec<Conn>, i: usize, fd: u32, hung: bool, ep: u32, now: u64
     always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old) io.log }
     ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) io.new }
     ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
-    ensures { (specs.fpm_count (specs.map (λ k. k.tag) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. k.tag) conns.new) ≤ 64 }
+    ensures { (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
 {
     let cfd = conns[i].fd;
     let w = on_event(&mut conns[i], chain, d, site, now, hung && cfd == fd, cfd != fd);
-    watch(ep, cfd, w % 4);
-    if w >= 4 { watch(ep, conns[i].up.0, 4); }
+    rewatch(ep, cfd, &conns[i], w);
 }
 
 // The parked request of slot i goes where its lookups say, late or not (PHP-PLAN.md D28).
@@ -2120,7 +2138,7 @@ fn send_off(conns: &mut Vec<Conn>, i: usize, late: bool, room: bool, ep: u32, no
     always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old) io.log }
     ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) io.new }
     ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
-    ensures { ((room ≡ true) → specs.fpm_count (specs.map (λ k. k.tag) conns.old) < 64) → (specs.fpm_count (specs.map (λ k. k.tag) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. k.tag) conns.new) ≤ 64 }
+    ensures { ((room ≡ true) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) < 64) → (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
 {
     let fd = conns[i].fd;
     let w = upstream::start(&mut conns[i], chain, d, site, now, late, room);
@@ -2137,7 +2155,7 @@ fn depart(conns: &mut Vec<Conn>, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &
     always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old) io.log }
     ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) io.new }
     ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
-    ensures { (specs.fpm_count (specs.map (λ k. k.tag) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. k.tag) conns.new) ≤ 64 }
+    ensures { (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
 {
     let mut i = 0;
     while i < conns.len() {
@@ -2263,11 +2281,12 @@ fn main() -> u8
         let now = if linux::clock_gettime(1, &mut clock) == 0 { seconds(&clock) } else { 0 };
         let tock = now != last;
         last = now;
+        let mut fresh = false;
         let mut j: usize = 0;
         while j < 64 && (j as isize) < n {
             let fd = data_fd(&events, j);
             if fd == server {
-                admit(&mut conns, server, ep, now, chains.as_slice(), keys.as_slice(), &site);
+                fresh = true;
             } else {
                 match slot_of(conns.as_slice(), fd) {
                     None => {}
@@ -2276,12 +2295,14 @@ fn main() -> u8
             }
             j += 1;
         }
+        // Last: its descriptor may be one that an event of this batch closed.
+        if fresh { admit(&mut conns, server, ep, now, chains.as_slice(), keys.as_slice(), &site); }
         depart(&mut conns, ep, now, chains.as_slice(), keys.as_slice(), &site, server);
         let mut i: usize = 0;
         while i < conns.len() {
             let fd = conns[i].fd;
             let w = wake(&mut conns[i], chains.as_slice(), keys.as_slice(), &site, now, tock);
-            watch(ep, fd, w);
+            rewatch(ep, fd, &conns[i], w);
             expire(&mut conns[i], chains.as_slice(), keys.as_slice(), &site, now);
             i += 1;
         }
