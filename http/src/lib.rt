@@ -258,7 +258,7 @@ pub fn parse_head(head: &[u8]) -> Option<Head>
 
 
 #[total]
-fn lower(c: u8) -> u8
+pub fn lower(c: u8) -> u8
     ensures { result ≡ specs.lower c }
 {
     if c >= b'A' && c <= b'Z' { c + 32 } else { c }
@@ -1489,10 +1489,132 @@ pub fn body_events(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Vec<(u
 const SITE: &[u8] = b"rattle-web.example.com";
 
 #[total]
-fn site_host(h: &[u8]) -> bool
+pub fn site_host(h: &[u8]) -> bool
     ensures { result ≡ specs.site_host h.now }
 {
     h.len() == 0 || ieq(h, SITE) || ieq(h, b"localhost")
+}
+
+/// One of the names a config gives its sites (HOSTS-PLAN.md H3).
+#[total]
+pub fn in_names(ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ specs.in_names ns.now h.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if ieq(h, n.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+/// A host this server answers for: a built-in name or a configured one.
+#[total]
+pub fn known(ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ specs.known ns.now h.now }
+{
+    site_host(h) || in_names(ns, h)
+}
+
+/// One final dot dropped (HOSTS-PLAN.md H17).
+#[total]
+pub fn trim_dot(h: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.trim_dot h.now }
+{
+    match h.split_last() {
+        None => h,
+        Some((&c, init)) => if c == b'.' { init } else { h },
+    }
+}
+
+/// A wildcard name, "*.REST" (H16).
+#[total]
+pub fn wild(n: &[u8]) -> bool
+    ensures { result ≡ specs.wild n.now }
+{
+    byte_at(n, 0) == b'*' && byte_at(n, 1) == b'.'
+}
+
+/// h is one label, a dot, then the wildcard's REST.
+#[total]
+fn wmatch(n: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ specs.wmatch n.now h.now }
+{
+    if n.len() < 2 { return false; }
+    match find_byte(h, b'.') {
+        None => false,
+        Some(i) => i > 0 && ieq(h.split_at(i + 1).1, n.split_at(2).1),
+    }
+}
+
+#[total]
+pub fn nmatch(w: bool, n: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ specs.nmatch w n.now h.now }
+{
+    if w { wild(n) && wmatch(n, h) } else { !wild(n) && ieq(h, n) }
+}
+
+/// The first site of g (each closed by an empty name), from 1, with a name holding h, 0 when none.
+#[total]
+fn gfind(w: bool, g: &[Vec<u8>], h: &[u8]) -> usize
+    ensures { result ≡ specs.gfind w g.now h.now 1 }
+{
+    let mut k: usize = 0;
+    let mut rest = g;
+    while let Some((n, tail)) = rest.split_first() {
+        if n.len() == 0 {
+            k = k + 1;
+        } else if nmatch(w, n.as_slice(), h) {
+            return k + 1;
+        }
+        rest = tail;
+    }
+    0
+}
+
+/// The site of host h (H2, H16, H17): None unknown, Some(0) the default site, Some(k) the k-th host site.
+#[total]
+pub fn glook(g: &[Vec<u8>], h: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.glook g.now h.now }
+{
+    let t = trim_dot(h);
+    let e = gfind(false, g, t);
+    if e > 0 { return Some(e); }
+    if site_host(t) { return Some(0); }
+    let x = gfind(true, g, t);
+    if x > 0 { return Some(x); }
+    None
+}
+
+/// The hosts a connection may ask for (H12): see specs.allows.
+#[total]
+pub fn allows(ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ specs.allows ns.now h.now }
+{
+    match ns.split_first() {
+        None => site_host(trim_dot(h)),
+        Some((t, g)) => h.len() == 0 || match glook(g, h) {
+            None => false,
+            Some(j) => t.len() == 0 || j == match glook(g, t.as_slice()) { None => 0, Some(i) => i },
+        },
+    }
+}
+
+/// The host a request asks for (H20): an empty one is the connection's server_name, ns's tag.
+#[total]
+pub fn rhost(ns: &[Vec<u8>], h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.rhost ns.now h.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    if h.len() == 0 {
+        match ns.first() {
+            None => {}
+            Some(t) => put(&mut v, t.as_slice()),
+        }
+    } else {
+        put(&mut v, h);
+    }
+    v
 }
 
 #[total]
@@ -1521,7 +1643,7 @@ fn named_host<'a>(rl: &'a [u8], fields: &'a [(Vec<u8>, Vec<u8>)]) -> Option<&'a 
 }
 
 #[total]
-fn host_name(a: &[u8]) -> &[u8]
+pub fn host_name(a: &[u8]) -> &[u8]
     ensures { result.now ≡ specs.host_name a.now }
 {
     match find_byte(a, b':') { None => a, Some(i) => a.split_at(i).0 }
@@ -1531,11 +1653,11 @@ fn host_name(a: &[u8]) -> &[u8]
 
 /// TLS: a host the certificate does not name. Plain: an "https" target.
 #[total]
-fn misdirected_req(tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
-    ensures { result ≡ specs.misdirected_req tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+fn misdirected_req(ns: &[Vec<u8>], tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.misdirected_req ns.now tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
 {
     if tls {
-        return match a { None => false, Some(x) => !site_host(host_name(x)) };
+        return match a { None => false, Some(x) => !allows(ns, host_name(x)) };
     }
     is_absolute_form(t) && match find_byte(t, b':') { None => false, Some(i) => ieq(t.split_at(i).0, b"https") }
 }
@@ -1549,30 +1671,30 @@ fn routed(k: u8) -> bool
 
 /// 421 instead of a routed reply k to a misdirected request.
 #[total]
-fn misdirect(tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
-    ensures { result ≡ specs.misdirect tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) k }
+fn misdirect(ns: &[Vec<u8>], tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    ensures { result ≡ specs.misdirect ns.now tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) k }
 {
-    if routed(k) && misdirected_req(tls, m, t, a, fields) { 11 } else { k }
+    if routed(k) && misdirected_req(ns, tls, m, t, a, fields) { 11 } else { k }
 }
 
 /// The route, then 421.
 #[total]
-fn after_req(tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
-    ensures { result ≡ specs.after_req tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+fn after_req(ns: &[Vec<u8>], tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    ensures { result ≡ specs.after_req ns.now tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
 {
-    misdirect(tls, m, t, a, fields, by_method(m, t))
+    misdirect(ns, tls, m, t, a, fields, by_method(m, t))
 }
 
 /// The reply decided once the request is read whole, before the preconditions (keep uses it).
 #[total]
-fn after_on(tls: bool, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
-    ensures { result ≡ specs.after_on tls rl.now fields.now b.now }
+fn after_on(ns: &[Vec<u8>], tls: bool, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
+    ensures { result ≡ specs.after_on ns.now tls rl.now fields.now b.now }
 {
     let (m, t, _) = parts(rl);
     let a = named_host(rl, fields);
     match h1_gate(rl, fields, b) {
-        None => after_req(tls, m, t, a, fields),
-        Some(k) => misdirect(tls, m, t, a, fields, k),
+        None => after_req(ns, tls, m, t, a, fields),
+        Some(k) => misdirect(ns, tls, m, t, a, fields, k),
     }
 }
 
@@ -1672,14 +1794,14 @@ pub fn year_now(now: u64) -> u64
 
 /// The reply to everything the reader read at time now, on a TLS connection or not.
 #[total]
-fn answer_on(tls: bool, now: u64, xs: &[u8]) -> Vec<u8>
-    ensures { result ≡ specs.answer_on tls now xs.now }
+fn answer_on(ns: &[Vec<u8>], tls: bool, now: u64, xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.answer_on ns.now tls now xs.now }
 {
     match split_head(xs) {
         None => out(tls, now, if xs.len() >= 8192 { limit_code(xs) } else { 3 }, true, head_like(xs)),
         Some((h, b)) => match parse_head(h.as_slice()) {
             None => out(tls, now, 3, true, head_like(xs)),
-            Some(p) => out(tls, now, reply_on(tls, year_now(now), p.0.as_slice(), p.1.as_slice(), b), true, head_m(p.0.as_slice())),
+            Some(p) => out(tls, now, reply_on(ns, tls, year_now(now), p.0.as_slice(), p.1.as_slice(), b), true, head_m(p.0.as_slice())),
         },
     }
 }
@@ -1689,7 +1811,8 @@ fn answer_on(tls: bool, now: u64, xs: &[u8]) -> Vec<u8>
 pub fn answer(now: u64, xs: &[u8]) -> Vec<u8>
     ensures { result ≡ specs.answer now xs.now }
 {
-    answer_on(false, now, xs)
+    let none: Vec<Vec<u8>> = Vec::new();
+    answer_on(none.as_slice(), false, now, xs)
 }
 
 /// Reply k on a connection that stays open (RFC 9112 9.3): no Connection field.
@@ -1723,20 +1846,20 @@ fn conn_ok(fields: &[(Vec<u8>, Vec<u8>)]) -> bool
 
 /// The TLS server's response at time now to everything the reader read, and whether the connection stays open.
 #[total]
-pub fn reply(now: u64, xs: &[u8]) -> (Vec<u8>, bool)
-    ensures { (result.0 ≡ specs.served now xs.now) × (result.1 ≡ specs.keep xs.now) }
+pub fn reply(ns: &[Vec<u8>], now: u64, xs: &[u8]) -> (Vec<u8>, bool)
+    ensures { (result.0 ≡ specs.served ns.now now xs.now) × (result.1 ≡ specs.keep ns.now xs.now) }
 {
     match split_head(xs) {
-        None => (answer_on(true, now, xs), false),
+        None => (answer_on(ns, true, now, xs), false),
         Some((h, b)) => match parse_head(h.as_slice()) {
-            None => (answer_on(true, now, xs), false),
+            None => (answer_on(ns, true, now, xs), false),
             Some(p) => {
-                let k = after_on(true, p.0.as_slice(), p.1.as_slice(), b);
+                let k = after_on(ns, true, p.0.as_slice(), p.1.as_slice(), b);
                 if keeps_code(k) && byte_at(parts(p.0.as_slice()).2, 7) == b'1' && conn_ok(p.1.as_slice()) {
-                    let f = reply_on(true, year_now(now), p.0.as_slice(), p.1.as_slice(), b);
+                    let f = reply_on(ns, true, year_now(now), p.0.as_slice(), p.1.as_slice(), b);
                     (out(true, now, f, false, head_m(p.0.as_slice())), true)
                 } else {
-                    (answer_on(true, now, xs), false)
+                    (answer_on(ns, true, now, xs), false)
                 }
             }
         },
@@ -1744,17 +1867,17 @@ pub fn reply(now: u64, xs: &[u8]) -> (Vec<u8>, bool)
 }
 
 /// A request a site of files answers (STATIC-PLAN.md): GET or HEAD, routed as the built-in page would be,
-/// as (path, HEAD, the connection stays open, fields).
+/// as (path, HEAD, the connection stays open, fields, host name), with the configured names ns.
 #[total]
-pub fn site_req(xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(Vec<u8>, Vec<u8>)>)>
-    ensures { result ≡ SiteS.site_req xs.now }
+pub fn site_req(ns: &[Vec<u8>], xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)>
+    ensures { result ≡ SiteS.site_req ns.now xs.now }
 {
     match split_head(xs) {
         None => None,
         Some((h, b)) => match parse_head(h.as_slice()) {
             None => None,
             Some((rl, fields)) => {
-                let k = after_on(true, rl.as_slice(), fields.as_slice(), b);
+                let k = after_on(ns, true, rl.as_slice(), fields.as_slice(), b);
                 if k != 0 && k != 1 && k != 4 {
                     return None;
                 }
@@ -1764,7 +1887,11 @@ pub fn site_req(xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(Vec<u8>, Vec<u8>
                     Some(q) => {
                         let mut v: Vec<u8> = Vec::new();
                         put(&mut v, q);
-                        Some((v, head_m(rl.as_slice()), keep, fields))
+                        let hn = match named_host(rl.as_slice(), fields.as_slice()) {
+                            None => rhost(ns, b""),
+                            Some(a) => rhost(ns, host_name(a)),
+                        };
+                        Some((v, head_m(rl.as_slice()), keep, fields, hn))
                     }
                 }
             }
@@ -1774,10 +1901,10 @@ pub fn site_req(xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(Vec<u8>, Vec<u8>
 
 /// HTTP/2 (STATIC-PLAN.md D7): the path of a request a site answers, as site_req decides it.
 #[total]
-pub fn site_route(m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
-    ensures { result ≡ SiteS.site_route (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+pub fn site_route(ns: &[Vec<u8>], m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
+    ensures { result ≡ SiteS.site_route ns.now (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
 {
-    let k = after_req(true, m, t, a, fields);
+    let k = after_req(ns, true, m, t, a, fields);
     if k != 0 && k != 1 && k != 4 {
         return None;
     }
@@ -2319,11 +2446,11 @@ fn precond(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
 }
 
 #[total]
-fn final_req(tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+fn final_req(ns: &[Vec<u8>], tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
     requires { cur ≤ 100000 }
-    ensures { result ≡ specs.final_req tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+    ensures { result ≡ specs.final_req ns.now tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
 {
-    let k = after_req(tls, m, t, a, fields);
+    let k = after_req(ns, tls, m, t, a, fields);
     if k == 0 || k == 1 { precond(cur, fields, k) } else { k }
 }
 
@@ -2526,25 +2653,25 @@ fn range_pick(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
 
 /// The reply number for a request of any HTTP version: route and 421, preconditions, then a Range on the page.
 #[total]
-pub fn reply_req(tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+pub fn reply_req(ns: &[Vec<u8>], tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
     requires { cur ≤ 100000 }
-    ensures { result ≡ specs.reply_req tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+    ensures { result ≡ specs.reply_req ns.now tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
 {
-    let k = final_req(tls, cur, m, t, a, fields);
+    let k = final_req(ns, tls, cur, m, t, a, fields);
     if k == 0 { range_pick(cur, fields) } else { k }
 }
 
 /// The reply number for an HTTP/1.1 request read whole: its own rules, then reply_req.
 #[total]
-fn reply_on(tls: bool, cur: u64, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
+fn reply_on(ns: &[Vec<u8>], tls: bool, cur: u64, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
     requires { cur ≤ 100000 }
-    ensures { result ≡ specs.reply_on tls cur rl.now fields.now b.now }
+    ensures { result ≡ specs.reply_on ns.now tls cur rl.now fields.now b.now }
 {
     let (m, t, _) = parts(rl);
     let a = named_host(rl, fields);
     match h1_gate(rl, fields, b) {
-        None => reply_req(tls, cur, m, t, a, fields),
-        Some(k) => misdirect(tls, m, t, a, fields, k),
+        None => reply_req(ns, tls, cur, m, t, a, fields),
+        Some(k) => misdirect(ns, tls, m, t, a, fields, k),
     }
 }
 

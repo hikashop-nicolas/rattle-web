@@ -932,6 +932,61 @@ w_localhost = [ 108, 111, 99, 97, 108, 104, 111, 115, 116 ]
 abbrev pub site_host : List ℕ → Bool
 site_host h = eqb (length h) 0 || ieq h w_site || ieq h w_localhost
 
+-- One of the names a config gives its sites (HOSTS-PLAN.md H3), compared case-insensitively.
+abbrev pub in_names : List (List ℕ) → List ℕ → Bool
+in_names [] h = false
+in_names (n ∷ ns) h = ieq h n || in_names ns h
+
+-- A host this server answers for: a built-in name, or one of the configured names ns.
+abbrev pub known : List (List ℕ) → List ℕ → Bool
+known ns h = site_host h || in_names ns h
+
+-- One final dot is the DNS root's (RFC 1034 3.1): "example.com." is "example.com" (HOSTS-PLAN.md H17).
+abbrev pub trim_dot : List ℕ → List ℕ
+trim_dot h = cond (ltb 0 (length h) && eqb (get_or h (length h - 1) 0) 46) (take (length h - 1) h) h
+
+-- A wildcard name "*.REST" (H16).
+abbrev pub wild : List ℕ → Bool
+wild n = eqb (get_or n 0 0) 42 && eqb (get_or n 1 0) 46
+
+-- h is one label, a dot, then the wildcard's REST: "*.example.com" holds www.example.com, not
+-- a.b.example.com nor example.com.
+abbrev pub wmatch : List ℕ → List ℕ → Bool
+wmatch n h = leb 2 (length n) && elim (find 46 h) [ None ↦ false | Some i ↦ ltb 0 i && ieq (drop (suc i) h) (drop 2 n) ]
+
+-- Name n holds h: exactly (w false; a wildcard never does) or as a wildcard (w true).
+abbrev pub nmatch : Bool → List ℕ → List ℕ → Bool
+nmatch w n h = cond w (wild n && wmatch n h) (not (wild n) && ieq h n)
+
+-- The host sites' names as one list, each site closed by an empty name: the k-th site from k on, the
+-- first site with a name that holds h (as nmatch w), 0 when none.
+abbrev pub gfind : Bool → List (List ℕ) → List ℕ → ℕ → ℕ
+gfind w [] h k = 0
+gfind w (n ∷ g) h k = cond (eqb (length n) 0) (gfind w g h (suc k)) (cond (nmatch w n h) k (gfind w g h k))
+
+-- The site of host h (H2, H16, H17): None unknown, Some 0 the default site, Some k the k-th host site.
+-- Without its final dot, an exact name wins, then a built-in name, then a wildcard.
+abbrev pub glook : List (List ℕ) → List ℕ → Option ℕ
+glook g h = cond (ltb 0 (gfind false g (trim_dot h) 1)) (Some (gfind false g (trim_dot h) 1))
+    (cond (site_host (trim_dot h)) (Some 0)
+      (cond (ltb 0 (gfind true g (trim_dot h) 1)) (Some (gfind true g (trim_dot h) 1)) None))
+
+-- The site of a server_name s, 0 (the default site) when no site holds it (H11).
+abbrev pub gix : List (List ℕ) → List ℕ → ℕ
+gix g s = elim (glook g s) [ None ↦ 0 | Some i ↦ i ]
+
+-- The host a request asks for (H20): an empty one is the connection's tag, its server_name (empty without),
+-- so its site serves it, or the default site.
+abbrev pub rhost : List (List ℕ) → List ℕ → List ℕ
+rhost ns h = cond (eqb (length h) 0) (get_or ns 0 []) h
+
+-- The hosts a connection may ask for (H12): with no host site, the built-in names; else, behind a tag (empty
+-- without server_name, else the server_name), the host sites' names as gfind reads them: a host some site
+-- holds, and with a server_name only one of the server_name's site. An empty host passes (rhost, H20).
+abbrev pub allows : List (List ℕ) → List ℕ → Bool
+allows [] h = site_host (trim_dot h)
+allows (t ∷ g) h = eqb (length h) 0 || elim (glook g h) [ None ↦ false | Some j ↦ eqb (length t) 0 || eqb j (gix g t) ]
+
 -- The authority of an absolute-form target "scheme://authority...".
 abbrev pub authority_of : List ℕ → Option (List ℕ)
 authority_of t = elim (find 58 t) [
@@ -948,9 +1003,9 @@ abbrev pub host_name : List ℕ → List ℕ
 host_name a = elim (find 58 a) [ None ↦ a | Some i ↦ take i a ]
 
 -- Plain (tls false): an "https" target, which needs TLS. TLS: a host the certificate does not name.
-abbrev pub misdirected : Bool → List ℕ → List (List ℕ × List ℕ) → Bool
-misdirected tls rl fs = cond tls
-    (elim (named_host rl fs) [ None ↦ false | Some a ↦ not (site_host (host_name a)) ])
+abbrev pub misdirected : List (List ℕ) → Bool → List ℕ → List (List ℕ × List ℕ) → Bool
+misdirected ns tls rl fs = cond tls
+    (elim (named_host rl fs) [ None ↦ false | Some a ↦ not (allows ns (host_name a)) ])
     (absolute_form (target_of rl)
       && elim (find 58 (target_of rl)) [ None ↦ false | Some i ↦ ieq (take i (target_of rl)) w_https ])
 
@@ -959,8 +1014,8 @@ abbrev pub routed : ℕ → Bool
 routed k = eqb k 0 || eqb k 1 || eqb k 2 || eqb k 4 || eqb k 5 || eqb k 6
 
 -- after_body, with 421 (11) instead of a routed reply to a misdirected request.
-abbrev pub after_on : Bool → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
-after_on tls rl fs b = cond (routed (after_body rl fs b) && misdirected tls rl fs) 11 (after_body rl fs b)
+abbrev pub after_on : List (List ℕ) → Bool → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+after_on ns tls rl fs b = cond (routed (after_body rl fs b) && misdirected ns tls rl fs) 11 (after_body rl fs b)
 
 -- ---- Range requests (RFC 9110 14.1, 14.2) ----
 
@@ -1088,14 +1143,14 @@ conn_ok fs = eqb (count_named fs w_connection) 0
 
 -- HTTP/1.1 only (9.3): an HTTP/1.0 client gets the close it expects. This and what
 -- follows are the TLS server's (tlsweb).
-abbrev pub keep_with : List ℕ → List (List ℕ × List ℕ) → List ℕ → Bool
-keep_with rl fs b = keeps_code (after_on true rl fs b) && eqb (get_or (version_of rl) 7 0) 49 && conn_ok fs
+abbrev pub keep_with : List (List ℕ) → List ℕ → List (List ℕ × List ℕ) → List ℕ → Bool
+keep_with ns rl fs b = keeps_code (after_on ns true rl fs b) && eqb (get_or (version_of rl) 7 0) 49 && conn_ok fs
 
 -- Whether the connection stays open after everything the reader read.
-abbrev pub keep : List ℕ → Bool
-keep xs = elim (split_head xs) [
+abbrev pub keep : List (List ℕ) → List ℕ → Bool
+keep ns xs = elim (split_head xs) [
     None ↦ false
-  | Some hb ↦ elim (parse_head hb.0) [ None ↦ false | Some p ↦ keep_with p.0 p.1 hb.1 ] ]
+  | Some hb ↦ elim (parse_head hb.0) [ None ↦ false | Some p ↦ keep_with ns p.0 p.1 hb.1 ] ]
 
 abbrev pub cinit : CState
 cinit = (0, [], 0)
@@ -1441,9 +1496,9 @@ precond cur fs k = cond (has fs w_if_match) (cond (any_tag true fs w_if_match) (
 
 -- The reply once preconditions are evaluated: only after the request was routed to the page,
 -- so any other status, 421 included, ignores them (13.2.1). cur is the current year.
-abbrev pub final_on : Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
-final_on tls cur rl fs b = cond (eqb (after_on tls rl fs b) 0 || eqb (after_on tls rl fs b) 1)
-    (precond cur fs (after_on tls rl fs b)) (after_on tls rl fs b)
+abbrev pub final_on : List (List ℕ) → Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+final_on ns tls cur rl fs b = cond (eqb (after_on ns tls rl fs b) 0 || eqb (after_on ns tls rl fs b) 1)
+    (precond cur fs (after_on ns tls rl fs b)) (after_on ns tls rl fs b)
 
 -- If-Range (13.1.5, 13.2.1): true without the field; else its one field must be our strong
 -- entity-tag (strong comparison: a weak tag never matches) or an HTTP-date equal to
@@ -1471,8 +1526,8 @@ ranged cur fs k = cond (eqb k 0) (range_pick cur fs) k
 -- The reply number for a request read whole: the preconditions, then the range (13.2.2
 -- step 5 after steps 1 to 4: 412 and 304 win over 206 and 416). The HTTP/1.1 decision as it was
 -- before Req; reply_on below goes through Req, and req-equiv (proofs/Equiv.antt) shows they agree.
-abbrev pub reply_h1 : Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
-reply_h1 tls cur rl fs b = ranged cur fs (final_on tls cur rl fs b)
+abbrev pub reply_h1 : List (List ℕ) → Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+reply_h1 ns tls cur rl fs b = ranged cur fs (final_on ns tls cur rl fs b)
 
 -- ---- The version-neutral request (HTTP2-PLAN.md, D2) ----
 
@@ -1524,34 +1579,34 @@ body_events rl fs b = elim (h1_gate rl fs b) [
   | Some _ ↦ [ (2, []) ] ]
 
 -- misdirected on Req: TLS, a host the certificate does not name; plain, an "https" target.
-abbrev pub misdirected_req : Bool → Req → Bool
-misdirected_req tls r = cond tls
-    (elim r.2 [ None ↦ false | Some a ↦ not (site_host (host_name a)) ])
+abbrev pub misdirected_req : List (List ℕ) → Bool → Req → Bool
+misdirected_req ns tls r = cond tls
+    (elim r.2 [ None ↦ false | Some a ↦ not (allows ns (host_name a)) ])
     (absolute_form r.1 && elim (find 58 r.1) [ None ↦ false | Some i ↦ ieq (take i r.1) w_https ])
 
 -- 421 (11) instead of a routed reply k to a misdirected request.
-abbrev pub misdirect : Bool → Req → ℕ → ℕ
-misdirect tls r k = cond (routed k && misdirected_req tls r) 11 k
+abbrev pub misdirect : List (List ℕ) → Bool → Req → ℕ → ℕ
+misdirect ns tls r k = cond (routed k && misdirected_req ns tls r) 11 k
 
 -- The route (methods, targets, 404, 405, 501), then 421.
-abbrev pub after_req : Bool → Req → ℕ
-after_req tls r = misdirect tls r (by_method r.0 r.1)
+abbrev pub after_req : List (List ℕ) → Bool → Req → ℕ
+after_req ns tls r = misdirect ns tls r (by_method r.0 r.1)
 
 -- The preconditions, for a GET or HEAD of the page only (13.2.1).
-abbrev pub final_req : Bool → ℕ → Req → ℕ
-final_req tls cur r = cond (eqb (after_req tls r) 0 || eqb (after_req tls r) 1)
-    (precond cur r.3 (after_req tls r)) (after_req tls r)
+abbrev pub final_req : List (List ℕ) → Bool → ℕ → Req → ℕ
+final_req ns tls cur r = cond (eqb (after_req ns tls r) 0 || eqb (after_req ns tls r) 1)
+    (precond cur r.3 (after_req ns tls r)) (after_req ns tls r)
 
 -- The reply decision on Req: route and 421, preconditions, then Range and If-Range.
-abbrev pub reply_req : Bool → ℕ → Req → ℕ
-reply_req tls cur r = ranged cur r.3 (final_req tls cur r)
+abbrev pub reply_req : List (List ℕ) → Bool → ℕ → Req → ℕ
+reply_req ns tls cur r = ranged cur r.3 (final_req ns tls cur r)
 
 -- HTTP/1.1: its own rules first (a 501 for a transfer-coding is routed, so it can still become 421),
 -- then the decision on Req.
-abbrev pub reply_on : Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
-reply_on tls cur rl fs b = elim (h1_gate rl fs b) [
-    None ↦ reply_req tls cur (req_of_h1 rl fs)
-  | Some k ↦ misdirect tls (req_of_h1 rl fs) k ]
+abbrev pub reply_on : List (List ℕ) → Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+reply_on ns tls cur rl fs b = elim (h1_gate rl fs b) [
+    None ↦ reply_req ns tls cur (req_of_h1 rl fs)
+  | Some k ↦ misdirect ns tls (req_of_h1 rl fs) k ]
 
 -- ---- Responses (Phase 3): RFC 9112 2.1, 4, 5, 6.3; RFC 9110 6.4.1, 8.6 ----
 
@@ -1879,31 +1934,31 @@ year_now now = (civil (stamp now)).0
 
 -- The reply to everything the reader read at time now, on a TLS connection or not. A request
 -- that did not parse is taken as HEAD when its bytes begin with "HEAD ".
-abbrev pub answer_resp : Bool → ℕ → List ℕ → Resp
-answer_resp tls now xs = elim (split_head xs) [
+abbrev pub answer_resp : List (List ℕ) → Bool → ℕ → List ℕ → Resp
+answer_resp ns tls now xs = elim (split_head xs) [
     None ↦ out_resp tls now (cond (leb head_max (length xs)) (limit_code xs) 3) true (head_like xs)
   | Some hb ↦ elim (parse_head hb.0) [
         None ↦ out_resp tls now 3 true (head_like xs)
-      | Some p ↦ out_resp tls now (reply_on tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) ] ]
+      | Some p ↦ out_resp tls now (reply_on ns tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) ] ]
 
-abbrev pub answer_on : Bool → ℕ → List ℕ → List ℕ
-answer_on tls now xs = render (answer_resp tls now xs)
+abbrev pub answer_on : List (List ℕ) → Bool → ℕ → List ℕ → List ℕ
+answer_on ns tls now xs = render (answer_resp ns tls now xs)
 
 -- What the plain web server sends.
 abbrev pub answer : ℕ → List ℕ → List ℕ
-answer now xs = answer_on false now xs
+answer now xs = answer_on [] false now xs
 
 -- What tlsweb sends: open when the connection stays open, else the closing answer.
-abbrev pub served_resp : ℕ → List ℕ → Resp
-served_resp now xs = elim (split_head xs) [
-    None ↦ answer_resp true now xs
+abbrev pub served_resp : List (List ℕ) → ℕ → List ℕ → Resp
+served_resp ns now xs = elim (split_head xs) [
+    None ↦ answer_resp ns true now xs
   | Some hb ↦ elim (parse_head hb.0) [
-        None ↦ answer_resp true now xs
-      | Some p ↦ cond (keep_with p.0 p.1 hb.1) (out_resp true now (reply_on true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
-          (answer_resp true now xs) ] ]
+        None ↦ answer_resp ns true now xs
+      | Some p ↦ cond (keep_with ns p.0 p.1 hb.1) (out_resp true now (reply_on ns true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
+          (answer_resp ns true now xs) ] ]
 
-abbrev pub served : ℕ → List ℕ → List ℕ
-served now xs = render (served_resp now xs)
+abbrev pub served : List (List ℕ) → ℕ → List ℕ → List ℕ
+served ns now xs = render (served_resp ns now xs)
 
 -- ---- Streaming bodies (BODIES-PLAN.md D11 to D13) ----
 

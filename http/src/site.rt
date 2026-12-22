@@ -2,15 +2,20 @@
 // function is proved equal to its spec in specs/Site.antt (S below).
 
 use crate::{put, put_status, put_field, has, date_field, range_set, is_int_range, is_suffix_range, find_byte, rfind_byte,
-    ieq, count_named, first_named, is_token, etagc, imf, stamp, hsts};
+    ieq, count_named, first_named, is_token, etagc, imf, stamp, hsts, known, lower, site_host, in_names, trim_dot, wild, nmatch};
 
 ghost { use Rattle.http.specs.Site as S };
 ghost { from native.List use get_or };
 ghost { from Rattle.std.specs.System.Linux use is_string };
 
-// The config so far: (line, root, root seen, index, index seen, error, line of the error, locations).
-// A location: (prefix, folder, line), MAPPINGS-PLAN.md M1.
-pub type Cf = (usize, Vec<u8>, bool, Vec<u8>, bool, u8, usize, Vec<(Vec<u8>, Vec<u8>, usize)>);
+// A site block (HOSTS-PLAN.md H5): (root, root given, index, index given, locations); a location is
+// (prefix, folder, line), MAPPINGS-PLAN.md M1. A host site: (names in lower case, line of its host line, block,
+// cert folder or empty, line of its cert line), H9.
+// The config so far: (line, error, line of the error, default block, host sites closed, current host
+// site, whether the lines go to it, locations in the file).
+pub type Bk = (Vec<u8>, bool, Vec<u8>, bool, Vec<(Vec<u8>, Vec<u8>, usize)>);
+pub type Hs = (Vec<Vec<u8>>, usize, Bk, Vec<u8>, usize);
+pub type Cf = (usize, u8, usize, Bk, Vec<Hs>, Hs, bool, usize);
 
 // The byte at i, 0 past the end.
 #[total]
@@ -156,26 +161,249 @@ fn has_pre(ls: &[(Vec<u8>, Vec<u8>, usize)], p: &[u8]) -> bool
     false
 }
 
-// location PREFIX FOLDER
+// root PATH
 #[total]
-fn d_loc(s: &mut Cf, w: &[Vec<u8>])
-    ensures { s.new ≡ S.d_loc s.old w.now }
+fn b_root(k: &mut Bk, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_root k.old w.now).0) × (k.new ≡ (S.b_root k.old w.now).1) }
 {
-    if w.len() != 3 { return fail(s, 13); }
-    if !pre_ok(word(w, 1)) { return fail(s, 9); }
-    if !path_ok(word(w, 2)) { return fail(s, 10); }
-    if has_pre(s.7.as_slice(), word(w, 1)) { return fail(s, 11); }
-    if s.7.len() >= 64 { return fail(s, 12); }
-    let e = (bytes(word(w, 1)), bytes(word(w, 2)), s.0);
-    s.7.push(e);
+    if w.len() != 2 { return 2; }
+    if k.1 { return 3; }
+    if !path_ok(word(w, 1)) { return 4; }
+    k.0 = bytes(word(w, 1));
+    k.1 = true;
+    0
+}
+
+// index NAME
+#[total]
+fn b_index(k: &mut Bk, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_index k.old w.now).0) × (k.new ≡ (S.b_index k.old w.now).1) }
+{
+    if w.len() != 2 { return 2; }
+    if k.3 { return 3; }
+    if !seg_ok(word(w, 1)) { return 5; }
+    k.2 = bytes(word(w, 1));
+    k.3 = true;
+    0
+}
+
+// location PREFIX FOLDER on line n, with nl locations in the file so far.
+#[total]
+fn b_loc(k: &mut Bk, n: usize, nl: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_loc k.old n nl w.now).0) × (k.new ≡ (S.b_loc k.old n nl w.now).1) }
+{
+    if w.len() != 3 { return 13; }
+    if !pre_ok(word(w, 1)) { return 9; }
+    if !path_ok(word(w, 2)) { return 10; }
+    if has_pre(k.4.as_slice(), word(w, 1)) { return 11; }
+    let e = (bytes(word(w, 1)), bytes(word(w, 2)), n);
+    k.4.push(e);
+    0
+}
+
+#[total]
+fn b_dir(k: &mut Bk, n: usize, nl: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_dir k.old n nl w.now).0) × (k.new ≡ (S.b_dir k.old n nl w.now).1) }
+{
+    let d = word(w, 0);
+    if d == b"root" { return b_root(k, w); }
+    if d == b"index" { return b_index(k, w); }
+    b_loc(k, n, nl, w)
+}
+
+// root, index or location, in the current host site's block, else the default one.
+#[total]
+fn d_blk(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_blk s.old w.now }
+{
+    let line = s.0;
+    let nl = s.7;
+    let e = if s.6 { b_dir(&mut s.5.2, line, nl, w) } else { b_dir(&mut s.3, line, nl, w) };
+    if e != 0 { return fail(s, e); }
+    let d = word(w, 0);
+    if d != b"root" && d != b"index" && s.7 < 1000000 { s.7 = s.7 + 1; }
 }
 
 #[total]
 fn fail(s: &mut Cf, e: u8)
     ensures { s.new ≡ S.fail s.old e }
 {
-    s.5 = e;
-    s.6 = s.0;
+    s.1 = e;
+    s.2 = s.0;
+}
+
+// ---- host NAME [NAME...] (HOSTS-PLAN.md H1) ----
+
+#[total]
+fn ldh(c: u8) -> bool
+    ensures { result ≡ S.ldh c }
+{
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+}
+
+// A DNS name: 1 to 253 bytes, labels of 1 to 63 letters, digits and '-', neither first nor last '-'.
+#[total]
+fn name_ok(n: &[u8]) -> bool
+    ensures { result ≡ S.name_ok n.now }
+{
+    if n.len() == 0 || n.len() > 253 { return false; }
+    let mut k: usize = 0;
+    let mut d = false;
+    let mut rest = n;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 46 {
+            if k == 0 || d { return false; }
+            k = 0;
+            d = false;
+        } else if ldh(c) {
+            if k == 0 && c == 45 { return false; }
+            if k >= 63 { return false; }
+            k = k + 1;
+            d = c == 45;
+        } else {
+            return false;
+        }
+        rest = tail;
+    }
+    k > 0 && !d
+}
+
+// A host line's name: a DNS name, or "*." and one (H16).
+#[total]
+fn hname_ok(n: &[u8]) -> bool
+    ensures { result ≡ S.hname_ok n.now }
+{
+    name_ok(n) || (wild(n) && n.len() >= 2 && name_ok(n.split_at(2).1))
+}
+
+#[total]
+fn names_ok(ns: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.names_ok ns.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if !hname_ok(n.as_slice()) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn low(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.low n.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    let mut rest = n;
+    while let Some((&c, tail)) = rest.split_first() {
+        v.push(lower(c));
+        rest = tail;
+    }
+    v
+}
+
+#[total]
+fn lows(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.lows ns.now }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for n in ns {
+        v.push(low(n.as_slice()));
+    }
+    v
+}
+
+#[total]
+pub fn push_all(v: &mut Vec<Vec<u8>>, ns: &[Vec<u8>])
+    ensures { v.new ≡ v.old ++ ns.now }
+{
+    for n in ns {
+        v.push(bytes(n.as_slice()));
+    }
+}
+
+// Every name of the host sites.
+#[total]
+fn all_names(hs: &[Hs]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.all_names hs.now }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for h in hs {
+        push_all(&mut v, h.0.as_slice());
+    }
+    v
+}
+
+// No name among acc or twice; a built-in name may be given (H19).
+#[total]
+fn fresh(acc: &mut Vec<Vec<u8>>, ns: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.fresh acc.old ns.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if in_names(acc.as_slice(), n.as_slice()) { return false; }
+        acc.push(low(n.as_slice()));
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn dflt_ix(k: &mut Bk)
+    ensures { k.new ≡ S.dflt_ix k.old }
+{
+    if !k.3 { k.2 = bytes(b"index.html"); }
+}
+
+// The current host site, if any, closed: it needs a root.
+#[total]
+fn close(s: &mut Cf)
+    ensures { s.new ≡ S.close s.old }
+{
+    if !s.6 { return; }
+    if !s.5.2.1 {
+        s.1 = 19;
+        s.2 = s.5.1;
+        return;
+    }
+    let mut h = core::mem::replace(&mut s.5, (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0));
+    dflt_ix(&mut h.2);
+    s.4.push(h);
+    s.6 = false;
+}
+
+#[total]
+fn d_host2(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_host2 s.old w.now }
+{
+    if w.len() < 2 { return fail(s, 15); }
+    let ns = w.split_at(1).1;
+    if !names_ok(ns) { return fail(s, 16); }
+    let mut seen = all_names(s.4.as_slice());
+    if !fresh(&mut seen, ns) { return fail(s, 17); }
+    s.5 = (lows(ns), s.0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0);
+    s.6 = true;
+}
+
+// cert FOLDER, in a host site (H9).
+#[total]
+fn d_cert(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_cert s.old w.now }
+{
+    if !s.6 { return fail(s, 21); }
+    if w.len() != 2 { return fail(s, 2); }
+    if s.5.3.len() > 0 { return fail(s, 3); }
+    if !path_ok(word(w, 1)) { return fail(s, 22); }
+    s.5.3 = bytes(word(w, 1));
+    s.5.4 = s.0;
+}
+
+#[total]
+fn d_host(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_host s.old w.now }
+{
+    close(s);
+    if s.1 != 0 { return; }
+    d_host2(s, w)
 }
 
 // One line of the config, after the first error nothing changes.
@@ -183,29 +411,15 @@ fn fail(s: &mut Cf, e: u8)
 fn conf_line(s: &mut Cf, l: &[u8])
     ensures { s.new ≡ S.conf_line s.old l.now }
 {
-    if s.5 != 0 { return; }
+    if s.1 != 0 { return; }
     s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
     let w = words(l);
     if w.len() == 0 { return; }
     let n = word(w.as_slice(), 0);
     if n.len() > 0 && at(n, 0) == b'#' { return; }
-    if n == b"root" {
-        if w.len() != 2 { return fail(s, 2); }
-        if s.2 { return fail(s, 3); }
-        if !path_ok(word(w.as_slice(), 1)) { return fail(s, 4); }
-        s.1 = bytes(word(w.as_slice(), 1));
-        s.2 = true;
-        return;
-    }
-    if n == b"index" {
-        if w.len() != 2 { return fail(s, 2); }
-        if s.4 { return fail(s, 3); }
-        if !seg_ok(word(w.as_slice(), 1)) { return fail(s, 5); }
-        s.3 = bytes(word(w.as_slice(), 1));
-        s.4 = true;
-        return;
-    }
-    if n == b"location" { return d_loc(s, w.as_slice()); }
+    if n == b"root" || n == b"index" || n == b"location" { return d_blk(s, w.as_slice()); }
+    if n == b"host" { return d_host(s, w.as_slice()); }
+    if n == b"cert" { return d_cert(s, w.as_slice()); }
     if reserved(n) { return fail(s, 6); }
     fail(s, 1)
 }
@@ -215,9 +429,10 @@ fn conf_line(s: &mut Cf, l: &[u8])
 fn conf_all(b: &[u8]) -> Cf
     ensures { result ≡ S.conf b.now }
 {
-    let mut s: Cf = (0, Vec::new(), false, Vec::new(), false, 0, 0, Vec::new());
+    let mut s: Cf = (0, 0, 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(),
+        (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0), false, 0);
     if b.len() > 65536 {
-        s.5 = 8;
+        s.1 = 8;
         return s;
     }
     let mut cur: Vec<u8> = Vec::new();
@@ -232,15 +447,36 @@ fn conf_all(b: &[u8]) -> Cf
         }
     }
     conf_line(&mut s, cur.as_slice());
-    if s.5 == 0 && !s.2 {
-        s.5 = 7;
-        s.6 = 0;
-    }
-    if s.5 == 0 && !s.4 {
-        s.3 = bytes(b"index.html");
-    }
+    end_host(&mut s);
+    need_root(&mut s);
+    dflt_index(&mut s);
     s
 }
+
+#[total]
+fn end_host(s: &mut Cf)
+    ensures { s.new ≡ S.end_host s.old }
+{
+    if s.1 == 0 { close(s); }
+}
+
+#[total]
+fn need_root(s: &mut Cf)
+    ensures { s.new ≡ S.need_root s.old }
+{
+    if s.1 == 0 && !s.3.1 {
+        s.1 = 7;
+        s.2 = 0;
+    }
+}
+
+#[total]
+fn dflt_index(s: &mut Cf)
+    ensures { s.new ≡ S.dflt_index s.old }
+{
+    if s.1 == 0 { dflt_ix(&mut s.3); }
+}
+
 
 // Why the config was refused (D2), by error code.
 #[total]
@@ -258,9 +494,19 @@ fn conf_reason(e: u8) -> &'static [u8]
     else if e == 9 { b"location: the prefix is an absolute path of plain names, without %" }
     else if e == 10 { b"location: the folder is an absolute path of plain names" }
     else if e == 11 { b"location: prefix given twice" }
-    else if e == 12 { b"location: at most 64" }
+    else if e == 12 { b"location: too many" }
     else if e == 13 { b"location: expected a prefix and a folder" }
-    else { b"location: the folder cannot be opened" }
+    else if e == 14 { b"location: the folder cannot be opened" }
+    else if e == 15 { b"host: expected a name" }
+    else if e == 16 { b"host: a name is letters, digits, '-' and '.'" }
+    else if e == 17 { b"host: name given twice" }
+    else if e == 18 { b"host: too many" }
+    else if e == 19 { b"host: the site has no root" }
+    else if e == 20 { b"host: the site's root cannot be opened" }
+    else if e == 21 { b"cert: only in a host site; the default site's is /certs" }
+    else if e == 22 { b"cert: the folder is an absolute path of plain names" }
+    else if e == 23 { b"cert: the files cannot be read" }
+    else { b"cert: expected one P-256 key and a chain" }
 }
 
 // The message for a refused config: rattle.conf:LINE: REASON and a newline.
@@ -281,12 +527,22 @@ pub fn conf_msg(e: u8, line: usize) -> Vec<u8>
 #[total]
 pub fn conf(b: &[u8]) -> Cf
     ensures value { result ≡ S.conf b.now }
-    ensures ok {
-        (eqb result.5 0 ≡ true) → (S.path_ok result.1 ≡ true) × (S.seg_ok result.3 ≡ true)
-          × (S.locs_ok result.7 ≡ true) × (length result.7 ≤ 64) × (S.nodup_from [] result.7 ≡ true)
-    }
+    ensures ok { (eqb result.1 0 ≡ true) → S.conf_good result ≡ true }
 {
     conf_all(b)
+}
+
+// FOLDER/privkey.pem (key) or FOLDER/fullchain.pem of a cert folder as a C string, for openat (H10).
+#[total]
+pub fn cert_file(c: &[u8], key: bool) -> Vec<u8>
+    ensures value { result ≡ S.cert_file c.now key }
+    ensures string { (S.path_ok c.now ≡ true) → (is_string result ≡ true) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    put(&mut v, c);
+    if key { put(&mut v, b"/privkey.pem"); } else { put(&mut v, b"/fullchain.pem"); }
+    v.push(0);
+    v
 }
 
 // An accepted root as a C string, for openat.
@@ -1144,6 +1400,134 @@ pub fn psplit(p: &[u8]) -> Vec<Vec<u8>>
     match map_path(p) {
         None => Vec::new(),
         Some((segs, _)) => segs,
+    }
+}
+
+// ---- Host sites (HOSTS-PLAN.md H2, H5) ----
+
+// A host site as tlsweb holds it: (names in lower case, root's descriptor, index, locations).
+pub type Ht = (Vec<Vec<u8>>, u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<u8>, usize);
+
+// Some name of ns holds h: exactly (w false) or as a wildcard (w true).
+#[total]
+fn nfind(w: bool, ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ S.nfind w ns.now h.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if nmatch(w, n.as_slice(), h) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// The first host site with a name that holds h.
+#[total]
+fn hpick<'a>(w: bool, hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
+    ensures {
+        elim result [ None ↦ S.hpick w hs.now h.now ≡ None
+          | Some x ↦ S.hpick w hs.now h.now ≡ Some x.now ]
+    }
+{
+    let mut rest = hs;
+    while let Some((x, tail)) = rest.split_first() {
+        if nfind(w, x.0.as_slice(), h) { return Some(x); }
+        rest = tail;
+    }
+    None
+}
+
+// Its position from 1, 0 when none.
+#[total]
+fn hfind(w: bool, hs: &[Ht], h: &[u8]) -> usize
+    ensures { result ≡ S.hfind w hs.now h.now 1 }
+{
+    let mut i: usize = 0;
+    let mut rest = hs;
+    while let Some((x, tail)) = rest.split_first() {
+        if nfind(w, x.0.as_slice(), h) { return i + 1; }
+        i = i + 1;
+        rest = tail;
+    }
+    0
+}
+
+// The site of h (H2, H16, H17, H19): the host site with an exact name for it, else none (the default site) for
+// an empty or built-in name, else the host site with a wildcard for it.
+#[total]
+fn pick<'a>(hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
+    ensures {
+        elim result [ None ↦ S.pick hs.now h.now ≡ None
+          | Some x ↦ S.pick hs.now h.now ≡ Some x.now ]
+    }
+{
+    let t = trim_dot(h);
+    match hpick(false, hs, t) {
+        Some(x) => return Some(x),
+        None => {}
+    }
+    if site_host(t) { return None; }
+    hpick(true, hs, t)
+}
+
+// route in the site of the host name h (H2).
+#[total]
+pub fn hroute(root: u32, index: &[u8], locs: &[(Vec<Vec<u8>>, u32)], hs: &[Ht], h: &[u8], q: &[u8]) -> (u32, Option<(Vec<u8>, Vec<u8>, bool)>, bool)
+    ensures value { result ≡ S.hroute root index.now locs.now hs.now h.now q.now }
+    ensures string { is_string (S.tpath (S.hroute root index.now locs.now hs.now h.now q.now).1) ≡ true }
+{
+    match pick(hs, h) {
+        None => route(root, locs, q, index),
+        Some(x) => route(x.1, x.3.as_slice(), q, x.2.as_slice()),
+    }
+}
+
+// The names of the host sites.
+#[total]
+pub fn ht_names(hs: &[Ht]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.ht_names hs.now }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for x in hs {
+        push_all(&mut v, x.0.as_slice());
+    }
+    v
+}
+
+// The site of a server_name h (H11): its position as hlook gives it, 0 for the default site or an unknown name.
+#[total]
+pub fn site_ix(hs: &[Ht], h: &[u8]) -> usize
+    ensures { result ≡ S.site_ix hs.now h.now }
+{
+    let t = trim_dot(h);
+    let e = hfind(false, hs, t);
+    if e > 0 { return e; }
+    if site_host(t) { return 0; }
+    hfind(true, hs, t)
+}
+
+// The hosts a connection with server_name s may ask for (H12): the tag (empty without s), then every host site's
+// names, each site closed by an empty name.
+#[total]
+pub fn sview(hs: &[Ht], s: Option<&[u8]>) -> Vec<Vec<u8>>
+    ensures { result ≡ S.sview hs.now (elim s [ None ↦ None | Some n ↦ Some n.now ]) }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    match s {
+        None => v.push(Vec::new()),
+        Some(n) => v.push(bytes(n)),
+    }
+    push_flat(&mut v, hs);
+    v
+}
+
+#[total]
+fn push_flat(v: &mut Vec<Vec<u8>>, hs: &[Ht])
+    ensures { v.new ≡ v.old ++ S.ht_flat hs.now }
+{
+    for x in hs {
+        push_all(v, x.0.as_slice());
+        v.push(Vec::new());
     }
 }
 
