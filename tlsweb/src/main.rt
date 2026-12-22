@@ -1586,6 +1586,7 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     ensures io { specs.Turn chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src k.new.bs k.new.up k.new.inbox k.new.wb) io.new }
     ensures { specs.Calm k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.inbox k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0) (specs.okay k.new.up.2) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head) }
     ensures { (9 ≤ k.new.tag) → 9 ≤ k.old.tag }
+    ensures waits { (k.old.tag ≡ 3) → (k.old.park ≡ true) → (k.old.wait ≡ true) → (k.new.tag ≡ 3) → (k.new.park ≡ true) → k.new.until ≡ k.old.until }
 {
     if k.tag == 0 {
         return 0;
@@ -1594,6 +1595,8 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         return upstream::event(k, chain, d, site, now, gone);
     }
     let was = k.tag >= 5;
+    // What a request that already waits for its turn may still wait.
+    let kept = if k.park && k.wait { Some(k.until) } else { None };
     let r = if was { resume(k, chain, d, site, now) } else { serve(k, chain, d, site, now) };
     if r == 0 {
         finish(k);
@@ -1611,7 +1614,7 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     }
     // Parked for the sweep (PHP-PLAN.md D28): nothing to watch until then.
     if k.park && k.tag == 3 {
-        k.until = upstream::soon(now, 5);
+        k.until = match kept { None => upstream::soon(now, 5), Some(u) => u };
         return 3;
     }
     // A paused sink with a record waiting (D13): epoll stops watching it until the sweep wakes it.

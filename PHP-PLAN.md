@@ -605,3 +605,8 @@ All five as recommended:
   less than the spread between runs of one build. PHP itself is not benchmarked yet (P7). Not deployed.
   Left for P5: a contract for the slot's `wait` flag. Without one, a mutant that clears it renews the 5 s wait (D28)
   without end and is caught only by the 503 check of `tests/tlsweb_php.py`.
+- 2026-12-22: P5 started. The wait for a place at PHP (D28) has a contract: `begin` says a request that finds none keeps
+  its deadline, `aim` and `start` keep it while the request waits, and `on_event` leaves it alone at an event of the
+  client. Before, every event of a waiting client gave it 5 more seconds, so a client that went on sending could wait
+  without end. Four controls, one per function, each refused by a proof. `tests/tlsweb_php.py` runs its four parts at the
+  same time, each with its own server and PHP-FPM, and can run one of them alone.
