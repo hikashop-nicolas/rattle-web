@@ -686,11 +686,38 @@ w_expect = [ 101, 120, 112, 101, 99, 116 ]
 abbrev pub w_100_continue : List ℕ
 w_100_continue = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
 
--- RFC 9110 10.1.1 (BODIES-PLAN.md D3): an HTTP/1.1 request with an Expect field that is not
--- exactly one 100-continue gets 417. HTTP/1.0 requests ignore Expect.
+-- The Expect list (RFC 9110 10.1.1, 5.6.1; BODIES-PLAN.md G1): every Expect field's value, each
+-- followed by a comma, as if the field lines were combined (9110 5.3).
+abbrev pub ex_join : List (List ℕ × List ℕ) → List ℕ
+ex_join [] = []
+ex_join (f ∷ rest) = cond (ieq f.0 w_expect) (f.1 ++ [ 44 ]) [] ++ ex_join rest
+
+-- Scanning that list: (member so far, OWS held after it, every member so far is 100-continue, one
+-- was). OWS before a member is skipped and OWS after it dropped; OWS inside is kept, so it makes the
+-- member another one. An empty member counts for nothing (9110 5.6.1.2). A comma inside a quoted
+-- string also splits, which is harmless: the quote then lands in a member that is not 100-continue.
+abbrev pub ExS : Type 0
+ExS = List ℕ × List ℕ × Bool × Bool
+
+abbrev pub ex_step : ExS → ℕ → ExS
+ex_step s c = cond (eqb c 44)
+    (cond (eqb (length s.0) 0) ([], [], s.2, s.3)
+      (cond (ieq s.0 w_100_continue) ([], [], s.2, true) ([], [], false, s.3)))
+    (cond (ows_char c) (cond (eqb (length s.0) 0) s (s.0, s.1 ++ [ c ], s.2, s.3))
+      ((s.0 ++ s.1) ++ [ c ], [], s.2, s.3))
+
+abbrev pub ex_scan : ExS → List ℕ → ExS
+ex_scan s [] = s
+ex_scan s (c ∷ rest) = ex_scan (ex_step s c) rest
+
+abbrev pub ex_all : List (List ℕ × List ℕ) → ExS
+ex_all fs = ex_scan ([], [], true, false) (ex_join fs)
+
+-- RFC 9110 10.1.1 (BODIES-PLAN.md D3, G1): an HTTP/1.1 request whose Expect list has a member other
+-- than 100-continue gets 417. No Expect, an empty one, or 100-continue on several lines is fine.
+-- HTTP/1.0 requests ignore Expect.
 abbrev pub expect_bad : List ℕ → List (List ℕ × List ℕ) → Bool
-expect_bad rl fs = not (eqb (get_or (version_of rl) 7 0) 48) && not (eqb (count_named fs w_expect) 0)
-    && not (eqb (count_named fs w_expect) 1 && elim (first_named fs w_expect) [ None ↦ false | Some v ↦ ieq v w_100_continue ])
+expect_bad rl fs = not (eqb (get_or (version_of rl) 7 0) 48) && not (ex_all fs).2
 
 -- RFC 9112 3.2: an HTTP/1.1 request needs exactly one valid Host. The framing
 -- comes next, then Expect; what passes leaves the reply to the method and target.
@@ -1848,11 +1875,10 @@ fields_clean (f ∷ fs) = no_ctl f.0 && no_ctl f.1 && fields_clean fs
 -- ---- Expect: 100-continue (RFC 9110 10.1.1, Phase 4) ----
 
 
--- An HTTP/1.1 request with one Expect field equal to 100-continue, in any case. An HTTP/1.0
--- request's expectation is ignored (10.1.1); other values get no 100 (the strict side).
+-- An HTTP/1.1 request whose Expect list has 100-continue (in any case) and no other member. An
+-- HTTP/1.0 request's expectation is ignored (10.1.1).
 abbrev pub expects : List ℕ → List (List ℕ × List ℕ) → Bool
-expects rl fs = eqb (get_or (version_of rl) 7 0) 49 && eqb (count_named fs w_expect) 1
-  && elim (first_named fs w_expect) [ None ↦ false | Some v ↦ ieq v w_100_continue ]
+expects rl fs = eqb (get_or (version_of rl) 7 0) 49 && (ex_all fs).2 && (ex_all fs).3
 
 -- Whether the content will be read (BODIES-PLAN.md D3): no early reply, and the framing announces
 -- content (a Content-Length above 0, or chunked). Only then is 100 (Continue) worth sending.
@@ -2054,12 +2080,15 @@ sinkable rl fs = (eq_bytes (method_of rl) w_POST || eq_bytes (method_of rl) w_PU
     && eqb (get_or (version_of rl) 5 0) 49 && host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)) && not (expect_bad rl fs)
 
 -- Such a head (what the reader read): its framing under stream_max, and the content bytes it already holds.
+-- A coding list the server does not implement (framing (3, 6)) is not the sink's: it gets the built-in
+-- page's 501 and close (RFC 9112 6.1; BODIES-PLAN.md G2).
 abbrev pub sink_head : List ℕ → Option ((ℕ × ℕ) × List ℕ)
 sink_head xs = elim (split_head xs) [
     None ↦ None
   | Some hb ↦ elim (parse_head hb.0) [
         None ↦ None
-      | Some p ↦ cond (sinkable p.0 p.1) (Some (sframing stream_max p.0 p.1, hb.1)) None ] ]
+      | Some p ↦ cond (sinkable p.0 p.1 && not (eqb (sframing stream_max p.0 p.1).0 3 && eqb (sframing stream_max p.0 p.1).1 6))
+          (Some (sframing stream_max p.0 p.1, hb.1)) None ] ]
 
 -- The decoder's first state: a framing refused at once is malformed (400) or over the cap (413).
 abbrev pub sstart : ℕ × ℕ → Bs

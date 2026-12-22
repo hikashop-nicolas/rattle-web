@@ -71,12 +71,13 @@ branches restore it once `main` has run the job.
 3. Ours is a deliberate choice, or the reference's quirk: add the row to `garden-known.tsv` with an id
    from the table below, or a new id described here.
 4. A change of behaviour that is a judgement call is not made here. It goes into the plan as an open
-   decision for the owner, and the row gets an `O` id until the owner decides.
+   decision for the owner, and the row gets an `O` id until the owner decides (G1 and G2 below went
+   that way).
 
 ## The discrepancies, triaged
 
-Run of 2026-12-22 on `test/http-garden`: 214 cases, five references, 278 discrepancies, all
-triaged. RFC sections are from RFC 9110 (semantics) and RFC 9112 (HTTP/1.1).
+Run of 2026-12-22 on `http/garden-g1g2`: 214 cases, five references, 265 discrepancies (278
+before G1 and G2), all triaged. RFC sections are from RFC 9110 (semantics) and RFC 9112 (HTTP/1.1).
 
 ### We refuse what some reference accepts (deliberate)
 
@@ -88,7 +89,7 @@ triaged. RFC sections are from RFC 9110 (semantics) and RFC 9112 (HTTP/1.1).
 | S4 | Transfer-Encoding with Content-Length | `te-and-cl`, `te-and-cl-after`, `te-and-cl-zero` | 400 | Apache, Go and hyper drop Content-Length and read chunked | 9112 6.1: a server MAY reject such a request. It is the classic smuggling vector |
 | S5 | Two Transfer-Encoding fields, or Transfer-Encoding in HTTP/1.0 | `te-dup`, `te-dup-identity`, `te-http10` | 400 | Go 501 for two fields and accepts TE in 1.0; Apache and hyper accept two fields; Apache decodes chunked in 1.0 | Plan: one TE field, none in 1.0 (9112 6.1 lets a 1.0 message with TE be treated as faulty) |
 | S6 | A coding list whose last coding is not `chunked` | `te-identity`, `te-quoted`, `te-xchunked`, `te-vtab`, `te-chunked-gzip` | 400 | nginx, Go, gunicorn 501 (gunicorn reads `identity` as no body) | 9112 6.3 rule 4: for a request, the server MUST answer 400 and close. Everyone refuses |
-| S7 | `chunked` last, after other codings (`gzip, chunked`, `chunked, chunked`) | `te-gzip-chunked`, `te-chunked-twice` | 501 | Apache and hyper ignore the other codings and accept; gunicorn 400 for `chunked, chunked`, accepts `gzip, chunked` | 9112 6.1: SHOULD 501 for a coding the server does not understand. 9112 7: chunked is applied once. nginx and Go agree with us |
+| S7 | `chunked` last, after other codings (`gzip, chunked`, `chunked, chunked`), on both paths (G2) | `te-gzip-chunked`, `te-chunked-twice` (and `@sink`) | 501 | Apache and hyper ignore the other codings and accept; gunicorn 400 for `chunked, chunked`, accepts `gzip, chunked` | 9112 6.1: SHOULD 501 for a coding the server does not understand. 9112 7: chunked is applied once. nginx and Go agree with us |
 | S8 | Invalid or repeated Host | `host-bad-port`, `host-dup`, `host-dup-same`, `host-ipv6-unbracketed`, `host-list`, `host-slash`, `host-space`, `host-userinfo` | 400 | gunicorn, hyper (and Go for some) accept | 9112 3.2: MUST 400 for more than one Host line or an invalid value. 9110 7.2: `uri-host [ ":" port ]` |
 | S9 | Bytes outside the field grammar: DEL or VT in a value, a non-token name | `ctl-del-value`, `ws-vtab-value`, `name-nontoken` | 400 | nginx accepts | 9110 5.5 field-vchar, 5.1 token. nginx's leniency is Garden's known nginx behaviour |
 | S10 | Request lines outside the grammar | `ws-double-space-line`, `ws-trailing-space-line`, `line-version-two-digits`, `line-target-hash`, `line-target-nonascii`, `line-target-relative`, `line-asterisk-get` | 400 | nginx accepts most; Apache and Go accept a non-ASCII target; Go and hyper accept `GET *`; hyper accepts `GET a`; all accept `#` | 9112 3: single SP; 9112 2.3: `HTTP/` DIGIT `.` DIGIT; 9112 3.2: the four target forms, no fragment, asterisk only for OPTIONS. A lenient parse on whitespace is a MAY |
@@ -110,6 +111,7 @@ triaged. RFC sections are from RFC 9110 (semantics) and RFC 9112 (HTTP/1.1).
 | L7 | Content-Length in a trailer | `chunk-trailer-cl` | gunicorn 400 | 9110 6.5.1: framing fields are not used from trailers. We ignore it. The content is the 5 chunked bytes, as nginx, Go and hyper read it |
 | L8 | Empty Host | `host-empty` | nginx and Apache 400; Go drops the field | 9112 3.2: an empty Host when the target has no authority. Known from the first run |
 | L9 | Host with an empty port, `a:` | `host-empty-port` | Apache 400 (nginx drops the colon, R2) | 9110 7.2 `uri-host [ ":" port ]` with RFC 3986 3.2.3 `port = *DIGIT`: an empty port is valid |
+| L10 | Expect read as a list (G1): 100-continue on two lines, or an empty `Expect:` | `expect-100-dup`, `expect-empty` | two lines: nginx 400 (Apache sends nothing, R4). Empty: gunicorn 417. Go and hyper accept both, Apache an empty one | 9110 10.1.1: 417 is for a member other than 100-continue; 5.3: field lines combine into one list; 5.6.1.2: empty members are ignored |
 
 ### Reference quirks
 
@@ -118,14 +120,18 @@ triaged. RFC sections are from RFC 9110 (semantics) and RFC 9112 (HTTP/1.1).
 | R1 | A reference accepts bytes outside the grammar that we and the others refuse: nginx with a trailer line without a colon, gunicorn with an LF inside a chunk extension | `chunk-trailer-bad`, `chunk-ext-lf` |
 | R2 | A reference rewrites what it passes on, so the echoed request differs though the framing agrees. nginx lower-cases Host, cuts `:` and a final dot, keeps trailing whitespace in values, drops names with `_`, and passes an absolute-form target's authority as Host. Apache also drops names with `_` and takes Host from the target. nginx and gunicorn pass only the path of an absolute-form target, gunicorn drops names with `_`, and Go drops an empty Host | `host-upper`, `host-empty-port`, `host-trailing-dot`, `ws-value-trailing`, `name-underscore`, `line-absolute-form`, `line-absolute-other-host` |
 | R3 | CONNECT: nginx 405, gunicorn and Go rewrite the target, hyper sends nothing. We echo `a:443` (authority-form, 9112 3.2.3) | `line-connect` |
-| R4 | Apache sends nothing within the timeout for `OPTIONS *` and for `HTTP/1.2` (its PHP backend has no script for `*`; 1.2 goes unanswered) | `line-asterisk`, `line-version-12` |
+| R4 | Apache sends nothing within the timeout for `OPTIONS *`, for `HTTP/1.2` and for 100-continue on two Expect lines (its PHP backend has no script for `*`; the others go unanswered). Garden counts silence against a refusal as agreement, so the third showed only once we accepted it (G1) | `line-asterisk`, `line-version-12`, `expect-100-dup` |
 
-### Open decisions (BODIES-PLAN.md, G1 and G2)
+### Decided by the owner (BODIES-PLAN.md G1 and G2, 2026-12-22)
 
-| Id | What | Cases | We | They |
-|---|---|---|---|---|
-| O1 | Expect with no member other than 100-continue, but not exactly one: two `100-continue` lines, or an empty `Expect:` | `expect-100-dup`, `expect-empty` | 417 | two lines: gunicorn, Go and hyper accept, nginx 400, Apache 417 as we do. Empty: nginx, Apache, Go and hyper accept, gunicorn 417 as we do |
-| O2 | The sink answers 400 for a coding list it refuses, where the whole-read path answers 501 (S7) | `te-gzip-chunked@sink`, `te-chunked-twice@sink` | 400 | nginx, Go 501; Apache and hyper accept (S7) |
+The first run left two open decisions. The owner took both recommendations, done on branch
+`http/garden-g1g2`. Their rows left the table where we now read as the references do.
+
+- **G1 (was O1):** Expect is read as one list (RFC 9110 10.1.1, 5.6.1.2). 417 is only for a member
+  other than 100-continue. Two `100-continue` lines and an empty `Expect:` are now accepted, as
+  most references do. The servers that still differ are under L10.
+- **G2 (was O2):** a coding list the server does not implement is no longer the sink's. The sink
+  path answers 501 and closes, as the whole-read path does. Its rows are now S7's.
 
 No discrepancy is a reading in which we and a reference both accept a request and frame it differently.
 That would be the smuggling case: other content, or another place where the next request starts. Every

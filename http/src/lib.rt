@@ -432,19 +432,78 @@ fn early(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
         || expect_bad(rl, fields)
 }
 
-/// An HTTP/1.1 request whose Expect fields are not exactly one 100-continue (RFC 9110 10.1.1): 417.
+/// An HTTP/1.1 request whose Expect list has a member other than 100-continue (RFC 9110 10.1.1): 417.
 #[total]
 fn expect_bad(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
     ensures { result ≡ specs.expect_bad rl.now fields.now }
 {
     if byte_at(parts(rl).2, 7) == b'0' { return false; }
-    let n = count_named(fields, b"expect");
-    if n == 0 { return false; }
-    if n != 1 { return true; }
-    match first_named(fields, b"expect") {
-        None => true,
-        Some(v) => !ieq(v, b"100-continue"),
+    !ex_all(fields).2
+}
+
+/// Every Expect field's value, each followed by a comma (the combined list).
+#[total]
+fn ex_join(fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ specs.ex_join fields.now }
+{
+    let mut out = Vec::new();
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), b"expect") {
+            put(&mut out, f.1.as_slice());
+            out.push(44);
+        }
+        rest = tail;
     }
+    out
+}
+
+/// The Expect list scanner's state: member so far, OWS held after it, all 100-continue, one seen.
+type ExS = (Vec<u8>, Vec<u8>, bool, bool);
+
+#[total]
+fn ex_step(s: &mut ExS, c: u8)
+    ensures { s.new ≡ specs.ex_step s.old c }
+{
+    let (ok, seen) = (s.2, s.3);
+    if c == 44 {
+        if s.0.len() == 0 { *s = (Vec::new(), Vec::new(), ok, seen); return; }
+        if ieq(s.0.as_slice(), b"100-continue") { *s = (Vec::new(), Vec::new(), ok, true); return; }
+        *s = (Vec::new(), Vec::new(), false, seen);
+        return;
+    }
+    if c == b' ' || c == b'\t' {
+        if s.0.len() == 0 { return; }
+        s.1.push(c);
+        return;
+    }
+    // In place, so a long member costs its length (tests/tlsweb_headcost.py).
+    if s.1.len() != 0 {
+        s.0.extend_from_copies(s.1.as_slice());
+        s.1 = Vec::new();
+    }
+    s.0.push(c);
+}
+
+#[total]
+fn ex_scan_all(b: &[u8]) -> ExS
+    ensures { result ≡ specs.ex_scan ([], [], true, false) b.now }
+{
+    let mut s: ExS = (Vec::new(), Vec::new(), true, false);
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        ex_step(&mut s, c);
+    }
+    s
+}
+
+/// The Expect list scanned (specs.ex_all).
+#[total]
+fn ex_all(fields: &[(Vec<u8>, Vec<u8>)]) -> ExS
+    ensures { result ≡ specs.ex_all fields.now }
+{
+    ex_scan_all(ex_join(fields).as_slice())
 }
 
 /// Whether the content will be read: no early reply, and the framing announces content.
@@ -1928,11 +1987,8 @@ fn expects(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
     ensures { result ≡ specs.expects rl.now fields.now }
 {
     if byte_at(parts(rl).2, 7) != b'1' { return false; }
-    if count_named(fields, b"expect") != 1 { return false; }
-    match first_named(fields, b"expect") {
-        None => false,
-        Some(v) => ieq(v, b"100-continue"),
-    }
+    let s = ex_all(fields);
+    s.2 && s.3
 }
 
 /// Whether the head has just ended with no content read, and the client waits for 100 (Continue).
@@ -2798,9 +2854,13 @@ pub fn sink_head(xs: &[u8]) -> Option<((u8, usize), Vec<u8>)>
                 if !host_ok(fields.as_slice(), byte_at(v, 7) != b'0') || expect_bad(rl.as_slice(), fields.as_slice()) {
                     return None;
                 }
+                let f = sframing(STREAM_MAX, rl.as_slice(), fields.as_slice());
+                if f.0 == 3 && f.1 == 6 {
+                    return None;
+                }
                 let mut c: Vec<u8> = Vec::new();
                 c.extend_from_copies(b);
-                Some((sframing(STREAM_MAX, rl.as_slice(), fields.as_slice()), c))
+                Some((f, c))
             }
         },
     }

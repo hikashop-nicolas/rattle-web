@@ -136,6 +136,12 @@ with connect() as t:
     t.sendall(sink(b"Content-Length: %d\r\n" % (2 * MiB)) + b"q" * (2 * MiB))
     r = rest(t, 20)
 check("2 MiB Content-Length (over body_max, under stream_max) to the sink: 204", codes(r) == b"204", r[:80])
+# G2: a coding list the server does not implement is not the sink's: 501 and close, as for any target.
+for te in (b"gzip, chunked", b"chunked, chunked"):
+    with connect() as t:
+        t.sendall(sink(b"Transfer-Encoding: " + te + b"\r\n") + b"5\r\nhello\r\n0\r\n\r\n")
+        r = rest(t, 10)
+    check("Transfer-Encoding: %s to the sink: 501, then close" % te.decode(), codes(r) == b"501" and b"Connection: close" in r, r[:120])
 chunk = b"1;" + b"e" * 8000 + b"\r\nA\r\n"
 t = connect(); sent = 0; err = None
 t.sendall(sink(b"", te=True))
