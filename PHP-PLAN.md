@@ -407,24 +407,22 @@ php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 
   resolved by the browser against the stylesheet's URL (RFC 3986 5.2) before it sends the request, so
   the server receives `/img/x.jpg`: that use is not affected. Only hand-made requests carry `..`.
 
-## Open decisions (for the owner)
+## Decisions settled with the owner, third round (2026-12-22)
 
-Raised by P2 and P3 (2026-12-22); each has a default, applied in the code, which P4 follows unless the
-owner decides otherwise.
+Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The code applies them.
 
 - **O1. HTTP_HOST with an absolute-form target.** D11 passes every field as received, but the 421 check
   (and so D12's `host-known`) looks at the target's authority, not at the Host field, when the target is
-  in absolute form (RFC 9112 3.2.2: the server then ignores Host). Default: `HTTP_HOST` is the checked
+  in absolute form (RFC 9112 3.2.2: the server then ignores Host). Decided: `HTTP_HOST` is the checked
   authority (`req_host`, specs/Php.antt), replacing the Host field's value; `SERVER_NAME` is its name.
-  The alternative, passing the Host field as received, would let an unchecked name reach PHP.
+  Passing the Host field as received would let an unchecked name reach PHP.
 - **O2. Index names in a location of a PHP site.** D3 serves locations as files only; with the PHP
-  default `index.php index.html` the first name is script-like. Default: a location's folders use the
+  default `index.php index.html` the first name is script-like. Decided: a location's folders use the
   first index name that is not script-like (`index.html` if none).
-- **O3. A front script under a location or a static prefix.** Default: refused per request (404, with
-  `only-php` proved), not at start. P4 may add a start-time refusal if the owner prefers.
-- **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Default:
+- **O3. A front script under a location or a static prefix.** Decided: refused per request (404, with
+  `only-php` proved), not at start.
+- **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Decided:
   P4 reads them with the wiring, in the same separate pass as the PHP lines.
-
 
 ## Progress
 
@@ -455,3 +453,4 @@ owner decides otherwise.
   verdicts and every suite), 17 of 17 `php:` controls refused by proof (one survivor on the first run
   showed a redundant static check in dispatch, removed). For P4: kind 4 is ENOENT/ENOTDIR only; give ELOOP its own kind (dispatch answers
   any other kind 404 without the front controller).
+- 2026-12-22: the owner accepted O1 to O4 as proposed; no open decision left.
