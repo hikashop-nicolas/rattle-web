@@ -51,7 +51,7 @@ fn broke(g: G, h: Hup, n: usize) -> (Vec<u8>, G, Hup, bool)
     requires { (h.3 ≡ false) × (g.0.0 ≢ 3) }
     always io { specs.Own (specs.HonePart io.old g h) io.log }
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
-    ensures { (result.2.3 ≡ true) × (result.2.4 ≡ h.4) }
+    ensures { (result.2.3 ≡ true) × (result.2.4 ≡ h.4) × (result.3 ≡ true) }
 {
     let (s, (f, hd, u), w, over, x) = h;
     if hd {
@@ -70,6 +70,7 @@ fn record(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     always io { specs.Own (specs.HonePart io.old g h) io.log }
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
     ensures bound { (now < 2 ^ 63) → (result.2.4.0 ≤ now + 60) ⊎ (result.2.4.0 ≡ h.4.0) }
+    ensures did { result.3 ≡ true }
 {
     let (s, (f, hd, u), w, over, x) = h;
     let hq = u.5.0;
@@ -108,6 +109,7 @@ fn feed(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     always io { specs.Own (specs.HonePart io.old g h) io.log }
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
     ensures bound { (now < 2 ^ 63) → (result.2.4.0 ≤ now + 60) ⊎ (result.2.4.0 ≡ h.4.0) }
+    ensures did { result.3 ≡ true }
 {
     let (s, (f, hd, u), w, over, x) = h;
     match io::write(f, u.2.1.as_slice()) {
@@ -125,6 +127,20 @@ fn feed(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     }
 }
 
+// The time of the client's body stops while bytes wait for FPM, whose own 60 s run then, and goes on after (O14).
+#[never_panics]
+fn clock(g: G, h: Hup) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (g.0.0 ≢ 3) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+    ensures { (result.2 ≡ h) × (result.3 ≡ true) }
+{
+    let t = crate::tick();
+    let on = h.1.2.2.1.len() > 0;
+    let g2 = h2::serve::stop(g, t, h.0, on);
+    (Vec::new(), g2, h, true)
+}
+
 // More of the client's content, once FPM has all it gave (D15).
 #[never_panics]
 fn body(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
@@ -132,6 +148,7 @@ fn body(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     always io { specs.Own (specs.HonePart io.old g h) io.log }
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
     ensures bound { (now < 2 ^ 63) → (result.2.4.0 ≤ now + 60) ⊎ (result.2.4.0 ≡ h.4.0) }
+    ensures did { result.3 ≡ true }
 {
     let (s, (f, hd, u), w, over, x) = h;
     let t = crate::tick();
@@ -148,6 +165,7 @@ fn listen(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     always io { specs.Own (specs.HonePart io.old g h) io.log }
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
     ensures bound { (now < 2 ^ 63) → (result.2.4.0 ≤ now + 60) ⊎ (result.2.4.0 ≡ h.4.0) }
+    ensures did { result.3 ≡ true }
 {
     let (s, (f, hd, u), w, over, x) = h;
     let mut buf = [0u8; 16384];
@@ -181,6 +199,7 @@ fn give(g: G, h: Hup, now: u64, n: usize) -> (Vec<u8>, G, Hup, bool)
     always io { specs.Own (specs.HonePart io.old g h) io.log }
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
     ensures bound { (now < 2 ^ 63) → (result.2.4.0 ≤ now + 60) ⊎ (result.2.4.0 ≡ h.4.0) }
+    ensures did { result.3 ≡ true }
 {
     let (s, (f, hd, u), w, over, x) = h;
     let (o, g2) = h2::serve::pgive(g, s, w.as_slice().split_at(n).0);
@@ -197,6 +216,7 @@ fn step(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
     ensures bound { (now < 2 ^ 63) → (result.2.4.0 ≤ now + 60) ⊎ (result.2.4.0 ≡ h.4.0) }
     ensures late { (h.4.0 < now) → result.2.3 ≡ true }
+    ensures timed { (result.3 ≡ false) → specs.unset result.1 result.2.0 (specs.unsent result.2.1) ≡ false }
 {
     if !h2::serve::can_send(&g, h.0) {
         let (s, up, w, over, x) = h;
@@ -220,6 +240,7 @@ fn step(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
         return record(g, h, now);
     }
     if !h.4.1 && h.1.2.2.1.len() > 0 { return feed(g, h, now); }
+    if h2::serve::unset(&g, h.0, h.1.2.2.1.len() > 0) { return clock(g, h); }
     if h.1.2.0 > 0 && h.1.2.1.len() == 0 && h2::serve::held(&g, h.0) > 0 { return body(g, h, now); }
     if waiting == 0 && !h.4.2 { return listen(g, h, now); }
     (Vec::new(), g, h, false)

@@ -1,0 +1,250 @@
+-- The time a body has over HTTP/2 when its host is the slow one (PHP-PLAN.md O14): time stopped is not counted, and
+-- nothing the client sends stops it.
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌-◌, ◌/◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil
+from Rattle.h2.specs.Engine use St, Ev, recv
+from Rattle.h2.specs use Fr
+from Rattle.h2.specs.Serve use C, Rq, R, Fld, Clk, complete, pick, with_rqs, open_rq,
+    on_block, on_trailers, on_refused, on_body, on_event, live_q, pump, step, stale, note, tail, dec_c, expire,
+    finish_rq, once, ends, push_q, to_once, add_len, take_q, sk_of, qsum, on_time, overdue, consume,
+    new_rq, idle, ev_bytes, php_want, cap_of, big_list, stopped, stop_clk, stop_q, stop, unset, BODY_WAIT,
+    Fsrc, pdrop, pcut, pfin, pgive, phead, fanswer, answer, give, fp_of
+from Rattle.h2.specs.Close use opt-any
+from Rattle.h2.crate.proofs.ServeTheorems use bool-cases, opt-fs, complete-takes, answer-keeps
+from Rattle.http.specs use Resp
+
+-- ---- What stopping does ----
+
+-- A body whose time is stopped is never overdue; any other is exactly when D15 says.
+pub stopped-waits : (now : ℕ) (q : Rq) → stopped q.4.1 ≡ true → overdue now q ≡ false
+stopped-waits now q h = grind (h)
+
+pub running-as-before : (now : ℕ) (q : Rq) → stopped q.4.1 ≡ false
+    → overdue now q ≡ (not (eqb q.4.3 2) && ltb (q.4.1.0 + BODY_WAIT + q.4.2 / 16384) now)
+running-as-before now q h = grind (h)
+
+-- Stopped at a and going on at t: the start is later by just the time between.
+pub stop-moves : (b a t : ℕ) → b ≤ a → a ≤ t → stop_clk t false (stop_clk a true (b, None)) ≡ (b + (t - a), None)
+stop-moves b a t p r = grind (p, r)
+
+-- So the body has the time left that it had: overdue at now + (t - a) as it would have been at now.
+ltb-shift : (x y d : ℕ) → ltb (x + d) (y + d) ≡ ltb x y
+ltb-shift x y d = grind
+
+pub stop-uncounted : (now b a t g m : ℕ) (s : ℕ) (big : Bool) (fs : List Fld) (n : ℕ) (bs : List ℕ) → b ≤ a → a ≤ t
+    → overdue (now + (t - a)) (s, big, fs, n, (bs, stop_clk t false (stop_clk a true (b, None)), g, m))
+      ≡ overdue now (s, big, fs, n, (bs, (b, None), g, m))
+stop-uncounted now b a t g m s big fs n bs p r = grind (stop-moves b a t p r, ltb-shift (b + BODY_WAIT + g / 16384) now (t - a))
+
+-- Stopping it again does not begin anew, and one that goes on is not moved again.
+pub stop-once : (t u a b : ℕ) → stop_clk u true (b, Some a) ≡ (b, Some a)
+stop-once t u a b = refl
+
+pub start-once : (u b : ℕ) → stop_clk u false (b, None) ≡ (b, None)
+start-once u b = refl
+
+-- Going on never puts the start past the present: the time to come is at most BODY_WAIT and what the bytes earned.
+pub start-past : (t b a : ℕ) → b ≤ a → a ≤ t → (stop_clk t false (b, Some a)).0 ≤ t
+start-past t b a p r = grind (p, r)
+
+-- ---- Once asked, it is done ----
+
+sk-stop : (t s : ℕ) (on : Bool) (qs : List Rq) → (sk_of s (stop_q t s on qs)).3 ≡ (sk_of s qs).3
+sk-stop t s on [] = refl
+sk-stop t s on (q ∷ qs) = grind (sk-stop t s on qs)
+
+clk-stop : (t s : ℕ) (on : Bool) (qs : List Rq) → (eqb (sk_of s qs).3 1 ≡ true) → stopped (sk_of s (stop_q t s on qs)).1 ≡ on
+clk-stop t s on [] h = absurd (grind (h))
+clk-stop t s on (q ∷ qs) h = elim (bool-cases (eqb q.0 s)) [
+    inl e ↦ elim (opt-any q.4.1.1) [ inl n ↦ grind (e, n) | inr a ↦ grind (e, a.1) ]
+  | inr e ↦ grind (e, clk-stop t s on qs (grind (e, h))) ]
+
+pub stop-set : (c : C) (t s : ℕ) (on : Bool) → unset c s on ≡ true → unset (stop c t s on) s on ≡ false
+stop-set c t s on h = grind (clk-stop t s on c.1 (grind (h)), sk-stop t s on c.1)
+
+-- ---- Only the host stops one ----
+
+-- No time of a body of stream v is stopped.
+abbrev pub clear : ℕ → List Rq → Bool
+clear v [] = true
+clear v (q ∷ qs) = not (eqb q.0 v && stopped q.4.1) && clear v qs
+
+abbrev pub Clear : ℕ → C → Type 0
+Clear v c = clear v c.1 ≡ true
+
+clear-snoc : (v : ℕ) (qs : List Rq) (q : Rq) → clear v qs ≡ true → stopped q.4.1 ≡ false → clear v (qs ++ (q ∷ [])) ≡ true
+clear-snoc v [] q h e = grind (e)
+clear-snoc v (x ∷ qs) q h e = grind (h, clear-snoc v qs q (grind (h)) e)
+
+clear-pick : (v : ℕ) (s : ℕ) (qs : List Rq) → clear v qs ≡ true → clear v ((pick s qs).1) ≡ true
+clear-pick v s [] h = grind
+clear-pick v s (q ∷ qs) h = grind (h, clear-pick v s qs (grind (h)))
+
+clear-add : (v : ℕ) (s n : ℕ) (qs : List Rq) → clear v qs ≡ true → clear v (add_len s n qs) ≡ true
+clear-add v s n [] h = grind
+clear-add v s n (q ∷ qs) h = grind (h, clear-add v s n qs (grind (h)))
+
+clear-ends : (v : ℕ) (s : ℕ) (qs : List Rq) → clear v qs ≡ true → clear v (ends s qs) ≡ true
+clear-ends v s [] h = grind
+clear-ends v s (q ∷ qs) h = grind (h, clear-ends v s qs (grind (h)))
+
+clear-once : (v : ℕ) (s n : ℕ) (qs : List Rq) → clear v qs ≡ true → clear v (to_once s n qs) ≡ true
+clear-once v s n [] h = grind
+clear-once v s n (q ∷ qs) h = grind (h, clear-once v s n qs (grind (h)))
+
+clear-take : (v : ℕ) (s n : ℕ) (qs : List Rq) → clear v qs ≡ true → clear v (take_q s n qs) ≡ true
+clear-take v s n [] h = grind
+clear-take v s n (q ∷ qs) h = grind (h, clear-take v s n qs (grind (h)))
+
+clear-push : (v : ℕ) (m s : ℕ) (b : List ℕ) (qs : List Rq) → clear v qs ≡ true → clear v (push_q m s b qs) ≡ true
+clear-push v m s b [] h = grind
+clear-push v m s b (q ∷ qs) h = grind (h, clear-push v m s b qs (grind (h)))
+
+clear-live : (v : ℕ) (st : St) (qs : List Rq) → clear v qs ≡ true → clear v (live_q st qs) ≡ true
+clear-live v st [] h = grind
+clear-live v st (q ∷ qs) h = grind (h, clear-live v st qs (grind (h)))
+
+clear-on_time : (v : ℕ) (now : ℕ) (qs : List Rq) → clear v qs ≡ true → clear v (on_time now qs) ≡ true
+clear-on_time v now [] h = grind
+clear-on_time v now (q ∷ qs) h = grind (h, clear-on_time v now qs (grind (h)))
+
+pub complete-clear : (v : ℕ) (c : C) (s now : ℕ) → Clear v c → Clear v (complete c s now).1
+complete-clear v c s now h = grind (h, (complete-takes c s now).0, clear-pick v s c.1 h)
+
+pub finish-clear : (v : ℕ) (c : C) (s now : ℕ) → Clear v c → Clear v (finish_rq c s now).1
+finish-clear v c s now h = elim (bool-cases (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0))) [
+    inl d ↦ grind (d, h, clear-ends v s c.1 h)
+  | inr n ↦ grind (n, complete-clear v c s now h) ]
+
+pub once-clear : (v : ℕ) (c : C) (now s e n : ℕ) → Clear v c → Clear v (once c now s e n).1
+once-clear v c now s e n h = elim (bool-cases (eqb e 1)) [
+    inl e1 ↦ grind (e1, complete-clear v c s now h)
+  | inr e0 ↦ grind (e0, h) ]
+
+pub open-clear : (v : ℕ) (c : C) (now s e : ℕ) (fs : List Fld) → Clear v c → Clear v (open_rq c now s e fs).1
+open-clear v c now s e fs h =
+    let k0 : List Fld = cond (big_list fs) [] fs in
+    let q : clear v (c.1 ++ (new_rq c now s fs ∷ [])) ≡ true = clear-snoc v c.1 (new_rq c now s fs) h refl in
+    let q0 : clear v (c.1 ++ ((s, false, k0, 0, ([], (now, None), 0, 1)) ∷ [])) ≡ true = clear-snoc v c.1 (s, false, k0, 0, ([], (now, None), 0, 1)) h refl in
+    elim (opt-any (php_want c.9 e k0)) [ inr w ↦ elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ grind (w.1, e1, append-nil c.1, h)
+      | inr e0 ↦ grind (w.1, e0, q0, h) ]
+      | inl n ↦ elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ grind (n, e1, complete-clear v (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now (grind (q, h)))
+      | inr e0 ↦ grind (n, e0, q, h) ] ]
+
+pub block-clear : (v : ℕ) (c : C) (now s e : ℕ) → Clear v c → Clear v (on_block c now s e).1
+block-clear v c now s e h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ grind (n, h)
+  | inr d ↦ elim (bool-cases (ltb c.7 s)) [
+        inl lt ↦ grind (d.1, lt, open-clear v (dec_c c).1 now s e d.0 (grind (h)))
+      | inr ge ↦ grind (d.1, ge, h) ] ]
+
+pub trailers-clear : (v : ℕ) (c : C) (now s e : ℕ) → Clear v c → Clear v (on_trailers c now s e).1
+trailers-clear v c now s e h = elim (opt-fs (dec_c c).0) [
+    inl n ↦ grind (n, h)
+  | inr d ↦ elim (bool-cases (eqb e 1 && Rattle.h2.specs.Serve.regulars d.0)) [
+        inl ok ↦ grind (d.1, ok, finish-clear v (dec_c c).1 s now (grind (h)))
+      | inr bad ↦ grind (d.1, bad, h) ] ]
+
+pub refused-clear : (v : ℕ) (c : C) → Clear v c → Clear v (on_refused c).1
+refused-clear v c h = elim (opt-fs (dec_c c).0) [ inl n ↦ grind (n, h) | inr d ↦ grind (d.1, h) ]
+
+pub body-clear : (v : ℕ) (c : C) (now s e : ℕ) (b : List ℕ) → Clear v c → Clear v (on_body c now s e b).1
+body-clear v c now s e b h =
+    let ka = once-clear v (with_rqs c (add_len s (length b) c.1)) now s e (length b) (grind (h, clear-add v s (length b) c.1 h)) in
+    let ko = once-clear v (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b)
+      (grind (h, clear-once v s (length b) c.1 h)) in
+    elim (bool-cases (eqb (sk_of s c.1).3 1)) [
+        inr m0 ↦ grind (m0, ka)
+      | inl m1 ↦ elim (bool-cases (ltb 65535 (qsum c.1 + length b))) [
+            inl cc ↦ grind (m1, cc, h)
+          | inr nc ↦
+              let hp : Clear v (with_rqs c (push_q (cap_of c.9) s b c.1)) = grind (nc, clear-push v (cap_of c.9) s b c.1 h) in
+              let kf = finish-clear v (with_rqs c (push_q (cap_of c.9) s b c.1)) s now hp in
+              elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
+                inl sc ↦ grind (m1, nc, sc, h, clear-pick v s c.1 h)
+              | inr ns ↦ elim (bool-cases (ltb (cap_of c.9) ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ elim (opt-any c.9) [
+                        inl z ↦ grind (m1, nc, ns, ov, z, ko)
+                      | inr z ↦ grind (m1, nc, ns, ov, z.1, h, clear-pick v s c.1 h) ]
+                  | inr un ↦ elim (bool-cases (eqb e 1)) [
+                        inl e1 ↦ grind (m1, nc, ns, un, e1, kf)
+                      | inr e0 ↦ grind (m1, nc, ns, un, e0, hp) ] ] ] ] ]
+
+pub event-clear : (v : ℕ) (c : C) (now : ℕ) (ev : Ev) (m : List ℕ) → Clear v c → Clear v (on_event c now ev m).1
+event-clear v c now ev m h =
+    let b = block-clear v c now ev.1 ev.2 h in
+    let t = trailers-clear v c now ev.1 ev.2 h in
+    let r = refused-clear v c h in
+    let d = body-clear v c now ev.1 ev.2 (ev_bytes ev m) h in
+    grind only (b, t, r, d, h)
+
+pub pump-clear : (v : ℕ) (c : C) → Clear v c → Clear v (pump c).1
+pump-clear v c h = grind (h, clear-live v c.0 c.1 h)
+
+pub tail-clear : (v : ℕ) (fs : List Fr) (r : R) → Clear v r.1 → Clear v (tail fs r).1
+tail-clear v fs r h = elim (bool-cases (eqb r.1.0.0 3)) [
+    inl z ↦ grind (z, h)
+  | inr nz ↦ grind (nz, pump-clear v r.1 h) ]
+
+pub step-clear : (v : ℕ) (c : C) (now : ℕ) (m : List ℕ) → Clear v c → Clear v (step c now m).2
+step-clear v c now m h =
+    let e : Clear v (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m).1 =
+      event-clear v (note c now m (recv c.0 m).3) now (recv c.0 m).2 m (grind (h)) in
+    let t = tail-clear v (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m) e in
+    elim (bool-cases (stale c m)) [
+        inl st ↦ grind (st, h)
+      | inr ok ↦ elim (bool-cases (eqb (recv c.0 m).0 0)) [
+            inl u0 ↦ grind (ok, u0, h)
+          | inr u ↦ elim (bool-cases (eqb (recv c.0 m).3.0 3)) [
+                inl cl ↦ grind (ok, u, cl, h)
+              | inr op ↦ grind (ok, u, op, t) ] ] ]
+
+-- step-clear, above: whatever the client sends stops no time. Nor does the deadline sweep, a host that takes bytes, or
+-- the connection's end.
+pub expire-clear : (v : ℕ) (c : C) (now : ℕ) → Clear v c → Clear v (expire c now).1
+expire-clear v c now h = grind (h, clear-on_time v now c.1 h)
+
+pub consume-clear : (v : ℕ) (c : C) (now s k : ℕ) → Clear v c → Clear v (consume c now s k).1.1
+consume-clear v c now s k h =
+    let w : Clear v (with_rqs c (take_q s (length (take k (sk_of s c.1).0)) c.1)) = clear-take v s (length (take k (sk_of s c.1).0)) c.1 h in
+    grind (h, w, complete-clear v (with_rqs c (take_q s (length (take k (sk_of s c.1).0)) c.1)) s now w)
+
+pub idle-clear : (v : ℕ) (c : C) → Clear v c → Clear v (idle c).1
+idle-clear v c h = grind (h)
+
+-- Nor what the host does for another stream.
+pub stop-clear : (v : ℕ) (c : C) (t s : ℕ) (on : Bool) → s ≢ v → Clear v c → Clear v (stop c t s on)
+stop-clear v c t s on n h = go c.1 h
+  where
+    go : (qs : List Rq) → clear v qs ≡ true → clear v (stop_q t s on qs) ≡ true
+    go [] h = refl
+    go (q ∷ qs) h = elim (bool-cases (eqb q.0 s)) [
+        inl e ↦ grind (e, n, h, go qs (grind (h)))
+      | inr e ↦ grind (e, h, go qs (grind (h))) ]
+
+pub pdrop-clear : (v : ℕ) (c : C) (s : ℕ) → Clear v c → Clear v (pdrop c s).1
+pdrop-clear v c s h = clear-pick v s c.1 h
+
+pub pcut-clear : (v : ℕ) (c : C) (s : ℕ) → Clear v c → Clear v (pcut c s).1
+pcut-clear v c s h = grind (h, clear-pick v s c.1 h)
+
+pub pfin-clear : (v : ℕ) (c : C) (s : ℕ) → Clear v c → Clear v (pfin c s).1
+pfin-clear v c s h = grind (h, clear-pick v s c.1 h)
+
+pub pgive-clear : (v : ℕ) (c : C) (s : ℕ) (b : List ℕ) → Clear v c → Clear v (pgive c s b).1
+pgive-clear v c s b h = grind (h, clear-pick v s c.1 h)
+
+pub phead-clear : (v : ℕ) (c : C) (s : ℕ) (r : Resp) → Clear v c → Clear v (phead c s r).1
+phead-clear v c s r h = grind (h)
+
+pub fanswer-clear : (v : ℕ) (c : C) (s : ℕ) (r : Resp) (src : Fsrc) → Clear v c → Clear v (fanswer c s r src).1
+fanswer-clear v c s r src h = grind (h, pump-clear v (answer c s r).1 (rw ((answer-keeps c s r).0) h))
+
+pub give-clear : (v : ℕ) (c : C) (s : ℕ) (b : List ℕ) → Clear v c → Clear v (give c s b).1
+give-clear v c s b h = elim (opt-any c.9) [
+    inl n ↦ grind (n, h)
+  | inr f ↦ elim (opt-any (fp_of s f.0.1)) [ inl n ↦ grind (f.1, n, h) | inr p ↦ grind (f.1, p.1, h) ] ]
