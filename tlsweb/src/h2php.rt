@@ -1,0 +1,457 @@
+// Requests at PHP-FPM that came over HTTP/2 (PHP-PLAN.md P5): up to four at once per client connection, each with
+// its own connection to FPM, all steps of tag 4. They take turns, one step each.
+use std::io;
+use std::os::linux;
+use crate::{Hold, Hup, Site};
+use h2::serve::Conn as G;
+
+ghost { use Rattle.tlsweb.specs.Php as P };
+
+// ---- One request ----
+
+// Nothing is left to do for the client but to wait for it: content it owes, or a window of its own.
+#[total]
+fn theirs(u: &crate::php::U, waiting: usize) -> bool
+{
+    waiting > 0 || (u.0 > 0 && u.1.len() == 0 && u.2.1.len() == 0)
+}
+
+// The deadline after a step that moved something: 60 s for FPM (D27), 10 s for the client, as over HTTP/1.1.
+#[total]
+fn due(now: u64, u: &crate::php::U, waiting: usize) -> u64
+{
+    if theirs(u, waiting) { crate::upstream::soon(now, 10) } else { crate::upstream::soon(now, 60) }
+}
+
+// While more waits, n bytes taken buy the client a second per KiB, so that it cannot stay by taking a byte at a time.
+#[total]
+fn later(now: u64, until: u64, n: usize) -> u64
+{
+    let most = crate::upstream::soon(now, 10);
+    if until < 0x4000_0000_0000_0000 && n < 65536 && until + (n as u64) / 1024 < most { until + (n as u64) / 1024 } else { most }
+}
+
+// The server's own reply n on stream s, at clock reading t.
+#[total]
+fn own(g: G, s: usize, t: u64, hd: bool, n: usize) -> (Vec<u8>, G)
+    ensures { result ≡ specs.owned2 g s (specs.own_resp t hd n) specs.no_src }
+{
+    let (o, g1) = h2::serve::pdrop(g, s);
+    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::own_resp(t, hd, n), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let mut out = o;
+    out.extend_from_copies(o2.as_slice());
+    (out, g2)
+}
+
+// It failed: the server's own reply n before PHP's head, RST_STREAM after it (D24).
+#[never_panics]
+fn broke(g: G, h: Hup, n: usize) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (g.0.0 ≢ 3) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    let (s, (f, hd, u), w, over, x) = h;
+    if hd {
+        let (o, g2) = h2::serve::pcut(g, s);
+        return (o, g2, (s, (f, hd, u), Vec::new(), true, x), true);
+    }
+    let t = crate::tick();
+    let (o, g2) = own(g, s, t, u.5.0, n);
+    (o, g2, (s, (f, hd, u), Vec::new(), true, x), true)
+}
+
+// The next record of the bytes FPM gave, with nothing waiting for the windows.
+#[never_panics]
+fn record(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (h.2 ≡ []) × (g.0.0 ≢ 3) × (P.okay h.1.2 ≡ true) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    let (s, (f, hd, u), w, over, x) = h;
+    let hq = u.5.0;
+    let (r, v) = crate::php::next(u);
+    if r.0 <= 1 && (hd || r.2.len() == 0) {
+        let y = if r.0 == 0 { (x.0, x.1, x.2, true) } else { (due(now, &v, r.2.len()), x.1, x.2, false) };
+        return (Vec::new(), g, (s, (f, hd, v), r.2, false, y), true);
+    }
+    if hd {
+        // FPM ended the request and all it gave is sent: END_STREAM. Anything else is a cut.
+        let (o, g2) = if r.0 == 4 && r.2.len() == 0 { h2::serve::pfin(g, s) } else { h2::serve::pcut(g, s) };
+        return (o, g2, (s, (f, hd, v), Vec::new(), true, x), true);
+    }
+    let t = crate::tick();
+    let mut n: usize = 502;
+    let mut v = v;
+    if r.0 == 2 {
+        let (a, v2) = crate::php::head2(t, v, r.2.as_slice());
+        if a.0 == 1 {
+            let (o, g2) = h2::serve::phead(g, s, a.3);
+            let y = (due(now, &v2, a.2.len()), x.1, x.2, false);
+            return (o, g2, (s, (f, true, v2), a.2, false, y), true);
+        }
+        v = v2;
+    } else if r.0 == 5 && r.1 > 0 {
+        n = r.1;
+    }
+    let (o, g2) = own(g, s, t, hq, n);
+    (o, g2, (s, (f, hd, v), Vec::new(), true, x), true)
+}
+
+// What waits for FPM, in one write.
+#[never_panics]
+fn feed(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (g.0.0 ≢ 3) × (0 < length h.1.2.2.1) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    let (s, (f, hd, u), w, over, x) = h;
+    match io::write(f, u.2.1.as_slice()) {
+        Err(e) => {
+            if e.0 == 11 {
+                return (Vec::new(), g, (s, (f, hd, u), w, false, (x.0, true, x.2, x.3)), true);
+            }
+            (Vec::new(), g, (s, (f, hd, crate::php::shut(u)), w, false, x), true)
+        }
+        Ok(n) => {
+            let u2 = crate::php::wrote(u, n);
+            let y = (due(now, &u2, w.len()), x.1, x.2, x.3);
+            (Vec::new(), g, (s, (f, hd, u2), w, false, y), true)
+        }
+    }
+}
+
+// More of the client's content, once FPM has all it gave (D15).
+#[never_panics]
+fn body(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (g.0.0 ≢ 3) × (0 < h.1.2.0) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    let (s, (f, hd, u), w, over, x) = h;
+    let t = crate::tick();
+    let (b, o, g2) = h2::serve::consume(g, t, s, 16384);
+    let u2 = crate::php::content(u, b.as_slice());
+    let y = (due(now, &u2, w.len()), x.1, x.2, x.3);
+    (o, g2, (s, (f, hd, u2), w, false, y), true)
+}
+
+// One read from FPM. Its end of file before the end of the request is a failure (D24).
+#[never_panics]
+fn listen(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (g.0.0 ≢ 3) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    let (s, (f, hd, u), w, over, x) = h;
+    let mut buf = [0u8; 16384];
+    match io::read(f, &mut buf) {
+        Err(e) => {
+            if e.0 == 11 {
+                return (Vec::new(), g, (s, (f, hd, u), w, false, (x.0, x.1, true, x.3)), true);
+            }
+        }
+        Ok(n) => {
+            if n > 0 {
+                let u2 = crate::php::heard(u, buf.as_slice().split_at(n).0);
+                let y = (due(now, &u2, w.len()), x.1, x.2, false);
+                return (Vec::new(), g, (s, (f, hd, u2), w, false, y), true);
+            }
+        }
+    }
+    if hd {
+        let (o, g2) = h2::serve::pcut(g, s);
+        return (o, g2, (s, (f, hd, u), Vec::new(), true, x), true);
+    }
+    let t = crate::tick();
+    let (o, g2) = own(g, s, t, u.5.0, 502);
+    (o, g2, (s, (f, hd, u), Vec::new(), true, x), true)
+}
+
+// What the windows allow of the bytes that wait.
+#[never_panics]
+fn give(g: G, h: Hup, now: u64, n: usize) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (h.1.1 ≡ true) × (g.0.0 ≢ 3) × (n ≡ specs.grant_n g.0 h.0 (length h.2)) × (0 < n) × (n ≤ length h.2) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    let (s, (f, hd, u), w, over, x) = h;
+    let (o, g2) = h2::serve::pgive(g, s, w.as_slice().split_at(n).0);
+    let rest = crate::after(w.as_slice(), n);
+    let until = if rest.len() > 0 { later(now, x.0, n) } else { due(now, &u, 0) };
+    (o, g2, (s, (f, hd, u), rest, false, (until, x.1, x.2, x.3)), true)
+}
+
+// One step of one request; the last flag: it did something.
+#[never_panics]
+fn step(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
+    requires { (h.3 ≡ false) × (g.0.0 ≢ 3) × (P.okay h.1.2 ≡ true) }
+    always io { specs.Own (specs.HonePart io.old g h) io.log }
+    ensures io { specs.Hone io.old g h io.new result.0 result.1 result.2 }
+{
+    if !h2::serve::can_send(&g, h.0) {
+        let (s, up, w, over, x) = h;
+        let (o, g2) = h2::serve::pdrop(g, s);
+        return (o, g2, (s, up, Vec::new(), true, x), true);
+    }
+    let waiting = h.2.len();
+    if h.4.0 < now {
+        // The client's own delay gets no reply, as over HTTP/1.1.
+        if !h.1.1 && theirs(&h.1.2, waiting) {
+            let (s, (f, hd, u), w, over, x) = h;
+            let (o, g2) = h2::serve::pcut(g, s);
+            return (o, g2, (s, (f, hd, u), Vec::new(), true, x), true);
+        }
+        return broke(g, h, 504);
+    }
+    if waiting > 0 {
+        let n = h2::serve::room(&g, h.0, waiting);
+        if h.1.1 && n > 0 && n <= waiting { return give(g, h, now, n); }
+    } else if !h.4.3 {
+        return record(g, h, now);
+    }
+    if !h.4.1 && h.1.2.2.1.len() > 0 { return feed(g, h, now); }
+    if h.1.2.0 > 0 && h.1.2.1.len() == 0 && h2::serve::held(&g, h.0) > 0 { return body(g, h, now); }
+    if waiting == 0 && !h.4.2 { return listen(g, h, now); }
+    (Vec::new(), g, h, false)
+}
+
+// ---- The requests of one connection ----
+
+type Ph = (Vec<Hup>, Vec<Hold>);
+
+// Its connection to FPM ends. FPM sees a request it did not finish as aborted (D16).
+#[never_panics]
+fn shut(f: u32)
+    always io { specs.Own (specs.FClose f io.old) io.log }
+    ensures io { specs.FClose f io.old io.new }
+{
+    // No owning file object exists for this descriptor. Never retry close.
+    unsafe { linux::close(f) };
+}
+
+// A new event: every connection to FPM may have more to give or to take.
+#[total]
+fn rouse(us: Vec<Hup>) -> Vec<Hup>
+    ensures { specs.bared result ≡ specs.bared us }
+{
+    let mut left = us;
+    let mut out: Vec<Hup> = Vec::new();
+    while left.len() > 0 {
+        let (s, up, w, over, x) = left.remove(0);
+        out.push((s, up, w, over, (x.0, false, false, false)));
+    }
+    out
+}
+
+// Steps in turn, at most left of them, until none has anything to do or a record's worth is ready for the client.
+// The last flag: there is more to do.
+#[never_panics]
+fn work(site: &Site, g: G, ph: Ph, now: u64, left: usize) -> (Vec<u8>, G, Ph, usize, bool)
+    requires { (g.0.0 ≢ 3) × (specs.fit ph.0 ≡ true) }
+    always io { specs.Own (specs.PmsPart site.now io.old g ph) io.log }
+    ensures io { specs.Pms site.now io.old g ph io.new result.0 result.1 result.2 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut g = g;
+    let mut ph = ph;
+    let mut n = left;
+    let mut idle: usize = 0;
+    while n > 0 && ph.0.len() > 0 && idle < ph.0.len() && out.len() < 16384 {
+        n -= 1;
+        let h = ph.0.remove(0);
+        if h.3 {
+            shut(h.1.0);
+            idle = 0;
+        } else {
+            let (o, g2, h2, did) = step(g, h, now);
+            out.extend_from_copies(o.as_slice());
+            g = g2;
+            ph.0.push(h2);
+            idle = if did { 0 } else { idle + 1 };
+        }
+    }
+    let more = idle < ph.0.len();
+    (out, g, ph, n, more)
+}
+
+// Whether one of them has bytes that the windows allow.
+#[total]
+fn ripe(g: &G, us: &Vec<Hup>) -> bool
+{
+    let mut rest = us.as_slice();
+    while let Some((h, tail)) = rest.split_first() {
+        if h.1.1 && !h.3 && h.2.len() > 0 && h2::serve::room(g, h.0, h.2.len()) > 0 { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// ---- From a request to FPM ----
+
+type Want = (usize, Vec<u8>, bool, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
+
+// The request as the lookups see it, when its site has PHP.
+#[total]
+pub fn brief_of(site: &Site, w: &Want) -> Option<http::plan::Brief>
+    ensures {
+        elim result [ None ↦ (b : specs.Brief) → specs.Mine2 site.now w.now b → ⊥ | Some b ↦ specs.Mine2 site.now w.now b ]
+    }
+{
+    if site.0 == 0 { return None; }
+    if http::php::plains(site.4.0.as_slice()) { return None; }
+    let b = http::plan::h2_brief(site.3.as_slice(), w.3.as_slice(), w.4.as_slice());
+    if http::plan::mine(site.4.0.as_slice(), &b) { b } else { None }
+}
+
+// Its lookups, and where it goes (D7, D8).
+#[never_panics]
+fn settle(site: &Site, w: &Want, b: &http::plan::Brief, q: &http::php::Pb, peer: &[u8], local: &[u8]) -> (crate::plan::Dec, (u8, u64, u64, u64))
+    requires { specs.Mine2 site.now w.now b.now × (q.now ≡ specs.block site.now.4.0 b.now.4) }
+    always io { specs.Own (specs.Asking site.now b.now io.old) io.log }
+    ensures io { specs.Settled2 site.now w.now io.old io.new result.1 result.0 }
+{
+    let (ks, inf) = crate::upstream::look(site, q, b);
+    let e = crate::plan::decide(q, site.2.as_slice(), site.3.as_slice(), site.4.1, site.4.2.as_slice(), peer, local, b, http::get_m(b.0.as_slice()), ks.as_slice(), &[]);
+    (e, inf)
+}
+
+// The reply with the file at p, as h2_file, after the lookups found inf.
+#[total]
+fn file_reply(site: &Site, t: u64, w: Want, p: Vec<u8>, inf: (u8, u64, u64, u64)) -> ((Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>))
+    ensures { result ≡ ((specs.presp site.now t w p inf).0, specs.psrc site.now t w p inf) }
+{
+    let (dir, tg, ex) = http::site::hroute(site.0, site.1.as_slice(), site.2.as_slice(), site.3.as_slice(), w.4.as_slice(), p.as_slice());
+    let (sl, name) = match &tg {
+        None => (false, Vec::new()),
+        Some(x) => (x.2, crate::copy(x.1.as_slice())),
+    };
+    let fi = http::site::sinf(ex, inf.0, inf.1, inf.2, inf.3);
+    let r = http::site::site_resp(t, w.2, w.3.as_slice(), p.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
+    (r.0, (p, r.1, r.2, inf.1, inf.2, inf.3, w.4))
+}
+
+// The http crate's reply (204 to OPTIONS, else 405), as over HTTP/2 without PHP.
+#[total]
+fn plain(g: G, s: usize, t: u64, options: bool) -> (Vec<u8>, G)
+    ensures { result ≡ specs.owned2 g s (specs.h2_resp t (cond options 2 5) false) specs.no_src }
+{
+    let (o, g1) = h2::serve::pdrop(g, s);
+    let (o2, g2) = h2::serve::pserve(g1, s, t, if options { 2 } else { 5 }, false);
+    let mut out = o;
+    out.extend_from_copies(o2.as_slice());
+    (out, g2)
+}
+
+type Put = (Vec<u8>, G, Option<Hup>, Option<Hold>);
+
+// The server's own reply for one that could not go on (503 when it waited too long, D28; 500).
+#[never_panics]
+fn turned_down(site: &Site, g: G, h: Hold, k: usize, room: bool) -> Put
+    requires { (g.0.0 ≢ 3) × ((k ≡ 503) ⊎ ((k ≡ 500) × ((b : specs.Brief) → specs.Mine2 site.now h.0 b → ⊥))) }
+    always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
+    ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
+    ensures { result.2 ≡ None }
+{
+    let (w, l) = h;
+    let t = crate::tick();
+    let (o, g2) = own(g, w.0, t, w.2, k);
+    (o, g2, None, None)
+}
+
+// One that waits, looked at: it goes where its lookups say, or waits on (D28); late: it waited too long.
+#[never_panics]
+fn place(site: &Site, peer: &[u8], local: &[u8], g: G, h: Hold, now: u64, room: bool) -> Put
+    requires { g.0.0 ≢ 3 }
+    always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
+    ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
+    ensures { elim result.2 [ None ↦ ⊤ | Some u ↦ room ≡ true ] }
+{
+    let (w, l) = h;
+    if !h2::serve::can_send(&g, w.0) {
+        let (o, g2) = h2::serve::pdrop(g, w.0);
+        return (o, g2, None, None);
+    }
+    if l.1 && l.0 < now { return turned_down(site, g, (w, l), 503, room); }
+    let b = match brief_of(site, &w) {
+        None => return turned_down(site, g, (w, l), 500, room),
+        Some(b) => b,
+    };
+    let until = if l.1 { l.0 } else { crate::upstream::soon(now, 5) };
+    if b.4 >= site.4.0.len() { return (Vec::new(), g, None, Some((w, (until, true)))); }
+    let q = &site.4.0[b.4];
+    let (e, inf) = settle(site, &w, &b, q, peer, local);
+    let (kind, st, kh, path, u) = e;
+    if kind == 1 && !room { return (Vec::new(), g, None, Some((w, (until, true)))); }
+    if kind == 1 && path.len() <= 107 {
+        match crate::upstream::dial(path.as_slice()) {
+            None => {
+                let t = crate::tick();
+                let (o, g2) = own(g, w.0, t, w.2, 502);
+                return (o, g2, None, None);
+            }
+            Some(f) => return (Vec::new(), g, Some((w.0, (f, false, u), Vec::new(), false, (crate::upstream::soon(now, 60), false, false, false))), None),
+        }
+    }
+    let t = crate::tick();
+    if kind == 0 {
+        let s = w.0;
+        let (r, src) = file_reply(site, t, w, path, inf);
+        let (o, g1) = h2::serve::pdrop(g, s);
+        let (o2, g2) = h2::serve::fanswer(g1, s, r, src);
+        let mut out = o;
+        out.extend_from_copies(o2.as_slice());
+        return (out, g2, None, None);
+    }
+    let (o, g2) = if kind == 2 { plain(g, w.0, t, http::options_m(b.0.as_slice())) } else if kind == 3 { own(g, w.0, t, kh.1, st) } else { own(g, w.0, t, w.2, 500) };
+    (o, g2, None, None)
+}
+
+// Every one that waits, in turn; places: how many more PHP has for this process.
+#[never_panics]
+fn places(site: &Site, peer: &[u8], local: &[u8], g: G, ph: Ph, now: u64, places: usize) -> (Vec<u8>, G, Ph)
+    requires { (g.0.0 ≢ 3) × (length ph.0 ≤ 4) }
+    always io { specs.Own (specs.PmsPart site.now io.old g ph) io.log }
+    ensures io { specs.Pms site.now io.old g ph io.new result.0 result.1 result.2 }
+    ensures { length result.2.0 ≤ length ph.0 + places }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut g = g;
+    let mut ph = ph;
+    let mut left = places;
+    let n = ph.1.len();
+    let mut i: usize = 0;
+    while i < n && ph.1.len() > 0 {
+        i += 1;
+        let room = left > 0 && ph.0.len() < 4;
+        let h = ph.1.remove(0);
+        let (o, g2, u, k) = place(site, peer, local, g, h, now, room);
+        out.extend_from_copies(o.as_slice());
+        g = g2;
+        match u {
+            None => {}
+            Some(u) => {
+                ph.0.push(u);
+                if left > 0 { left -= 1; }
+            }
+        }
+        match k {
+            None => {}
+            Some(k) => ph.1.push(k),
+        }
+    }
+    (out, g, ph)
+}
+
+// Whether a pass over those that wait can do anything: one was not looked up yet or waited too long, or has a place.
+#[total]
+pub fn due_now(k: &crate::Conn, now: u64, room: bool) -> bool
+{
+    if k.tag != 4 || k.h2.0.0 == 3 || k.ph.1.len() == 0 { return false; }
+    if room && k.ph.0.len() < 4 { return true; }
+    let mut rest = k.ph.1.as_slice();
+    while let Some((h, tail)) = rest.split_first() {
+        if !h.1.1 || h.1.0 < now { return true; }
+        rest = tail;
+    }
+    false
+}

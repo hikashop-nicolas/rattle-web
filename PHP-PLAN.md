@@ -183,7 +183,7 @@ Every decision was settled with the owner on 2026-12-21.
 - **D31. `body_max SIZE`.** In a PHP site block, at most once: a decimal number of bytes with an
   optional `k`, `m` or `g` suffix (powers of 1024), at least 1. Applies to requests dispatch sends
   to PHP; files keep `body_max` 16384 of BODIES-PLAN.md D1.
-- **D14. Unknown lengths get 411** (decided 2026-12-21; amended by the owner, 2026-12-22, O5). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
+- **D14. Unknown lengths get 411** (decided 2026-12-21; amended by the owner, 2026-12-22, O5 and O13). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
   ignores a body without it, so a chunked HTTP/1.1 body, or HTTP/2 DATA without `content-length` and
   without END_STREAM on HEADERS, cannot be streamed. Default: 411 Length Required before content, on
   both protocols (HTTP/2: the stream gets a 411 reply and the rest of its DATA is counted, credited and
@@ -473,12 +473,10 @@ All five as recommended:
 
 ## Open decisions from P5
 
-- **O13. A small HTTP/2 body without `content-length`.** O5 lets a chunked HTTP/1.1 body of at most 16384 bytes through,
-  with its decoded length as `CONTENT_LENGTH`. D14 says 411 for any HTTP/2 body without a length, however small.
-  Recommendation: the same as O5, for bodies of at most 16384 bytes. The client then gets the same answer over both
-  protocols, and clients that stream a request over HTTP/2 often send no length. The cost is a second way in for a
-  body: the stream would wait for its END_STREAM before the lookup, holding at most 16384 bytes, and go to 411 as soon
-  as it passes them. Until this is decided the code follows D14: 411.
+- **O13. A small HTTP/2 body without `content-length`** (decided by the owner, 2026-12-22: as O5; D14 amended). A stream
+  whose request has content but no length waits for its END_STREAM before the lookup, holding at most 16384 bytes, and
+  goes to PHP with the length it had as `CONTENT_LENGTH`; past 16384 bytes it is 411. The client gets the same answer
+  over both protocols. Until its slice lands the code still answers 411.
 
 ## Progress
 
@@ -628,6 +626,6 @@ All five as recommended:
     (`php-parked`, `php-body-short`, `php-body-whole`, and evaluated cases on real frames).
   - Replies: a head of any length with CONTINUATION frames, content cut to both windows and the frame size, an end, an
     early end (D18) and a broken reply (`ServePhp.antt`): only the end carries END_STREAM, and what is sent is what was given.
-  - O13 is open: a small body without `content-length`.
+  - O13 is decided (as O5) and not in the code yet: a small body without `content-length`.
   Left in P5: the PHP streams in tlsweb with `H2Order` restated and the goals of P4 for them, the end of the 404
   stopgap, `tests/h2_php.py`, h2spec with a PHP site, and `release.sh`.
