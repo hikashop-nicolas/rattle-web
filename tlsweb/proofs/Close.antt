@@ -8,12 +8,12 @@ from std.Path use ap, sym, ◌∙◌
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.h2.specs use render, render_all
 from Rattle.h2.specs.Engine use f_goaway
-from Rattle.h2.specs.Serve use C, cstart, next_want, sb, rb, step as sstep, expire as sexpire, idle as sidle
+from Rattle.h2.specs.Serve use C, cstart, pdrop, next_want, sb, rb, step as sstep, expire as sexpire, idle as sidle
 from Rattle.h2.specs.Close use GoawayLast, step-shuts, expire-shuts, step-closed, expire-closed, bool-cases,
-    ra-append as render_all-append, idle-goaway2 as idle-goaway, idle-quiet2 as idle-quiet, fanswer-ph, freset-ph, give-ph, next_want-ph, consume-ph
-from Rattle.tlsweb.specs use Chains, Keys
+    ra-append as render_all-append, idle-goaway2 as idle-goaway, idle-quiet2 as idle-quiet, fanswer-ph, freset-ph, give-ph, next_want-ph, consume-ph, phead-ph, pgive-ph, pfin-ph, pcut-ph, pdrop-ph
+from Rattle.tlsweb.specs use Chains, Keys, Ph
 from Rattle.tlsweb.specs use Site, Seg, Phase, fresh, reading, h2s, seq_cap, Quit2, q_open, q_sent, q_spent
-from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, filed, pieced, taken, took2, h2first, act, h2run, gots, clocks, fed2, idle2, heard, ticks, said
+from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, filed, pieced, taken, qpop, qown, qhead, qgive, qend, qcut, qleave, qnote, took2, h2first, act, h2run, gots, clocks, fed2, idle2, heard, ticks, said
 from Rattle.tlsweb.crate.proofs.Order use seg-inv
 
 -- Bytes that end with a GOAWAY frame.
@@ -34,6 +34,14 @@ act-closed g buf idled h =
 act-closed g buf (filed t s r src) h = (grind (h), grind (h))
 act-closed g buf (pieced s gt) h = (grind (h), grind (h))
 act-closed g buf (taken t s k) h = (grind (h), grind (h))
+act-closed g buf qpop h = (grind (h), grind (h))
+act-closed g buf (qown t s r src) h = (grind (h), grind (h))
+act-closed g buf (qhead t s r) h = (grind (h), grind (h))
+act-closed g buf (qgive s b) h = (grind (h), grind (h))
+act-closed g buf (qend s) h = (grind (h), grind (h))
+act-closed g buf (qcut s) h = (grind (h), grind (h))
+act-closed g buf (qleave s) h = (grind (h), grind (h))
+act-closed g buf qnote h = (grind (h), grind (h))
 
 pub act-shuts : (g : C) (buf : List ℕ) (a : Act) → g.0.0 ≢ 3 → (act g buf a).1.0.0 ≡ 3 → ByeLast (act g buf a).0
 act-shuts g buf (rcvd m) n3 h = absurd (n3 h)
@@ -41,6 +49,14 @@ act-shuts g buf (filed t s r src) n3 h = absurd (n3 (grind (h, n3, fanswer-ph (n
 act-shuts g buf (pieced s None) n3 h = absurd (n3 (grind (h, n3, freset-ph g s)))
 act-shuts g buf (pieced s (Some b)) n3 h = absurd (n3 (grind (h, n3, give-ph g s b)))
 act-shuts g buf (taken t s k) n3 h = absurd (n3 (grind (h, n3, consume-ph g t s k)))
+act-shuts g buf qpop n3 h = absurd (n3 (grind (h, n3, next_want-ph g)))
+act-shuts g buf (qown t s r src) n3 h = absurd (n3 (grind (h, n3, fanswer-ph (pdrop g s).1 s r src, pdrop-ph g s)))
+act-shuts g buf (qhead t s r) n3 h = absurd (n3 (grind (h, n3, phead-ph g s r)))
+act-shuts g buf (qgive s b) n3 h = absurd (n3 (grind (h, n3, pgive-ph g s b)))
+act-shuts g buf (qend s) n3 h = absurd (n3 (grind (h, n3, pfin-ph g s)))
+act-shuts g buf (qcut s) n3 h = absurd (n3 (grind (h, n3, pcut-ph g s)))
+act-shuts g buf (qleave s) n3 h = absurd (n3 (grind (h, n3, pdrop-ph g s)))
+act-shuts g buf qnote n3 h = absurd (n3 h)
 act-shuts g buf (stepped t) n3 h = elim (bool-cases (eqb (sstep g t buf).2.0.0 3)) [
     inl cl ↦
       let L = step-shuts g t buf n3 (grind (cl)) in
@@ -92,8 +108,8 @@ quit-closed (q_spent _ _ _ l) _ s = absurd (grind (l, s))
 -- server sent on it is everything the serve layer gave for what the client sent, and it ends with that
 -- GOAWAY frame. The serve layer gives nothing after it (run-closed), so close_notify follows it directly.
 pub h2-goaway-then-notify : {ch : Chains} {d : Keys} {site : Site} {fd : ℕ} {a b : List Exchange} {ib : List ℕ}
-    {c s : List ℕ} {cs ss : ℕ} {g : C} {buf out : List ℕ}
-    → (S : Seg ch d site fd a fresh [] b (reading (h2s c s cs ss g buf out)) ib)
+    {c s : List ℕ} {cs ss : ℕ} {g : C} {buf out : List ℕ} {p : Ph}
+    → (S : Seg ch d site fd a fresh [] b (reading (h2s c s cs ss g buf out p)) ib)
     → Quit2 g ss out → g.0.0 ≡ 3 → ss < seq_cap
     → (rec : List ℕ) × (xs : List Act) × (gots xs ≡ heard S) × (clocks xs ≡ ticks S) × (said S ≡ (h2run (h2first site rec) [] xs).0) × ByeLast (said S)
 h2-goaway-then-notify {site = site} {g = g} S q h l =

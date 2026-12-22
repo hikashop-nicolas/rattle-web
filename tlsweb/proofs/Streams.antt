@@ -1,0 +1,362 @@
+-- One request at PHP over HTTP/2 from its start to its end (PHP-PLAN.md P5, "What gets proved"): what its client
+-- got is PHP's reply, whole only when FPM said so, and what PHP-FPM got is the client's content.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, Option, Some, None, [], cond, eqb, ltb, ◌&&◌, false, true, length, take, drop, ℕ, ◌++◌, ◌∷◌, ◌≢◌, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌≡◌, ◌⊎◌, inl, inr, refl
+from native.List use length-append, length-take, take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.std.specs.System.Io use Exchange, count_of, bytes_read
+from Rattle.http.specs use Resp
+from Rattle.h2.specs.Serve use C, Wq, consume
+use Rattle.fcgi.specs.Up as E
+from Rattle.fcgi.specs.Cgi use fields_of
+from Rattle.fcgi.specs.Client use STDIN_MAX, opening, stdin, stdins, stdin_end, joined, pieces_ok, streamed
+from Rattle.h2.specs.Close use bool-cases
+from Rattle.tlsweb.specs.Upstream use Hup, Note, PhpAct, awrote, afull, adeaf, aheard, aquiet, anext, ahead
+use Rattle.tlsweb.specs.Php as P
+from Rattle.tlsweb.specs.Php use Slot
+from Rattle.tlsweb.specs.Plan use start, Dec
+from Rattle.tlsweb.specs use Site, Settled2, Pm, mstep, mturn, mnote, mhang, mpop, mwait, mfull, mfile, mserved, mown, mdown, mgone, mgo, msized, bared, Ph, Info, Act, rcvd, stepped, idled, filed, pieced, taken, qpop, qown, qhead, qgive, qend, qcut, qleave, qnote, Hstep, hnone, hact, hbody, hhead, hgive, hend, hfail, hcut, hleave
+
+-- ---- What a step gave ----
+
+-- Body bytes, heads of PHP's and ends for the client.
+abbrev pub body_of : Act → List ℕ
+body_of (qgive s d) = d
+body_of _ = []
+
+abbrev pub head_of : Act → List Resp
+head_of (qhead t s r) = r ∷ []
+head_of _ = []
+
+abbrev pub end_of : Act → ℕ
+end_of (qend s) = 1
+end_of _ = 0
+
+-- The bytes FPM's socket took.
+abbrev pub put_of : {f : ℕ} {k : Bool} {a b : List Exchange} {o : List ℕ} {d : Bool} {u : Slot} {o2 : List ℕ} {d2 : Bool} {u2 : Slot} {ts : List ℕ} → PhpAct f k a o d u b o2 d2 u2 ts → List ℕ
+put_of (awrote _ _ _ _ u w) = take (count_of w.call) u.2.1
+put_of _ = []
+
+abbrev pub took : {g : C} {a b : List Exchange} {h h2 : Hup} {x : Act} → Hstep g a h b x h2 → List ℕ
+took (hact _ _ _ _ _ _ _ _ _ _ _ _ A) = put_of A
+took _ = []
+
+-- The client's content it was given.
+abbrev pub gave : {g : C} {a b : List Exchange} {h h2 : Hup} {x : Act} → Hstep g a h b x h2 → List ℕ
+gave {g = g} (hbody _ _ s up _ _ _ t k _ _) = take up.2.0 (consume g t s k).0
+gave _ = []
+
+-- ---- Its whole way ----
+
+-- From its start with state u0: the body bytes, the heads and the ends its client got, the bytes FPM's socket took
+-- and the content given, in any order of steps, whatever other streams did between them.
+pub data Trip (s f : ℕ) (u0 : Slot) : List ℕ → List Resp → ℕ → List ℕ → List ℕ → Hup → Type 0 where
+  tgo : (x : Note) → Trip s f u0 [] [] 0 [] [] (s, (f, false, u0), [], false, x)
+  tstep : (g : C) (a b : List Exchange) (h h2 : Hup) (x : Act) (d : List ℕ) (r : List Resp) (e : ℕ) (w m : List ℕ)
+    → Trip s f u0 d r e w m h → (H : Hstep g a h b x h2)
+    → Trip s f u0 (d ++ body_of x) (r ++ head_of x) (e + end_of x) (w ++ took H) (m ++ gave H) h2
+  tnote : (h : Hup) (y : Note) (d : List ℕ) (r : List Resp) (e : ℕ) (w m : List ℕ)
+    → Trip s f u0 d r e w m h → Trip s f u0 d r e w m (h.0, h.1, h.2, h.3, y)
+
+-- ---- The reply ----
+
+-- PHP's reply so far, begun from u0: its head and its body b, only what the request's own state made of the bytes
+-- FPM gave.
+pub data Reply2 (u0 : Slot) : List Resp → List ℕ → Bool → Slot → Type 0 where
+  r2go : Reply2 u0 [] [] false u0
+  r2wrote : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) (n : ℕ) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.wrote u n)
+  r2shut : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.shut u)
+  r2content : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.content u m)
+  r2heard : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.heard u m)
+  r2next : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → (hd ≡ true) ⊎ ((P.next u).0.2 ≡ [])
+    → Reply2 u0 r b hd u → Reply2 u0 r (b ++ (P.next u).0.2) hd (P.next u).1
+  r2head : (u : Slot) (t : ℕ) → (P.next u).0.0 ≡ 2 → (P.head2 t (P.next u).1 (P.next u).0.2).0.0 ≡ 1 → Reply2 u0 [] [] false u
+    → Reply2 u0 ((P.head2 t (P.next u).1 (P.next u).0.2).0.3 ∷ []) (P.head2 t (P.next u).1 (P.next u).0.2).0.2 true (P.head2 t (P.next u).1 (P.next u).0.2).1
+
+-- What the client got, d with ends e, of the reply: with z still to give it is all of PHP's body so far; the end only
+-- after FPM ended the request and with nothing left.
+abbrev pub Got2 : Slot → List ℕ → List Resp → ℕ → Hup → Type 0
+Got2 u0 d r e h =
+    ((h.3 ≡ false) × (e ≡ 0) × Reply2 u0 r (d ++ h.2) h.1.1 h.1.2)
+  ⊎ ((h.3 ≡ true) × (u : Slot) × (z : List ℕ) × Reply2 u0 r (d ++ z) h.1.1 u
+      × ((e ≡ 0) ⊎ ((e ≡ 1) × (z ≡ []) × (h.1.1 ≡ true) × ((P.next u).0.0 ≡ 4) × ((P.next u).0.2 ≡ []))))
+
+-- Before the head nothing of a body is there, and no head was given.
+none-yet : {u0 u : Slot} {r : List Resp} {b : List ℕ} {hd : Bool} → Reply2 u0 r b hd u → hd ≡ false → (r ≡ []) × (b ≡ [])
+none-yet r2go e = (refl, refl)
+none-yet (r2wrote _ _ _ _ _ R) e = none-yet R e
+none-yet (r2shut _ _ _ _ R) e = none-yet R e
+none-yet (r2content _ _ _ _ _ R) e = none-yet R e
+none-yet (r2heard _ _ _ _ _ R) e = none-yet R e
+none-yet (r2next r b hd u _ N R) e = let I = none-yet R e in elim N [ inl t ↦ absurd (grind (t, e)) | inr n ↦ (I.0, rw (n, I.1) refl) ]
+none-yet (r2head _ _ _ _ _) e = absurd (grind (e))
+
+act-reply : {f : ℕ} {a b : List Exchange} {d o : List ℕ} {hd : Bool} {u0 u : Slot} {o2 : List ℕ} {hd2 : Bool} {u2 : Slot} {ts : List ℕ} {r : List Resp}
+    → PhpAct f false a o hd u b o2 hd2 u2 ts → ts ≡ [] → Reply2 u0 r (d ++ o) hd u → Reply2 u0 r (d ++ o2) hd2 u2
+act-reply (awrote _ _ _ _ _ _) e R = r2wrote _ _ _ _ _ R
+act-reply (afull _ _ _ _ _ _ _) e R = R
+act-reply (adeaf _ _ _ _ _ _ _) e R = r2shut _ _ _ _ R
+act-reply (aheard _ _ _ _ _ _ _) e R = r2heard _ _ _ _ _ R
+act-reply (aquiet _ _ _ _ _ _ _) e R = R
+act-reply {d = d} (anext _ o _ u K B) e R = rw (← append_assoc d o (P.next u).0.2) (r2next _ _ _ _ K B R)
+act-reply (ahead _ _ _ _ _ _ _) e R = absurd (grind (e))
+
+-- reply-exact, no-truncated-reply: the DATA bytes a stream's client got are the start of PHP's body, in order and
+-- with nothing added, after exactly PHP's one head; END_STREAM came only with all of it, after FPM ended the request.
+pub reply-exact2 : {s f : ℕ} {u0 : Slot} {e : ℕ} {d w m : List ℕ} {r : List Resp} {h : Hup} → Trip s f u0 d r e w m h → Got2 u0 d r e h
+reply-exact2 (tgo x) = inl (refl, refl, r2go)
+reply-exact2 (tnote h y d r e w m T) = reply-exact2 T
+reply-exact2 {u0 = u0} (tstep g _ _ _ _ _ d r e w m T H) = one H (reply-exact2 T)
+  where
+    one : {a : List Exchange} {h : Hup} {b : List Exchange} {x : Act} {h2 : Hup} → Hstep g a h b x h2 → Got2 u0 d r e h → Got2 u0 (d ++ body_of x) (r ++ head_of x) (e + end_of x) h2
+    one (hnone _ _ _ _ _ _) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inl (refl, grind (k.1), k.2) | inr k ↦ absurd (grind (k.0)) ])
+    one (hact _ _ _ _ _ _ _ _ _ _ _ _ A) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inl (refl, grind (k.1), act-reply A refl k.2) | inr k ↦ absurd (grind (k.0)) ])
+    one (hbody _ _ _ _ _ _ _ _ _ _ _) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inl (refl, grind (k.1), r2content _ _ _ _ _ k.2) | inr k ↦ absurd (grind (k.0)) ])
+    one (hhead _ _ _ _ u _ _ t _ N H) G = elim G [ inl k ↦
+        (let I = none-yet k.2 refl in
+         let D : d ≡ [] = sym (append-nil d) ∙ I.1 in
+         let R : Reply2 u0 [] [] false u = rw (I.0, I.1) at k.2 in
+         inl (refl, grind (k.1), rw (I.0, D) (r2head u t N H R))) | inr k ↦ absurd (grind (k.0)) ]
+    one (hgive _ _ _ u w _ _ n _ _) G = elim G [ inl k ↦ inl (refl, grind (k.1), rw (append-nil r, append_assoc d (take n w) (drop n w), take-append-drop n w) k.2) | inr k ↦ absurd (grind (k.0)) ]
+    one (hend _ _ _ u _ _ F Z) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inr (refl, u, [], k.2, inr (grind (k.1), refl, refl, F, Z)) | inr k ↦ absurd (grind (k.0)) ])
+    one (hfail _ _ _ _ _ u _ w _ _ _ _ _ _) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inr (refl, u, w, k.2, inl (grind (k.1))) | inr k ↦ absurd (grind (k.0)) ])
+    one (hcut _ _ _ _ _ u _ w _ _ _) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inr (refl, u, w, k.2, inl (grind (k.1))) | inr k ↦ absurd (grind (k.0)) ])
+    one (hleave _ _ up w _ _ _) G = rw (append-nil d, append-nil r) (elim G [ inl k ↦ inr (refl, up.2, w, k.2, inl (grind (k.1))) | inr k ↦ absurd (grind (k.0)) ])
+
+-- ---- The content ----
+
+-- What FPM's socket took, W, when m of the content came after held: the start of the opening and the records of the
+-- pieces, those the start of the content; the empty record only once all n bytes came and are among the pieces.
+abbrev pub Stdin2 : List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Type 0
+Stdin2 ps held n W m = (cs : List (List ℕ)) × (y z tl : List ℕ) × (W ++ z ≡ (opening ps ++ stdins cs) ++ tl) × (pieces_ok cs ≡ true)
+    × (joined cs ++ y ≡ held ++ m) × ((tl ≡ []) ⊎ ((tl ≡ stdin_end) × (y ≡ []) × (length m ≡ n)))
+
+abbrev tail_of : E.T → List ℕ
+tail_of t = cond (eqb t.0 0) [] stdin_end
+
+-- While it is sent.
+abbrev Live2 : List ℕ → List ℕ → ℕ → Slot → List ℕ → List ℕ → Type 0
+Live2 ps held n u W m = (cs : List (List ℕ)) × (W ++ u.2.1 ≡ (opening ps ++ stdins cs) ++ tail_of u.2) × (pieces_ok cs ≡ true)
+    × (joined cs ++ u.1 ≡ held ++ m) × (length m + u.0 ≡ n) × (u.2.0 ≢ 0 → (u.0 ≡ 0) × (u.1 ≡ []))
+
+-- Or stopped (P.shut): nothing more goes out.
+abbrev Fed2 : List ℕ → List ℕ → ℕ → Slot → List ℕ → List ℕ → Type 0
+Fed2 ps held n u W m = Live2 ps held n u W m ⊎ ((u.0 ≡ 0) × (u.1 ≡ []) × (u.2 ≡ (1, [])) × Stdin2 ps held n W m)
+
+fed-is : {ps held W m : List ℕ} {n : ℕ} {u : Slot} → Fed2 ps held n u W m → Stdin2 ps held n W m
+fed-is {m = m} {u = u} (inl (cs, A, B, D, N, F)) = (cs, u.1, u.2.1, tail_of u.2, A, B, D, elim (bool-cases (eqb u.2.0 0)) [
+    inl e ↦ inl (grind (e))
+  | inr e ↦ let q = F (λ z. grind (z, e)) in inr (grind (e), q.1, grind (q.0, N)) ])
+fed-is (inr k) = k.3
+
+nil-len : {l : List ℕ} → length l ≡ 0 → l ≡ []
+nil-len {l = []} h = refl
+nil-len {l = x ∷ r} h = absurd (grind (h))
+
+stdins-app : (cs : List (List ℕ)) (d : List ℕ) → stdins (cs ++ [ d ]) ≡ stdins cs ++ stdin d
+stdins-app [] d = append-nil (stdin d)
+stdins-app (c ∷ cs) d = ap (λ x. stdin c ++ x) (stdins-app cs d) ∙ sym (append_assoc (stdin c) (stdins cs) (stdin d))
+
+joined-app : (cs : List (List ℕ)) (d : List ℕ) → joined (cs ++ [ d ]) ≡ joined cs ++ d
+joined-app [] d = append-nil d
+joined-app (c ∷ cs) d = ap (λ x. c ++ x) (joined-app cs d) ∙ sym (append_assoc c (joined cs) d)
+
+pieces-app : (cs : List (List ℕ)) (d : List ℕ) → pieces_ok cs ≡ true → 0 < length d → length d ≤ STDIN_MAX → pieces_ok (cs ++ [ d ]) ≡ true
+pieces-app [] d h a b = grind (a, b)
+pieces-app (c ∷ cs) d h a b = grind (h, pieces-app cs d (grind (h)) a b)
+
+live-ended : {ps held W m : List ℕ} {n : ℕ} {u : Slot} → Live2 ps held n u W m → Live2 ps held n (P.ended u) W m
+live-ended {ps = ps} {held = held} {W = W} {m = m} {n = n} {u = u} (cs, A, B, D, N, F) = go (eqb u.0 0) refl (eqb (length u.1) 0) refl (eqb u.2.0 0) refl
+  where
+    go : (x : Bool) → eqb u.0 0 ≡ x → (y : Bool) → eqb (length u.1) 0 ≡ y → (z : Bool) → eqb u.2.0 0 ≡ z → Live2 ps held n (P.ended u) W m
+    go false ex y ey z ez = rw (ex) (cs, A, B, D, N, F)
+    go true ex false ey z ez = rw (ex, ey) (cs, A, B, D, N, F)
+    go true ex true ey false ez = rw (ex, ey, ez, ez) (cs, rw (ez) at A, B, D, N, F)
+    go true ex true ey true ez =
+        let A2 : W ++ u.2.1 ≡ (opening ps ++ stdins cs) ++ [] = rw (ez) at A in
+        rw (ex, ey, ez) (cs, sym (append_assoc W u.2.1 stdin_end) ∙ ap (λ q. q ++ stdin_end) (A2 ∙ append-nil (opening ps ++ stdins cs)), B, D, N, λ _. (grind (ex), nil-len (grind (ey))))
+
+live-feed : {ps held W m : List ℕ} {n : ℕ} {u : Slot} → Live2 ps held n u W m → Live2 ps held n (P.feed u) W m
+live-feed {ps = ps} {held = held} {W = W} {m = m} {n = n} {u = u} (cs, A, B, D, N, F) = go (ltb 0 (length u.1) && ltb 0 (E.room u.2)) refl
+  where
+    go : (x : Bool) → (ltb 0 (length u.1) && ltb 0 (E.room u.2)) ≡ x → Live2 ps held n (P.feed u) W m
+    go false e = rw (e) (live-ended {u = u} (cs, A, B, D, N, F))
+    go true e =
+        let d : List ℕ = take 16384 u.1 in
+        let T0 : u.2.0 ≡ 0 = grind (e) in
+        let T1 : u.2.1 ≡ [] = nil-len (grind (e)) in
+        let LD : length d ≤ 16384 = grind (length-take 16384 u.1) in
+        let PD : 0 < length d = grind (e, length-take 16384 u.1) in
+        let G : E.give u.2 d ≡ (0, stdin d) = grind (T0, T1, LD, PD) in
+        let WW : W ≡ opening ps ++ stdins cs = sym (append-nil W) ∙ (rw (T0, T1) at A) ∙ append-nil (opening ps ++ stdins cs) in
+        let v : Slot = (u.0, drop 16384 u.1, (0, stdin d), u.3, u.4, u.5) in
+        let L : Live2 ps held n v W m =
+            (cs ++ [ d ],
+             ap (λ q. q ++ stdin d) WW ∙ append_assoc (opening ps) (stdins cs) (stdin d) ∙ ap (λ q. opening ps ++ q) (sym (stdins-app cs d)) ∙ sym (append-nil (opening ps ++ stdins (cs ++ [ d ]))),
+             pieces-app cs d B PD LD,
+             ap (λ q. q ++ drop 16384 u.1) (joined-app cs d) ∙ append_assoc (joined cs) d (drop 16384 u.1) ∙ ap (λ q. joined cs ++ q) (take-append-drop 16384 u.1) ∙ D,
+             N, λ z. absurd (z refl)) in
+        rw (e, G) (live-ended {u = v} L)
+
+live-wrote : {ps held W m : List ℕ} {n : ℕ} {u : Slot} (k : ℕ) → Live2 ps held n u W m → Live2 ps held n (P.wrote u k) (W ++ take k u.2.1) m
+live-wrote {W = W} {u = u} k (cs, A, B, D, N, F) =
+    live-feed (cs, append_assoc W (take k u.2.1) (drop k u.2.1) ∙ ap (λ x. W ++ x) (take-append-drop k u.2.1) ∙ A, B, D, N, F)
+
+live-content : {ps held W m : List ℕ} {n : ℕ} {u : Slot} (c : List ℕ) → Live2 ps held n u W m → Live2 ps held n (P.content u c) W (m ++ take u.0 c)
+live-content {held = held} {m = m} {u = u} c (cs, A, B, D, N, F) =
+    live-feed (cs, A, B, sym (append_assoc (joined cs) u.1 (take u.0 c)) ∙ ap (λ x. x ++ take u.0 c) D ∙ append_assoc held m (take u.0 c),
+      grind (N, length-append m (take u.0 c), length-take u.0 c), λ z. let q = F z in (grind (q.0), rw (q.0, q.1) refl))
+
+none-drop : (k : ℕ) → (drop {A = ℕ} k [] ≡ []) × (take {A = ℕ} k [] ≡ [])
+none-drop zero = (refl, refl)
+none-drop (suc k) = (refl, refl)
+
+-- Nothing changes what is sent once it was stopped.
+still : (u : Slot) → u.0 ≡ 0 → u.1 ≡ [] → u.2 ≡ (1, []) → ((P.feed u).0 ≡ 0) × ((P.feed u).1 ≡ []) × ((P.feed u).2 ≡ (1, []))
+still u a b c = rw (a, b, c) (refl, refl, refl)
+
+fed-wrote : {ps held W m : List ℕ} {n : ℕ} {u : Slot} (k : ℕ) → Fed2 ps held n u W m → Fed2 ps held n (P.wrote u k) (W ++ take k u.2.1) m
+fed-wrote {u = u} k (inl L) = inl (live-wrote {u = u} k L)
+fed-wrote {W = W} {u = u} k (inr (a, b, c, S)) =
+    let N = none-drop k in
+    let T : take k u.2.1 ≡ [] = rw (c) N.1 in
+    let Z = still (u.0, u.1, E.wrote u.2 k, u.3, u.4, u.5) a b (rw (c, N.0) refl) in
+    rw (T, append-nil W) (inr (Z.0, Z.1, Z.2, S))
+
+fed-content : {ps held W m : List ℕ} {n : ℕ} {u : Slot} (c : List ℕ) → Fed2 ps held n u W m → Fed2 ps held n (P.content u c) W (m ++ take u.0 c)
+fed-content {u = u} c (inl L) = inl (live-content {u = u} c L)
+fed-content {m = m} {u = u} c (inr (a, b, d, S)) =
+    let T : take u.0 c ≡ [] = rw (a) refl in
+    let Z = still (u.0 - length (take u.0 c), u.1 ++ take u.0 c, u.2, u.3, u.4, u.5) (grind (a)) (rw (T, b) refl) d in
+    rw (T, append-nil m) (inr (rw (T) at Z.0, rw (T) at Z.1, rw (T) at Z.2, S))
+
+fed-act : {f : ℕ} {a b : List Exchange} {ps held W m o : List ℕ} {n : ℕ} {hd : Bool} {u : Slot} {o2 : List ℕ} {hd2 : Bool} {u2 : Slot} {ts : List ℕ}
+    → (A : PhpAct f false a o hd u b o2 hd2 u2 ts) → ts ≡ [] → Fed2 ps held n u W m → Fed2 ps held n u2 (W ++ put_of A) m
+fed-act {u = u} (awrote _ _ _ _ _ w) e F = fed-wrote {u = u} (count_of w.call) F
+fed-act {W = W} (afull _ _ _ _ _ _ _) e F = rw (append-nil W) F
+fed-act {W = W} {u = u} (adeaf _ _ _ _ _ _ _) e F = rw (append-nil W) (inr (refl, refl, refl, fed-is {u = u} F))
+fed-act {W = W} (aheard _ _ _ _ _ _ _) e F = rw (append-nil W) F
+fed-act {W = W} (aquiet _ _ _ _ _ _ _) e F = rw (append-nil W) F
+fed-act {W = W} (anext _ _ _ _ _ _) e F = rw (append-nil W) F
+fed-act (ahead _ _ _ _ _ _ _) e F = absurd (grind (e))
+
+live-none : {ps held : List ℕ} {n : ℕ} {u : Slot} → Live2 ps held n u [] [] → Live2 ps held n (P.content u []) [] []
+live-none {ps = ps} {held = held} {n = n} {u = u} L =
+    subst (λ z. Live2 ps held n (P.content u []) [] z) (none-drop u.0).1 (live-content {held = held} {W = []} {m = []} {u = u} [] L)
+
+live-start : (ps held : List ℕ) (n : ℕ) (fl : Bool × Bool × Bool) → Live2 ps held n (start ps held n fl []) [] []
+live-start ps held n fl = go (eqb n 0) refl
+  where
+    B : Live2 ps held n (P.begin ps held n fl) [] []
+    B = live-feed {held = held} {W = []} {m = []} {u = (n, held, E.opened ps, E.begin, [], fl)} ([], sym (append-nil (opening ps)) ∙ sym (append-nil (opening ps ++ [])), refl, sym (append-nil held), grind, λ z. absurd (z refl))
+    pick : Bool → Slot
+    pick x = cond x (P.begin ps held n fl) (P.content (P.begin ps held n fl) [])
+    go : (x : Bool) → eqb n 0 ≡ x → Live2 ps held n (start ps held n fl []) [] []
+    go true e = subst (λ z. Live2 ps held n (pick z) [] []) (sym e) B
+    go false e = subst (λ z. Live2 ps held n (pick z) [] []) (sym e) (live-none {held = held} {u = P.begin ps held n fl} B)
+
+-- PHP's head changes nothing of what is sent.
+head-keeps : (t : ℕ) (u : Slot) (b : List ℕ) → ((P.head2 t u b).1.0 ≡ u.0) × ((P.head2 t u b).1.1 ≡ u.1) × ((P.head2 t u b).1.2 ≡ u.2)
+head-keeps t u b = go (fields_of b) refl
+  where
+    go : (q : Option (List (List ℕ × List ℕ))) → fields_of b ≡ q → ((P.head2 t u b).1.0 ≡ u.0) × ((P.head2 t u b).1.1 ≡ u.1) × ((P.head2 t u b).1.2 ≡ u.2)
+    go None e = (grind (e), grind (e), grind (e))
+    go (Some fs) e = (grind (e), grind (e), grind (e))
+
+fed-same : {ps held W m : List ℕ} {n : ℕ} {u v : Slot} → (v.0 ≡ u.0) × (v.1 ≡ u.1) × (v.2 ≡ u.2) → Fed2 ps held n u W m → Fed2 ps held n v W m
+fed-same (a, b, c) F = rw (a, b, c) F
+
+-- Once the stream is over its state says no more.
+abbrev Way : List ℕ → List ℕ → ℕ → Hup → List ℕ → List ℕ → Type 0
+Way ps held n h W m = ((h.3 ≡ false) × Fed2 ps held n h.1.2 W m) ⊎ ((h.3 ≡ true) × Stdin2 ps held n W m)
+
+way : {s f n : ℕ} {ps held : List ℕ} {fl : Bool × Bool × Bool} {e : ℕ} {d w m : List ℕ} {r : List Resp} {h : Hup}
+    → Trip s f (start ps held n fl []) d r e w m h → Way ps held n h w m
+way {n = n} {ps = ps} {held = held} {fl = fl} (tgo x) = inl (refl, inl (live-start ps held n fl))
+way (tnote h y d r e w m T) = way T
+way {n = n} {ps = ps} {held = held} (tstep g _ _ _ _ _ d r e w m T H) = one H (way T)
+  where
+    over : {h : Hup} → h.3 ≡ false → Way ps held n h w m → Stdin2 ps held n (w ++ []) (m ++ [])
+    over {h = h} q (inl k) = rw (append-nil w, append-nil m) (fed-is {u = h.1.2} k.1)
+    over q (inr k) = absurd (grind (q, k.0))
+    one : {a : List Exchange} {h : Hup} {b : List Exchange} {x : Act} {h2 : Hup} → (H : Hstep g a h b x h2) → Way ps held n h w m → Way ps held n h2 (w ++ took H) (m ++ gave H)
+    one (hnone _ _ _ _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl k)
+    one (hact _ _ _ _ _ _ _ _ _ _ _ _ A) (inl k) = rw (append-nil m) (inl (refl, fed-act A refl k.1))
+    one (hbody _ _ _ up _ _ _ _ _ _ _) (inl k) = rw (append-nil w) (inl (refl, fed-content {u = up.2} _ k.1))
+    one (hhead _ _ _ _ u _ _ t _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl (refl, fed-same {u = u} {v = (P.head2 t (P.next u).1 (P.next u).0.2).1} (head-keeps t (P.next u).1 (P.next u).0.2) k.1))
+    one (hgive _ _ _ _ _ _ _ _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl k)
+    one (hend _ s f u x _ _ _) G = inr (refl, over {h = (s, (f, true, u), [], false, x)} refl G)
+    one (hfail _ _ _ s f u _ wt x _ _ _ _ _) G = inr (refl, over {h = (s, (f, false, u), wt, false, x)} refl G)
+    one (hcut _ _ s f hd u _ wt x _ _) G = inr (refl, over {h = (s, (f, hd, u), wt, false, x)} refl G)
+    one (hleave _ s up wt x _ _) G = inr (refl, over {h = (s, up, wt, false, x)} refl G)
+    one (hnone _ _ _ _ _ _) (inr k) = absurd (grind (k.0))
+    one (hact _ _ _ _ _ _ _ _ _ _ _ _ _) (inr k) = absurd (grind (k.0))
+    one (hbody _ _ _ _ _ _ _ _ _ _ _) (inr k) = absurd (grind (k.0))
+    one (hhead _ _ _ _ _ _ _ _ _ _ _) (inr k) = absurd (grind (k.0))
+    one (hgive _ _ _ _ _ _ _ _ _ _) (inr k) = absurd (grind (k.0))
+
+-- stdin-exact, no-truncated-body: of the n bytes of content still to come after held, PHP-FPM's socket got the records
+-- of what the client sent, in order and nothing else, and the empty record that ends them only after all n.
+pub stdin-exact2 : {s f n e : ℕ} {ps held d w m : List ℕ} {fl : Bool × Bool × Bool} {r : List Resp} {h : Hup}
+    → Trip s f (start ps held n fl []) d r e w m h → Stdin2 ps held n w m
+stdin-exact2 {h = h} T = elim (way T) [ inl k ↦ fed-is {u = h.1.2} k.1 | inr k ↦ k.1 ]
+
+-- ---- Every stream at PHP ----
+
+-- h is on such a way, begun by its own request's lookups, whatever its client, PHP-FPM and the other streams did.
+abbrev pub Tripped : Site → Hup → Type 0
+Tripped site h = (w : Wq) × (a b : List Exchange) × (inf : Info) × (e : Dec) × Settled2 site w a b inf e × (e.0 ≡ 1)
+    × (d : List ℕ) × (r : List Resp) × (n : ℕ) × (k m : List ℕ) × Trip w.0 h.1.0 e.4 d r n k m h
+
+pub data All2 (site : Site) : List Hup → Type 0 where
+  a2nil : All2 site []
+  a2more : (h : Hup) (r : List Hup) → Tripped site h → All2 site r → All2 site (h ∷ r)
+
+all-app : {site : Site} {r : List Hup} {h : Hup} → All2 site r → Tripped site h → All2 site (r ++ [ h ])
+all-app a2nil T = a2more _ _ T a2nil
+all-app (a2more _ _ t A) T = a2more _ _ t (all-app A T)
+
+all-noted : {site : Site} {r : List Hup} → All2 site r → (r2 : List Hup) → bared r2 ≡ bared r → All2 site r2
+all-noted a2nil [] e = a2nil
+all-noted a2nil (x ∷ r2) e = absurd (grind (e))
+all-noted (a2more _ _ _ _) [] e = absurd (grind (e))
+all-noted {site = site} (a2more h r (w, a, b, inf, d0, S, K, d, rs, n, k, m, T) A) (x ∷ r2) e =
+    let Q : x ≡ (h.0, h.1, h.2, h.3, x.4) = grind (e) in
+    a2more x r2 (subst (Tripped site) (sym Q) (w, a, b, inf, d0, S, K, d, rs, n, k, m, tnote h x.4 _ _ _ _ _ T)) (all-noted A r2 (grind (e)))
+
+step-fd : {g : C} {a : List Exchange} {h : Hup} {b : List Exchange} {x : Act} {h2 : Hup} → Hstep g a h b x h2 → h2.1.0 ≡ h.1.0
+step-fd (hnone _ _ _ _ _ _) = refl
+step-fd (hact _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step-fd (hbody _ _ _ _ _ _ _ _ _ _ _) = refl
+step-fd (hhead _ _ _ _ _ _ _ _ _ _ _) = refl
+step-fd (hgive _ _ _ _ _ _ _ _ _ _) = refl
+step-fd (hend _ _ _ _ _ _ _ _) = refl
+step-fd (hfail _ _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step-fd (hcut _ _ _ _ _ _ _ _ _ _ _) = refl
+step-fd (hleave _ _ _ _ _ _ _) = refl
+
+parts : {site : Site} {h : Hup} {r : List Hup} → All2 site (h ∷ r) → Tripped site h × All2 site r
+parts (a2more _ _ T A) = (T, A)
+
+-- Every move of a connection's requests keeps them so: reply-exact2 and stdin-exact2 hold for each stream at PHP.
+pub streams-kept : {site : Site} {g : C} {a b : List Exchange} {p p2 : Ph} {x : Act} → Pm site g a p b x p2 → All2 site p.0 → All2 site p2.0
+streams-kept {site = site} (mstep _ _ h h2 r _ _ H) A = let (T, R) = parts A in a2more h2 r (go H T) R
+  where
+    go : {g : C} {a : List Exchange} {h : Hup} {b : List Exchange} {x : Act} {h2 : Hup} → Hstep g a h b x h2 → Tripped site h → Tripped site h2
+    go {h = h} {x = x} {h2 = h2} H (w, a, b, inf, e, S, K, d, rs, n, k, m, T) =
+        (w, a, b, inf, e, S, K, d ++ body_of x, rs ++ head_of x, n + end_of x, k ++ took H, m ++ gave H,
+          subst (λ z. Trip w.0 z e.4 (d ++ body_of x) (rs ++ head_of x) (n + end_of x) (k ++ took H) (m ++ gave H) h2) (sym (step-fd H)) (tstep _ _ _ _ _ _ _ _ _ _ _ T H))
+streams-kept (mturn _ h r _) A = let (T, R) = parts A in all-app R T
+streams-kept (mnote _ r r2 _ E) A = all-noted A r2 E
+streams-kept (mhang _ _ h r _ _ _) A = (parts A).1
+streams-kept (mpop _ _ _ _ _ _) A = A
+streams-kept (mwait _ _ _ _ _ _) A = A
+streams-kept (mfull _ _ _ _ _ _ _ _ _ _ _) A = A
+streams-kept (mfile _ _ _ _ _ _ _ _ _ _ _ _ _) A = A
+streams-kept (mserved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) A = A
+streams-kept (mown _ _ _ _ _ _ _ _ _ _ _ _ _) A = A
+streams-kept (mdown _ _ _ _ _ _ _ _ _ _ _) A = A
+streams-kept (msized _ _ _ _ _ _ _ _ _ _ M) A = streams-kept M A
+streams-kept (mgone _ _ _ _ _ _) A = A
+streams-kept (mgo prev m1 _ _ w _ r _ inf e f x S K _ _ _ _ _ _) A = all-app A (w, prev, m1, inf, e, S, K, [], [], 0, [], [], tgo x)

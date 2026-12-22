@@ -1,7 +1,7 @@
 // HTTP/2 requests and replies over the connection engine (RFC 9113 §8, H5 part 2): pure; each
 // function is proved equal to its spec in specs/Serve.antt (S below).
 
-use crate::{flag, frame_parse, b2, b4, rst_frame, goaway_frame, headers_frame, data_frame, window_frame};
+use crate::{flag, frame_parse, b2, b4, rst_frame, goaway_frame, headers_frame, continuation_frame, frame_render, data_frame, window_frame};
 use crate::engine::{Eng, Ev, Strm, recv, look, grant, grant_n, finish, with_ph, drop_strm, sub, shutdown, recent};
 use crate::hpack;
 
@@ -26,7 +26,7 @@ pub type Wq = (usize, Vec<u8>, bool, Vec<Fld>, Vec<u8>);
 // The host's source of a file reply: (path, next offset, bytes left, size, seconds, nanoseconds).
 pub type Fsrc = (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>);
 pub type Fp = (usize, Fsrc);
-pub type Fs = Option<(Vec<Wq>, Vec<Fp>, Vec<Vec<u8>>)>;
+pub type Fs = Option<(Vec<Wq>, Vec<Fp>, Vec<Vec<u8>>, Vec<bool>)>;
 // (engine, requests, replies, encoder table size, size update due, recent ids, SETTINGS time, top, decoder,
 // a site's files).
 pub type Conn = (Eng, Vec<Rq>, Vec<Pd>, usize, bool, Vec<usize>, u64, usize, Hp, Fs);
@@ -551,6 +551,16 @@ fn sink_req(fz: &Fs, fs: &[Fld]) -> bool
 }
 
 #[total]
+fn php_done(fs: &[Fld], got: usize) -> bool
+    ensures { result ≡ S.php_done fs.now got }
+{
+    match http::first_named(fs, b"content-length") {
+        None => true,
+        Some(v) => { let (ok, n) = http::php::dval(v); ok && n == got }
+    }
+}
+
+#[total]
 fn sink_done(fs: &[Fld], got: usize) -> bool
     ensures { result ≡ S.sink_done fs.now got }
 {
@@ -581,6 +591,9 @@ fn reply_q(c: Conn, s: usize, now: u64, q: Rq) -> (Vec<u8>, Conn)
 {
     if q.1 { return answer(c, s, now, 9, false); }
     if q.4.3 > 0 {
+        if c.9.is_some() {
+            return if php_done(q.2.as_slice(), q.4.2) { (Vec::new(), c) } else { malformed(c, s) };
+        }
         return if sink_done(q.2.as_slice(), q.4.2) { answer(c, s, now, 2, false) } else { malformed(c, s) };
     }
     let none: Vec<Vec<u8>> = Vec::new();
@@ -598,10 +611,10 @@ fn reply_q(c: Conn, s: usize, now: u64, q: Rq) -> (Vec<u8>, Conn)
                     let (e, rq, p, enc, due, seen, t0, top, hp, fz) = c;
                     match fz {
                         None => (Vec::new(), (e, rq, p, enc, due, seen, t0, top, hp, None)),
-                        Some((ws, ps, ns)) => {
+                        Some((ws, ps, ns, fl)) => {
                             let mut ws2 = ws;
                             ws2.push((s, path, h, q.2, hn));
-                            (Vec::new(), (e, rq, p, enc, due, seen, t0, top, hp, Some((ws2, ps, ns))))
+                            (Vec::new(), (e, rq, p, enc, due, seen, t0, top, hp, Some((ws2, ps, ns, fl))))
                         }
                     }
                 }
@@ -622,10 +635,62 @@ fn complete(c: Conn, s: usize, now: u64) -> (Vec<u8>, Conn)
     }
 }
 
+// PHP-PLAN.md D13: a request to a site with PHP: (path, HEAD, its request line and fields as HTTP/1.1 has
+// them, host name).
+#[total]
+fn php_want(fz: &Fs, end: usize, fs: &[Fld]) -> Option<(Vec<u8>, bool, Vec<Fld>, Vec<u8>)>
+    ensures { result ≡ S.php_want fz.now end fs.now }
+{
+    let f = match fz { None => { return None; } Some(f) => f };
+    if f.3.len() == 0 { return None; }
+    let (ps, n) = match walk(fs) { None => { return None; } Some(w) => w };
+    if ps.0 == 0 { return None; }
+    let rs = fs.split_at(n).1;
+    let m = fs[ps.0 - 1].1.as_slice();
+    if m == b"CONNECT" { return None; }
+    if ps.1 == 0 || ps.2 == 0 { return None; }
+    let p = fs[ps.2 - 1].1.as_slice();
+    if !((p.len() > 0 && p[0] == 47) || p == b"*") { return None; }
+    let a: Option<&[u8]>;
+    if ps.3 == 0 {
+        a = http::first_named(rs, b"host");
+    } else {
+        let x = fs[ps.3 - 1].1.as_slice();
+        match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+        a = Some(x);
+    }
+    let good = http::count_named(rs, b"host") <= 1 && match a { None => true, Some(x) => http::is_host_value(x) };
+    if !good || (end == 1 && !cl_ok(rs, 0)) { return None; }
+    http::preq::h2_php(f.2.as_slice(), f.3.as_slice(), m, p, a, rs)
+}
+
+// The request waits for the host; its body, if it has not ended, streams.
+#[total]
+fn to_php(c: Conn, now: u64, s: usize, end: usize, kept: Vec<Fld>, w: (Vec<u8>, bool, Vec<Fld>, Vec<u8>)) -> Conn
+    ensures { result ≡ S.to_php c now s end kept w }
+{
+    let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
+    let mut q2 = q;
+    if end != 1 { q2.push((s, false, kept, 0, (Vec::new(), now, 0, 1))); }
+    let f2 = match fz {
+        None => None,
+        Some((ws, ps, ns, fl)) => {
+            let mut ws2 = ws;
+            ws2.push((s, w.0, w.1, w.2, w.3));
+            Some((ws2, ps, ns, fl))
+        }
+    };
+    (e, q2, p, enc, due, seen, t0, s, hp, f2)
+}
+
 #[total]
 fn open_rq(c: Conn, now: u64, s: usize, end: usize, big: bool, kept: Vec<Fld>) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.open_kept c now s end big kept) }
 {
+    match php_want(&c.9, end, kept.as_slice()) {
+        None => {}
+        Some(w) => { return (Vec::new(), to_php(c, now, s, end, kept, w)); }
+    }
     let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
     let mode = if sink_req(&fz, kept.as_slice()) { 1 } else { 0 };
     let mut q2 = q;
@@ -694,6 +759,23 @@ fn bump(b: usize, n: usize) -> usize
     if b > BODY_MAX || n > BODY_MAX { BODY_MAX + 1 } else if b + n < BODY_MAX + 1 { b + n } else { BODY_MAX + 1 }
 }
 
+const PHP_MAX: usize = 9223372036854775807;
+
+#[total]
+fn cap_of(fz: &Fs) -> usize
+    ensures { result ≡ S.cap_of fz.now }
+{
+    match fz { None => http::STREAM_MAX, Some(_) => PHP_MAX }
+}
+
+#[total]
+fn got_to(m: usize, g: usize, n: usize) -> usize
+    requires { m ≤ 9223372036854775807 }
+    ensures { result ≡ S.got_to m g n }
+{
+    if g > m || n > m - g { m + 1 } else { g + n }
+}
+
 #[total]
 fn got_add(g: usize, n: usize) -> usize
     ensures { result ≡ S.got_add g n }
@@ -719,8 +801,9 @@ fn add_len(s: usize, n: usize, qs: Vec<Rq>) -> Vec<Rq>
 }
 
 #[total]
-fn push_q(s: usize, b: &[u8], qs: Vec<Rq>) -> Vec<Rq>
-    ensures { result ≡ S.push_q s b.now qs }
+fn push_q(m: usize, s: usize, b: &[u8], qs: Vec<Rq>) -> Vec<Rq>
+    requires { m ≤ 9223372036854775807 }
+    ensures { result ≡ S.push_q m s b.now qs }
 {
     let mut out: Vec<Rq> = Vec::new();
     let mut hit = false;
@@ -730,7 +813,7 @@ fn push_q(s: usize, b: &[u8], qs: Vec<Rq>) -> Vec<Rq>
             let (bs, t, g, mode) = k;
             let mut bs2 = bs;
             bs2.extend_from_copies(b);
-            out.push((id, big, fs, n, (bs2, t, got_add(g, b.len()), mode)));
+            out.push((id, big, fs, n, (bs2, t, got_to(m, g, b.len()), mode)));
             hit = true;
         } else {
             out.push((id, big, fs, n, k));
@@ -891,12 +974,14 @@ fn on_body(c: Conn, now: u64, s: usize, end: usize, b: &[u8]) -> (Vec<u8>, Conn)
     if mode == 1 {
         if over_conn(c.1.as_slice(), n) { return cut(c, 3); }
         if n > WINDOW || ql > WINDOW - n { return sreset(c, s, 3, n); }
-        if g > http::STREAM_MAX || n > http::STREAM_MAX - g {
+        let m = cap_of(&c.9);
+        if g > m || n > m - g {
+            if c.9.is_some() { return sreset(c, s, 1, n); }
             let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
             return once((e, to_once(s, n, q), p, enc, due, seen, t0, top, hp, fz), now, s, end, ql + n);
         }
         let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
-        let c2 = (e, push_q(s, b, q), p, enc, due, seen, t0, top, hp, fz);
+        let c2 = (e, push_q(m, s, b, q), p, enc, due, seen, t0, top, hp, fz);
         if end == 1 { return finish_rq(c2, s, now); }
         return (Vec::new(), c2);
     }
@@ -1083,13 +1168,13 @@ pub fn next_want(c: Conn) -> (Option<Wq>, Conn)
     let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
     match fz {
         None => (None, (e, q, p, enc, due, seen, t0, top, hp, None)),
-        Some((ws, ps, ns)) => {
+        Some((ws, ps, ns, fl)) => {
             let mut first: Option<Wq> = None;
             let mut rest: Vec<Wq> = Vec::new();
             for w in ws {
                 if first.is_none() { first = Some(w); } else { rest.push(w); }
             }
-            (first, (e, q, p, enc, due, seen, t0, top, hp, Some((rest, ps, ns))))
+            (first, (e, q, p, enc, due, seen, t0, top, hp, Some((rest, ps, ns, fl))))
         }
     }
 }
@@ -1134,10 +1219,10 @@ fn add_fp(st: &Eng, fz: Fs, p: Fp) -> Fs
 {
     match fz {
         None => None,
-        Some((ws, ps, ns)) => {
+        Some((ws, ps, ns, fl)) => {
             let mut ps2 = ps;
             ps2.push(p);
-            Some((ws, live_f(st, ps2), ns))
+            Some((ws, live_f(st, ps2), ns, fl))
         }
     }
 }
@@ -1264,7 +1349,7 @@ fn fp_find(s: usize, ps: &[Fp]) -> Option<(u64, u64)>
 fn fs_drop(s: usize, fz: Fs) -> Fs
     ensures { result ≡ S.fs_drop s fz }
 {
-    match fz { None => None, Some((ws, ps, ns)) => Some((ws, drop_fp(s, ps), ns)) }
+    match fz { None => None, Some((ws, ps, ns, fl)) => Some((ws, drop_fp(s, ps), ns, fl)) }
 }
 
 // A piece that cannot be read: RST_STREAM INTERNAL_ERROR, the stream and its file reply dropped.
@@ -1297,7 +1382,7 @@ fn give_f(c: Conn, s: usize, b: &[u8], off: u64, left: u64) -> (Vec<u8>, Conn)
     if (n as u64) == left {
         return (data_frame(s, true, b), (finish(g, s), q, p, enc, due, seen, t0, top, hp, fs_drop(s, fz)));
     }
-    let f2 = match fz { None => None, Some((ws, ps, ns)) => Some((ws, adv_fp(s, n, ps), ns)) };
+    let f2 = match fz { None => None, Some((ws, ps, ns, fl)) => Some((ws, adv_fp(s, n, ps), ns, fl)) };
     (data_frame(s, false, b), (g, q, p, enc, due, seen, t0, top, hp, f2))
 }
 
@@ -1315,6 +1400,108 @@ pub fn give(c: Conn, s: usize, b: &[u8]) -> (Vec<u8>, Conn)
         None => (Vec::new(), c),
         Some((off, left)) => give_f(c, s, b, off, left),
     }
+}
+
+// ---- Replies whose content comes in parts (PHP-PLAN.md P5) ----
+
+// A field block of any length: HEADERS, then CONTINUATION frames when it is over one frame.
+#[total]
+fn head_frames(s: usize, b: &[u8]) -> Vec<u8>
+    ensures { result ≡ render_all (S.head_frames s b.now) }
+{
+    let n = b.len();
+    if n <= MAX_FRAME { return headers_frame(s, false, b); }
+    let mut out = frame_render(1, 0, s, b.split_at(MAX_FRAME).0);
+    let mut rest = b.split_at(MAX_FRAME).1;
+    let mut k = (n - MAX_FRAME - 1) / MAX_FRAME;
+    while k > 0 && rest.len() >= MAX_FRAME {
+        out.extend_from_copies(continuation_frame(s, false, rest.split_at(MAX_FRAME).0).as_slice());
+        rest = rest.split_at(MAX_FRAME).1;
+        k -= 1;
+    }
+    out.extend_from_copies(continuation_frame(s, true, rest).as_slice());
+    out
+}
+
+#[total]
+fn may_send(e: &Eng, s: usize) -> bool
+    ensures { result ≡ E.sendable (E.look s e.now.9).0 }
+{
+    let a = look(e.9.as_slice(), s).0;
+    a == 1 || a == 2
+}
+
+// The head of a reply on stream s; its content follows through pgive and pfin.
+#[total]
+pub fn phead(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>)) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.phead c s r) }
+{
+    if !may_send(&c.0, s) { return (Vec::new(), c); }
+    let fs = r_fields(r.0.as_slice(), r.2.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    (head_frames(s, b.as_slice()), (e, q, p, enc, false, seen, t0, top, hp, fz))
+}
+
+// How many of n bytes may go on stream s now.
+#[total]
+pub fn room(c: &Conn, s: usize, n: usize) -> usize
+    ensures { result ≡ E.grant_n c.now.0 s n }
+{
+    grant_n(&c.0, s, n)
+}
+
+// One DATA frame of the content; bytes the windows do not allow reset the stream.
+#[total]
+pub fn pgive(c: Conn, s: usize, b: &[u8]) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pgive c s b.now) }
+{
+    if !may_send(&c.0, s) { return (Vec::new(), c); }
+    let n = b.len();
+    if !(n > 0 && grant_n(&c.0, s, n) == n) { return sreset(c, s, 2, 0); }
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_, g) = grant(e, s, n);
+    (data_frame(s, false, b), (g, q, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// The content is whole: END_STREAM, and RST_STREAM NO_ERROR when the client is still sending (D18).
+#[total]
+pub fn pfin(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pfin c s) }
+{
+    if !may_send(&c.0, s) { return (Vec::new(), c); }
+    let mut out = data_frame(s, true, b"");
+    if look(c.0.9.as_slice(), s).0 == 1 {
+        let (r, c2) = sreset(c, s, 0, 0);
+        out.extend_from_copies(r.as_slice());
+        return (out, c2);
+    }
+    let (ql, _g, _mode) = sk_len(s, c.1.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_hit, others) = pick(s, q);
+    if ql > 0 { out.extend_from_copies(window_frame(0, ql).as_slice()); }
+    (out, (finish(e, s), others, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// The host answers s itself: what its body held is given back, and the rest is as it comes (D14).
+#[total]
+pub fn pdrop(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pdrop c s) }
+{
+    let (ql, _g, mode) = sk_len(s, c.1.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_hit, others) = pick(s, q);
+    (credit(s, if mode == 1 { 0 } else { 1 }, ql), (e, others, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// The content cannot be made whole: RST_STREAM INTERNAL_ERROR.
+#[total]
+pub fn pcut(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pcut c s) }
+{
+    if may_send(&c.0, s) { sreset(c, s, 2, 0) } else { (Vec::new(), c) }
 }
 
 // ---- One step ----
@@ -1480,8 +1667,44 @@ pub fn start() -> Conn
 
 // The first state of a connection to a site.
 #[total]
-pub fn start_site(ns: Vec<Vec<u8>>) -> Conn
-    ensures { result ≡ S.cstart_site ns }
+pub fn start_site(ns: Vec<Vec<u8>>, fl: Vec<bool>) -> Conn
+    ensures { result ≡ S.cstart_site ns fl }
 {
-    (crate::engine::start(), Vec::new(), Vec::new(), 4096, false, Vec::new(), 0, 0, (Vec::new(), 0, 4096), Some((Vec::new(), Vec::new(), ns)))
+    (crate::engine::start(), Vec::new(), Vec::new(), 4096, false, Vec::new(), 0, 0, (Vec::new(), 0, 4096), Some((Vec::new(), Vec::new(), ns, fl)))
+}
+
+// Whether the server may still send on stream s (P5).
+#[total]
+pub fn can_send(c: &Conn, s: usize) -> bool
+    ensures { result ≡ E.sendable (E.look s c.now.0.9).0 }
+{
+    may_send(&c.0, s)
+}
+
+// The host answers s itself with the http crate's reply k (P5).
+#[total]
+pub fn pserve(c: Conn, s: usize, now: u64, k: u8, hd: bool) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.fanswer c s (S.h2_resp now k hd) ([], 0, 0, 0, 0, 0, [])) }
+{
+    let (o, c2) = answer(c, s, now, k, hd);
+    let mut out = o;
+    let (o2, c3) = pump(c2);
+    out.extend_from_copies(o2.as_slice());
+    (out, c3)
+}
+
+// Whether more of s's content may come for its handler (P5).
+#[total]
+pub fn more_of(c: &Conn, s: usize) -> bool
+    ensures { result ≡ eqb (S.sk_of s c.now.1).3 1 }
+{
+    sk_len(s, c.1.as_slice()).2 == 1
+}
+
+// How many bytes of its content stream s holds for its handler (P5).
+#[total]
+pub fn held(c: &Conn, s: usize) -> usize
+    ensures { result ≡ length (S.sk_of s c.now.1).0 }
+{
+    sk_len(s, c.1.as_slice()).0
 }

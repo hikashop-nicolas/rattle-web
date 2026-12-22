@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """tlsweb passing HTTP/1.1 requests to a real PHP-FPM (PHP-PLAN.md P4), and to a stub responder for what PHP cannot do.
 
-  python3 tests/tlsweb_php.py TLSWEB [FPM_IMAGE [CHECK_IMAGE]]
+  python3 tests/tlsweb_php.py TLSWEB [FPM_IMAGE [CHECK_IMAGE [PART...]]]
 
-Runs on a host with Docker: one throwaway container with PHP-FPM and one with tlsweb and the client, no network,
-sharing the document root and the socket's folder in two volumes that are removed at the end. The second container runs
-this same file with "client". One PASS or FAIL line per check; exit 1 if any fails. Takes about 70 s: the 60 s limit of
-a silent PHP (504) is one of the checks.
+Runs on a host with Docker, in four parts at the same time (PARTS). Each part has one throwaway container with PHP-FPM
+and one with tlsweb and the client, no network, sharing the document root and the socket's folder in two volumes that
+are removed at the end. The second container runs this same file with "client". One PASS or FAIL line per check; exit 1
+if any fails. Takes about 70 s: the 60 s limit of a silent PHP (504) is one of the checks.
 """
 import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.parse
 
@@ -80,25 +80,36 @@ SCRIPTS = {
 
 # ---- the host side ----
 
-def driver(argv):
+def driver(argv, parts=None, script="tlsweb_php.py"):
+    """Each part runs in its own pair of containers, all at the same time."""
     tlsweb = os.path.abspath(argv[0])
     fpm = (argv[1] if len(argv) > 1 else "") or FPM
     image = argv[2] if len(argv) > 2 else CHECK
+    names = argv[3:] or list(parts or PARTS)
+    codes = {}
+    ts = [threading.Thread(target=lambda n=n: codes.update({n: pair(n, tlsweb, fpm, image, script)})) for n in names]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    return max(codes.get(n, 1) for n in names)
+
+
+def pair(part, tlsweb, fpm, image, script):
     here = os.path.dirname(os.path.abspath(__file__))
-    tag = f"rwphp4-{os.getpid()}"
+    tag = f"rwphp-{os.getpid()}-{part}"
     run = lambda *a, **k: subprocess.run(["docker", *a], check=True, stdout=subprocess.DEVNULL, **k)
     www, sock = f"{tag}-www", f"{tag}-run"
+    code = 1
     try:
         run("volume", "create", www)
         run("volume", "create", sock)
         mounts = ["-v", f"{www}:/srv", "-v", f"{sock}:/run/fpm"]
-        run("run", "--rm", "--network", "none", *mounts, "-v", f"{here}:/t:ro", image, "python3", "/t/tlsweb_php.py", "files")
+        run("run", "--rm", "--network", "none", *mounts, "-v", f"{here}:/t:ro", image, "python3", "-B", f"/t/{script}", "files")
         run("run", "-d", "--name", f"{tag}-fpm", "--network", "none", *mounts, fpm, "sh", "-c",
             "cp /run/fpm/pools.conf /usr/local/etc/php-fpm.d/zz.conf; rm -f /usr/local/etc/php-fpm.d/www.conf "
             "/usr/local/etc/php-fpm.d/docker.conf /usr/local/etc/php-fpm.d/zz-docker.conf; exec php-fpm -F")
         code = subprocess.run(["docker", "run", "--rm", "--name", f"{tag}-web", "--network", "none", *mounts,
                                "-v", f"{here}:/t:ro", "-v", f"{tlsweb}:/rel/tlsweb:ro", image,
-                               "timeout", "400", "python3", "/t/tlsweb_php.py", "client", "/rel/tlsweb"]).returncode
+                               "timeout", "400", "python3", "-B", f"/t/{script}", "client", "/rel/tlsweb", part]).returncode
         if code:
             subprocess.run(["docker", "logs", "--tail", "20", f"{tag}-fpm"])
     finally:
@@ -296,7 +307,7 @@ def stub(path):
     threading.Thread(target=loop, daemon=True).start()
 
 
-def client(binary):
+def client(binary, part, parts=None):
     os.makedirs("/config", exist_ok=True); os.makedirs("/certs", exist_ok=True); os.makedirs("/run/stub", exist_ok=True)
     os.makedirs("/opt/stub", exist_ok=True)
     for n in STUBS: open(f"/opt/stub/{n}.php", "w").write("<?php")
@@ -320,20 +331,21 @@ def client(binary):
         time.sleep(.05)
     web = subprocess.Popen([binary])
     try:
-        run(web)
+        (parts or PARTS)[part](web)
+        time.sleep(.3)
+        fds = os.listdir(f"/proc/{web.pid}/fd")
+        check(f"no descriptor is left behind ({part})", len(fds) < 40, len(fds))
     finally:
-        check("the server is still running", web.poll() is None, web.returncode)
+        check(f"the server is still running ({part})", web.poll() is None, web.returncode)
         web.kill()
 
 
-def run(web):
-    text = lambda path, **k: ask(path, **k).body
-    # The 64 places at PHP, taken by requests nobody answers: 504 after 60 s, and 503 for one that waits 5 s.
-    hang, waited = [], []
+text = lambda path, **k: ask(path, **k).body
+sums = lambda b: b"%d:%s:%d" % (len(b), hashlib.sha256(b).hexdigest().encode(), len(b))
+s = lambda n: ask(f"/{n}.php", host="stub.example.com")
 
-    def hold():
-        t0 = time.time(); r = ask("/hang.php", host="stub.example.com"); hang.append((r.code, time.time() - t0))
 
+def dispatch(web):
     # ---- dispatch ----
     r = ask("/hello.php")
     check("a script answers", (r.code, r.body) == (200, b"hello from php"), (r.head, r.body))
@@ -390,8 +402,8 @@ def run(web):
     e = json.loads(text("/env.php", method="POST", body=b"abc", extra="Content-Type: text/x\r\n"))
     check("CONTENT_TYPE and CONTENT_LENGTH with content", (e.get("CONTENT_TYPE"), e.get("CONTENT_LENGTH")) == ("text/x", "3"), (e.get("CONTENT_TYPE"), e.get("CONTENT_LENGTH")))
 
-    # ---- bodies ----
-    sums = lambda b: b"%d:%s:%d" % (len(b), hashlib.sha256(b).hexdigest().encode(), len(b))
+
+def bodies(web):
     for n in (0, 1, 16383, 16384, 16385, 1 << 20, 8 << 20):
         b = os.urandom(n); r = ask("/sha.php", "POST", body=b)
         check(f"a body of {n} bytes", (r.code, r.body) == (200, sums(b)), (r.head, r.body))
@@ -450,7 +462,8 @@ def run(web):
           and r.body == b"".join(bytes([97 + i % 26]) * 1048576 for i in range(32)), (r.head, len(r.body)))
     check("the server did not hold it", held < 40000 and rss(web.pid) < 40000, (held, rss(web.pid)))
 
-    # ---- replies ----
+
+def replies(web):
     r = ask("/drip.php"); check("300 flushes", r.body == b"".join(b"%d," % i for i in range(300)) and not r.cut, r.body[-40:])
     r = ask("/status.php"); check("PHP's status", (r.code, r.get(b"x-test"), r.body) == (404, b"one", b"not here"), r.head)
     r = ask("/redirect.php"); check("Location gives 302", (r.code, r.get(b"location")) == (302, b"https://rattle-web.example.com/new"), r.head)
@@ -472,8 +485,8 @@ def run(web):
     r = ask("/head16k.php?n=16400"); check("a header block over 16 KiB is 502", r.code == 502, r.head[:200])
     for n in (204, 304):
         with dial() as t:
-            t.sendall(req(f"/n{n}.php") + req("/hello.php")); r = Reply(t); s = Reply(t, buf=r.more)
-        check(f"{n} has no body", r.code == n and r.get(b"transfer-encoding") is None and s.body == b"hello from php", (r.head, s.head))
+            t.sendall(req(f"/n{n}.php") + req("/hello.php")); r = Reply(t); nxt = Reply(t, buf=r.more)
+        check(f"{n} has no body", r.code == n and r.get(b"transfer-encoding") is None and nxt.body == b"hello from php", (r.head, nxt.head))
         want = None if n == 204 else b"9"
         check(f"PHP's Content-Length on a {n}: {'dropped' if n == 204 else 'kept'}", r.get(b"content-length") == want, r.head)
     with dial() as t:
@@ -500,7 +513,6 @@ def run(web):
     check("one PHP worker serves six clients", out == [b"one at a time"] * 6, out)
 
     # ---- the stub ----
-    s = lambda n: ask(f"/{n}.php", host="stub.example.com")
     r = s("good"); check("stub: a good reply", (r.code, r.body) == (200, b"stub"), r.head)
     r = s("bytes"); check("stub: byte by byte", (r.code, r.body) == (200, b"in pieces"), (r.head, r.body))
     for n in ("badver", "barecr", "s100", "s103", "nohead", "eof"):
@@ -512,6 +524,25 @@ def run(web):
     r = s("stderr2"); check("stub: STDERR over 64 KiB cuts the reply", r.cut or r.code == 502, (r.head, r.body))
     r = s("overload"); check("stub: OVERLOADED is 503", r.code == 503, r.head)
     r = s("latecut"); check("stub: an end without END_REQUEST cuts the reply", r.cut, (r.head, r.body))
+
+
+def places(web):
+    # The 64 places at PHP, taken by requests nobody answers: 504 after 60 s, and 503 for one that waits 5 s.
+    hang = []
+
+    def hold():
+        t0 = time.time(); r = ask("/hang.php", host="stub.example.com"); hang.append((r.code, time.time() - t0))
+
+    ts = [threading.Thread(target=hold) for _ in range(64)]
+    for t in ts: t.start()
+    time.sleep(2)
+    t0 = time.time(); r = ask("/hello.php"); w = time.time() - t0
+    check("no place at PHP: 503 after 5 s", r.code == 503 and 4 <= w <= 9, (r.code, w))
+    t0 = time.time(); r = ask("/style.css"); check("files go on meanwhile", r.body == b"body{}\n" and time.time() - t0 < 1, r.head)
+    t0 = time.time(); r = ask("/missing.php"); check("so do the server's own replies", r.code == 404 and time.time() - t0 < 1, r.head)
+    for t in ts: t.join()
+    check("a silent PHP is 504 after 60 s", len(hang) == 64 and all(c == 504 and 58 <= w <= 70 for c, w in hang), sorted(hang)[:3] + sorted(hang)[-3:])
+    r = ask("/hello.php"); check("the places are free again", r.body == b"hello from php", r.head)
 
     # ---- the CPU many small records cost: each limit is a few times what was measured (PHP-PLAN.md D29) ----
     def cost(n, size):
@@ -526,36 +557,8 @@ def run(web):
         check(f"CPU of {name}: at most {limit} times that of large records", x <= limit * y and y < 1e9, f"{x:.1f} ms against {y:.1f} ms")
         print(f"     {x:.1f} ms against {y:.1f} ms", flush=True)
 
-    # ---- HTTP/2 has no PHP yet (P5): no source over it ----
-    c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c2.check_hostname = False; c2.verify_mode = ssl.CERT_NONE; c2.set_alpn_protocols(["h2"])
-    with c2.wrap_socket(socket.create_connection(("127.0.0.1", 8443), timeout=10), server_hostname=None) as t:
-        path = b"/hello.php"
-        hp = b"\x82\x87\x04" + bytes([len(path)]) + path + b"\x01\x09localhost"
-        t.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0" + len(hp).to_bytes(3, "big") + b"\1\5\0\0\0\1" + hp)
-        t.settimeout(2); b = b""
-        try:
-            while d := t.recv(65536): b += d
-        except OSError: pass
-    st = None
-    while len(b) >= 9:
-        n = int.from_bytes(b[:3], "big")
-        if b[3] == 1: st = b[9]
-        b = b[9 + n:]
-    check("HTTP/2: a script is 404 (:status index 13), never its source", st == 0x8d, st)
 
-    # ---- the 64 places, the 5 s wait and the 60 s limit ----
-    ts = [threading.Thread(target=hold) for _ in range(64)]
-    for t in ts: t.start()
-    time.sleep(2)
-    t0 = time.time(); r = ask("/hello.php"); w = time.time() - t0
-    check("no place at PHP: 503 after 5 s", r.code == 503 and 4 <= w <= 9, (r.code, w))
-    t0 = time.time(); r = ask("/style.css"); check("files go on meanwhile", r.body == b"body{}\n" and time.time() - t0 < 1, r.head)
-    t0 = time.time(); r = ask("/missing.php"); check("so do the server's own replies", r.code == 404 and time.time() - t0 < 1, r.head)
-    for t in ts: t.join()
-    check("a silent PHP is 504 after 60 s", len(hang) == 64 and all(c == 504 and 58 <= w <= 70 for c, w in hang), sorted(hang)[:3] + sorted(hang)[-3:])
-    r = ask("/hello.php"); check("the places are free again", r.body == b"hello from php", r.head)
-    fds = os.listdir(f"/proc/{web.pid}/fd")
-    check("no descriptor is left behind", len(fds) < 40, len(fds))
+PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "places": places}
 
 
 if __name__ == "__main__":
@@ -563,5 +566,5 @@ if __name__ == "__main__":
     if not a: raise SystemExit(__doc__)
     if a[0] == "files": files(); raise SystemExit
     if a[0] == "client":
-        client(a[1]); print(f"{checks[0]} passed, {checks[1]} failed"); raise SystemExit(1 if checks[1] else 0)
+        client(a[1], a[2]); print(f"{checks[0]} passed, {checks[1]} failed ({a[2]})"); raise SystemExit(1 if checks[1] else 0)
     raise SystemExit(driver(a))

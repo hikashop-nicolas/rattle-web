@@ -5,11 +5,13 @@ from RattleGenerated.Prelude use
 from native.List use get_or
 from Rattle.h2.specs use
     render_all, frame_parse, payload, flag, b2, b4, be4, Fr, MAX_FRAME, MAX_LIST, PROTOCOL_ERROR, INTERNAL_ERROR, COMPRESSION_ERROR,
-    SETTINGS_TIMEOUT, HEADERS, SETTINGS, END_STREAM, END_HEADERS, ACK, DATA, FLOW_CONTROL_ERROR
+    SETTINGS_TIMEOUT, HEADERS, CONTINUATION, NO_ERROR, SETTINGS, END_STREAM, END_HEADERS, ACK, DATA, FLOW_CONTROL_ERROR
 from Rattle.h2.specs.Engine use
     St, Ev, start, recv, look, f_goaway, f_rst, f_wu, cwun, with_ph, drop_strm, grant, grant_n, finish, sendable, smaller, shutdown, recent
 from Rattle.h2.specs.Hpack use hdecode, hencode, tsize, esize
 from Rattle.http.specs.Site use site_route, hname
+from Rattle.http.specs.Preq use h2_php
+from Rattle.http.specs.Php use drun
 from Rattle.http.specs use
     Req, Resp, reply_req, sent, dated, cached, out_resp, imf, stamp, tchar, eq_bytes, count_named, first_named, host_value,
     digits, dec_from, body_max, lower, year_now, stream_max, dec_big
@@ -300,7 +302,7 @@ Pd = ℕ × List ℕ
 -- A site's files (STATIC-PLAN.md D7), 9 below: None without a site. With one, the requests the host
 -- answers after its lookup (stream, path, HEAD, fields, host name), the file replies being sent (stream,
 -- and the host's source: path, next offset, bytes left, size, seconds, nanoseconds, host name), and the
--- names the site's config gives (HOSTS-PLAN.md H6).
+-- names the site's config gives (HOSTS-PLAN.md H6); then which sites have PHP, the default one first (none: no flag).
 abbrev pub Wq : Type 0
 Wq = ℕ × List ℕ × Bool × List Fld × List ℕ
 
@@ -311,7 +313,7 @@ abbrev pub Fp : Type 0
 Fp = ℕ × Fsrc
 
 abbrev pub Fs : Type 0
-Fs = Option (List Wq × List Fp × List (List ℕ))
+Fs = Option (List Wq × List Fp × List (List ℕ) × List Bool)
 
 abbrev pub C : Type 0
 C = St × List Rq × List Pd × ℕ × Bool × List ℕ × ℕ × ℕ × Hp × Fs
@@ -323,8 +325,8 @@ abbrev pub cstart : C
 cstart = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE), None)
 
 -- The first state of a connection to a site whose config gives the names ns.
-abbrev pub cstart_site : List (List ℕ) → C
-cstart_site ns = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE), Some ([], [], ns))
+abbrev pub cstart_site : List (List ℕ) → List Bool → C
+cstart_site ns fl = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE), Some ([], [], ns, fl))
 
 -- The names of a connection's site, none without one.
 abbrev pub cnames : C → List (List ℕ)
@@ -378,7 +380,7 @@ h2_want ns fs blen = elim (req_h2 fs) [
 abbrev pub park : C → ℕ → Rq → Option Fs
 park c s q = elim c.9 [
     None ↦ None
-  | Some f ↦ elim (h2_want f.2 q.2 q.3) [ None ↦ None | Some w ↦ Some (Some (f.0 ++ ((s, w.0, w.1, q.2, w.2) ∷ []), f.1, f.2)) ] ]
+  | Some f ↦ elim (h2_want f.2 q.2 q.3) [ None ↦ None | Some w ↦ Some (Some (f.0 ++ ((s, w.0, w.1, q.2, w.2) ∷ []), f.1, f.2, f.3)) ] ]
 
 -- ---- The test sink (BODIES-PLAN.md D16) ----
 
@@ -411,15 +413,23 @@ sink_req z fs = elim z [
 abbrev pub sink_done : List Fld → ℕ → Bool
 sink_done fs got = elim (first_named fs w_content_length) [ None ↦ true | Some v ↦ eqb (dec_big 0 v) got ]
 
+-- The same for PHP, whose lengths go up to 2^63 - 1 (PHP-PLAN.md D13).
+abbrev pub php_done : List Fld → ℕ → Bool
+php_done fs got = elim (first_named fs w_content_length) [
+    None ↦ true | Some v ↦ (drun (true, 0) v).0 && eqb (drun (true, 0) v).1 got ]
+
 -- The request of stream s, and the others.
 abbrev pub pick : ℕ → List Rq → Option Rq × List Rq
 pick s [] = (None, [])
 pick s (q ∷ qs) = cond (eqb q.0 s) (Some q, qs) ((pick s qs).0, q ∷ (pick s qs).1)
 
--- The reply to request q on stream s, whose entry is already gone from c.
+-- The reply to request q on stream s, whose entry is already gone from c. A body for PHP that ends as its
+-- Content-Length says gives nothing here: PHP's reply comes through phead, pgive and pfin.
 abbrev pub reply_q : C → ℕ → ℕ → Rq → R
 reply_q c s now q = cond q.1 (answer c s (h2_resp now 9 false))
-    (cond (ltb 0 q.4.3) (cond (sink_done q.2 q.4.2) (answer c s (h2_resp now 2 false)) (malformed c s))
+    (cond (ltb 0 q.4.3) (elim c.9 [
+        None ↦ cond (sink_done q.2 q.4.2) (answer c s (h2_resp now 2 false)) (malformed c s)
+      | Some f ↦ cond (php_done q.2 q.4.2) ([], c) (malformed c s) ])
     (elim (h2_answer (cnames c) q.2 q.3 (year_now now)) [
         None ↦ malformed c s
       | Some a ↦ elim (park c s q) [ None ↦ answer c s (h2_resp now a.0 a.1) | Some f ↦ ([], with_fs c f) ] ]))
@@ -456,16 +466,36 @@ abbrev pub new_rq : C → ℕ → ℕ → List Fld → Rq
 new_rq c now s fs = (s, big_list fs, cond (big_list fs) [] fs, 0,
     ([], now, 0, cond (sink_req c.9 (cond (big_list fs) [] fs)) 1 0))
 
+-- PHP-PLAN.md D13: a request to a site with PHP waits for the host from its head on, its body (e is not 1)
+-- streaming: (path, HEAD, its request line and fields as HTTP/1.1 has them, host name).
+abbrev pub php_want : Fs → ℕ → List Fld → Option (List ℕ × Bool × List Fld × List ℕ)
+php_want None e fs = None
+php_want (Some f) e fs = cond (eqb (length f.3) 0) None (elim (req_h2 fs) [
+    None ↦ None
+  | Some r ↦ cond (auth_ok r && (not (eqb e 1) || cl_ok r.3 0)) (h2_php f.2 f.3 r) None ])
+
+abbrev pub push_w : Fs → Wq → Fs
+push_w None w = None
+push_w (Some f) w = Some (f.0 ++ (w ∷ []), f.1, f.2, f.3)
+
+abbrev pub to_php : C → ℕ → ℕ → ℕ → List Fld → List ℕ × Bool × List Fld × List ℕ → C
+to_php c now s e k w = (c.0, c.1 ++ cond (eqb e 1) [] ((s, false, k, 0, ([], now, 0, 1)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8,
+    push_w c.9 (s, w.0, w.1, w.2, w.3))
+
 -- open_rq from what is kept of the fields: whether they are oversized, and else the fields.
 abbrev pub open_kept : C → ℕ → ℕ → ℕ → Bool → List Fld → R
-open_kept c now s e b k = cond (eqb e 1)
-    (complete (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
-    ([], (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
+open_kept c now s e b k = elim (php_want c.9 e k) [
+    None ↦ cond (eqb e 1)
+      (complete (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
+      ([], (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
+  | Some w ↦ ([], to_php c now s e k w) ]
 
 abbrev pub open_rq : C → ℕ → ℕ → ℕ → List Fld → R
-open_rq c now s e fs = cond (eqb e 1)
-    (complete (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
-    ([], (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
+open_rq c now s e fs = elim (php_want c.9 e (cond (big_list fs) [] fs)) [
+    None ↦ cond (eqb e 1)
+      (complete (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
+      ([], (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
+  | Some w ↦ ([], to_php c now s e (cond (big_list fs) [] fs) w) ]
 
 -- The engine's block decoded with the connection's table, and the connection with the new table.
 abbrev pub dec_c : C → Option (List Fld) × C
@@ -490,18 +520,25 @@ on_refused c = elim (dec_c c).0 [ None ↦ cut (dec_c c).1 COMPRESSION_ERROR | S
 abbrev pub bump : ℕ → ℕ → ℕ
 bump b n = cond (ltb body_max b || ltb body_max n) (body_max + 1) (smaller (b + n) (body_max + 1))
 
+abbrev pub got_to : ℕ → ℕ → ℕ → ℕ
+got_to m g n = cond (ltb m g || ltb (m - g) n) (m + 1) (g + n)
+
 abbrev pub got_add : ℕ → ℕ → ℕ
-got_add g n = cond (ltb stream_max g || ltb (stream_max - g) n) (stream_max + 1) (g + n)
+got_add g n = got_to stream_max g n
+
+-- How many bytes a streaming body may have: PHP's as many as its Content-Length may say (D13).
+abbrev pub cap_of : Fs → ℕ
+cap_of z = elim z [ None ↦ stream_max | Some f ↦ 9223372036854775807 ]
 
 abbrev pub add_len : ℕ → ℕ → List Rq → List Rq
 add_len s n [] = []
 add_len s n (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, bump q.3 n, (q.4.0, q.4.1, got_add q.4.2 n, q.4.3)) q ∷ add_len s n qs
 
 -- A streaming body's bytes, kept for its handler (s's first entry, the one sk_of reads).
-abbrev pub push_q : ℕ → List ℕ → List Rq → List Rq
-push_q s b [] = []
-push_q s b (q ∷ qs) = cond (eqb q.0 s) ((q.0, q.1, q.2, q.3, (q.4.0 ++ b, q.4.1, got_add q.4.2 (length b), q.4.3)) ∷ qs)
-    (q ∷ push_q s b qs)
+abbrev pub push_q : ℕ → ℕ → List ℕ → List Rq → List Rq
+push_q m s b [] = []
+push_q m s b (q ∷ qs) = cond (eqb q.0 s) ((q.0, q.1, q.2, q.3, (q.4.0 ++ b, q.4.1, got_to m q.4.2 (length b), q.4.3)) ∷ qs)
+    (q ∷ push_q m s b qs)
 
 -- Past stream_max (D11) the handler stops (its bytes dropped) and the body is counted to its end, for 413.
 abbrev pub to_once : ℕ → ℕ → List Rq → List Rq
@@ -527,14 +564,17 @@ sreset c s code n = (f_rst s code ∷ (cwun (length (sk_of s c.1).0) ++ cwun n),
 
 -- The DATA bytes b of stream s (e: END_STREAM). A streaming body keeps them for its handler, as far as
 -- the windows we advertised allow (65535 each, §6.9.1: past them a FLOW_CONTROL_ERROR, of the
--- connection or the stream) and stream_max; every other body gives them back at once.
+-- connection or the stream) and stream_max; every other body gives them back at once. A body
+-- for PHP over its cap matches no Content-Length (§8.1.1).
 abbrev pub on_body : C → ℕ → ℕ → ℕ → List ℕ → R
 on_body c now s e b = cond (eqb (sk_of s c.1).3 1)
     (cond (ltb 65535 (qsum c.1 + length b)) (cut c FLOW_CONTROL_ERROR)
     (cond (ltb 65535 (length (sk_of s c.1).0 + length b)) (sreset c s FLOW_CONTROL_ERROR (length b))
-    (cond (ltb stream_max ((sk_of s c.1).2 + length b))
-      (once (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b))
-    (cond (eqb e 1) (finish_rq (with_rqs c (push_q s b c.1)) s now) ([], with_rqs c (push_q s b c.1))))))
+    (cond (ltb (cap_of c.9) ((sk_of s c.1).2 + length b))
+      (elim c.9 [
+          None ↦ once (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b)
+        | Some f ↦ sreset c s PROTOCOL_ERROR (length b) ])
+    (cond (eqb e 1) (finish_rq (with_rqs c (push_q (cap_of c.9) s b c.1)) s now) ([], with_rqs c (push_q (cap_of c.9) s b c.1))))))
     (once (with_rqs c (add_len s (length b) c.1)) now s e (length b))
 
 -- The bytes of a DATA event: its data, from the frame m.
@@ -616,13 +656,13 @@ pump c = (dead_wu c.0 c.1 ++ (flush c.0 (live_p c.0 c.2)).0,
 abbrev pub wants : C → Bool
 wants c = elim c.9 [ None ↦ false | Some f ↦ ltb 0 (length f.0) ]
 
-abbrev pub pop_w : List Wq → List Fp → List (List ℕ) → Option Wq × Fs
-pop_w [] ps ns = (None, Some ([], ps, ns))
-pop_w (w ∷ ws) ps ns = (Some w, Some (ws, ps, ns))
+abbrev pub pop_w : List Wq → List Fp → List (List ℕ) → List Bool → Option Wq × Fs
+pop_w [] ps ns fl = (None, Some ([], ps, ns, fl))
+pop_w (w ∷ ws) ps ns fl = (Some w, Some (ws, ps, ns, fl))
 
 -- The first request waiting, taken out.
 abbrev pub next_want : C → Option Wq × C
-next_want c = elim c.9 [ None ↦ (None, c) | Some f ↦ ((pop_w f.0 f.1 f.2).0, with_fs c (pop_w f.0 f.1 f.2).1) ]
+next_want c = elim c.9 [ None ↦ (None, c) | Some f ↦ ((pop_w f.0 f.1 f.2 f.3).0, with_fs c (pop_w f.0 f.1 f.2 f.3).1) ]
 
 abbrev pub live_f : St → List Fp → List Fp
 live_f st [] = []
@@ -630,7 +670,7 @@ live_f st (p ∷ ps) = cond (sendable (look p.0 st.9).0) (p ∷ []) [] ++ live_f
 
 abbrev pub add_fp : St → Fs → Fp → Fs
 add_fp st None p = None
-add_fp st (Some f) p = Some (f.0, live_f st (f.1 ++ (p ∷ [])), f.2)
+add_fp st (Some f) p = Some (f.0, live_f st (f.1 ++ (p ∷ [])), f.2, f.3)
 
 -- A reply made between two frames of the client: what the windows allow goes with it, since nothing else
 -- sends it before the client's next frame.
@@ -671,7 +711,7 @@ adv_fp s n (p ∷ ps) = cond (eqb p.0 s)
 
 abbrev pub fs_drop : ℕ → Fs → Fs
 fs_drop s None = None
-fs_drop s (Some f) = Some (f.0, drop_fp s f.1, f.2)
+fs_drop s (Some f) = Some (f.0, drop_fp s f.1, f.2, f.3)
 
 -- A piece that cannot be read: RST_STREAM INTERNAL_ERROR, the stream and its file reply dropped.
 abbrev pub freset : C → ℕ → R
@@ -681,19 +721,66 @@ abbrev pub gave_ok : St → ℕ → List ℕ → Fsrc → Bool
 gave_ok st s b src = ltb 0 (length b) && leb (length b) 16384 && leb (length b) src.2 && leb src.1 9223372036854775807
     && eqb (grant st s (length b)).0 (length b)
 
-abbrev pub give_f : C → ℕ → List ℕ → List Wq × List Fp × List (List ℕ) → R
+abbrev pub give_f : C → ℕ → List ℕ → List Wq × List Fp × List (List ℕ) × List Bool → R
 give_f c s b f = elim (fp_of s f.1) [
     None ↦ ([], c)
   | Some src ↦ cond (gave_ok c.0 s b src)
       (cond (eqb (length b) src.2)
-        ((DATA, END_STREAM, s, b) ∷ [], (finish (grant c.0 s (length b)).1 s, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, drop_fp s f.1, f.2)))
-        ((DATA, 0, s, b) ∷ [], ((grant c.0 s (length b)).1, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, adv_fp s (length b) f.1, f.2))))
+        ((DATA, END_STREAM, s, b) ∷ [], (finish (grant c.0 s (length b)).1 s, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, drop_fp s f.1, f.2, f.3)))
+        ((DATA, 0, s, b) ∷ [], ((grant c.0 s (length b)).1, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, adv_fp s (length b) f.1, f.2, f.3))))
       (freset c s) ]
 
 -- The bytes b of stream s's file, read for want: one DATA frame (END_STREAM with the last bytes).
 -- Bytes the windows or the reply do not allow reset the stream instead.
 abbrev pub give : C → ℕ → List ℕ → R
 give c s b = elim c.9 [ None ↦ ([], c) | Some f ↦ give_f c s b f ]
+
+-- ---- Replies whose content comes in parts (PHP-PLAN.md P5) ----
+
+-- §4.3, §6.10: k CONTINUATION frames of MAX_FRAME bytes, then the last one, with END_HEADERS.
+abbrev pub conts : ℕ → ℕ → List ℕ → List Fr
+conts zero s b = (CONTINUATION, END_HEADERS, s, b) ∷ []
+conts (suc k) s b = (CONTINUATION, 0, s, take MAX_FRAME b) ∷ conts k s (drop MAX_FRAME b)
+
+-- How many of the n bytes after the HEADERS frame fill whole frames before the last one.
+abbrev pub conts_n : ℕ → ℕ
+conts_n n = (n - 1) / MAX_FRAME
+
+-- A field block of any length: HEADERS alone up to a frame, else HEADERS then CONTINUATION frames.
+-- MAX_FRAME is the least SETTINGS_MAX_FRAME_SIZE a peer may have (§6.5.2).
+abbrev pub head_frames : ℕ → List ℕ → List Fr
+head_frames s b = cond (leb (length b) MAX_FRAME) ((HEADERS, END_HEADERS, s, b) ∷ [])
+    ((HEADERS, 0, s, take MAX_FRAME b) ∷ conts (conts_n (length b - MAX_FRAME)) s (drop MAX_FRAME b))
+
+-- The head of reply r on stream s; its content follows through pgive and pfin. Nothing on a stream
+-- that may not send.
+abbrev pub phead : C → ℕ → Resp → R
+phead c s r = cond (sendable (look s c.0.9).0)
+    (head_frames s (block_of c (h2_fields r)), (c.0, c.1, c.2, c.3, false, c.5, c.6, c.7, c.8, c.9)) ([], c)
+
+-- One DATA frame of the content. Bytes the windows do not allow reset the stream instead.
+abbrev pub pgive : C → ℕ → List ℕ → R
+pgive c s b = cond (sendable (look s c.0.9).0)
+    (cond (ltb 0 (length b) && eqb (grant_n c.0 s (length b)) (length b))
+      ((DATA, 0, s, b) ∷ [], with_eng c (grant c.0 s (length b)).1)
+      (sreset c s INTERNAL_ERROR 0)) ([], c)
+
+-- The content is whole: END_STREAM. What the request's body still holds is given back; if the client
+-- has not ended it, RST_STREAM NO_ERROR says to stop (§8.1, D18).
+abbrev pub pfin : C → ℕ → R
+pfin c s = cond (sendable (look s c.0.9).0)
+    (cond (eqb (look s c.0.9).0 1)
+      ((DATA, END_STREAM, s, []) ∷ (sreset c s NO_ERROR 0).0, (sreset c s NO_ERROR 0).1)
+      ((DATA, END_STREAM, s, []) ∷ cwun (length (sk_of s c.1).0),
+        (finish c.0 s, (pick s c.1).1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, c.9))) ([], c)
+
+-- The host answers s itself: what its body held is given back, and the rest is as it comes (D14).
+abbrev pub pdrop : C → ℕ → R
+pdrop c s = (credit s (cond (eqb (sk_of s c.1).3 1) 0 1) (length (sk_of s c.1).0), with_rqs c (pick s c.1).1)
+
+-- The content cannot be made whole: RST_STREAM INTERNAL_ERROR, never END_STREAM.
+abbrev pub pcut : C → ℕ → R
+pcut c s = cond (sendable (look s c.0.9).0) (sreset c s INTERNAL_ERROR 0) ([], c)
 
 -- ---- One step ----
 

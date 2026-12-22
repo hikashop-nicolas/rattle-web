@@ -12,9 +12,8 @@ from Rattle.h2.specs.Engine use St, Ev, Hr, recv, on_parsed, settle, dispatch, f
 from Rattle.h2.specs.Serve use C, R, Rq, Pd, cut, answer, malformed, complete, reply_q, open_rq, dec_c, on_block,
     on_trailers, on_refused, on_body, on_event, pump, flush, sent_st, live_p, step, stale, note, tail, expire, idle, Fld, regulars,
     Fsrc, next_want, fanswer, freset, give, give_f, Wq, Fp, fp_of, sink_done, finish_rq, once, sreset, sk_of, qsum,
-    push_q, to_once, add_len, ends, drops, late, cancel, ev_bytes, taken, consume, take_q, Sk
+    push_q, to_once, add_len, ends, drops, late, cancel, ev_bytes, taken, consume, take_q, Sk, phead, pgive, pfin, pcut, pdrop, php_want, to_php, php_done, cap_of, big_list
 from Rattle.h2.specs.Engine use drop_strm
-from Rattle.http.specs use stream_max
 
 pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
 bool-cases true = inl refl
@@ -23,6 +22,10 @@ bool-cases false = inr refl
 pub opt-fs : (o : Option (List Fld)) → (o ≡ None) ⊎ ((fs : List Fld) × (o ≡ Some fs))
 opt-fs None = inl refl
 opt-fs (Some fs) = inr (fs, refl)
+
+pub opt-any : {A : Type 0} (o : Option A) → (o ≡ None) ⊎ ((x : A) × (o ≡ Some x))
+opt-any None = inl refl
+opt-any (Some x) = inr (x, refl)
 
 pub ra-append : (fs gs : List Fr) → render_all (fs ++ gs) ≡ render_all fs ++ render_all gs
 ra-append [] gs = refl
@@ -112,14 +115,18 @@ pub reply-ph : (c : C) (s now : ℕ) (q : Rq) → (reply_q c s now q).1.0.0 ≡ 
 reply-ph c s now q = elim (bool-cases q.1) [
     inl b ↦ grind (b, answer-ph)
   | inr nb ↦ elim (bool-cases (ltb 0 q.4.3)) [
-        inl k ↦ elim (bool-cases (sink_done q.2 q.4.2)) [ inl d ↦ grind (nb, k, d, answer-ph) | inr d ↦ grind (nb, k, d) ]
+        inl k ↦ elim (opt-any c.9) [
+            inl z ↦ elim (bool-cases (sink_done q.2 q.4.2)) [ inl d ↦ grind (nb, k, z, d, answer-ph) | inr d ↦ grind (nb, k, z, d) ]
+          | inr z ↦ elim (bool-cases (php_done q.2 q.4.2)) [ inl d ↦ grind (nb, k, z.1, d) | inr d ↦ grind (nb, k, z.1, d) ] ]
       | inr k ↦ grind (nb, k, answer-ph) ] ]
 
 pub complete-ph : (c : C) (s now : ℕ) → (complete c s now).1.0.0 ≡ c.0.0
 complete-ph c s now = grind (reply-ph)
 
 pub open-ph : (c : C) (now s e : ℕ) (fs : List Fld) → (open_rq c now s e fs).1.0.0 ≡ c.0.0
-open-ph c now s e fs = elim (bool-cases (eqb e 1)) [ inl a ↦ grind (a, complete-ph) | inr a ↦ grind (a) ]
+open-ph c now s e fs = elim (opt-any (php_want c.9 e (cond (big_list fs) [] fs))) [
+    inr w ↦ grind (w.1)
+  | inl n ↦ elim (bool-cases (eqb e 1)) [ inl a ↦ grind (n, a, complete-ph) | inr a ↦ grind (n, a) ] ]
 
 pub finish-ph : (c : C) (s now : ℕ) → (finish_rq c s now).1.0.0 ≡ c.0.0
 finish-ph c s now = elim (bool-cases (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0))) [
@@ -145,15 +152,17 @@ pub body-shuts : (c : C) (now s e : ℕ) (b : List ℕ) → c.0.0 ≢ 3 → Shut
 body-shuts c now s e b n3 h =
     let ka = once-ph (Rattle.h2.specs.Serve.with_rqs c (add_len s (length b) c.1)) now s e (length b) in
     let ko = once-ph (Rattle.h2.specs.Serve.with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b) in
-    let kf = finish-ph (Rattle.h2.specs.Serve.with_rqs c (push_q s b c.1)) s now in
+    let kf = finish-ph (Rattle.h2.specs.Serve.with_rqs c (push_q (cap_of c.9) s b c.1)) s now in
     elim (bool-cases (eqb (sk_of s c.1).3 1)) [
         inr m0 ↦ absurd (n3 (grind (m0, h, ka)))
       | inl m1 ↦ elim (bool-cases (ltb 65535 (qsum c.1 + length b))) [
             inl cc ↦ ([], c.0.4, 3, grind (m1, cc))
           | inr nc ↦ elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
                 inl sc ↦ absurd (n3 (grind (m1, nc, sc, h)))
-              | inr ns ↦ elim (bool-cases (ltb stream_max ((sk_of s c.1).2 + length b))) [
-                    inl ov ↦ absurd (n3 (grind (m1, nc, ns, ov, h, ko)))
+              | inr ns ↦ elim (bool-cases (ltb (cap_of c.9) ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ elim (opt-any c.9) [
+                        inl z ↦ absurd (n3 (grind (m1, nc, ns, ov, z, h, ko)))
+                      | inr z ↦ absurd (n3 (grind (m1, nc, ns, ov, z.1, h))) ]
                   | inr un ↦ elim (bool-cases (eqb e 1)) [
                         inl e1 ↦ absurd (n3 (grind (m1, nc, ns, un, e1, h, kf)))
                       | inr e0 ↦ absurd (n3 (grind (m1, nc, ns, un, e0, h))) ] ] ] ] ]
@@ -167,6 +176,22 @@ freset-ph c s = grind
 
 pub give-ph : (c : C) (s : ℕ) (b : List ℕ) → (give c s b).1.0.0 ≡ c.0.0
 give-ph c s b = grind (freset-ph)
+
+-- Replies whose content comes in parts (PHP-PLAN.md P5) keep it.
+pub phead-ph : (c : C) (s : ℕ) (r : Resp) → (phead c s r).1.0.0 ≡ c.0.0
+phead-ph c s r = grind
+
+pub pgive-ph : (c : C) (s : ℕ) (b : List ℕ) → (pgive c s b).1.0.0 ≡ c.0.0
+pgive-ph c s b = grind
+
+pub pfin-ph : (c : C) (s : ℕ) → (pfin c s).1.0.0 ≡ c.0.0
+pfin-ph c s = grind
+
+pub pdrop-ph : (c : C) (s : ℕ) → (pdrop c s).1.0.0 ≡ c.0.0
+pdrop-ph c s = grind
+
+pub pcut-ph : (c : C) (s : ℕ) → (pcut c s).1.0.0 ≡ c.0.0
+pcut-ph c s = grind
 
 pub sent-ph : (p : Pd) (g : ℕ × St) → (sent_st p g).0 ≡ g.1.0
 sent-ph p g = elim (bool-cases (eqb g.0 (length p.1))) [ inl a ↦ grind (a) | inr a ↦ grind (a) ]
