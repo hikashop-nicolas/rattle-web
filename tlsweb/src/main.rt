@@ -1664,6 +1664,52 @@ fn slack(born: u64, sunk: u64) -> u64
     if born < 0x4000_0000_0000_0000 { born + sunk / 16384 } else { born }
 }
 
+// The requests at PHP-FPM of an HTTP/2 connection, each time it waits for bytes: their steps in turn, at most 256,
+// and what they give the client. As pump, and 5: there is more to do.
+#[never_panics]
+fn h2_turn(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, now: u64) -> u8
+    requires { (k.old.tag ≡ 4) × (specs.fits k.old.inbox ≡ true) × specs.Sound k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0 × specs.Ups k.old.ph.0 k.old.most) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
+    always io { specs.Own (specs.Stopped chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph)) k.old.inbox) io.log }
+    ensures io { specs.Stepped chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now k.old.fd io.old (specs.reading (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph)) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src k.new.bs k.new.up k.new.ph) k.new.wb k.new.inbox }
+    ensures {
+        (specs.Same k.new.fd k.new.most k.old.fd k.old.most)
+        × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3) ⊎ (result ≡ 5))
+        × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0 × specs.Ups k.new.ph.0 k.new.most) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
+        × ((result ≢ 0) → (result ≢ 3) → specs.fits k.new.inbox ≡ true)
+    }
+{
+    if k.h2.0.0 == 3 {
+        return 1;
+    }
+    let us = core::mem::replace(&mut k.ph.0, Vec::new());
+    k.ph.0 = h2php::rouse(us);
+    let mut left: usize = 256;
+    loop {
+        if k.tag != 4 || k.h2.0.0 == 3 || k.ph.0.len() == 0 {
+            return 1;
+        }
+        let g = core::mem::replace(&mut k.h2, h2::serve::start());
+        let ph = core::mem::replace(&mut k.ph, (Vec::new(), Vec::new()));
+        let (o, g2, ph2, n, more) = h2php::work(site, g, ph, now, left);
+        k.h2 = g2;
+        k.ph = ph2;
+        k.head.extend_from_copies(o.as_slice());
+        // A piece of a file may go before their next turn (h2_step).
+        k.wait = true;
+        left = n;
+        let r = pump(k, chain, d, site, now);
+        if r != 1 {
+            return r;
+        }
+        if !more && !h2php::able(&k.h2, &k.ph.0) {
+            return 1;
+        }
+        if left == 0 {
+            return 5;
+        }
+    }
+}
+
 // D14, D15 on HTTP/2: a serve step at a clock reading (late bodies reset, as the SETTINGS timeout), then
 // one streaming handler takes this second's share; then what waits goes out.
 #[never_panics]
