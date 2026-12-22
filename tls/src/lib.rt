@@ -704,201 +704,340 @@ fn aes_k(key: &[Secret8], rk: &[St], block: &[Secret8]) -> Vec<Secret8>
     store_st(aes_rk(rk, load_st(block)))
 }
 
-// ---- AES on two words: the state stays in lanes, as sbox16 takes it, through every round ----
-// Columns 0 and 1 are the lanes of the first word, columns 2 and 3 those of the second.
-pub type Pk = (Secret64, Secret64);
+// ---- AES on four blocks at once, in eight bit planes (the layout of BearSSL's aes_ct64) ----
+// Plane j holds bit j of the 64 bytes: byte (row r, column c) of block b at bit 16 r + 4 c + b.
+// The planes are the transposition (tr8) of eight words: word b holds block b's columns 0 and 2,
+// word 4 + b its columns 1 and 3, row r of column c in lane 2 r + c / 2 (specs.eo).
+pub type W8 = (Secret64, Secret64, Secret64, Secret64, Secret64, Secret64, Secret64, Secret64);
 
+// One exchange of the transposition: bit j + d of a trades places with bit j of b, wherever m has bit j.
 #[total]
-fn pk_of(s: St) -> Pk
-    ensures { specs.pv result.0.field-0 result.1.field-0 ≡ specs.s4 (λ x. x.field-0) s }
+fn swm(a: Secret64, b: Secret64, d: u32, m: u64) -> (Secret64, Secret64)
+    requires { d < 8 }
+    ensures { (result.0.field-0 ≡ specs.swa d m a.field-0 b.field-0) × (result.1.field-0 ≡ specs.swb d m a.field-0 b.field-0) }
 {
-    (pack2(s.0, s.1), pack2(s.2, s.3))
+    let t = a.shr(d).xor(b).and(Secret64::classify(m));
+    (a.xor(t.shl(d)), b.xor(t))
 }
 
+// In every lane, the 8 x 8 bits (word k, bit j) transposed: bit j of word k goes to bit k of word j.
 #[total]
-fn st_of(p: Pk) -> St
-    ensures { specs.s4 (λ x. x.field-0) result ≡ specs.pv p.0.field-0 p.1.field-0 }
+fn tr8(w: W8) -> W8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.tr8 (specs.v8 (λ x. x.field-0) w) }
 {
-    (col_at(p.0, 0), col_at(p.0, 4), col_at(p.1, 0), col_at(p.1, 4))
+    let (a0, a1) = swm(w.0, w.1, 1, 0x5555_5555_5555_5555);
+    let (a2, a3) = swm(w.2, w.3, 1, 0x5555_5555_5555_5555);
+    let (a4, a5) = swm(w.4, w.5, 1, 0x5555_5555_5555_5555);
+    let (a6, a7) = swm(w.6, w.7, 1, 0x5555_5555_5555_5555);
+    let (b0, b2) = swm(a0, a2, 2, 0x3333_3333_3333_3333);
+    let (b1, b3) = swm(a1, a3, 2, 0x3333_3333_3333_3333);
+    let (b4, b6) = swm(a4, a6, 2, 0x3333_3333_3333_3333);
+    let (b5, b7) = swm(a5, a7, 2, 0x3333_3333_3333_3333);
+    let (c0, c4) = swm(b0, b4, 4, 0x0F0F_0F0F_0F0F_0F0F);
+    let (c1, c5) = swm(b1, b5, 4, 0x0F0F_0F0F_0F0F_0F0F);
+    let (c2, c6) = swm(b2, b6, 4, 0x0F0F_0F0F_0F0F_0F0F);
+    let (c3, c7) = swm(b3, b7, 4, 0x0F0F_0F0F_0F0F_0F0F);
+    (c0, c1, c2, c3, c4, c5, c6, c7)
 }
 
+// Byte t of a counter block, the most significant first (public).
 #[total]
-fn sub_pk(p: Pk) -> Pk
-    ensures { specs.pv result.0.field-0 result.1.field-0 ≡ specs.sub_bytes (specs.pv p.0.field-0 p.1.field-0) }
+fn cbyte(cb: u128, t: u32) -> u64
+    requires { t < 16 }
+    ensures { result ≡ cb / 2 ^ (8 * (15 - t)) % 256 }
 {
-    sbox16(p.0, p.1)
+    ((cb >> (8 * (15 - t))) & 255) as u64
 }
 
+// A counter block's two words (public): columns 0 and 2, then 1 and 3, row by row.
 #[total]
-fn xor_pk(p: Pk, k: Pk) -> Pk
-    ensures { specs.pv result.0.field-0 result.1.field-0 ≡ specs.add_key (specs.pv p.0.field-0 p.1.field-0) (specs.pv k.0.field-0 k.1.field-0) }
+fn ctr_eo(cb: u128) -> (u64, u64)
+    ensures { specs.eo result.0 result.1 ≡ specs.load_st (specs.bytes_from 16 cb) }
 {
-    (p.0.xor(k.0), p.1.xor(k.1))
+    let e = cbyte(cb, 0) + 256 * (cbyte(cb, 8) + 256 * (cbyte(cb, 1) + 256 * (cbyte(cb, 9)
+        + 256 * (cbyte(cb, 2) + 256 * (cbyte(cb, 10) + 256 * (cbyte(cb, 3) + 256 * cbyte(cb, 11)))))));
+    let o = cbyte(cb, 4) + 256 * (cbyte(cb, 12) + 256 * (cbyte(cb, 5) + 256 * (cbyte(cb, 13)
+        + 256 * (cbyte(cb, 6) + 256 * (cbyte(cb, 14) + 256 * (cbyte(cb, 7) + 256 * cbyte(cb, 15)))))));
+    (e, o)
 }
 
-// One word of ShiftRows: lanes 0, 4 of a stay, 5, 3 of a go to 1, 7; lanes 2, 6 of b stay, 7, 1 of b go to 3, 5.
+// Four counter blocks from cb, as planes.
 #[total]
-fn shift_half(a: Secret64, b: Secret64) -> Secret64
+fn load4(cb: u128) -> W8
     ensures {
-        specs.lanes result.field-0 ≡ (specs.lane 0 a.field-0, specs.lane 5 a.field-0, specs.lane 2 b.field-0, specs.lane 7 b.field-0,
-            specs.lane 4 a.field-0, specs.lane 1 b.field-0, specs.lane 6 b.field-0, specs.lane 3 a.field-0)
+        specs.q4 (specs.v8 (λ x. x.field-0) result)
+            ≡ (specs.load_st (specs.bytes_from 16 cb), specs.load_st (specs.bytes_from 16 (specs.inc32 cb)),
+                specs.load_st (specs.bytes_from 16 (specs.inc32 (specs.inc32 cb))), specs.load_st (specs.bytes_from 16 (specs.inc32 (specs.inc32 (specs.inc32 cb)))))
     }
 {
-    let u0 = a.and(Secret64::classify(0x0000_00FF_0000_00FF));
-    let u1 = a.shr(32).and(Secret64::classify(0xFF00));
-    let u2 = a.and(Secret64::classify(0xFF00_0000)).shl(32);
-    let u3 = b.and(Secret64::classify(0x00FF_0000_00FF_0000));
-    let u4 = b.shr(32).and(Secret64::classify(0xFF00_0000));
-    let u5 = b.and(Secret64::classify(0xFF00)).shl(32);
-    u0.xor(u1).xor(u2).xor(u3).xor(u4).xor(u5)
+    let c1 = inc32(cb);
+    let c2 = inc32(c1);
+    let c3 = inc32(c2);
+    let w0 = ctr_eo(cb);
+    let w1 = ctr_eo(c1);
+    let w2 = ctr_eo(c2);
+    let w3 = ctr_eo(c3);
+    tr8((Secret64::classify(w0.0), Secret64::classify(w1.0), Secret64::classify(w2.0), Secret64::classify(w3.0),
+        Secret64::classify(w0.1), Secret64::classify(w1.1), Secret64::classify(w2.1), Secret64::classify(w3.1)))
 }
 
+// A round key as planes, the same key for the four blocks.
 #[total]
-fn shift_pk(p: Pk) -> Pk
-    ensures { specs.pv result.0.field-0 result.1.field-0 ≡ specs.shift_rows (specs.pv p.0.field-0 p.1.field-0) }
-{
-    (shift_half(p.0, p.1), shift_half(p.1, p.0))
-}
-
-// Lane i of each half of the word gets lane i + 1, i + 2 or i + 3 (mod 4) of that half.
-#[total]
-fn rot1(x: Secret64) -> Secret64
+fn key4(k: St) -> W8
     ensures {
-        specs.lanes result.field-0 ≡ (specs.lane 1 x.field-0, specs.lane 2 x.field-0, specs.lane 3 x.field-0, specs.lane 0 x.field-0,
-            specs.lane 5 x.field-0, specs.lane 6 x.field-0, specs.lane 7 x.field-0, specs.lane 4 x.field-0)
+        specs.q4 (specs.v8 (λ x. x.field-0) result)
+            ≡ (specs.s4 (λ x. x.field-0) k, specs.s4 (λ x. x.field-0) k, specs.s4 (λ x. x.field-0) k, specs.s4 (λ x. x.field-0) k)
     }
 {
-    let u0 = x.shr(8).and(Secret64::classify(0x00FF_FFFF_00FF_FFFF));
-    let u1 = x.and(Secret64::classify(0x0000_00FF_0000_00FF)).shl(24);
-    u0.xor(u1)
+    let e = Secret64::from_le(k.0.0, k.2.0, k.0.1, k.2.1, k.0.2, k.2.2, k.0.3, k.2.3);
+    let o = Secret64::from_le(k.1.0, k.3.0, k.1.1, k.3.1, k.1.2, k.3.2, k.1.3, k.3.3);
+    tr8((e, e, e, e, o, o, o, o))
 }
 
+// The round keys as planes, once per call that encrypts many blocks.
 #[total]
-fn rot2(x: Secret64) -> Secret64
+fn keys4(rk: &[St]) -> Vec<W8>
     ensures {
-        specs.lanes result.field-0 ≡ (specs.lane 2 x.field-0, specs.lane 3 x.field-0, specs.lane 0 x.field-0, specs.lane 1 x.field-0,
-            specs.lane 6 x.field-0, specs.lane 7 x.field-0, specs.lane 4 x.field-0, specs.lane 5 x.field-0)
+        (specs.map (λ p. specs.qb 0 (specs.v8 (λ x. x.field-0) p)) result ≡ specs.map (specs.s4 (λ x. x.field-0)) rk.now)
+        × (specs.map (λ p. specs.qb 1 (specs.v8 (λ x. x.field-0) p)) result ≡ specs.map (specs.s4 (λ x. x.field-0)) rk.now)
+        × (specs.map (λ p. specs.qb 2 (specs.v8 (λ x. x.field-0) p)) result ≡ specs.map (specs.s4 (λ x. x.field-0)) rk.now)
+        × (specs.map (λ p. specs.qb 3 (specs.v8 (λ x. x.field-0) p)) result ≡ specs.map (specs.s4 (λ x. x.field-0)) rk.now)
     }
 {
-    let u0 = x.shr(16).and(Secret64::classify(0x0000_FFFF_0000_FFFF));
-    let u1 = x.and(Secret64::classify(0x0000_FFFF_0000_FFFF)).shl(16);
-    u0.xor(u1)
-}
-
-#[total]
-fn rot3(x: Secret64) -> Secret64
-    ensures {
-        specs.lanes result.field-0 ≡ (specs.lane 3 x.field-0, specs.lane 0 x.field-0, specs.lane 1 x.field-0, specs.lane 2 x.field-0,
-            specs.lane 7 x.field-0, specs.lane 4 x.field-0, specs.lane 5 x.field-0, specs.lane 6 x.field-0)
-    }
-{
-    let u0 = x.shr(24).and(Secret64::classify(0x0000_00FF_0000_00FF));
-    let u1 = x.and(Secret64::classify(0x00FF_FFFF_00FF_FFFF)).shl(8);
-    u0.xor(u1)
-}
-
-// xtime in every lane, one bit of each lane at a time.
-#[total]
-fn xt8(x: Secret64) -> Secret64
-    ensures { specs.lanes result.field-0 ≡ specs.xt8 (specs.lanes x.field-0) }
-{
-    let m = Secret64::classify(0x0101_0101_0101_0101);
-    let t0 = x.and(m);
-    let r1 = x.shr(1);
-    let t1 = r1.and(m);
-    let r2 = x.shr(2);
-    let t2 = r2.and(m);
-    let r3 = x.shr(3);
-    let t3 = r3.and(m);
-    let r4 = x.shr(4);
-    let t4 = r4.and(m);
-    let r5 = x.shr(5);
-    let t5 = r5.and(m);
-    let r6 = x.shr(6);
-    let t6 = r6.and(m);
-    let r7 = x.shr(7);
-    let t7 = r7.and(m);
-    let p0 = t0.shl(1);
-    let p1 = t1.shl(2);
-    let p2 = t2.shl(3);
-    let p3 = t3.shl(4);
-    let p4 = t4.shl(5);
-    let p5 = t5.shl(6);
-    let p6 = t6.shl(7);
-    let p7 = t7.shl(1);
-    let p8 = t7.shl(3);
-    let p9 = t7.shl(4);
-    let q1 = p0.xor(p1);
-    let q2 = q1.xor(p2);
-    let q3 = q2.xor(p3);
-    let q4 = q3.xor(p4);
-    let q5 = q4.xor(p5);
-    let q6 = q5.xor(p6);
-    let q7 = q6.xor(t7);
-    let q8 = q7.xor(p7);
-    let q9 = q8.xor(p8);
-    q9.xor(p9)
-}
-
-// MixColumns on the two columns of a word.
-#[total]
-fn mix_word(x: Secret64) -> Secret64
-    ensures {
-        specs.lanes result.field-0 ≡ specs.cat8 (specs.mixcol (specs.lane 0 x.field-0, specs.lane 1 x.field-0, specs.lane 2 x.field-0, specs.lane 3 x.field-0))
-            (specs.mixcol (specs.lane 4 x.field-0, specs.lane 5 x.field-0, specs.lane 6 x.field-0, specs.lane 7 x.field-0))
-    }
-{
-    let y = xt8(x);
-    let a = y.xor(rot1(y));
-    let b = a.xor(rot1(x));
-    let c = b.xor(rot2(x));
-    c.xor(rot3(x))
-}
-
-#[total]
-fn mix_pk(p: Pk) -> Pk
-    ensures { specs.pv result.0.field-0 result.1.field-0 ≡ specs.mix_columns (specs.pv p.0.field-0 p.1.field-0) }
-{
-    (mix_word(p.0), mix_word(p.1))
-}
-
-// The round keys in two words each, once per call that encrypts many blocks.
-#[total]
-fn pkeys(rk: &[St]) -> Vec<Pk>
-    ensures { specs.map (λ p. specs.pv p.0.field-0 p.1.field-0) result ≡ specs.map (specs.s4 (λ x. x.field-0)) rk.now }
-{
-    let mut out: Vec<Pk> = Vec::new();
+    let mut out: Vec<W8> = Vec::new();
     let mut rest = rk;
     while let Some((&k, tail)) = rest.split_first() {
-        out.push(pk_of(k));
+        out.push(key4(k));
         rest = tail;
     }
     out
 }
 
-// aes_rk on two words.
+// SubBytes on all 64 bytes: the circuit of sbox16, with wire x_s on plane 7 - s.
 #[total]
-fn aes_pk(rk: &[Pk], b: Pk) -> Pk
+fn sbp(p: W8) -> W8
+    ensures { specs.q4 (specs.v8 (λ x. x.field-0) result) ≡ specs.map4 specs.sub_bytes (specs.q4 (specs.v8 (λ x. x.field-0) p)) }
+{
+    let ones = Secret64::classify(0xFFFF_FFFF_FFFF_FFFF);
+    let y14 = p.4.xor(p.2);
+    let y13 = p.7.xor(p.1);
+    let y9 = p.7.xor(p.4);
+    let y8 = p.7.xor(p.2);
+    let t0 = p.6.xor(p.5);
+    let y1 = t0.xor(p.0);
+    let y4 = y1.xor(p.4);
+    let y12 = y13.xor(y14);
+    let y2 = y1.xor(p.7);
+    let y5 = y1.xor(p.1);
+    let y3 = y5.xor(y8);
+    let t1 = p.3.xor(y12);
+    let y15 = t1.xor(p.2);
+    let y20 = t1.xor(p.6);
+    let y6 = y15.xor(p.0);
+    let y10 = y15.xor(t0);
+    let y11 = y20.xor(y9);
+    let y7 = p.0.xor(y11);
+    let y17 = y10.xor(y11);
+    let y19 = y10.xor(y8);
+    let y16 = t0.xor(y11);
+    let y21 = y13.xor(y16);
+    let y18 = p.7.xor(y16);
+    let t2 = y12.and(y15);
+    let t3 = y3.and(y6);
+    let t4 = t3.xor(t2);
+    let t5 = y4.and(p.0);
+    let t6 = t5.xor(t2);
+    let t7 = y13.and(y16);
+    let t8 = y5.and(y1);
+    let t9 = t8.xor(t7);
+    let t10 = y2.and(y7);
+    let t11 = t10.xor(t7);
+    let t12 = y9.and(y11);
+    let t13 = y14.and(y17);
+    let t14 = t13.xor(t12);
+    let t15 = y8.and(y10);
+    let t16 = t15.xor(t12);
+    let t17 = t4.xor(t14);
+    let t18 = t6.xor(t16);
+    let t19 = t9.xor(t14);
+    let t20 = t11.xor(t16);
+    let t21 = t17.xor(y20);
+    let t22 = t18.xor(y19);
+    let t23 = t19.xor(y21);
+    let t24 = t20.xor(y18);
+    let t25 = t21.xor(t22);
+    let t26 = t21.and(t23);
+    let t27 = t24.xor(t26);
+    let t28 = t25.and(t27);
+    let t29 = t28.xor(t22);
+    let t30 = t23.xor(t24);
+    let t31 = t22.xor(t26);
+    let t32 = t31.and(t30);
+    let t33 = t32.xor(t24);
+    let t34 = t23.xor(t33);
+    let t35 = t27.xor(t33);
+    let t36 = t24.and(t35);
+    let t37 = t36.xor(t34);
+    let t38 = t27.xor(t36);
+    let t39 = t29.and(t38);
+    let t40 = t25.xor(t39);
+    let t41 = t40.xor(t37);
+    let t42 = t29.xor(t33);
+    let t43 = t29.xor(t40);
+    let t44 = t33.xor(t37);
+    let t45 = t42.xor(t41);
+    let z0 = t44.and(y15);
+    let z1 = t37.and(y6);
+    let z2 = t33.and(p.0);
+    let z3 = t43.and(y16);
+    let z4 = t40.and(y1);
+    let z5 = t29.and(y7);
+    let z6 = t42.and(y11);
+    let z7 = t45.and(y17);
+    let z8 = t41.and(y10);
+    let z9 = t44.and(y12);
+    let z10 = t37.and(y3);
+    let z11 = t33.and(y4);
+    let z12 = t43.and(y13);
+    let z13 = t40.and(y5);
+    let z14 = t29.and(y2);
+    let z15 = t42.and(y9);
+    let z16 = t45.and(y14);
+    let z17 = t41.and(y8);
+    let t46 = z15.xor(z16);
+    let t47 = z10.xor(z11);
+    let t48 = z5.xor(z13);
+    let t49 = z9.xor(z10);
+    let t50 = z2.xor(z12);
+    let t51 = z2.xor(z5);
+    let t52 = z7.xor(z8);
+    let t53 = z0.xor(z3);
+    let t54 = z6.xor(z7);
+    let t55 = z16.xor(z17);
+    let t56 = z12.xor(t48);
+    let t57 = t50.xor(t53);
+    let t58 = z4.xor(t46);
+    let t59 = z3.xor(t54);
+    let t60 = t46.xor(t57);
+    let t61 = z14.xor(t57);
+    let t62 = t52.xor(t58);
+    let t63 = t49.xor(t58);
+    let t64 = z4.xor(t59);
+    let t65 = t61.xor(t62);
+    let t66 = z1.xor(t63);
+    let s0 = t59.xor(t63);
+    let ns6 = t56.xor(t62);
+    let s6 = ns6.xor(ones);
+    let ns7 = t48.xor(t60);
+    let s7 = ns7.xor(ones);
+    let t67 = t64.xor(t65);
+    let s3 = t53.xor(t66);
+    let s4 = t51.xor(t66);
+    let s5 = t47.xor(t65);
+    let ns1 = t64.xor(s3);
+    let s1 = ns1.xor(ones);
+    let ns2 = t55.xor(t67);
+    let s2 = ns2.xor(ones);
+    (s7, s6, s5, s4, s3, s2, s1, s0)
+}
+
+// ShiftRows on one plane: in each 16-bit row r, the four 4-bit columns turn right by r.
+#[total]
+fn sr1(x: Secret64) -> Secret64
+    ensures { result.field-0 ≡ specs.sr1 x.field-0 }
+{
+    let u0 = x.and(Secret64::classify(0x0000_0000_0000_FFFF));
+    let u1 = x.and(Secret64::classify(0x0000_0000_FFF0_0000)).shr(4);
+    let u2 = x.and(Secret64::classify(0x0000_0000_000F_0000)).shl(12);
+    let u3 = x.and(Secret64::classify(0x0000_FF00_0000_0000)).shr(8);
+    let u4 = x.and(Secret64::classify(0x0000_00FF_0000_0000)).shl(8);
+    let u5 = x.and(Secret64::classify(0xF000_0000_0000_0000)).shr(12);
+    let u6 = x.and(Secret64::classify(0x0FFF_0000_0000_0000)).shl(4);
+    u0.xor(u1).xor(u2).xor(u3).xor(u4).xor(u5).xor(u6)
+}
+
+#[total]
+fn srp(p: W8) -> W8
+    ensures { specs.q4 (specs.v8 (λ x. x.field-0) result) ≡ specs.map4 specs.shift_rows (specs.q4 (specs.v8 (λ x. x.field-0) p)) }
+{
+    (sr1(p.0), sr1(p.1), sr1(p.2), sr1(p.3), sr1(p.4), sr1(p.5), sr1(p.6), sr1(p.7))
+}
+
+// MixColumns on the planes: a turn by 16 bits brings row r + 1 to row r; xtime moves planes.
+#[total]
+fn mcp(q: W8) -> W8
+    ensures { specs.q4 (specs.v8 (λ x. x.field-0) result) ≡ specs.map4 specs.mix_columns (specs.q4 (specs.v8 (λ x. x.field-0) q)) }
+{
+    let r0 = q.0.rotr(16);
+    let r1 = q.1.rotr(16);
+    let r2 = q.2.rotr(16);
+    let r3 = q.3.rotr(16);
+    let r4 = q.4.rotr(16);
+    let r5 = q.5.rotr(16);
+    let r6 = q.6.rotr(16);
+    let r7 = q.7.rotr(16);
+    let d0 = q.0.xor(r0);
+    let d1 = q.1.xor(r1);
+    let d2 = q.2.xor(r2);
+    let d3 = q.3.xor(r3);
+    let d4 = q.4.xor(r4);
+    let d5 = q.5.xor(r5);
+    let d6 = q.6.xor(r6);
+    let d7 = q.7.xor(r7);
+    let n0 = d7.xor(r0).xor(d0.rotr(32));
+    let n1 = d0.xor(d7).xor(r1).xor(d1.rotr(32));
+    let n2 = d1.xor(r2).xor(d2.rotr(32));
+    let n3 = d2.xor(d7).xor(r3).xor(d3.rotr(32));
+    let n4 = d3.xor(d7).xor(r4).xor(d4.rotr(32));
+    let n5 = d4.xor(r5).xor(d5.rotr(32));
+    let n6 = d5.xor(r6).xor(d6.rotr(32));
+    let n7 = d6.xor(r7).xor(d7.rotr(32));
+    (n0, n1, n2, n3, n4, n5, n6, n7)
+}
+
+#[total]
+fn xorp(p: W8, k: W8) -> W8
+    ensures { specs.q4 (specs.v8 (λ x. x.field-0) result) ≡ specs.add4 (specs.q4 (specs.v8 (λ x. x.field-0) p)) (specs.q4 (specs.v8 (λ x. x.field-0) k)) }
+{
+    (p.0.xor(k.0), p.1.xor(k.1), p.2.xor(k.2), p.3.xor(k.3), p.4.xor(k.4), p.5.xor(k.5), p.6.xor(k.6), p.7.xor(k.7))
+}
+
+// aes_rk on four blocks, with the round keys as planes.
+#[total]
+fn aes4(rk: &[W8], b: W8) -> W8
     ensures {
-        specs.pv result.0.field-0 result.1.field-0
-            ≡ specs.aes_rk (specs.map (λ p. specs.pv p.0.field-0 p.1.field-0) rk.now) (specs.pv b.0.field-0 b.1.field-0)
+        (specs.qb 0 (specs.v8 (λ x. x.field-0) result) ≡ specs.aes_rk (specs.map (λ p. specs.qb 0 (specs.v8 (λ x. x.field-0) p)) rk.now) (specs.qb 0 (specs.v8 (λ x. x.field-0) b)))
+        × (specs.qb 1 (specs.v8 (λ x. x.field-0) result) ≡ specs.aes_rk (specs.map (λ p. specs.qb 1 (specs.v8 (λ x. x.field-0) p)) rk.now) (specs.qb 1 (specs.v8 (λ x. x.field-0) b)))
+        × (specs.qb 2 (specs.v8 (λ x. x.field-0) result) ≡ specs.aes_rk (specs.map (λ p. specs.qb 2 (specs.v8 (λ x. x.field-0) p)) rk.now) (specs.qb 2 (specs.v8 (λ x. x.field-0) b)))
+        × (specs.qb 3 (specs.v8 (λ x. x.field-0) result) ≡ specs.aes_rk (specs.map (λ p. specs.qb 3 (specs.v8 (λ x. x.field-0) p)) rk.now) (specs.qb 3 (specs.v8 (λ x. x.field-0) b)))
     }
 {
     let (k0, rest0) = match rk.split_first() {
         None => return b,
         Some((&k, t)) => (k, t),
     };
-    let mut s = xor_pk(b, k0);
+    let mut s = xorp(b, k0);
     let mut rest = rest0;
     while let Some((&k, tail)) = rest.split_first() {
         if tail.len() == 0 {
-            s = xor_pk(shift_pk(sub_pk(s)), k);
+            s = xorp(srp(sbp(s)), k);
         } else {
-            s = xor_pk(mix_pk(shift_pk(sub_pk(s))), k);
+            s = xorp(mcp(srp(sbp(s))), k);
         }
         rest = tail;
     }
     s
+}
+
+// The 16 bytes of the state in words e and o.
+#[total]
+fn push_eo(out: &mut Vec<Secret8>, e: Secret64, o: Secret64)
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.store_st (specs.eo e.field-0 o.field-0) }
+{
+    push_col(out, (e.byte(0), e.byte(2), e.byte(4), e.byte(6)));
+    push_col(out, (o.byte(0), o.byte(2), o.byte(4), o.byte(6)));
+    push_col(out, (e.byte(1), e.byte(3), e.byte(5), e.byte(7)));
+    push_col(out, (o.byte(1), o.byte(3), o.byte(5), o.byte(7)));
 }
 
 // ---- GHASH (SP 800-38D 6.3, 6.4) ----
@@ -1035,39 +1174,31 @@ fn gcm_h(key: &[Secret8], rk: &[St]) -> Secret128
     load_block(aes_k(key, rk, z.as_slice()).as_slice(), 0)
 }
 
-// A counter block as a state: its 16 bytes, the most significant first.
-#[total]
-fn ctr_st(cb: u128) -> St
-    ensures { specs.s4 (λ x. x.field-0) result ≡ specs.load_st (specs.bytes_from 16 cb) }
-{
-    let x = Secret128::classify(cb);
-    ((x.byte(15), x.byte(14), x.byte(13), x.byte(12)), (x.byte(11), x.byte(10), x.byte(9), x.byte(8)),
-        (x.byte(7), x.byte(6), x.byte(5), x.byte(4)), (x.byte(3), x.byte(2), x.byte(1), x.byte(0)))
-}
-
-#[total]
-fn push_st(out: &mut Vec<Secret8>, s: St)
-    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.store_st (specs.s4 (λ x. x.field-0) s) }
-{
-    push_col(out, s.0);
-    push_col(out, s.1);
-    push_col(out, s.2);
-    push_col(out, s.3);
-}
-
+// Four blocks per pass of aes4; the last pass keeps only the blocks still wanted.
 #[total]
 fn keystream(key: &[Secret8], rk: &[St], cb0: u128, n: usize) -> Vec<Secret8>
-    requires { specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now) }
+    requires { n < 1152921504606846976 }
+    requires keys { specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now) }
     ensures { specs.vals (λ x. x.field-0) result ≡ specs.keystream n (specs.vals (λ x. x.field-0) key.now) cb0 }
 {
-    let rkp = pkeys(rk);
-    let mut out: Vec<Secret8> = Vec::new();
+    let kp = keys4(rk);
+    let mut out: Vec<Secret8> = Vec::with_capacity(n * 16);
     let mut cb = cb0;
     let mut b: usize = 0;
     while b < n {
-        push_st(&mut out, st_of(aes_pk(rkp.as_slice(), pk_of(ctr_st(cb)))));
-        cb = inc32(cb);
-        b += 1;
+        let w = tr8(aes4(kp.as_slice(), load4(cb)));
+        push_eo(&mut out, w.0, w.4);
+        if b + 1 < n {
+            push_eo(&mut out, w.1, w.5);
+        }
+        if b + 2 < n {
+            push_eo(&mut out, w.2, w.6);
+        }
+        if b + 3 < n {
+            push_eo(&mut out, w.3, w.7);
+        }
+        cb = inc32(inc32(inc32(inc32(cb))));
+        b += 4;
     }
     out
 }
@@ -1087,27 +1218,35 @@ fn xor_into(a: &[Secret8], b: &[Secret8]) -> Vec<Secret8>
     out
 }
 
+// E(K, J0) for the tag, then the keystream for n bytes of text: one call, so the tag block
+// goes through aes4 with the others.
 #[total]
-fn gcm_ct(key: &[Secret8], rk: &[St], iv: &[u8], p: &[Secret8]) -> Vec<Secret8>
-    requires { length p.now < 1152921504606846976 }
+fn gcm_ks(key: &[Secret8], rk: &[St], iv: &[u8], n: usize) -> Vec<Secret8>
+    requires { n < 1152921504606846976 }
     requires keys { specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now) }
-    ensures { specs.vals (λ x. x.field-0) result ≡ specs.gcm_ct (specs.vals (λ x. x.field-0) key.now) iv.now (specs.vals (λ x. x.field-0) p.now) }
+    ensures {
+        specs.vals (λ x. x.field-0) result
+            ≡ specs.aes128 (specs.vals (λ x. x.field-0) key.now) (specs.bytes_from 16 (specs.gcm_j0 iv.now))
+                ++ specs.keystream ((n + 15) / 16) (specs.vals (λ x. x.field-0) key.now) (specs.inc32 (specs.gcm_j0 iv.now))
+    }
 {
-    let ks = keystream(key, rk, inc32(gcm_j0(iv)), (p.len() + 15) / 16);
-    xor_into(p, ks.as_slice())
+    keystream(key, rk, gcm_j0(iv), (n + 15) / 16 + 1)
 }
 
+// The tag from E(K, J0) (the 16 bytes e): GHASH over a and c, xored with e.
 #[total]
-fn gcm_tag(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
+fn gcm_tag_e(key: &[Secret8], h: Secret128, e: &[Secret8], a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
     requires { (length a.now < 1152921504606846976) × (length c.now < 1152921504606846976) }
-    requires keys { (specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now)) × (h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now)) }
-    ensures { specs.vals (λ x. x.field-0) result ≡ specs.gcm_tag (specs.vals (λ x. x.field-0) key.now) iv.now (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now) }
+    requires keys { h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now) }
+    ensures {
+        specs.vals (λ x. x.field-0) result
+            ≡ specs.xorl (specs.vals (λ x. x.field-0) e.now) (specs.bytes_from 16 (specs.gcm_s (specs.vals (λ x. x.field-0) key.now) (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now))) 0
+    }
 {
     let y = ghash(ghash(Secret128::classify(0), h, a), h, c);
     let lens: u128 = (a.len() as u128) * 8 * 18446744073709551616 + (c.len() as u128) * 8;
     let s = gf128(y.xor(Secret128::classify(lens)), h);
-    let e = aes_k(key, rk, block_bytes(Secret128::classify(gcm_j0(iv))).as_slice());
-    xor_into(e.as_slice(), block_bytes(s).as_slice())
+    xor_into(e, block_bytes(s).as_slice())
 }
 
 // Encrypts p and appends the 16-byte tag over aad and the ciphertext.
@@ -1117,8 +1256,10 @@ pub fn gcm_seal(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], aad: &[Secr
     requires keys { (specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now)) × (h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now)) }
     ensures { specs.vals (λ x. x.field-0) result ≡ specs.gcm_seal (specs.vals (λ x. x.field-0) key.now) iv.now (specs.vals (λ x. x.field-0) aad.now) (specs.vals (λ x. x.field-0) p.now) }
 {
-    let c = gcm_ct(key, rk, iv, p);
-    let t = gcm_tag(key, rk, h, iv, aad, c.as_slice());
+    let ks = gcm_ks(key, rk, iv, p.len());
+    let (e, rest) = ks.split_at(16);
+    let c = xor_into(p, rest);
+    let t = gcm_tag_e(key, h, e, aad, c.as_slice());
     append(c, t.as_slice())
 }
 
@@ -1149,9 +1290,11 @@ pub fn gcm_open(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], aad: &[Secr
             ≡ specs.gcm_open (specs.vals (λ x. x.field-0) key.now) iv.now (specs.vals (λ x. x.field-0) aad.now) (specs.vals (λ x. x.field-0) c.now) (specs.vals (λ x. x.field-0) tag.now)
     }
 {
-    let t = gcm_tag(key, rk, h, iv, aad, c);
+    let ks = gcm_ks(key, rk, iv, c.len());
+    let (e, rest) = ks.split_at(16);
+    let t = gcm_tag_e(key, h, e, aad, c);
     if diff_sum(t.as_slice(), tag).declassify() == 0 && tag.len() == 16 {
-        Some(gcm_ct(key, rk, iv, c))
+        Some(xor_into(c, rest))
     } else {
         None
     }
