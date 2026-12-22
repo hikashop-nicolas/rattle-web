@@ -43,6 +43,7 @@ targets=("|          http/src/lib.rt       ./dev.sh"
          "fcgi|      fcgi/src/lib.rt       ./fcgidev.sh"
          "fcgiclient| fcgi/src/client.rt   ./fcgidev.sh"
          "fcgicgi|   fcgi/src/cgi.rt       ./fcgidev.sh"
+         "fcgiup|    fcgi/src/up.rt        ./fcgidev.sh"
          "target|    http/proofs/Target.antt ./dev.sh"
          "h2size|    h2/proofs/Size.antt   ./h2dev.sh")
 

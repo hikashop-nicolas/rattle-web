@@ -1,0 +1,129 @@
+// The reply of one request as it comes (PHP-PLAN.md D22 to D24, D32): records in, what the client gets out.
+use crate::client::{St, step, start};
+
+ghost { use Rattle.fcgi.specs.Up as U };
+ghost { use Rattle.fcgi.specs.Cgi as G };
+ghost { from RattleGenerated.Prelude use length, take };
+
+// (engine state, framing, phase, bytes held): see U.R.
+pub type R = (St, (u8, usize), usize, Vec<u8>);
+// (bytes used, kind, status, data): see U.Act.
+pub type Act = (usize, usize, usize, Vec<u8>);
+
+#[total]
+pub fn begin() -> R
+    ensures { result ≡ U.begin }
+{
+    (start(), (0, 0), 0, Vec::new())
+}
+
+#[total]
+fn over(st: St, u: usize, k: usize, n: usize) -> (Act, R)
+    ensures { result ≡ U.over st u k n }
+{
+    ((u, k, n, Vec::new()), (st, (0, 0), 3, Vec::new()))
+}
+
+#[total]
+fn deliver(st: St, w: (u8, usize), u: usize, d: Vec<u8>) -> (Act, R)
+    ensures { result ≡ U.deliver st w u d }
+{
+    let n = d.len();
+    if w.0 == 0 || n == 0 {
+        return ((u, 1, 0, Vec::new()), (st, w, 2, Vec::new()));
+    }
+    if w.0 == 1 {
+        if w.1 < n { return over(st, u, 5, 0); }
+        return ((u, 3, 0, d), (st, (1, w.1 - n), 2, Vec::new()));
+    }
+    ((u, 3, 0, d), (st, w, 2, Vec::new()))
+}
+
+// The block with more bytes: the search goes on from byte j, so the whole block is read once.
+#[total]
+fn split_from(m: &[u8], j: usize) -> (usize, usize)
+    requires { (j ≤ length m.now) × (G.split (take j m.now) ≡ (0, 0)) }
+    ensures { result ≡ G.split m.now }
+{
+    let lim = if m.len() < 16384 { m.len() } else { 16384 };
+    let mut i: usize = j;
+    while i < lim {
+        if crate::cgi::blank_at(m, i) {
+            return (1, i + 1);
+        }
+        i += 1;
+    }
+    if m.len() < 16384 { (0, 0) } else { (2, 0) }
+}
+
+#[total]
+fn headed(st: St, u: usize, b: Vec<u8>, j: usize) -> (Act, R)
+    requires { (j ≤ length b) × (G.split (take j b) ≡ (0, 0)) }
+    ensures { result ≡ U.headed st u b (G.split b) }
+{
+    let k = split_from(b.as_slice(), j);
+    if k.0 == 0 {
+        return ((u, 1, 0, Vec::new()), (st, (0, 0), 0, b));
+    }
+    if k.0 == 2 {
+        return over(st, u, 5, 502);
+    }
+    let h = crate::copy(b.as_slice(), 0, k.1);
+    let rest = crate::copy(b.as_slice(), k.1, b.len() - k.1);
+    ((u, 2, 0, h), (st, (0, 0), 1, rest))
+}
+
+#[total]
+fn bad(ph: usize, n: usize) -> usize
+    ensures { result ≡ U.bad ph n }
+{
+    if ph == 0 { n } else { 0 }
+}
+
+// The record at the start of m.
+#[total]
+pub fn reply(r: R, m: &[u8]) -> (Act, R)
+    requires { U.ok r ≡ true }
+    ensures { result ≡ U.reply r m.now }
+{
+    let (s0, w, ph, held) = r;
+    if ph != 0 && ph != 2 {
+        return ((0, 0, 0, Vec::new()), (s0, w, ph, held));
+    }
+    let (u, e, st) = step(s0, m);
+    if e.0 == 0 {
+        return ((0, 0, 0, Vec::new()), (s0, w, ph, held));
+    }
+    if e.0 == 1 {
+        let d = crate::copy(m, 8, e.1);
+        if ph != 0 {
+            return deliver(st, w, u, d);
+        }
+        let j = held.len();
+        let mut b = held;
+        b.extend_from_copies(d.as_slice());
+        return headed(st, u, b, j);
+    }
+    if e.0 == 2 {
+        return ((u, 1, 0, Vec::new()), (st, w, ph, held));
+    }
+    if e.0 == 3 {
+        if e.2 == 0 && ph == 2 && (w.0 != 1 || w.1 == 0) {
+            return over(st, u, 4, 0);
+        }
+        return over(st, u, 5, bad(ph, if e.2 == 2 { 503 } else { 502 }));
+    }
+    over(st, u, 5, bad(ph, 502))
+}
+
+// The framing chosen for the header block given: the body bytes that came with it.
+#[total]
+pub fn frame(r: R, f: (u8, usize)) -> (Act, R)
+    ensures { result ≡ U.frame r f }
+{
+    let (st, w, ph, held) = r;
+    if ph != 1 {
+        return ((0, 0, 0, Vec::new()), (st, w, ph, held));
+    }
+    deliver(st, f, 0, held)
+}

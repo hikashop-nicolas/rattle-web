@@ -73,6 +73,12 @@ SCRIPTS = {
         " { header($h); } setcookie('a', '1'); setcookie('b', '2'); setcookie('c', '3'); echo 'ok';"
     ),
     "reason.php": "<?php header('HTTP/1.1 299 Custom Thing'); echo 'r';",
+    "clen_short.php": "<?php header('Content-Length: 10'); echo 'hello';",
+    "clen_long.php": "<?php header('Content-Length: 3'); echo 'hello';",
+    "clen_204.php": "<?php http_response_code(304); header('Content-Length: 99');",
+    "kill_early.php": "<?php posix_kill(getmypid(), 9);",
+    "kill_late.php": "<?php echo 'partial'; flush(); usleep(200000); posix_kill(getmypid(), 9);",
+    "drip.php": "<?php for ($i = 0; $i < 300; $i++) { echo $i, ','; flush(); }",
     "clen2.php": "<?php header('Content-Length: 5, 5'); echo 'hello';",
 }
 
@@ -136,12 +142,12 @@ def job(script, method="GET", query="", body=b"", ctype="", headers=(), https=Tr
     return b + nv("body", body)
 
 
-def h1job(req, script, info="", cap=2 ** 63 - 1, host="rattle-web.example.com", port=443):
+def h1job(req, script, info="", cap=2 ** 63 - 1, host="rattle-web.example.com", port=443, step=0):
     def addr(a, prt):
         return b"\x02\x00" + prt.to_bytes(2, "big") + bytes(int(x) for x in a.split(".")) + bytes(8)
     b = nv("socket", SOCK) + nv("mode", "h1") + nv("N", "") + nv("N", "rattle-web.example.com") + nv("req", req)
     b += nv("root", ROOT) + nv("info", info) + nv("host", host) + nv("port", str(port)) + nv("cap", str(cap))
-    b += nv("peer", addr("192.0.2.7", 50123)) + nv("local", addr("198.51.100.9", 8443))
+    b += nv("step", str(step)) + nv("peer", addr("192.0.2.7", 50123)) + nv("local", addr("198.51.100.9", 8443))
     return b + b"".join(nv("script", x) for x in script.split("/"))
 
 
@@ -348,6 +354,25 @@ def h1_cases(fpm):
         rep, _, left = run(f"GET /{script} HTTP/1.1", script)
         check(f"h1 status: {name}", (rep.status, rep.reason) == want and left == 0, (rep.status, rep.reason, left))
     many = "".join(f"a{i}: {i}\r\n" for i in range(700))
+
+    # The reply engine (D24, D32): a reply that failed is a 502 before its head, and never looks whole after it.
+    def wire(script, line="GET / HTTP/1.1", **kw):
+        return fpm.run(h1job((line + "\r\n" + HEAD + "\r\n").encode(), script, **kw)).get("wire", b"")
+
+    drip = "".join(f"{i}," for i in range(300)).encode()
+    check("h1 300 small records, exact", run("GET / HTTP/1.1", "drip.php")[1] == drip)
+    for n in (1, 7):
+        check(f"h1 read {n} bytes at a time, exact", run("GET / HTTP/1.1", "drip.php", step=n)[1] == drip
+              and run("GET / HTTP/1.1", "bighead.php", step=n)[0].status == 502)
+    check("h1 worker killed before the head: 502", b" 502 " in wire("kill_early.php")[:20])
+    w = wire("kill_late.php")
+    check("h1 worker killed after the head: no last chunk", b" 200 " in w[:20] and w.endswith(b"\r\n0007\r\npartial\r\n"), w[-60:])
+    w = wire("clen_short.php")
+    check("h1 fewer bytes than Content-Length: cut short", b"\r\nContent-Length: 10\r\n" in w and w.endswith(b"\r\n\r\nhello"), w[-60:])
+    w = wire("clen_long.php")
+    check("h1 more bytes than Content-Length: cut, none sent past it", b"\r\nContent-Length: 3\r\n" in w and w.endswith(b"\r\n\r\n"), w[-60:])
+    w = wire("clen_204.php")
+    check("h1 304: head only", b" 304 " in w[:20] and w.endswith(b"\r\n\r\n"), w[-60:])
     rep, got, _ = run("GET /env.php HTTP/1.1", "env.php", extra=many)
     env = json.loads(got or b"{}")
     check("h1 700 fields all passed", all(env.get(f"HTTP_A{i}") == str(i) for i in range(700)))

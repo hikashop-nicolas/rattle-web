@@ -521,3 +521,13 @@ length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (
   to its end, `CONTENT_LENGTH` being the length of the decoded bytes) and `chunked-late` (411 otherwise) replace
   `no-chunked`; `len-cap` covers it. `tests/fcgi_fpm.py` has the sizes against PHP-FPM through the probe;
   `tests/tlsweb_php.py` gets the same cases with the upstream. Open decisions: O6, O7.
+- 2026-12-22: P4, the reply side as a pure engine, `fcgi/src/up.rt` (no I/O, not in tlsweb yet): `reply` takes one
+  record and says what the client gets (nothing, the header block, body bytes, whole, failed with 502 or 503, cut),
+  `frame` takes the framing chosen for that block. Proved: `head-exact` (the block and the bytes kept are STDOUT, cut
+  at its first empty line), `reply-exact` (the body given is STDOUT after the block; none for HEAD, 204, 304),
+  `reply-length` (a whole reply has exactly PHP's `Content-Length`), `whole-end` (whole only on END_REQUEST with
+  REQUEST_COMPLETE, in the body), `no-early-body`, `fail-status`, `held-small` (the block held is under 16384 bytes),
+  `reply-ok`. These are the pure halves of `reply-exact`, `reply-length`, `no-truncated-reply` and `php-bounded`; the
+  I/O halves come with the upstream. The search for the block's end resumes where it stopped, so a block in small
+  records is read once. `tests/fcgi_fpm.py` runs every HTTP reply through it (141 checks: a worker killed before and
+  after the head, `Content-Length` too short and too long, 300 small records, reads of 1 and 7 bytes).

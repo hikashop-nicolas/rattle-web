@@ -150,7 +150,7 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 
 Why this shape: no TCP port on the host, no network, nothing left behind (`--rm`), and the probe uses the same build queue and container as the trials. FPM's documented behaviours seen there: a logged warning or fatal error arrives on STDERR with `fastcgi.logging`, a missing script is `Status: 404` with "Primary script unknown" on STDERR, `request_terminate_timeout` closes the connection without END_REQUEST (the probe sees EOF or a reset).
 
-Run: `./fcgiprobe.sh && python3 tests/fcgi_fpm.py out/fcgiprobe` (72 checks since PHP-PLAN.md P1, 133 since P4).
+Run: `./fcgiprobe.sh && python3 tests/fcgi_fpm.py out/fcgiprobe` (72 checks since PHP-PLAN.md P1, 141 since P4).
 
 ## Progress
 
