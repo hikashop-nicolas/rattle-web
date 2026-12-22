@@ -1122,6 +1122,15 @@ Enrolling ep f a now = (ev : List ℕ) × Appends (syscall "epoll_ctl_add" [ ep,
 abbrev pub Watching : ℕ → ℕ → List Exchange → List Exchange → Type 0
 Watching ep fd a now = (ev : List ℕ) × Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) a now
 
+abbrev pub has_fd : ℕ → List Hup → Bool
+has_fd f [] = false
+has_fd f (h ∷ r) = eqb h.1.0 f || has_fd f r
+
+-- epoll watches some of these requests' connections to PHP-FPM.
+pub data Enlisted (ep : ℕ) (us : List Hup) (a : List Exchange) : List Exchange → Type 0 where
+  enil : Enlisted ep us a a
+  emore : (f : ℕ) (b now : List Exchange) → Enlisted ep us a b → has_fd f us ≡ true → Enrolling ep f b now → Enlisted ep us a now
+
 -- Such updates in a row, one for each descriptor that has more to do.
 pub data Rewatched (ep : ℕ) (a : List Exchange) : List Exchange → Type 0 where
   wnil : Rewatched ep a a
@@ -1438,6 +1447,12 @@ slots = 256
 abbrev pub empty : List Live
 empty = replicate slots free
 
+-- The requests of an HTTP/2 connection that are at PHP-FPM.
+abbrev pub links2 : Phase → List Hup
+links2 (reading (h2s c s cs ss g buf out p)) = p.0
+links2 (writing (h2s c s cs ss g buf out p) wb) = p.0
+links2 _ = []
+
 -- One step of the loop. Each connection only makes the calls its own state machine allows.
 pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live → List Exchange → List Live → List Exchange → Type 0 where
   -- Up to 64 events of 12 bytes, waiting at most a second.
@@ -1469,6 +1484,10 @@ pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live
   enrolled : {rec ck sk : List ℕ} {cs ss : ℕ} {out pend ib : List ℕ} {k : Bool} {up : Up} (w : List Live) (i fd : ℕ) (prev now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ live fd (reading (php rec ck sk cs ss out k pend up)) ib
     → Appends (syscall "epoll_ctl_add" [ ep,1,up.0,1 ] [ ev ]) prev now → Step chain d site s ep w prev w now
+  -- And one of an HTTP/2 connection's.
+  enlisted : {ph : Phase} {ib : List ℕ} (w : List Live) (i fd f : ℕ) (prev now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ live fd ph ib → has_fd f (links2 ph) ≡ true
+    → Appends (syscall "epoll_ctl_add" [ ep,1,f,1 ] [ ev ]) prev now → Step chain d site s ep w prev w now
   -- A connection ends where it may (Shut): shut the write side, then close.
   dropped : (w : List Live) (i fd : ℕ) (ph : Phase) (ib : List ℕ) (prev sent shut now : List Exchange)
     → get_or w i free ≡ live fd ph ib

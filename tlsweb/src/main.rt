@@ -1749,6 +1749,36 @@ fn h2_turn(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
     }
 }
 
+// The requests of an HTTP/2 connection that wait: their lookups, a place at PHP-FPM for at most n of them, or a reply
+// (D7, D28). Then what waits goes out. What epoll should watch for, as on_event.
+#[never_panics]
+fn h2_start(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, now: u64, n: usize) -> u8
+    requires { specs.Calm k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head k.old.inbox k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0 × specs.Ups k.old.ph.0 k.old.most) (specs.okay k.old.up.2) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
+    always io { specs.Own (specs.TurnPart chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph k.old.inbox k.old.wb) io.old) io.log }
+    ensures io { specs.Turn chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src k.new.bs k.new.up k.new.ph k.new.inbox k.new.wb) io.new }
+    ensures { specs.Calm k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.inbox k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0 × specs.Ups k.new.ph.0 k.new.most) (specs.okay k.new.up.2) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head) }
+    ensures { (9 ≤ k.new.tag) → 9 ≤ k.old.tag }
+    ensures share { k.new.most ≤ k.old.most + n }
+{
+    if k.tag != 4 || k.h2.0.0 == 3 {
+        return 0;
+    }
+    let g = core::mem::replace(&mut k.h2, h2::serve::start());
+    let ph = core::mem::replace(&mut k.ph, (Vec::new(), Vec::new()));
+    let (o, g2, ph2) = h2php::places(site, k.peer.as_slice(), k.local.as_slice(), g, ph, now, n);
+    k.h2 = g2;
+    k.ph = ph2;
+    k.head.extend_from_copies(o.as_slice());
+    if k.ph.0.len() > k.most { k.most = k.ph.0.len(); }
+    let r = pump(k, chain, d, site, now);
+    if r == 0 {
+        finish(k);
+        return 0;
+    }
+    k.until = later(now);
+    if r == 3 { 1 } else { 0 }
+}
+
 // D14, D15 on HTTP/2: a serve step at a clock reading (late bodies reset, as the SETTINGS timeout), then
 // one streaming handler takes this second's share; then what waits goes out.
 #[never_panics]
@@ -1959,6 +1989,18 @@ fn vacancy(conns: &[Conn]) -> Option<usize>
     None
 }
 
+// One of an HTTP/2 connection's requests has this connection to PHP-FPM.
+#[total]
+fn at_php(us: &[Hup], fd: u32) -> bool
+{
+    let mut rest = us;
+    while let Some((u, tail)) = rest.split_first() {
+        if u.1.0 == fd && !u.3 { return true; }
+        rest = tail;
+    }
+    false
+}
+
 // The slot of the live connection with this descriptor.
 #[total]
 fn slot_of(conns: &[Conn], fd: u32) -> Option<usize>
@@ -1966,7 +2008,7 @@ fn slot_of(conns: &[Conn], fd: u32) -> Option<usize>
 {
     let mut i = 0;
     while i < conns.len() {
-        if conns[i].tag != 0 && (conns[i].fd == fd || (conns[i].tag >= 9 && conns[i].up.0 == fd)) {
+        if conns[i].tag != 0 && (conns[i].fd == fd || (conns[i].tag >= 9 && conns[i].up.0 == fd) || at_php(conns[i].ph.0.as_slice(), fd)) {
             return Some(i);
         }
         i += 1;
@@ -2011,10 +2053,23 @@ fn enroll(ep: u32, f: u32) -> bool
     linux::epoll_ctl_add(ep, 1, f, Some(&uevent(f))) == 0
 }
 
+// epoll watches the connections to PHP-FPM that a slot has beyond its first ones. One it refuses is only polled.
+#[never_panics]
+fn enlist(ep: u32, k: &Conn, had: usize)
+    always io { specs.Own (specs.Enlisted ep k.now.ph.0 io.old) io.log }
+    ensures io { specs.Enlisted ep k.now.ph.0 io.old io.new }
+{
+    let mut i = had;
+    while i < k.ph.0.len() {
+        let _ = enroll(ep, k.ph.0[i].1.0);
+        i += 1;
+    }
+}
+
 // The requests that may be at PHP: one of an HTTP/1.1 slot, the share of an HTTP/2 connection.
 #[total]
 fn links(conns: &[Conn]) -> usize
-    ensures { (result < 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.now) < 64 }
+    ensures { (result < 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.now) ≡ result }
 {
     let mut n = 0;
     let mut rest = conns;
@@ -2148,6 +2203,23 @@ fn send_off(conns: &mut Vec<Conn>, i: usize, late: bool, room: bool, ep: u32, no
     }
 }
 
+// The waiting requests of slot i, an HTTP/2 connection: n more may be at PHP-FPM.
+#[never_panics]
+fn send_waiting(conns: &mut Vec<Conn>, i: usize, n: usize, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, server: u32)
+    requires { (i < length conns.old) × specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.old }
+    always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old) io.log }
+    ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) io.new }
+    ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
+    ensures { (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) + n ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
+{
+    let fd = conns[i].fd;
+    let had = conns[i].ph.0.len();
+    let w = h2_start(&mut conns[i], chain, d, site, now, n);
+    watch(ep, fd, w);
+    let t = conns[i].tag;
+    if t == 4 || t == 8 { enlist(ep, &conns[i], had); }
+}
+
 // Every parked request that is new, that waited too long, or that finds a place at PHP: at most 64 there.
 #[never_panics]
 fn depart(conns: &mut Vec<Conn>, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, server: u32)
@@ -2163,6 +2235,10 @@ fn depart(conns: &mut Vec<Conn>, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &
             let late = conns[i].until < now;
             let room = links(conns.as_slice()) < 64;
             if late || room || !conns[i].wait { send_off(conns, i, late, room, ep, now, chain, d, site, server); }
+        } else if conns[i].ph.1.len() > 0 {
+            let at = links(conns.as_slice());
+            let n = if at < 64 { 64 - at } else { 0 };
+            if h2php::due_now(&conns[i], now, n > 0) { send_waiting(conns, i, n, ep, now, chain, d, site, server); }
         }
         i += 1;
     }
