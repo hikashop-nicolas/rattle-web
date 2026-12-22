@@ -272,7 +272,11 @@ server refuses or every server reads the same content); the owner took both reco
 - **G1. Expect that is not exactly one 100-continue member: decided by the owner, 2026-12-22, option
   (b), done.** `expect_bad` and `expects` read the Expect fields as one list (`ex_join`, `ex_step`,
   `ex_scan`, the pattern of the Content-Length list): 417 only for a member other than 100-continue,
-  100 (Continue) when 100-continue is a member and nothing else is. Before, we answered 417 to
+  100 (Continue) when 100-continue is a member and nothing else is. The first version copied
+  the member for every byte, so one head of 8 KB held the event loop for 200 to 300 ms; the proofs say
+  nothing about cost. The scan now grows the member in place, and `tests/tlsweb_headcost.py` compares
+  the server's CPU time for such heads (Expect, Content-Length, Transfer-Encoding, Host and others)
+  with a plain head of the same size. Before, we answered 417 to
   two `Expect: 100-continue` lines and to an empty `Expect:`. RFC 9110 10.1.1 allows 417 only for a
   member other than 100-continue, and 5.6.1.2 drops empty list elements, so neither case has such a
   member. gunicorn, Go and hyper accept two lines (nginx 400; Apache sends nothing, which Garden
