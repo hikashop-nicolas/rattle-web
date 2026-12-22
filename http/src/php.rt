@@ -1,0 +1,656 @@
+// PHP sites (PHP-PLAN.md): the config's PHP lines (P2) and the dispatch of a request (P3). Pure; each
+// function is proved equal to its spec in specs/Php.antt (P below).
+
+use crate::{ieq, put};
+use crate::site::{seg_ok, path_ok, pre_ok, words, segpre, psplit};
+
+ghost { use Rattle.http.specs.Php as P };
+ghost { use Rattle.http.specs.Site as S };
+ghost { from native.List use get_or };
+
+// A front line (prefix, script, line), a static line (prefix, line).
+pub type Fr = (Vec<u8>, Vec<u8>, usize);
+pub type Sp = (Vec<u8>, usize);
+// A block's PHP options: (socket, php given, fronts, statics, index names, index given).
+pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool);
+// (lines read, error, line of the error, blocks closed, current block).
+pub type Pc = (usize, u8, usize, Vec<Pb>, Pb);
+// What serves a request: (how, segments, PATH_INFO or index name, step).
+pub type Dv = (u8, Vec<Vec<u8>>, Vec<u8>, u8);
+
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+#[total]
+fn segs_copy(segs: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ segs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for s in segs {
+        out.push(bytes(s.as_slice()));
+    }
+    out
+}
+
+// The first n bytes (all of s when shorter).
+#[total]
+fn pre(s: &[u8], n: usize) -> &[u8]
+    ensures { result.now ≡ take n s.now }
+{
+    if n <= s.len() { s.split_at(n).0 } else { s }
+}
+
+// ---- Names ----
+
+#[total]
+fn ends(s: &[u8], suf: &[u8]) -> bool
+    ensures { result ≡ P.ends s.now suf.now }
+{
+    s.len() >= suf.len() && s.split_at(s.len() - suf.len()).1 == suf
+}
+
+#[total]
+fn iends(s: &[u8], suf: &[u8]) -> bool
+    ensures { result ≡ P.iends s.now suf.now }
+{
+    s.len() >= suf.len() && ieq(s.split_at(s.len() - suf.len()).1, suf)
+}
+
+#[total]
+pub fn ends_php(s: &[u8]) -> bool
+    ensures { result ≡ P.ends_php s.now }
+{
+    ends(s, b".php")
+}
+
+#[total]
+fn csub(s: &[u8], pat: &[u8]) -> bool
+    ensures { result ≡ P.csub s.now pat.now }
+{
+    let mut rest = s;
+    while let Some((_, tail)) = rest.split_first() {
+        if pre(rest, pat.len()) == pat { return true; }
+        rest = tail;
+    }
+    pat.len() == 0
+}
+
+#[total]
+fn iphp(s: &[u8]) -> bool
+    ensures { result ≡ P.iphp s.now }
+{
+    let mut rest = s;
+    while let Some((_, tail)) = rest.split_first() {
+        if ieq(pre(rest, 4), b".php") { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// D7: a script-like segment.
+#[total]
+pub fn like(s: &[u8]) -> bool
+    ensures { result ≡ P.like s.now }
+{
+    iphp(s) || iends(s, b".phtml") || iends(s, b".phar") || iends(s, b".inc")
+}
+
+#[total]
+fn any_like(ss: &[Vec<u8>]) -> bool
+    ensures { result ≡ P.any_like ss.now }
+{
+    let mut rest = ss;
+    while let Some((s, tail)) = rest.split_first() {
+        if like(s.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// ---- The config's PHP lines ----
+
+#[total]
+fn sock_ok(p: &[u8]) -> bool
+    ensures { result ≡ P.sock_ok p.now }
+{
+    path_ok(p) && p.len() <= 107
+}
+
+#[total]
+fn fpre_ok(p: &[u8]) -> bool
+    ensures { result ≡ P.fpre_ok p.now }
+{
+    p == b"/" || pre_ok(p)
+}
+
+#[total]
+fn fscript_ok(p: &[u8]) -> bool
+    ensures { result ≡ P.fscript_ok p.now }
+{
+    path_ok(p) && ends_php(p) && !csub(p, b".php/")
+}
+
+#[total]
+fn has_fp(fs: &[Fr], p: &[u8]) -> bool
+    ensures { result ≡ P.has_fp fs.now p.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if f.0.as_slice() == p { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn has_sp(fs: &[Sp], p: &[u8]) -> bool
+    ensures { result ≡ P.has_sp fs.now p.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if f.0.as_slice() == p { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn segs_ok(ss: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.all_ok ss.now }
+{
+    let mut rest = ss;
+    while let Some((s, tail)) = rest.split_first() {
+        if !seg_ok(s.as_slice()) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// php SOCKET
+#[total]
+fn p_php(k: &mut Pb, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_php k.old w.now).0) × (k.new ≡ (P.p_php k.old w.now).1) }
+{
+    if w.len() != 2 { return 41; }
+    if k.1 { return 42; }
+    if !sock_ok(word(w, 1)) { return 43; }
+    k.0 = bytes(word(w, 1));
+    k.1 = true;
+    0
+}
+
+// front PREFIX SCRIPT on line n
+#[total]
+fn p_front(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_front k.old n w.now).0) × (k.new ≡ (P.p_front k.old n w.now).1) }
+{
+    if w.len() != 3 { return 44; }
+    if !fpre_ok(word(w, 1)) { return 45; }
+    if !fscript_ok(word(w, 2)) { return 46; }
+    if has_fp(k.2.as_slice(), word(w, 1)) { return 47; }
+    if k.2.len() >= 16 { return 48; }
+    let e = (bytes(word(w, 1)), bytes(word(w, 2)), n);
+    k.2.push(e);
+    0
+}
+
+// static PREFIX on line n
+#[total]
+fn p_static(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_static k.old n w.now).0) × (k.new ≡ (P.p_static k.old n w.now).1) }
+{
+    if w.len() != 2 { return 49; }
+    if !pre_ok(word(w, 1)) { return 50; }
+    if has_sp(k.3.as_slice(), word(w, 1)) { return 51; }
+    if k.3.len() >= 16 { return 52; }
+    let e = (bytes(word(w, 1)), n);
+    k.3.push(e);
+    0
+}
+
+// index NAME... (one to four)
+#[total]
+fn p_index(k: &mut Pb, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_index k.old w.now).0) × (k.new ≡ (P.p_index k.old w.now).1) }
+{
+    if w.len() < 2 || w.len() > 5 { return 53; }
+    if k.5 { return 54; }
+    let ns = w.split_at(1).1;
+    if !segs_ok(ns) { return 53; }
+    k.4 = segs_copy(ns);
+    k.5 = true;
+    0
+}
+
+#[total]
+fn need_php(k: &Pb) -> bool
+    ensures { result ≡ P.need_php k.now }
+{
+    !k.1 && (k.2.len() > 0 || k.3.len() > 0)
+}
+
+#[total]
+fn first_line(k: &Pb) -> usize
+    ensures { result ≡ P.first_line k.now }
+{
+    if k.2.len() > 0 { k.2[0].2 } else if k.3.len() > 0 { k.3[0].1 } else { 0 }
+}
+
+#[total]
+fn dix(k: &mut Pb)
+    ensures { k.new ≡ P.dix k.old }
+{
+    if k.5 { return; }
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    if k.1 {
+        v.push(bytes(b"index.php"));
+        v.push(bytes(b"index.html"));
+    } else {
+        v.push(bytes(b"index.html"));
+    }
+    k.4 = v;
+}
+
+// The current block, closed.
+#[total]
+fn p_close(s: &mut Pc)
+    ensures { s.new ≡ P.p_close s.old }
+{
+    if need_php(&s.4) {
+        s.1 = 55;
+        s.2 = first_line(&s.4);
+        return;
+    }
+    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false));
+    dix(&mut k);
+    s.3.push(k);
+}
+
+#[total]
+fn p_dir(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_dir s.old w.now }
+{
+    let d = word(w, 0);
+    if d == b"host" { return p_close(s); }
+    let line = s.0;
+    let e = if d == b"php" { p_php(&mut s.4, w) }
+        else if d == b"front" { p_front(&mut s.4, line, w) }
+        else if d == b"static" { p_static(&mut s.4, line, w) }
+        else if d == b"index" { p_index(&mut s.4, w) }
+        else { 0 };
+    if e != 0 {
+        s.1 = e;
+        s.2 = s.0;
+    }
+}
+
+#[total]
+fn p_line(s: &mut Pc, l: &[u8])
+    ensures { s.new ≡ P.p_line s.old l.now }
+{
+    if s.1 != 0 { return; }
+    s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
+    let w = words(l);
+    p_dir(s, w.as_slice());
+}
+
+#[total]
+fn pconf_all(b: &[u8]) -> Pc
+    ensures { result ≡ P.pconf b.now }
+{
+    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false));
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 10 {
+            p_line(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    p_line(&mut s, cur.as_slice());
+    if s.1 == 0 { p_close(&mut s); }
+    s
+}
+
+// The PHP options of every block of a config file (block 0 the default site, block i the i-th host
+// line's), and what an accepted one guarantees (conf-ok, conf-nophp). Run once the site parser accepted it.
+#[total]
+pub fn pconf(b: &[u8]) -> Pc
+    ensures value { result ≡ P.pconf b.now }
+    ensures ok { (eqb result.1 0 ≡ true) → (P.blocks_ok result.3 ≡ true) × (P.nophps_ok result.3 ≡ true) }
+{
+    pconf_all(b)
+}
+
+// Why the PHP lines were refused, by error code.
+#[total]
+fn p_reason(e: u8) -> &'static [u8]
+    ensures { result.now ≡ P.p_reason e }
+{
+    if e == 41 { b"php: expected one socket path" }
+    else if e == 42 { b"php: given twice in a site" }
+    else if e == 43 { b"php: the socket is an absolute path of plain names, at most 107 bytes" }
+    else if e == 44 { b"front: expected a prefix and a script" }
+    else if e == 45 { b"front: the prefix is / or an absolute path of plain names, without %" }
+    else if e == 46 { b"front: the script is an absolute path of plain names, only its last ending in .php" }
+    else if e == 47 { b"front: prefix given twice in a site" }
+    else if e == 48 { b"front: at most 16 in a site" }
+    else if e == 49 { b"static: expected one prefix" }
+    else if e == 50 { b"static: the prefix is an absolute path of plain names, without %" }
+    else if e == 51 { b"static: prefix given twice in a site" }
+    else if e == 52 { b"static: at most 16 in a site" }
+    else if e == 53 { b"index: one to four plain file names" }
+    else if e == 54 { b"index: given twice in a site" }
+    else { b"front and static need a php line in the same site" }
+}
+
+// The message for refused PHP lines: rattle.conf:LINE: REASON and a newline.
+#[total]
+pub fn p_msg(e: u8, line: usize) -> Vec<u8>
+    ensures { result ≡ P.p_msg e line }
+{
+    let mut m: Vec<u8> = Vec::new();
+    put(&mut m, b"rattle.conf:");
+    put(&mut m, crate::site::decs(line as u64).as_slice());
+    put(&mut m, b": ");
+    put(&mut m, p_reason(e));
+    m.push(10);
+    m
+}
+
+// ---- Dispatch (D7, D8) ----
+
+#[total]
+fn fphp(ss: &[Vec<u8>]) -> Option<usize>
+    ensures {
+        elim result [ None ↦ P.fphp ss.now 0 ≡ None
+          | Some i ↦ P.fphp ss.now 0 ≡ Some i ]
+    }
+    ensures fits { (i : ℕ) → result ≡ Some i → i < length ss.now }
+{
+    let mut i: usize = 0;
+    let mut rest = ss;
+    while let Some((s, tail)) = rest.split_first() {
+        if ends_php(s.as_slice()) { return Some(i); }
+        i = i + 1;
+        rest = tail;
+    }
+    None
+}
+
+#[total]
+fn one_php(ss: &[Vec<u8>]) -> bool
+    ensures { result ≡ P.one_php ss.now }
+{
+    let mut rest = ss;
+    while let Some((s, tail)) = rest.split_first() {
+        if tail.len() == 0 { return ends_php(s.as_slice()); }
+        if ends_php(s.as_slice()) { return false; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn under_st(sts: &[Sp], qs: &[Vec<u8>]) -> bool
+    ensures { result ≡ P.under (P.st_segs sts.now) qs.now }
+{
+    let mut rest = sts;
+    while let Some((f, tail)) = rest.split_first() {
+        if segpre(psplit(f.0.as_slice()).as_slice(), qs) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn under_loc(locs: &[(Vec<Vec<u8>>, u32)], qs: &[Vec<u8>]) -> bool
+    ensures { result ≡ P.under (P.loc_segs locs.now) qs.now }
+{
+    let mut rest = locs;
+    while let Some((l, tail)) = rest.split_first() {
+        if segpre(l.0.as_slice(), qs) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn runs(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], ss: &[Vec<u8>]) -> bool
+    ensures { result ≡ P.runs k.now locs.now ss.now }
+{
+    k.1 && segs_ok(ss) && one_php(ss) && !under_st(k.3.as_slice(), ss) && !under_loc(locs, ss)
+}
+
+#[total]
+fn kerr(kd: u8) -> u8
+    ensures { result ≡ P.kerr kd }
+{
+    if kd == 3 { 4 } else if kd == 5 { 5 } else { 3 }
+}
+
+#[total]
+fn dv(h: u8, st: u8) -> Dv
+    ensures { result ≡ (h, [], [], st) }
+{
+    (h, Vec::new(), Vec::new(), st)
+}
+
+#[total]
+fn php_go(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], ss: Vec<Vec<u8>>, pi: Vec<u8>, st: u8, kd: u8) -> Dv
+    ensures { result ≡ P.php_go k.now locs.now ss pi st kd }
+{
+    if !runs(k, locs, ss.as_slice()) { return dv(3, st); }
+    if kd == 0 { (1, ss, pi, st) } else { dv(kerr(kd), st) }
+}
+
+#[total]
+fn slashed(ss: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ P.slashed ss.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for s in ss {
+        out.push(47);
+        out.extend_from_copies(s.as_slice());
+    }
+    out
+}
+
+// PATH_INFO: what follows the script, with the final '/'.
+#[total]
+fn pinfo(rest: &[Vec<u8>], sl: bool) -> Vec<u8>
+    ensures { result ≡ P.pinfo rest.now sl }
+{
+    let mut out = slashed(rest);
+    if sl { out.push(47); }
+    out
+}
+
+#[total]
+fn flonger(cur: &Option<(usize, Vec<u8>)>, n: usize) -> bool
+    ensures { result ≡ P.flonger cur.now n }
+{
+    match cur {
+        None => true,
+        Some(b) => b.0 < n,
+    }
+}
+
+// The script of the front line with the longest prefix of qs.
+#[total]
+fn front_of(fs: &[Fr], qs: &[Vec<u8>]) -> Option<Vec<u8>>
+    ensures { result ≡ P.front_of fs.now qs.now }
+{
+    let mut cur: Option<(usize, Vec<u8>)> = None;
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        let p = psplit(f.0.as_slice());
+        if segpre(p.as_slice(), qs) && flonger(&cur, p.len()) {
+            cur = Some((p.len(), bytes(f.1.as_slice())));
+        }
+        rest = tail;
+    }
+    match cur {
+        None => None,
+        Some(b) => Some(b.1),
+    }
+}
+
+// D8.5: the front controller, unless under a static prefix.
+#[total]
+fn d_front(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], s: &[Vec<u8>], kf: u8) -> Dv
+    ensures { result ≡ P.d_front k.now locs.now s.now kf }
+{
+    if under_st(k.3.as_slice(), s) { return dv(3, 0); }
+    match front_of(k.2.as_slice(), s) {
+        None => dv(3, 3),
+        Some(p) => php_go(k, locs, psplit(p.as_slice()), Vec::new(), 3, kf),
+    }
+}
+
+#[total]
+fn kat0(kix: &[u8]) -> u8
+    ensures { result ≡ get_or kix.now 0 4 }
+{
+    if kix.len() > 0 { kix[0] } else { 4 }
+}
+
+#[total]
+fn drop1(kix: &[u8]) -> &[u8]
+    ensures { result.now ≡ drop 1 kix.now }
+{
+    if kix.len() > 0 { kix.split_at(1).1 } else { kix }
+}
+
+#[total]
+fn with_name(s: &[Vec<u8>], n: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ s.now ++ [ n.now ] }
+{
+    let mut v = segs_copy(s);
+    v.push(bytes(n));
+    v
+}
+
+// D6: the first index name that exists.
+#[total]
+fn d_ix(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], s: &[Vec<u8>], names: &[Vec<u8>], kix: &[u8]) -> Dv
+    ensures { result ≡ P.d_ix k.now locs.now s.now names.now kix.now }
+{
+    let mut rest = names;
+    let mut kr = kix;
+    while let Some((n, tail)) = rest.split_first() {
+        let kd = kat0(kr);
+        if kd != 4 {
+            if ends_php(n.as_slice()) { return php_go(k, locs, with_name(s, n.as_slice()), Vec::new(), 2, kd); }
+            if like(n.as_slice()) { return dv(3, 2); }
+            return (0, Vec::new(), bytes(n.as_slice()), 2);
+        }
+        kr = drop1(kr);
+        rest = tail;
+    }
+    dv(3, 2)
+}
+
+#[total]
+fn first_ix(names: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ get_or names.now 0 [] }
+{
+    if names.len() > 0 { bytes(names[0].as_slice()) } else { Vec::new() }
+}
+
+// D8.4 and D8.5.
+#[total]
+fn d_files(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], s: &[Vec<u8>], sl: bool, kp: u8, kix: &[u8], kf: u8) -> Dv
+    ensures { result ≡ P.d_files k.now locs.now s.now sl kp kix.now kf }
+{
+    if kp == 4 { return d_front(k, locs, s, kf); }
+    if !sl { return (0, Vec::new(), loc_ix(k.4.as_slice()), 0); }
+    if kp == 1 { d_ix(k, locs, s, k.4.as_slice(), kix) } else { dv(kerr(kp), 0) }
+}
+
+#[total]
+fn loc_ix(names: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ P.loc_ix names.now }
+{
+    let mut rest = names;
+    while let Some((n, tail)) = rest.split_first() {
+        if !like(n.as_slice()) { return bytes(n.as_slice()); }
+        rest = tail;
+    }
+    bytes(b"index.html")
+}
+
+#[total]
+fn take_segs(ss: &[Vec<u8>], n: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ take n ss.now }
+{
+    if n <= ss.len() { segs_copy(ss.split_at(n).0) } else { segs_copy(ss) }
+}
+
+#[total]
+fn drop_segs(ss: &[Vec<u8>], n: usize) -> &[Vec<u8>]
+    ensures { result.now ≡ drop n ss.now }
+{
+    if n <= ss.len() { ss.split_at(n).1 } else { ss.split_at(ss.len()).1 }
+}
+
+// A PHP site (D8).
+#[total]
+fn d_php(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], s: &[Vec<u8>], sl: bool, kp: u8, kix: &[u8], kf: u8) -> Dv
+    ensures { result ≡ P.d_php k.now locs.now s.now sl kp kix.now kf }
+{
+    if under_loc(locs, s) {
+        if any_like(s) { return dv(3, 0); }
+        return (0, Vec::new(), loc_ix(k.4.as_slice()), 0);
+    }
+    match fphp(s) {
+        Some(i) => {
+            let sc = take_segs(s, i + 1);
+            php_go(k, locs, sc, pinfo(drop_segs(s, i + 1), sl), 1, kp)
+        }
+        None => {
+            if any_like(s) { return dv(3, 0); }
+            d_files(k, locs, s, sl, kp, kix, kf)
+        }
+    }
+}
+
+#[total]
+fn pick_ix(names: &[Vec<u8>], kix: &[u8]) -> Vec<u8>
+    ensures { result ≡ P.pick_ix names.now kix.now }
+{
+    let mut rest = names;
+    let mut kr = kix;
+    while let Some((n, tail)) = rest.split_first() {
+        if kat0(kr) != 4 || tail.len() == 0 { return bytes(n.as_slice()); }
+        kr = drop1(kr);
+        rest = tail;
+    }
+    Vec::new()
+}
+
+// What serves the path's segments s (sl: it ends with '/') in block k, given what the lookups found.
+#[total]
+pub fn dispatch(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], s: &[Vec<u8>], sl: bool, kp: u8, kix: &[u8], kf: u8) -> Dv
+    ensures { result ≡ P.dispatch k.now locs.now s.now sl kp kix.now kf }
+{
+    if k.1 { return d_php(k, locs, s, sl, kp, kix, kf); }
+    let n = if sl { pick_ix(k.4.as_slice(), kix) } else { first_ix(k.4.as_slice()) };
+    (0, Vec::new(), n, 0)
+}

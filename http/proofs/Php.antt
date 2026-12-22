@@ -1,0 +1,314 @@
+-- The php module (PHP-PLAN.md): what the PHP lines of a config and the dispatch guarantee.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr
+from native.List use get_or, length-append
+from std.List use append-nil, append_assoc
+from Rattle.http.specs.Site use all_ok, seg_ok, path_ok, pre_ok, words
+from Rattle.http.specs use Req, allows, site_host, host_name, named_host, split_head, parse_head, after_on, after_req, route_path
+from Rattle.http.specs.Site use Loc, psplit, site_req, site_k, site_route
+from Rattle.http.specs.Php use Dv, runs, php_go, kerr, d_front, d_ix, d_files, d_php, dispatch, loc_ix, pick_ix, like, any_like, fphp, one_php,
+    ends_php, under, st_segs, loc_segs, slashed, pinfo, front_of, req_host,
+    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf,
+    pbump, dix, need_php, first_line, cur_ok, block_ok, blocks_ok, fronts_ok, statics_ok, nophp_ok, nophps_ok, sock_ok, fpre_ok, fscript_ok
+
+-- ---- Lists ----
+
+pub take-all-s : (n : ℕ) (l : List (List ℕ)) → length l ≤ n → take n l ≡ l
+take-all-s n [] h = grind
+take-all-s zero (x ∷ r) h = absurd (grind (h))
+take-all-s (suc n) (x ∷ r) h = grind (take-all-s n r (grind (h)))
+
+pub take-all-b : (n : ℕ) (l : List ℕ) → length l ≤ n → take n l ≡ l
+take-all-b n [] h = grind
+take-all-b zero (x ∷ r) h = absurd (grind (h))
+take-all-b (suc n) (x ∷ r) h = grind (take-all-b n r (grind (h)))
+
+-- ---- An accepted config's PHP options are safe (conf-ok) and a block without php has none (conf-nophp) ----
+
+pub fronts_ok-snoc : (xs : List Fr) (x : Fr) → fronts_ok xs ≡ true → fpre_ok x.0 ≡ true → fscript_ok x.1 ≡ true
+    → fronts_ok (xs ++ [ x ]) ≡ true
+fronts_ok-snoc [] x a b c = grind (b, c)
+fronts_ok-snoc (y ∷ ys) x a b c = grind (a, fronts_ok-snoc ys x (grind (a)) b c)
+
+pub statics_ok-snoc : (xs : List Sp) (x : Sp) → statics_ok xs ≡ true → pre_ok x.0 ≡ true → statics_ok (xs ++ [ x ]) ≡ true
+statics_ok-snoc [] x a b = grind (b)
+statics_ok-snoc (y ∷ ys) x a b = grind (a, statics_ok-snoc ys x (grind (a)) b)
+
+pub blocks_ok-snoc : (xs : List Pb) (x : Pb) → blocks_ok xs ≡ true → block_ok x ≡ true → blocks_ok (xs ++ [ x ]) ≡ true
+blocks_ok-snoc [] x a b = grind (b)
+blocks_ok-snoc (y ∷ ys) x a b = grind (a, blocks_ok-snoc ys x (grind (a)) b)
+
+pub nophps_ok-snoc : (xs : List Pb) (x : Pb) → nophps_ok xs ≡ true → nophp_ok x ≡ true → nophps_ok (xs ++ [ x ]) ≡ true
+nophps_ok-snoc [] x a b = grind (b)
+nophps_ok-snoc (y ∷ ys) x a b = grind (a, nophps_ok-snoc ys x (grind (a)) b)
+
+pub p_php-ok : (k : Pb) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_php k w).1 ≡ true
+p_php-ok k w g = grind (g)
+
+pub p_front-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_front k n w).1 ≡ true
+p_front-ok k n w g = grind (g, fronts_ok-snoc k.2 (get_or w 1 [], get_or w 2 [], n), length-append k.2 [ (get_or w 1 [], get_or w 2 [], n) ])
+
+pub p_static-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_static k n w).1 ≡ true
+p_static-ok k n w g = grind (g, statics_ok-snoc k.3 (get_or w 1 [], n), length-append k.3 [ (get_or w 1 [], n) ])
+
+pub p_index-ok : (k : Pb) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_index k w).1 ≡ true
+p_index-ok k w g = grind (g)
+
+-- What the parser keeps true: the closed blocks are good and a block without php has no PHP option.
+abbrev pub pinv : Pc → Bool
+pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4
+
+pub dix-ok : (k : Pb) → cur_ok k ≡ true → need_php k ≡ false → (block_ok (dix k) ≡ true) × (nophp_ok (dix k) ≡ true)
+dix-ok k g n = grind (g, n)
+
+p_close-go : (s : Pc) → pinv s ≡ true → (z : Bool) → need_php s.4 ≡ z → pinv (p_close s) ≡ true
+p_close-go s g true e = grind (g, e)
+p_close-go s g false e = let D = dix-ok s.4 (grind (g)) e in
+    grind (g, e, D, blocks_ok-snoc s.3 (dix s.4) (grind (g)) D.0, nophps_ok-snoc s.3 (dix s.4) (grind (g)) D.1)
+
+pub p_close-ok : (s : Pc) → pinv s ≡ true → pinv (p_close s) ≡ true
+p_close-ok s g = p_close-go s g (need_php s.4) refl
+
+pub p_set-ok : (s : Pc) (r : ℕ × Pb) → pinv s ≡ true → cur_ok r.1 ≡ true → pinv (p_set s r) ≡ true
+p_set-ok s r g c = grind (g, c)
+
+pub p_dir-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_dir s w) ≡ true
+p_dir-ok s w g =
+    let A = p_close-ok s g in
+    let B = p_set-ok s (p_php s.4 w) g (p_php-ok s.4 w (grind (g))) in
+    let C = p_set-ok s (p_front s.4 s.0 w) g (p_front-ok s.4 s.0 w (grind (g))) in
+    let D = p_set-ok s (p_static s.4 s.0 w) g (p_static-ok s.4 s.0 w (grind (g))) in
+    let E = p_set-ok s (p_index s.4 w) g (p_index-ok s.4 w (grind (g))) in
+    grind only (g, A, B, C, D, E)
+
+pub p_line-ok : (s : Pc) (l : List ℕ) → pinv s ≡ true → pinv (p_line s l) ≡ true
+p_line-ok s l g = grind (g, p_dir-ok (pbump s) (words l) (grind (g)))
+
+pub p_scan-ok : (b cur : List ℕ) (s : Pc) → pinv s ≡ true → pinv (p_scan b cur s) ≡ true
+p_scan-ok [] cur s g = p_line-ok s cur g
+p_scan-ok (c ∷ r) cur s g = grind (p_scan-ok r [] (p_line s cur) (p_line-ok s cur g), p_scan-ok r (cur ++ [ c ]) s g)
+
+-- conf-ok and conf-nophp: in every block of a config the PHP lines accepted, a php line gives a socket path
+-- of safe segments of at most 107 bytes; front and static lines come only with php, at most 16 each, with
+-- safe prefixes, front scripts ending in .php; one to four safe index names; and a block without php has no
+-- front, no static, and the index line's names or index.html as today.
+pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true)
+pconf-ok b = let G = p_scan-ok b [] pc0 refl in grind (G, p_close-ok (p_scan b [] pc0) G)
+
+-- Names the plan gives these (PHP-PLAN.md): the parser equals its spec by pconf's `value` (conf-code).
+pub conf-ok : (b : List ℕ) → blocks_ok (pconf b).3 ≡ true
+conf-ok b = (pconf-ok b).0
+
+pub conf-nophp : (b : List ℕ) → nophps_ok (pconf b).3 ≡ true
+conf-nophp b = (pconf-ok b).1
+
+-- ---- PHP runs only what it may (only-php) ----
+
+-- A dispatch that says PHP names a script PHP may run.
+abbrev pub ok1 : Pb → List Loc → Dv → Bool
+ok1 k locs d = not (eqb d.0 1) || runs k locs d.1
+
+pub php_go-ok1 : (k : Pb) (locs : List Loc) (ss : List (List ℕ)) (pi : List ℕ) (st kd : ℕ) → ok1 k locs (php_go k locs ss pi st kd) ≡ true
+php_go-ok1 k locs ss pi st kd = grind
+
+front-ok1-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (kf : ℕ) (o : Option (List ℕ)) → front_of k.2 s ≡ o
+    → ok1 k locs (d_front k locs s kf) ≡ true
+front-ok1-go k locs s kf None e = grind (e)
+front-ok1-go k locs s kf (Some p) e = grind (e, php_go-ok1 k locs (psplit p) [] 3 kf)
+
+pub d_front-ok1 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (kf : ℕ) → ok1 k locs (d_front k locs s kf) ≡ true
+d_front-ok1 k locs s kf = front-ok1-go k locs s kf (front_of k.2 s) refl
+
+pub d_ix-ok1 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (ns : List (List ℕ)) (kix : List ℕ) → ok1 k locs (d_ix k locs s ns kix) ≡ true
+d_ix-ok1 k locs s [] kix = grind
+d_ix-ok1 k locs s (n ∷ ns) kix = grind (d_ix-ok1 k locs s ns (drop 1 kix), php_go-ok1 k locs (s ++ [ n ]) [] 2 (get_or kix 0 4))
+
+pub d_files-ok1 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → ok1 k locs (d_files k locs s sl kp kix kf) ≡ true
+d_files-ok1 k locs s sl kp kix kf = grind (d_front-ok1 k locs s kf, d_ix-ok1 k locs s k.4 kix)
+
+php-ok1-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ) (o : Option ℕ)
+    → fphp s 0 ≡ o → ok1 k locs (d_php k locs s sl kp kix kf) ≡ true
+php-ok1-go k locs s sl kp kix kf None e = grind (e, d_files-ok1 k locs s sl kp kix kf)
+php-ok1-go k locs s sl kp kix kf (Some i) e = grind (e, php_go-ok1 k locs (take (i + 1) s) (pinfo (drop (i + 1) s) sl) 1 kp)
+
+pub dispatch-ok1 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → ok1 k locs (dispatch k locs s sl kp kix kf) ≡ true
+dispatch-ok1 k locs s sl kp kix kf = grind (php-ok1-go k locs s sl kp kix kf (fphp s 0) refl)
+
+-- One .php segment, the last.
+pub one_php-last : (ss : List (List ℕ)) → one_php ss ≡ true → ends_php (get_or ss (length ss - 1) []) ≡ true
+one_php-last [] h = absurd (grind (h))
+one_php-last (s ∷ []) h = grind (h)
+one_php-last (s ∷ t ∷ ss) h = grind (h, one_php-last (t ∷ ss) (grind (h)))
+
+-- Headline 1 (only-php): when dispatch says PHP, the site has php, and the script's segments are safe
+-- (path-safe), only its last ends in .php, and it lies under no static prefix and no location.
+pub only-php : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → (dispatch k locs s sl kp kix kf).0 ≡ 1
+    → (k.1 ≡ true) × (all_ok (dispatch k locs s sl kp kix kf).1 ≡ true) × (one_php (dispatch k locs s sl kp kix kf).1 ≡ true)
+      × (under (st_segs k.3) (dispatch k locs s sl kp kix kf).1 ≡ false) × (under (loc_segs locs) (dispatch k locs s sl kp kix kf).1 ≡ false)
+only-php k locs s sl kp kix kf h = let O = dispatch-ok1 k locs s sl kp kix kf in grind (O, h)
+
+-- ---- Source never leaves the server (no-source) ----
+
+pub php_go-not0 : (k : Pb) (locs : List Loc) (ss : List (List ℕ)) (pi : List ℕ) (st kd : ℕ) → eqb (php_go k locs ss pi st kd).0 0 ≡ false
+php_go-not0 k locs ss pi st kd = grind
+
+nos-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ) (o : Option ℕ)
+    → fphp s 0 ≡ o → any_like s ≡ true → eqb (d_php k locs s sl kp kix kf).0 0 ≡ false
+nos-go k locs s sl kp kix kf None e a = grind (e, a)
+nos-go k locs s sl kp kix kf (Some i) e a = grind (e, a, php_go-not0 k locs (take (i + 1) s) (pinfo (drop (i + 1) s) sl) 1 kp)
+
+-- Headline 2 (no-source): in a PHP site, a path with a script-like segment (D7) is never served as files.
+pub no-source : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → k.1 ≡ true → any_like s ≡ true → eqb (dispatch k locs s sl kp kix kf).0 0 ≡ false
+no-source k locs s sl kp kix kf p a = grind (p, nos-go k locs s sl kp kix kf (fphp s 0) refl a)
+
+pub loc_ix-safe : (ns : List (List ℕ)) → like (loc_ix ns) ≡ false
+loc_ix-safe [] = grind
+loc_ix-safe (n ∷ ns) = grind (loc_ix-safe ns)
+
+-- When files serve a request of a PHP site, the index name route is given is not script-like either.
+abbrev pub ixsafe : Dv → Bool
+ixsafe d = not (eqb d.0 0) || not (like d.2)
+
+pub d_ix-safe : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (ns : List (List ℕ)) (kix : List ℕ) → ixsafe (d_ix k locs s ns kix) ≡ true
+d_ix-safe k locs s [] kix = grind
+d_ix-safe k locs s (n ∷ ns) kix = grind (d_ix-safe k locs s ns (drop 1 kix), php_go-not0 k locs (s ++ [ n ]) [] 2 (get_or kix 0 4))
+
+dfr-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (kf : ℕ) (o : Option (List ℕ)) → front_of k.2 s ≡ o
+    → eqb (d_front k locs s kf).0 0 ≡ false
+dfr-go k locs s kf None e = grind (e)
+dfr-go k locs s kf (Some p) e = grind (e, php_go-not0 k locs (psplit p) [] 3 kf)
+
+pub d_front-not0 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (kf : ℕ) → eqb (d_front k locs s kf).0 0 ≡ false
+d_front-not0 k locs s kf = dfr-go k locs s kf (front_of k.2 s) refl
+
+nos2-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ) (o : Option ℕ)
+    → fphp s 0 ≡ o → ixsafe (d_php k locs s sl kp kix kf) ≡ true
+nos2-go k locs s sl kp kix kf None e = grind (e, loc_ix-safe k.4, d_ix-safe k locs s k.4 kix, d_front-not0 k locs s kf)
+nos2-go k locs s sl kp kix kf (Some i) e = grind (e, loc_ix-safe k.4, php_go-not0 k locs (take (i + 1) s) (pinfo (drop (i + 1) s) sl) 1 kp)
+
+pub no-source-index : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → k.1 ≡ true → ixsafe (dispatch k locs s sl kp kix kf) ≡ true
+no-source-index k locs s sl kp kix kf p = grind (p, nos2-go k locs s sl kp kix kf (fphp s 0) refl)
+
+-- ---- The script and PATH_INFO are the path (split-sound) ----
+
+pub slashed-app : (a b : List (List ℕ)) → slashed (a ++ b) ≡ slashed a ++ slashed b
+slashed-app [] b = refl
+slashed-app (x ∷ xs) b = grind (slashed-app xs b, append_assoc)
+
+pub take-drop-s : (n : ℕ) (l : List (List ℕ)) → take n l ++ drop n l ≡ l
+take-drop-s n [] = grind
+take-drop-s zero (x ∷ r) = grind
+take-drop-s (suc n) (x ∷ r) = grind (take-drop-s n r)
+
+pub php_go-1 : (k : Pb) (locs : List Loc) (ss : List (List ℕ)) (pi : List ℕ) (st kd : ℕ) → (php_go k locs ss pi st kd).0 ≡ 1
+    → ((php_go k locs ss pi st kd).1 ≡ ss) × ((php_go k locs ss pi st kd).2 ≡ pi)
+php_go-1 k locs ss pi st kd h = grind (h)
+
+pub split-join : (s : List (List ℕ)) (i : ℕ) (sl : Bool) → slashed (take (i + 1) s) ++ pinfo (drop (i + 1) s) sl ≡ slashed s ++ cond sl [ 47 ] []
+split-join s i sl = grind (slashed-app (take (i + 1) s) (drop (i + 1) s), take-drop-s (i + 1) s, append_assoc)
+
+-- split-sound: a path with a .php segment runs the script ending at the first one, and the script and
+-- PATH_INFO joined are the decoded path, its final '/' included.
+pub split-sound : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ) (i : ℕ)
+    → k.1 ≡ true → under (loc_segs locs) s ≡ false → fphp s 0 ≡ Some i → (dispatch k locs s sl kp kix kf).0 ≡ 1
+    → ((dispatch k locs s sl kp kix kf).1 ≡ take (i + 1) s)
+      × (slashed (dispatch k locs s sl kp kix kf).1 ++ (dispatch k locs s sl kp kix kf).2 ≡ slashed s ++ cond sl [ 47 ] [])
+split-sound k locs s sl kp kix kf i p u e h =
+    let G = php_go-1 k locs (take (i + 1) s) (pinfo (drop (i + 1) s) sl) 1 kp in
+    grind (p, u, e, h, G, split-join s i sl)
+
+-- The front controller's script and an index script get an empty PATH_INFO.
+abbrev pub pi0 : Dv → Bool
+pi0 d = not (eqb d.0 1) || eqb (length d.2) 0
+
+pub d_ix-pi0 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (ns : List (List ℕ)) (kix : List ℕ) → pi0 (d_ix k locs s ns kix) ≡ true
+d_ix-pi0 k locs s [] kix = grind
+d_ix-pi0 k locs s (n ∷ ns) kix = grind (d_ix-pi0 k locs s ns (drop 1 kix))
+
+frpi-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (kf : ℕ) (o : Option (List ℕ)) → front_of k.2 s ≡ o
+    → pi0 (d_front k locs s kf) ≡ true
+frpi-go k locs s kf None e = grind (e)
+frpi-go k locs s kf (Some p) e = grind (e)
+
+pub split-front : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → fphp s 0 ≡ None → pi0 (dispatch k locs s sl kp kix kf) ≡ true
+split-front k locs s sl kp kix kf e = grind (e, d_ix-pi0 k locs s k.4 kix, frpi-go k locs s kf (front_of k.2 s) refl)
+
+-- ---- The front controller only for what is missing (front-only-missing) ----
+
+pub d_ix-step : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (ns : List (List ℕ)) (kix : List ℕ) → (d_ix k locs s ns kix).3 ≡ 2
+d_ix-step k locs s [] kix = grind
+d_ix-step k locs s (n ∷ ns) kix = grind (d_ix-step k locs s ns (drop 1 kix))
+
+frst-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (kf : ℕ) (o : Option (List ℕ)) → front_of k.2 s ≡ o
+    → (d_front k locs s kf).3 ≡ 3 → under (st_segs k.3) s ≡ false
+frst-go k locs s kf None e h = grind (e, h)
+frst-go k locs s kf (Some p) e h = grind (e, h)
+
+pub d_files-3 : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → (d_files k locs s sl kp kix kf).3 ≡ 3 → (kp ≡ 4) × (under (st_segs k.3) s ≡ false)
+d_files-3 k locs s sl kp kix kf h = grind (h, d_ix-step k locs s k.4 kix, frst-go k locs s kf (front_of k.2 s) refl)
+
+fom-go : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ) (o : Option ℕ)
+    → fphp s 0 ≡ o → (d_php k locs s sl kp kix kf).3 ≡ 3
+    → (kp ≡ 4) × (fphp s 0 ≡ None) × (under (st_segs k.3) s ≡ false) × (under (loc_segs locs) s ≡ false) × (any_like s ≡ false)
+fom-go k locs s sl kp kix kf None e h = grind (e, h, d_files-3 k locs s sl kp kix kf)
+fom-go k locs s sl kp kix kf (Some i) e h = absurd (grind (e, h))
+
+-- front-only-missing: the front controller is chosen only in a PHP site, when the path's lookup found
+-- nothing (ENOENT, ENOTDIR), never for a file that exists, a 403 or 500, a .php path, a script-like one,
+-- a location, or under a static prefix.
+pub front-only-missing : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → (dispatch k locs s sl kp kix kf).3 ≡ 3
+    → (k.1 ≡ true) × (kp ≡ 4) × (fphp s 0 ≡ None) × (under (st_segs k.3) s ≡ false) × (under (loc_segs locs) s ≡ false) × (any_like s ≡ false)
+front-only-missing k locs s sl kp kix kf h = grind (h, fom-go k locs s sl kp kix kf (fphp s 0) refl)
+
+-- ---- A site without php is served as today (dispatch-plain) ----
+
+pub pick-one : (ns : List (List ℕ)) (kix : List ℕ) → length ns ≡ 1 → pick_ix ns kix ≡ get_or ns 0 []
+pick-one [] kix h = absurd (grind (h))
+pick-one (n ∷ []) kix h = grind
+pick-one (n ∷ m ∷ r) kix h = absurd (grind (h))
+
+-- dispatch-plain: in a block without php and with one index name (conf-nophp: index.html unless the
+-- index line gives one), dispatch is today's route with that name, whatever the lookups found.
+pub dispatch-plain : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → k.1 ≡ false → length k.4 ≡ 1 → dispatch k locs s sl kp kix kf ≡ (0, [], get_or k.4 0 [], 0)
+dispatch-plain k locs s sl kp kix kf p h = grind (p, pick-one k.4 kix h)
+
+-- ---- HTTP_HOST is a known name (host-known) ----
+
+pub host-core : (ns : List (List ℕ)) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b a : List ℕ)
+    → site_k (after_on ns true rl fs b) ≡ true → named_host rl fs ≡ Some a → allows ns (host_name a) ≡ true
+host-core ns rl fs b a h e = grind (h, e)
+
+host-go2 : (ns : List (List ℕ)) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ) (a : List ℕ) (hb : List ℕ × List ℕ)
+    → split_head xs ≡ Some hb → (o : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hb.0 ≡ o
+    → site_req ns xs ≡ Some r → req_host xs ≡ Some a → allows ns (host_name a) ≡ true
+host-go2 ns xs r a hb e None e2 h1 h2 = absurd (grind (e, e2, h1))
+host-go2 ns xs r a hb e (Some p) e2 h1 h2 = host-core ns p.0 p.1 hb.1 a (grind (e, e2, h1)) (grind (e, e2, h2))
+
+host-go : (ns : List (List ℕ)) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ) (a : List ℕ) (o : Option (List ℕ × List ℕ))
+    → split_head xs ≡ o → site_req ns xs ≡ Some r → req_host xs ≡ Some a → allows ns (host_name a) ≡ true
+host-go ns xs r a None e h1 h2 = absurd (grind (e, h1))
+host-go ns xs r a (Some hb) e h1 h2 = host-go2 ns xs r a hb e (parse_head hb.0) refl h1 h2
+
+-- host-known (D12), HTTP/1.1: the authority of a request a site answers, absolute-form target or Host
+-- field (named_host, never the Host field beside an absolute-form target), passed the 421 check with the
+-- connection's names ns: allows holds for its name (a host site's name, exact or wildcard, or a built-in
+-- one without host sites; an empty name is the server_name, rhost). HTTP_HOST and SERVER_NAME come from it.
+pub host-known : (ns : List (List ℕ)) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ) (a : List ℕ)
+    → site_req ns xs ≡ Some r → req_host xs ≡ Some a → allows ns (host_name a) ≡ true
+host-known ns xs r a h1 h2 = host-go ns xs r a (split_head xs) refl h1 h2
+
+-- host-known, HTTP/2: the request's authority (:authority, else Host) of a stream a site answers.
+pub host-known-h2 : (ns : List (List ℕ)) (r : Req) (q a : List ℕ) → site_route ns r ≡ Some q → r.2 ≡ Some a
+    → allows ns (host_name a) ≡ true
+host-known-h2 ns r q a h e = grind (h, e)

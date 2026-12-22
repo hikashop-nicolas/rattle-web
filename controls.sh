@@ -30,6 +30,7 @@ set -uo pipefail
 targets=("|          http/src/lib.rt       ./dev.sh"
          "web|       src/main.rt           ./webdev.sh"
          "site|      http/src/site.rt      ./dev.sh"
+         "php|       http/src/php.rt       ./dev.sh"
          "tls|       tls/src/lib.rt        ./tlsdev.sh"
          "secret|    tls/src/secret.rt     ./tlsdev.sh"
          "tlsweb|    tlsweb/src/main.rt    ./tlswebdev.sh"

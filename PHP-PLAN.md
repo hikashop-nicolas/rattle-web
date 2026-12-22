@@ -161,7 +161,8 @@ Every decision was settled with the owner on 2026-12-21.
 
 - **D12. `HTTP_HOST` is always a name the config knows.** A request reaches dispatch only past the 421
   check, so `HTTP_HOST` (what both CMSs build their links from, password-reset mails included) is a
-  configured or built-in name, with an optional port. Proved (`host-known`).
+  configured or built-in name, with an optional port. Proved (`host-known`: `allows ns` holds for its
+  name, the 421 check with the connection's names, so wildcard matches included).
 
 ### Request bodies
 
@@ -407,9 +408,22 @@ php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 
   resolved by the browser against the stylesheet's URL (RFC 3986 5.2) before it sends the request, so
   the server receives `/img/x.jpg`: that use is not affected. Only hand-made requests carry `..`.
 
-## Open decisions (for the owner)
+## Decisions settled with the owner, third round (2026-12-22)
 
-None.
+Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The code applies them.
+
+- **O1. HTTP_HOST with an absolute-form target.** D11 passes every field as received, but the 421 check
+  (and so D12's `host-known`) looks at the target's authority, not at the Host field, when the target is
+  in absolute form (RFC 9112 3.2.2: the server then ignores Host). Decided: `HTTP_HOST` is the checked
+  authority (`req_host`, specs/Php.antt), replacing the Host field's value; `SERVER_NAME` is its name.
+  Passing the Host field as received would let an unchecked name reach PHP.
+- **O2. Index names in a location of a PHP site.** D3 serves locations as files only; with the PHP
+  default `index.php index.html` the first name is script-like. Decided: a location's folders use the
+  first index name that is not script-like (`index.html` if none).
+- **O3. A front script under a location or a static prefix.** Decided: refused per request (404, with
+  `only-php` proved), not at start.
+- **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Decided:
+  P4 reads them with the wiring, in the same separate pass as the PHP lines.
 
 ## Progress
 
@@ -426,3 +440,23 @@ None.
   `passed` (`pass-fields`), `status_of` (`status-range`), `reason_of` (PHP's phrase only when Status
   has a nonempty valid one, D19), `clen_of` (D32, `clen-one`). `./fcgiverdict.sh` passes, 72 of 72
   PHP-FPM checks with the streamed request, 21 new `fcgi*` controls refused.
+- 2026-12-22: P2 and P3 done in the http crate (branch php/config-dispatch, from main 5cf1ff1, before
+  `site/hosts` merged). New module `http/src/php.rt` with `specs/Php.antt`, `proofs/Php.antt`: the PHP
+  lines are a second pass over the file (`pconf`), run once the site parser accepted it, with its own
+  errors (41 to 55); block 0 is the default site, block i the i-th `host` line's, so it needs nothing of
+  `site/hosts` and the merge touches only three `pub`s in site.rt. Until P4, the site parser still
+  refuses `php`, `front`, `static` and several index names, so no server serves `.php` source in the
+  meantime. Proved: `conf-code` (pconf equals its spec), `conf-ok`, `conf-nophp`; `dispatch` over the
+  lookups' kinds as inputs (kp, kix, kf) with `only-php`, `split-sound` (and `split-front`),
+  `front-only-missing`, `no-source` (and `no-source-index`), `dispatch-plain`, `host-known` (HTTP/1.1 and
+  HTTP/2, on main's names; restated with `known ns` when `site/hosts` merges). Open decisions O1 to O4.
+  Checks on 725da8e (GitHub Actions): Release check green (trials, `check.sh`, `release.sh` with the
+  verdicts and every suite), 17 of 17 `php:` controls refused by proof (one survivor on the first run
+  showed a redundant static check in dispatch, removed). For P4: kind 4 is ENOENT/ENOTDIR only; give ELOOP its own kind (dispatch answers
+  any other kind 404 without the front controller).
+- 2026-12-22: the owner accepted O1 to O4 as proposed; no open decision left.
+- 2026-12-22: merged main b2ac181 (name-based sites, keep-alive) into php/config-dispatch; only
+  controls.txt conflicted (both sides kept). `pconf`'s blocks still match the site parser's (block i is
+  the i-th `host` line's). `host-core`, `host-known` and `host-known-h2` restated over the sites names:
+  `site_req ns` / `site_route ns` imply `allows ns (host_name a)` (not `known ns`, which misses wildcard
+  matches; an empty name is the server_name, `rhost`, so P4 builds `SERVER_NAME` from `hname`).
