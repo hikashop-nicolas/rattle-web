@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # PHP test rig driver. ./rig.sh up builds, starts, installs, seeds and snapshots from nothing.
-#   up      everything (idempotent: an existing install is kept, only missing steps run)
+#   up      everything (idempotent: an existing install is kept, only missing steps run), and tlsweb in
+#           the slot with slot/php.conf when ../../out/tlsweb (or TLSWEB=path) exists
 #   reset   back to the seeded snapshot (databases and writable folders)
 #   selftest  nginx-a against nginx-b over HTTP/1.1 and HTTP/2 (must find nothing, h1 against h2 too),
 #             then nginx-a against nginx-broken over each protocol (must find differences)
 #   slot nginx|tlsweb [CONF]|stop  (re)start the slot front: the reference nginx, or ../../out/tlsweb
+#   accept  nginx-a against the slot over both protocols: only the differences of known.py are allowed
+#   browser FRONT [--proto h1|h2]  a real Chromium logs in, publishes and uploads on both sites
 #   status  the containers
 #   down    stop and remove containers and volumes (the .env stays; --all removes it too)
 set -euo pipefail
@@ -55,7 +58,7 @@ slot() {
     nginx)
       "${DC[@]}" --profile slot up -d --force-recreate front ;;
     tlsweb)
-      local bin="${TLSWEB:-../../out/tlsweb}" conf="${2:-./slot/static.conf}"
+      local bin="${TLSWEB:-../../out/tlsweb}" conf="${2:-./slot/php.conf}"
       [ -x "$bin" ] || { echo "no tlsweb binary at $bin: run ../../tlswebverdict.sh, or set TLSWEB" >&2; return 1; }
       TLSWEB="$bin" SLOT_CONF="$conf" SLOT_PORT=8443 \
         "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot up -d --force-recreate front
@@ -67,7 +70,7 @@ slot() {
 }
 
 wait_slot() {
-  # tlsweb accepts only its own host names today, so any reply (421 included) means it is up.
+  # Any reply means it is up: with static.conf the sites' names get a 421.
   for _ in $(seq 1 30); do
     if curl -sk -o /dev/null --resolve "wp.localhost:18454:127.0.0.1" "https://wp.localhost:18454/"; then return 0; fi
     sleep 1
@@ -99,7 +102,12 @@ up() {
     python3 seed/check_seed.py
     tool snapshot
   fi
-  echo "rig is up: nginx-a :18451, nginx-b :18452, nginx-broken :18453 (127.0.0.1, Host wp.localhost or joomla.localhost)"
+  local slot_msg="the slot is empty: run ../../tlswebverdict.sh, then ./rig.sh slot tlsweb"
+  if [ -x "${TLSWEB:-../../out/tlsweb}" ]; then
+    slot tlsweb
+    slot_msg="slot (tlsweb, slot/php.conf) :18454"
+  fi
+  echo "rig is up: nginx-a :18451, nginx-b :18452, nginx-broken :18453, $slot_msg (127.0.0.1, Host wp.localhost or joomla.localhost)"
 }
 
 wait_front() {
@@ -125,6 +133,16 @@ case "${1:-}" in
     done
     ;;
   slot) shift; slot "$@" ;;
+  accept) ./compare.py --proto both nginx-a slot ;;
+  browser)
+    shift
+    # The driver is pinned in browser/package-lock.json; its Chromium goes to Playwright's own cache.
+    [ -d browser/node_modules/playwright-core ] || npm --prefix browser ci --silent
+    browser/node_modules/.bin/playwright-core install chromium-headless-shell >/dev/null
+    tool reset
+    rc=0; node browser/browser.mjs "$@" || rc=$?
+    tool reset
+    exit "$rc" ;;
   status) "${DC[@]}" ps ;;
   down)
     "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot down -v --remove-orphans
@@ -133,5 +151,5 @@ case "${1:-}" in
     if [ "${2:-}" = "--all" ]; then rm -f .env; fi
     ;;
   set-env) set_env "$2" "$3" ;;
-  *) echo "usage: $0 up|reset|selftest|slot|status|down [--all]" >&2; exit 2 ;;
+  *) echo "usage: $0 up|reset|selftest|slot|accept|browser|status|down [--all]" >&2; exit 2 ;;
 esac

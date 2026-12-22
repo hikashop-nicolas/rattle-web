@@ -30,6 +30,7 @@ VENV_PY = os.path.join(HERE, ".venv", "bin", "python3")
 if os.path.exists(VENV_PY) and os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(HERE, ".venv")):
     os.execv(VENV_PY, [VENV_PY, os.path.abspath(__file__)] + sys.argv[1:])
 
+import known  # noqa: E402
 import riglib  # noqa: E402
 from cases import CASE_SETS  # noqa: E402
 
@@ -267,10 +268,13 @@ def normalise(run, now):
     return out
 
 
-def expectation(case, n):
+def expectation(case, n, tlsweb):
     if n.get("error"):
         return n["error"]
     want = case.get("expect")
+    # Where a rule of known.py gives tlsweb another status, that status is the only one accepted.
+    if tlsweb and known.known_status(case["name"]) is not None:
+        want = known.known_status(case["name"])
     if want is None or n["status"] in (want if isinstance(want, tuple) else (want,)):
         return None
     return f"status {n['status']}, expected {want}"
@@ -299,9 +303,12 @@ def parse_front(spec, proto):
 
 
 def compare(cases, a, b, max_lines):
-    """(summary lines, diff text, number of differing cases, expectation failures) for runs a, b."""
+    """(summary lines, diff text, number of failures, expectation failures) for runs a, b.
+
+    Between tlsweb and another front, what known.py allows is counted apart and is not a failure."""
     la, lb = a["label"], b["label"]
     diffs, expects, summary, detail, tally = 0, 0, [], [], {}
+    mixed, used, allowed = a["tlsweb"] != b["tlsweb"], {}, 0
     for c in cases:
         x, y = a["norm"][c["name"]], b["norm"][c["name"]]
         what = []
@@ -309,17 +316,23 @@ def compare(cases, a, b, max_lines):
             if x.get("error") != y.get("error"):
                 what.append("error")
         else:
-            if x["status"] != y["status"]:
+            found = [w for w in ("status", "body") if x[w] != y[w]]
+            found += sorted(k for k in set(x["headers"]) | set(y["headers"]) if x["headers"].get(k) != y["headers"].get(k))
+            if mixed and found:
+                left = known.explain(c["name"], found, *((y, x) if a["tlsweb"] else (x, y)), used)
+                allowed += not left
+                found = left
+            if "status" in found:
                 what.append(f"status {x['status']} vs {y['status']}")
-            hk = sorted(k for k in set(x["headers"]) | set(y["headers"]) if x["headers"].get(k) != y["headers"].get(k))
+            hk = [k for k in found if k not in ("status", "body")]
             if hk:
                 what.append("headers " + ", ".join(hk))
                 for k in hk:
                     tally[k] = tally.get(k, 0) + 1
-            if x["body"] != y["body"]:
+            if "body" in found:
                 what.append("body")
-        for label, n in ((la, x), (lb, y)):
-            e = expectation(c, n)
+        for label, n, t in ((la, x, a["tlsweb"]), (lb, y, b["tlsweb"])):
+            e = expectation(c, n, t)
             if e:
                 expects += 1
                 summary.append(f"EXPECT {c['name']} on {label}: {e}  ({n['line']})")
@@ -330,7 +343,14 @@ def compare(cases, a, b, max_lines):
             if len(ud) > max_lines:
                 ud = ud[:max_lines] + [f"... {len(ud) - max_lines} more lines (see the run dumps)"]
             detail.append(f"=== {la} vs {lb}: {c['name']}  {x['line']}\n" + "\n".join(ud) + "\n")
+    if mixed:
+        summary += [f"KNOWN  {rid}: {len(used[rid])} cases ({why})" for rid, _, _, why in known.KNOWN if rid in used]
+        for rid in known.unused(used, [c["name"] for c in cases]):
+            diffs += 1
+            summary.append(f"STALE  {rid}: a rule of known.py that no case needed")
     head = f"{la} vs {lb}: {len(cases)} requests, {diffs} differ, {expects} expectation failures"
+    if mixed:
+        head += f", {allowed} with only known differences"
     if tally:
         summary.insert(0, "FIELDS " + ", ".join(f"{k} {n}" for k, n in sorted(tally.items(), key=lambda t: (-t[1], t[0]))))
     return [head] + [f"  {s}" for s in info_lines(a, b)] + summary, "\n".join(detail), diffs, expects
@@ -347,6 +367,11 @@ def info_lines(a, b):
     out.append("INFO   strict-transport-security: " + ", ".join(parts))
     out.append("INFO   etag format: " + ", ".join(f"{r['label']} {r['etag'] or 'none'}" for r in (a, b)))
     return out
+
+
+def is_tlsweb(replies):
+    """Whether tlsweb answered, whatever the front is called: it alone sends HSTS on every reply here."""
+    return bool(replies) and all(r.header("Strict-Transport-Security") for r in replies)
 
 
 def etag_shape(v):
@@ -418,7 +443,7 @@ def main():
                  and c["name"].endswith("/static-get")]
         etags += [r.header("ETag") for r in replies if r.header("ETag")]
         done.append(dict(label=label, norm=normalise(run, now), replies=len(replies),
-                         hsts=sum(1 for r in replies if r.header("Strict-Transport-Security")),
+                         tlsweb=is_tlsweb(replies), hsts=sum(1 for r in replies if r.header("Strict-Transport-Security")),
                          etag=etag_shape(etags[0]) if etags else None))
         os.makedirs(os.path.join(outdir, sub), exist_ok=True)
         for i, c in enumerate(cases):

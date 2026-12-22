@@ -485,6 +485,21 @@ All as recommended (O13 during P5):
   did: a script that read nothing for 47 s lost its upload (FPM's socket takes about 280 KB meanwhile). It takes a pool
   with `enable_post_data_reading` off, or every PHP worker busy: else PHP reads the content before the script runs.
 
+## Open decisions from P7 (2026-12-22)
+
+- **O20. Raw `[ ] | \ ^ ` { }` in a query.** The target's grammar is RFC 3986's (`target_char`, http/specs/Lib.antt), where these are only
+  allowed percent-encoded, so `?filter[category_id]=2` is a 400 on every site, over both protocols, before dispatch. Browsers send
+  them raw in a query (WHATWG URL, query percent-encode set), and pages of both applications have such links: WordPress's media
+  list (`&media[]=15`, Detach), the counters of Joomla's category list, Joomla's API (`?page[limit]=2`). nginx passes them on.
+  Recommended: accept these eight in the query only, for every site, and pass them to PHP as received; the path stays strict, and
+  so do space, controls, `"`, `<`, `>` and `#` anywhere. It is a stated step away from RFC 3986 (RFC 9112 3.2 says a server
+  SHOULD answer an invalid request-line with 400), and changes what the live site answers for such a query.
+- **O21. More content types.** `woff`, `ttf`, `eot`, `avif`, `mp4`, `webm`, `mp3`, `xml`, `zip` and the like are
+  `application/octet-stream` with `nosniff`. Recommended: add the common media, font and archive types to `ctype_of`.
+- **O22. `SERVER_SOFTWARE`.** WordPress offers clean addresses among its ready-made permalink choices only for servers it knows
+  by name (nginx, Apache, Caddy, IIS). Recommended: keep `rattle-web` (D11) rather than claim to be another server; the
+  README of the rig says what to do (a custom structure, or the filter `got_url_rewrite`).
+
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
