@@ -12,8 +12,9 @@ queue for fast trials. Pushing a rattle-web branch to `origin` is allowed. Never
 | `checks.yml` (Source and runner checks) | every push and pull request | shell and Python syntax, `tests/controls_runner_test.sh` (about 1 min) |
 | `release.yml` (Release check) | every push; pull requests from forks | three parallel jobs on the pinned toolchain: the trials (`dev.sh`, `webdev.sh`, `tlsdev.sh`, `h2dev.sh`, `fcgidev.sh`, `tlswebdev.sh`), `./check.sh`, and `./release.sh --controls none` (verified builds, verdicts, byte-identical binaries, every suite, h2spec, `evidence.txt`) |
 | `controls.yml` (Negative controls) | push to `main`: all of `controls.txt`; push to another branch: only the `controls.txt` lines that branch adds or changes against `main`; on demand: any ref and any lines | `controls.sh --slice K/N` on up to 20 shards, then a `merge` job that fails if a control survived, hit a harness error, or a shard is missing |
+| `garden.yml` (HTTP Garden) | push to `main`; a branch push that changes `http/`, `garden/` or the Garden files against `main`; on demand | the `garden/` echo against Garden's reference servers (nginx, Apache httpd, Go, hyper, gunicorn) on the fixed corpus; fails on a discrepancy `conformance/garden-known.tsv` does not triage (see `docs/garden.md`) |
 
-All three run on the commit that was pushed. Branch pushes cancel the older runs of the same
+All of them run on the commit that was pushed. Branch pushes cancel the older runs of the same
 branch. Runs on `main` are never cancelled.
 
 ### Toolchain and cache

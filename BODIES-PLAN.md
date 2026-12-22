@@ -99,8 +99,13 @@ What this branch adds is listed under the phases below.
 - **B-2, done** (D15, S2): HTTP/2 had no per-stream body deadline: a stream trickling DATA holds one of 100 stream
   slots for as long as the connection makes progress every 10 s. Needs the request time in the serve
   layer's `Rq`.
-- **B-3:** HTTP Garden differential run of the new cases (duplicate Content-Length, Expect) through
-  `garden/`, if its echo binary is rebuilt on this branch.
+- **B-3, done** (branch test/http-garden, `docs/garden.md`): HTTP Garden differential run in CI. The
+  `garden/` echo now follows tlsweb's HTTP/1.1 path (reader, 100 Continue, the streaming sink,
+  keep-alive); `.github/workflows/garden.yml` builds Garden's nginx, Apache httpd, Go, hyper and
+  gunicorn and runs the fixed corpus `conformance/garden-corpus.tsv` against them on `main` and on
+  branches that touch `http/`. Every discrepancy is triaged in `conformance/garden-known.tsv`: no
+  parser bug; deliberate strictness and leniency with their RFC sections; reference quirks; two open
+  decisions, G1 and G2 below.
 
 ## Status
 
@@ -120,8 +125,8 @@ What this branch adds is listed under the phases below.
   `tests/tlsweb_h2.sh` (52 checks, h2spec 146 of 146); 27 of 27 new controls refused
   (`logs/controls-bodies`), every older anchor still matches once (one re-aimed: the Content-Length
   digit check moved into `cl_step`). Matrix: 8 rows Proved, 4 stay Excluded; counts recomputed.
-- **Still open:** B-3 (B-1 and B-2 closed by the streaming plan below; Garden's reference servers are not built here; `out/garden`
-  builds with the new framing).
+- **Still open:** none (B-1 and B-2 closed by the streaming plan below, B-3 by the Garden run in CI;
+  its open decisions G1 and G2 are at the end of this file).
 
 # Streaming bodies and backpressure · plan of 21 December 2026 (branch http/body-streaming)
 
@@ -253,9 +258,27 @@ is too slow is ended (B-2).
     now also says it never ends waiting in the HTTP/2 state (result 3, tag 8), which `stage` needs for T-038;
     the trials, the three verdicts, `./check.sh` (301) and the 39 controls whose anchors the merge moved
     (`logs/controls-merge2`: all refused, two older ones only by a renamed proof field) pass again.
-- **Still open:** B-3.
+- **Still open:** none (B-3 closed by the Garden run, `docs/garden.md`).
 - **Decided by the owner (2026-12-21):** D15, D16 (204 for PUT included), D18, and `stream_max` fixed at 64 MiB.
 
 ## Open questions for the owner
 
-None. The owner accepted D19 on 2026-12-22.
+The owner accepted D19 on 2026-12-22. The Garden run (B-3, 2026-12-22) leaves two, neither a framing
+question: in both cases every server refuses or every server reads the same content.
+
+- **G1. Expect that is not exactly one 100-continue member** (`docs/garden.md` O1). We answer 417 to
+  two `Expect: 100-continue` lines and to an empty `Expect:`. RFC 9110 10.1.1 allows 417 only for a
+  member other than 100-continue, and 5.6.1.2 drops empty list elements, so neither case has such a
+  member. gunicorn, Go and hyper accept two lines (nginx 400, Apache 417 as we do). nginx, Apache, Go
+  and hyper accept an empty one (gunicorn 417, as we do). Options: (a) keep 417, simple and safe, and
+  document it; (b) read Expect as a list: no members means no expectation, only `100-continue` members
+  mean 100-continue, anything else 417. (b) changes `expect_bad`, `expects`, their specs and the 417
+  and 100 proofs (`expect_bad`, `cont`, `reads`). Recommendation: (b), since it is what the RFC grammar
+  says, but it is not urgent.
+- **G2. The sink's code for a coding it refuses** (`docs/garden.md` O2). For `Transfer-Encoding: gzip,
+  chunked` or `chunked, chunked` the whole-read path answers 501 (RFC 9112 6.1 SHOULD) and the sink
+  answers 400: `sstart` turns every framing refusal except 413 into its malformed state. D16 lists the
+  sink's replies as 204, 400 and 413. Options: (a) keep 400 on the sink; (b) `sink_head` gives None for
+  a 501 framing, so tlsweb answers it as the built-in page does (501, close). (b) changes `sink_head`
+  and its spec. It matters once the FastCGI handler streams, because it will share the sink's path.
+  Recommendation: (b) before FastCGI streams.

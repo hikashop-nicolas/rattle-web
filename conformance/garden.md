@@ -1,5 +1,9 @@
 # HTTP Garden run
 
+The run below is the first, one-off one (2026-12-20). Garden now runs in CI on a fixed corpus, against
+an echo that follows tlsweb's HTTP/1.1 path: see `docs/garden.md`. The echo described here has since
+changed (keep-alive, the streaming sink, 100 Continue).
+
 Run on 2026-12-20, branch `test/garden`. HTTP Garden is a differential suite: it sends the same bytes to several servers, each answering with how it parsed them, and it compares the answers.
 
 ## What ran
