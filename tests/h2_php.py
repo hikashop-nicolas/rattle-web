@@ -5,7 +5,7 @@
 
 Runs as tests/tlsweb_php.py does, with the same scripts and sites, in the image with curl, nghttp and h2spec. The client
 here sends no frame a test did not ask for, but for window updates where a test turns them on (curl and nghttp always
-send more, which hides a reply that waits for the client's next frame). Takes about 70 s, for the 60 s limit of PHP.
+send more, which hides a reply that waits for the client's next frame). Takes about 90 s, for the 60 s limit of PHP.
 """
 import hashlib, json, os, random, re, socket, ssl, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
