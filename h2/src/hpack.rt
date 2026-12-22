@@ -2,7 +2,9 @@
 // decoder and our reply encoder, each proved equal to its spec in specs/Hpack.antt.
 
 ghost { use Rattle.h2.specs.Hpack as hs };
+ghost { use Rattle.h2.specs.Serve as S };
 ghost { from native.List use get_or };
+use crate::serve::{fine_name, fine_rest};
 
 // The Huffman decoder's tree (specs TREE): entry 2s+b is where bit b leads from node s.
 const HTREE: [u16; 512] = [
@@ -252,6 +254,28 @@ fn entry(t: &Table, x: usize) -> Option<(Vec<u8>, Vec<u8>)>
     Some((a, b))
 }
 
+// The name of index x of the tables, copied; its value may be large.
+#[total]
+fn entry_name(t: &Table, x: usize) -> Option<Vec<u8>>
+    requires { hs.tsize t.now.entries ≤ 4096 }
+    ensures { result ≡ elim (hs.entry t.now.entries x) [ None ↦ None | Some e ↦ Some e.0 ] }
+    ensures short { hs.olen result ≤ 4096 }
+{
+    if x == 0 {
+        return None;
+    }
+    if x <= 61 {
+        return Some(static_entry(x).0);
+    }
+    if x - 61 > t.entries.len() {
+        return None;
+    }
+    let e = &t.entries[x - 62];
+    let mut a: Vec<u8> = Vec::new();
+    a.extend_from_copies(e.0.as_slice());
+    Some(a)
+}
+
 // Evicts the oldest entries until the table fits in x (§4.3, §4.4).
 #[total]
 fn fit(t: &mut Table, x: usize)
@@ -331,8 +355,8 @@ fn rep(t: &mut Table, m: &[u8], i: usize, st: bool) -> Option<(bool, (Vec<u8>, V
     let (name, j2) = if x == 0 {
         hstr(m, j)?
     } else {
-        let e = entry(t, x)?;
-        (e.0, j)
+        let n = entry_name(t, x)?;
+        (n, j)
     };
     let (value, j3) = hstr(m, j2)?;
     if inc {
@@ -345,34 +369,195 @@ fn rep(t: &mut Table, m: &[u8], i: usize, st: bool) -> Option<(bool, (Vec<u8>, V
     Some((true, (name, value), j3))
 }
 
-// §3: a header block, decoded with the connection's table t. None is a COMPRESSION_ERROR
-// (RFC 9113 §4.3), after which t is not used again.
+// Whether entry k obeys the field rules; what is found is marked, so no entry is read twice.
 #[total]
-pub fn decode(t: &mut Table, m: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>>
+fn check_entry(t: &Table, g: &mut Vec<(bool, bool)>, k: usize) -> bool
+    requires { (k < length t.now.entries) × (S.marked g.old t.now.entries ≡ true) }
+    ensures { result ≡ S.regular_ok (get_or t.now.entries k ([], [])) }
+    ensures marks { S.marked g.new t.now.entries ≡ true }
+{
+    let e = &t.entries[k];
+    if k >= g.len() {
+        return fine_name(e.0.as_slice()) && fine_rest(e.0.as_slice(), e.1.as_slice());
+    }
+    let (a, b) = g[k];
+    let a2 = a || fine_name(e.0.as_slice());
+    let b2 = b || fine_rest(e.0.as_slice(), e.1.as_slice());
+    g[k] = (a2, b2);
+    a2 && b2
+}
+
+// The same for the name alone.
+#[total]
+fn check_name(t: &Table, g: &mut Vec<(bool, bool)>, k: usize) -> bool
+    requires { (k < length t.now.entries) × (S.marked g.old t.now.entries ≡ true) }
+    ensures { result ≡ S.fine_name (get_or t.now.entries k ([], [])).0 }
+    ensures marks { S.marked g.new t.now.entries ≡ true }
+{
+    let e = &t.entries[k];
+    if k >= g.len() {
+        return fine_name(e.0.as_slice());
+    }
+    let (a, b) = g[k];
+    let a2 = a || fine_name(e.0.as_slice());
+    g[k] = (a2, b);
+    a2
+}
+
+// rep without building its field: (emits one, it is a regular field or not checked, next position).
+// Only a field that enters the table is copied. g marks the entries already checked.
+#[total]
+fn pass(t: &mut Table, g: &mut Vec<(bool, bool)>, m: &[u8], i: usize, st: bool, chk: bool) -> Option<(bool, bool, usize)>
+    requires {
+        (length m.now < 2 ^ 32) × (i < length m.now)
+        × (t.old.size ≡ hs.tsize t.old.entries) × (hs.tsize t.old.entries ≤ t.old.max) × (t.old.max ≤ 4096)
+        × (S.marked g.old t.old.entries ≡ true)
+    }
+    ensures { S.pres result t.new.entries t.new.max ≡ S.passed chk (hs.hrep m.now i t.old.entries t.old.max st) }
+    ensures table { (t.new.size ≡ hs.tsize t.new.entries) × (hs.tsize t.new.entries ≤ t.new.max) × (t.new.max ≤ 4096) }
+    ensures marks { S.marked g.new t.new.entries ≡ true }
+{
+    let b = m[i];
+    if b >= 128 {
+        let (x, j) = hint(m, i, 127)?;
+        if x == 0 {
+            return None;
+        }
+        if x <= 61 {
+            if !chk {
+                return Some((true, true, j));
+            }
+            let (n, v) = static_entry(x);
+            return Some((true, fine_name(n.as_slice()) && fine_rest(n.as_slice(), v.as_slice()), j));
+        }
+        if x - 61 > t.entries.len() {
+            return None;
+        }
+        let ok = !chk || check_entry(t, g, x - 62);
+        return Some((true, ok, j));
+    }
+    if b >= 32 && b < 64 {
+        if st {
+            return None;
+        }
+        let (x, j) = hint(m, i, 31)?;
+        if x > 4096 {
+            return None;
+        }
+        fit(t, x);
+        t.max = x;
+        return Some((false, true, j));
+    }
+    let inc = b >= 64;
+    let (x, j) = hint(m, i, if inc { 63 } else { 15 })?;
+    let (name, j2) = if x == 0 {
+        hstr(m, j)?
+    } else {
+        let n = entry_name(t, x)?;
+        (n, j)
+    };
+    let (value, j3) = hstr(m, j2)?;
+    if !chk {
+        if inc {
+            g.truncate(0);
+            add(t, (name, value));
+        }
+        return Some((true, true, j3));
+    }
+    let a = if x > 61 { check_name(t, g, x - 62) } else { fine_name(name.as_slice()) };
+    let r = fine_rest(name.as_slice(), value.as_slice());
+    if inc {
+        add(t, (name, value));
+        g.insert(0, (a, r));
+        g.truncate(t.entries.len());
+    }
+    Some((true, a && r, j3))
+}
+
+// No entry of n checked yet.
+#[total]
+fn no_marks(n: usize) -> Vec<(bool, bool)>
+    ensures { (t : List hs.Field) → S.marked result t ≡ true }
+{
+    let mut g: Vec<(bool, bool)> = Vec::new();
+    let mut k = n;
+    while k > 0 {
+        g.insert(0, (false, false));
+        k -= 1;
+    }
+    g
+}
+
+// The rest of a block from byte i0, at most k0 representations, read for its effect on the table;
+// with chk0, whether its fields are all regular ones. None is a COMPRESSION_ERROR.
+#[total]
+pub fn skip(t: &mut Table, m: &[u8], i0: usize, k0: usize, st0: bool, chk0: bool) -> Option<bool>
     requires {
         (length m.now < 2 ^ 32)
         × (t.old.size ≡ hs.tsize t.old.entries) × (hs.tsize t.old.entries ≤ t.old.max) × (t.old.max ≤ 4096)
     }
-    ensures { hs.dres result t.new.entries t.new.max ≡ hs.hdecode m.now t.old.entries t.old.max }
+    ensures { S.sres result t.new.entries t.new.max ≡ S.skimmed chk0 (hs.hblock k0 m.now i0 t.old.entries t.old.max st0) }
+    ensures table { (t.new.size ≡ hs.tsize t.new.entries) × (hs.tsize t.new.entries ≤ t.new.max) × (t.new.max ≤ 4096) }
+{
+    let mut g = no_marks(if chk0 { t.entries.len() } else { 0 });
+    let mut ok = true;
+    let mut i = i0;
+    let mut st = st0;
+    let mut k = k0;
+    while k > 0 {
+        if i >= m.len() {
+            return Some(ok);
+        }
+        // One bad field settles it: nothing more to check.
+        let (emit, good, j) = pass(t, &mut g, m, i, st, chk0 && ok)?;
+        if !good {
+            ok = false;
+        }
+        if emit {
+            st = true;
+        }
+        i = j;
+        k -= 1;
+    }
+    if i >= m.len() { Some(ok) } else { None }
+}
+
+// §3: a header block, decoded with the connection's table t: (its list passes cap octets, else its
+// fields). Past cap no field is built, but the block is read to its end for the table. None is a
+// COMPRESSION_ERROR (RFC 9113 §4.3), after which t is not used again.
+#[total]
+pub fn decode(t: &mut Table, m: &[u8], cap: usize) -> Option<(bool, Vec<(Vec<u8>, Vec<u8>)>)>
+    requires {
+        (length m.now < 2 ^ 32) × (cap < 2 ^ 32)
+        × (t.old.size ≡ hs.tsize t.old.entries) × (hs.tsize t.old.entries ≤ t.old.max) × (t.old.max ≤ 4096)
+    }
+    ensures { hs.cres result t.new.entries t.new.max ≡ hs.capped cap (hs.hdecode m.now t.old.entries t.old.max) }
     ensures table { (t.new.size ≡ hs.tsize t.new.entries) × (hs.tsize t.new.entries ≤ t.new.max) × (t.new.max ≤ 4096) }
 {
     let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut acc: usize = 0;
     let mut i: usize = 0;
     let mut st = false;
     let mut k: usize = m.len();
     while k > 0 {
         if i >= m.len() {
-            return Some(out);
+            return Some((false, out));
         }
         let (emit, f, j) = rep(t, m, i, st)?;
         if emit {
+            if f.0.len() > cap || f.1.len() > cap || acc + f.0.len() + f.1.len() + 32 > cap {
+                out = Vec::new();
+                let _ = skip(t, m, j, k - 1, true, false)?;
+                return Some((true, out));
+            }
+            acc = acc + f.0.len() + f.1.len() + 32;
             out.push(f);
             st = true;
         }
         i = j;
         k -= 1;
     }
-    if i >= m.len() { Some(out) } else { None }
+    if i >= m.len() { Some((false, out)) } else { None }
 }
 
 // ---- Our encoder (D4 of HTTP2-PLAN.md) ----

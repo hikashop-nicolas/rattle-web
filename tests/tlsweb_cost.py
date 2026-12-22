@@ -93,6 +93,26 @@ def lit(ix, v, inc=False):
 
 connect("http/1.1").close()
 
+# Memory for a small block that repeats a large table entry: past the list limit no field is built (it
+# took 32 MB). First, before the server keeps memory from another case.
+REQ = b"\x82\x87\x84" + lit(1, b"localhost")
+big = frame(1, 5, 1, REQ + lit(16, b"v" * 4000, True))
+
+
+def kb(k):
+    return next(int(l.split()[1]) for l in open("/proc/%d/status" % srv.pid) if l.startswith(k + ":"))
+
+
+t = h2(b"", big)
+open("/proc/%d/clear_refs" % srv.pid, "w").write("5")
+rss = kb("VmRSS")
+try: t.sendall(frame(1, 5, 3, REQ + b"\xbe" * 8000)); sync(t); peak = kb("VmHWM") - rss
+except (EOFError, OSError) as e: peak = 1 << 30
+ok = peak <= 2048
+print("PASS" if ok else "FAIL", "memory for 8000 references to a 4000-byte field: %d KB more (at most 2048)" % peak, flush=True)
+fails += 0 if ok else 1
+t.close()
+
 # HTTP/1.1: a head or content in one-byte records costs what as many records of content cost.
 check("a head of 7900 bytes in one-byte records", 5, lambda: h1(get(b"X: " + b"a" * 7850 + b"\r\n"), 1), lambda: h1(post(0, 7850), 1))
 check("content in one-byte records after a long head", 5, lambda: h1(post(7000, 1000), 1), lambda: h1(post(0, 8000), 1))
@@ -103,7 +123,6 @@ for name, more in [("many fields", b"a:\r\n" * 1950), ("If-None-Match with many 
     check(name, 12, lambda: h1(get(more)), long)
 
 # HTTP/2 dates: the last year against this one, 80 of them in small requests.
-REQ = b"\x82\x87\x84" + lit(1, b"localhost")
 def dates(y):
     d = b"Sun, 01 Jan " + y + b" 00:00:00 GMT"
     return h2cost(b"".join(frame(1, 5, 3 + 2 * i, REQ + b"\xbe\xbf") for i in range(40)), frame(1, 5, 1, REQ + lit(43, d, True) + lit(40, d, True)))
@@ -116,9 +135,10 @@ check("frames while 99 replies wait for a window", 30, lambda: h2cost(frame(99, 
 up = b"".join(frame(1, 4, 1 + 2 * i, b"\x83\x87\x84" + lit(1, b"localhost")) for i in range(99))
 check("frames while 99 uploads are open", 30, lambda: h2cost(frame(8, 0, 0, b"\0\0\0\1") * 3600, up), idle)
 
-# A small block that repeats a large table entry, against requests of the same size.
-big = frame(1, 5, 1, REQ + lit(16, b"v" * 4000, True))
+# The same block's time, against requests of the same size.
 check("8000 references to a 4000-byte field", 12, lambda: h2cost(frame(1, 5, 3, REQ + b"\xbe" * 8000), big),
+      lambda: h2cost(b"".join(frame(1, 5, 3 + 2 * i, REQ) for i in range(80)), big))
+check("the same references as trailers", 12, lambda: h2cost(frame(1, 5, 3, b"\xbe" * 8000), big + frame(1, 4, 3, b"\x83\x87\x84" + lit(1, b"localhost"))),
       lambda: h2cost(b"".join(frame(1, 5, 3 + 2 * i, REQ) for i in range(80)), big))
 
 # Other connections with waiting replies and half a frame each cost a busy one next to nothing.
