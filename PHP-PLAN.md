@@ -691,3 +691,12 @@ All as recommended (O13 during P5):
     nothing for 60 s is 504; a client that stops sending is cut off after 10 s, one that sends a byte a second after 30 s; and
     20 s of PHP are given back once. The build before fails the first, the second and the last of these. The part takes 80 s beside
     `places`, which takes as long. Eleven new controls, each refused by a proof.
+- 2026-12-22: P7, WordPress 7.2 and Joomla 6.2.2 behind tlsweb on the rig (branch php/p7-rig).
+  - `rigs/php/slot/php.conf` has both sites, and `./rig.sh up` puts tlsweb in the slot. `./rig.sh accept` (158 requests over each protocol against
+    nginx) passes: 121 replies are the same, 37 differ only as `rigs/php/known.py` lists, each rule with its decision; any other difference, or a
+    rule no case needs, fails. tlsweb over HTTP/1.1 against itself over HTTP/2: 0. The broken nginx is still caught (89 cases), and so is
+    tlsweb without its `front` lines (88).
+  - `./rig.sh browser slot`: Chromium logs in, publishes, uploads and reads on both sites over both protocols. Two steps fail, both for O20.
+  - Static files over HTTP/2 against 21a9025, before O14, three alternating runs each: 1 KB 14922 req/s against 15132, 59 KB 541 against 557,
+    1 % and 3 % less, runs of one build being up to 4 % apart. The benchmark of PHP against nginx (rigs/php/bench) is still to come.
+  - What the applications need and tlsweb lacks is listed in the rig's README. Open: O20 to O22.

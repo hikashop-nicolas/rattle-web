@@ -284,6 +284,15 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 | `.htaccess` | never read: rewrite rules and plugins' protections written there do nothing | the same |
 | `SERVER_SOFTWARE` it knows | with `rattle-web`, the ready-made choices of the permalink settings get an `/index.php/` prefix; a custom structure (`/%postname%/`) works, or the filter `got_url_rewrite` returning true | only shown in the system information |
 
+## Benchmark
+
+`bench/pack.sh DIR NEW_TLSWEB [OLD_TLSWEB]` packs the seeded WordPress site and the binaries from the running rig;
+`bench/bench.sh DIR php|static|all` runs on another machine with Docker and 4 cores (never on the development Mac), in
+throwaway containers on a private network without a published port, and removes them. DIR holds the rig's throwaway
+passwords: delete it afterwards. The images it pulls stay until removed by hand.
+
+No result is published yet.
+
 ## Limits
 
 - HTTP/2 runs one stream per connection, like HTTP/1.1 runs one request per connection:
