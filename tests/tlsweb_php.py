@@ -80,22 +80,22 @@ SCRIPTS = {
 
 # ---- the host side ----
 
-def driver(argv):
+def driver(argv, parts=None, script="tlsweb_php.py"):
     """Each part runs in its own pair of containers, all at the same time."""
     tlsweb = os.path.abspath(argv[0])
     fpm = (argv[1] if len(argv) > 1 else "") or FPM
     image = argv[2] if len(argv) > 2 else CHECK
-    names = argv[3:] or list(PARTS)
+    names = argv[3:] or list(parts or PARTS)
     codes = {}
-    ts = [threading.Thread(target=lambda n=n: codes.update({n: pair(n, tlsweb, fpm, image)})) for n in names]
+    ts = [threading.Thread(target=lambda n=n: codes.update({n: pair(n, tlsweb, fpm, image, script)})) for n in names]
     for t in ts: t.start()
     for t in ts: t.join()
     return max(codes.get(n, 1) for n in names)
 
 
-def pair(part, tlsweb, fpm, image):
+def pair(part, tlsweb, fpm, image, script):
     here = os.path.dirname(os.path.abspath(__file__))
-    tag = f"rwphp4-{os.getpid()}-{part}"
+    tag = f"rwphp-{os.getpid()}-{part}"
     run = lambda *a, **k: subprocess.run(["docker", *a], check=True, stdout=subprocess.DEVNULL, **k)
     www, sock = f"{tag}-www", f"{tag}-run"
     code = 1
@@ -103,13 +103,13 @@ def pair(part, tlsweb, fpm, image):
         run("volume", "create", www)
         run("volume", "create", sock)
         mounts = ["-v", f"{www}:/srv", "-v", f"{sock}:/run/fpm"]
-        run("run", "--rm", "--network", "none", *mounts, "-v", f"{here}:/t:ro", image, "python3", "/t/tlsweb_php.py", "files")
+        run("run", "--rm", "--network", "none", *mounts, "-v", f"{here}:/t:ro", image, "python3", "-B", f"/t/{script}", "files")
         run("run", "-d", "--name", f"{tag}-fpm", "--network", "none", *mounts, fpm, "sh", "-c",
             "cp /run/fpm/pools.conf /usr/local/etc/php-fpm.d/zz.conf; rm -f /usr/local/etc/php-fpm.d/www.conf "
             "/usr/local/etc/php-fpm.d/docker.conf /usr/local/etc/php-fpm.d/zz-docker.conf; exec php-fpm -F")
         code = subprocess.run(["docker", "run", "--rm", "--name", f"{tag}-web", "--network", "none", *mounts,
                                "-v", f"{here}:/t:ro", "-v", f"{tlsweb}:/rel/tlsweb:ro", image,
-                               "timeout", "400", "python3", "/t/tlsweb_php.py", "client", "/rel/tlsweb", part]).returncode
+                               "timeout", "400", "python3", "-B", f"/t/{script}", "client", "/rel/tlsweb", part]).returncode
         if code:
             subprocess.run(["docker", "logs", "--tail", "20", f"{tag}-fpm"])
     finally:
@@ -307,7 +307,7 @@ def stub(path):
     threading.Thread(target=loop, daemon=True).start()
 
 
-def client(binary, part):
+def client(binary, part, parts=None):
     os.makedirs("/config", exist_ok=True); os.makedirs("/certs", exist_ok=True); os.makedirs("/run/stub", exist_ok=True)
     os.makedirs("/opt/stub", exist_ok=True)
     for n in STUBS: open(f"/opt/stub/{n}.php", "w").write("<?php")
@@ -331,7 +331,7 @@ def client(binary, part):
         time.sleep(.05)
     web = subprocess.Popen([binary])
     try:
-        PARTS[part](web)
+        (parts or PARTS)[part](web)
         time.sleep(.3)
         fds = os.listdir(f"/proc/{web.pid}/fd")
         check(f"no descriptor is left behind ({part})", len(fds) < 40, len(fds))
@@ -524,23 +524,6 @@ def replies(web):
     r = s("stderr2"); check("stub: STDERR over 64 KiB cuts the reply", r.cut or r.code == 502, (r.head, r.body))
     r = s("overload"); check("stub: OVERLOADED is 503", r.code == 503, r.head)
     r = s("latecut"); check("stub: an end without END_REQUEST cuts the reply", r.cut, (r.head, r.body))
-
-    # ---- HTTP/2 has no PHP yet (P5): no source over it ----
-    c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c2.check_hostname = False; c2.verify_mode = ssl.CERT_NONE; c2.set_alpn_protocols(["h2"])
-    with c2.wrap_socket(socket.create_connection(("127.0.0.1", 8443), timeout=10), server_hostname=None) as t:
-        path = b"/hello.php"
-        hp = b"\x82\x87\x04" + bytes([len(path)]) + path + b"\x01\x09localhost"
-        t.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0" + len(hp).to_bytes(3, "big") + b"\1\5\0\0\0\1" + hp)
-        t.settimeout(2); b = b""
-        try:
-            while d := t.recv(65536): b += d
-        except OSError: pass
-    st = None
-    while len(b) >= 9:
-        n = int.from_bytes(b[:3], "big")
-        if b[3] == 1: st = b[9]
-        b = b[9 + n:]
-    check("HTTP/2: a script is 404 (:status index 13), never its source", st == 0x8d, st)
 
 
 def places(web):
