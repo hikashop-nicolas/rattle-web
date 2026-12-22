@@ -361,7 +361,7 @@ type Put = (Vec<u8>, G, Option<Hup>, Option<Hold>);
 // The server's own reply for one that could not go on (503 when it waited too long, D28; 500).
 #[never_panics]
 fn turned_down(site: &Site, g: G, h: Hold, k: usize, room: bool) -> Put
-    requires { (g.0.0 ≢ 3) × ((k ≡ 503) ⊎ ((k ≡ 500) × ((b : specs.Brief) → specs.Mine2 site.now h.0 b → ⊥))) }
+    requires { (g.0.0 ≢ 3) × ((k ≡ 503) ⊎ ((k ≡ 500) × ((b : specs.Brief) → specs.Mine2 site.now h.0 b → ⊥)) ⊎ ((k ≡ 411) × (specs.coming g h.0 ≡ true) × (16384 < specs.waits_n g h.0))) }
     always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
     ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
     ensures { (result.2 ≡ None) × (result.3 ≡ None) }
@@ -375,7 +375,7 @@ fn turned_down(site: &Site, g: G, h: Hold, k: usize, room: bool) -> Put
 // One that waits, looked at: it goes where its lookups say, or waits on (D28); late: it waited too long.
 #[never_panics]
 fn place(site: &Site, peer: &[u8], local: &[u8], g: G, h: Hold, now: u64, room: bool) -> Put
-    requires { g.0.0 ≢ 3 }
+    requires { (g.0.0 ≢ 3) × (specs.known g h.0 ≡ true) }
     always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
     ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
     ensures { elim result.2 [ None ↦ ⊤ | Some u ↦ (room ≡ true) × (P.okay u.1.2 ≡ true) ] }
@@ -425,6 +425,51 @@ fn place(site: &Site, peer: &[u8], local: &[u8], g: G, h: Hold, now: u64, room: 
     (o, g2, None, None)
 }
 
+// Whether its content is still coming with no content-length to say how much (O13).
+#[total]
+fn coming(g: &G, w: &Want) -> bool
+    ensures { result ≡ specs.coming g.now w.now }
+{
+    h2::serve::more_of(g, w.0) && http::count_named(w.3.as_slice(), b"content-length") == 0
+}
+
+// The request with the length of its content, all of it here, when the client gave none.
+#[total]
+fn sized(g: &G, w: Want) -> Want
+    ensures { result ≡ specs.sized g.now w }
+{
+    let n = h2::serve::held(g, w.0);
+    let (s, p, hd, fs, h) = w;
+    let mut fs = fs;
+    if n > 0 && http::count_named(fs.as_slice(), b"content-length") == 0 {
+        fs.push((crate::copy(b"content-length"), http::site::decs(n as u64)));
+    }
+    (s, p, hd, fs, h)
+}
+
+// One that waits: for the end of content without a length, at most 16384 bytes of it (O13), else for its place.
+#[never_panics]
+fn seat(site: &Site, peer: &[u8], local: &[u8], g: G, h: Hold, now: u64, room: bool) -> Put
+    requires { g.0.0 ≢ 3 }
+    always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
+    ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
+    ensures { elim result.2 [ None ↦ ⊤ | Some u ↦ (room ≡ true) × (P.okay u.1.2 ≡ true) ] }
+    ensures turn { elim result.3 [ None ↦ ⊤ | Some k ↦ ((specs.coming g h.0 ≡ true) × (k ≡ h)) ⊎ ((k.1.1 ≡ true) × ((h.1.1 ≡ true) → k.1 ≡ h.1) × ((h.1.1 ≡ false) → (now < 2 ^ 63) → k.1.0 ≤ now + 5)) ] }
+    ensures bound { elim result.2 [ None ↦ ⊤ | Some u ↦ (now < 2 ^ 63) → u.4.0 ≤ now + 60 ] }
+{
+    let (w, l) = h;
+    if coming(&g, &w) {
+        if !h2::serve::can_send(&g, w.0) {
+            let (o, g2) = h2::serve::pdrop(g, w.0);
+            return (o, g2, None, None);
+        }
+        if h2::serve::held(&g, w.0) <= 16384 { return (Vec::new(), g, None, Some((w, l))); }
+        return turned_down(site, g, (w, l), 411, room);
+    }
+    let w2 = sized(&g, w);
+    place(site, peer, local, g, (w2, l), now, room)
+}
+
 // Every one that waits, in turn; places: how many more PHP has for this process.
 #[never_panics]
 pub fn places(site: &Site, peer: &[u8], local: &[u8], g: G, ph: Ph, now: u64, places: usize) -> (Vec<u8>, G, Ph)
@@ -443,7 +488,7 @@ pub fn places(site: &Site, peer: &[u8], local: &[u8], g: G, ph: Ph, now: u64, pl
         i += 1;
         let room = left > 0 && ph.0.len() < 4;
         let h = ph.1.remove(0);
-        let (o, g2, u, k) = place(site, peer, local, g, h, now, room);
+        let (o, g2, u, k) = seat(site, peer, local, g, h, now, room);
         out.extend_from_copies(o.as_slice());
         g = g2;
         match u {
@@ -461,15 +506,26 @@ pub fn places(site: &Site, peer: &[u8], local: &[u8], g: G, ph: Ph, now: u64, pl
     (out, g, ph)
 }
 
+// Whether it only waits for more of its content.
+#[total]
+fn still(g: &G, w: &Want) -> bool
+{
+    coming(g, w) && h2::serve::held(g, w.0) <= 16384 && h2::serve::can_send(g, w.0)
+}
+
 // Whether a pass over those that wait can do anything: one was not looked up yet or waited too long, or has a place.
 #[total]
 pub fn due_now(k: &crate::Conn, now: u64, room: bool) -> bool
 {
     if k.tag != 4 || k.h2.0.0 == 3 || k.ph.1.len() == 0 { return false; }
-    if room && k.ph.0.len() < 4 { return true; }
+    let room = room && k.ph.0.len() < 4;
     let mut rest = k.ph.1.as_slice();
     while let Some((h, tail)) = rest.split_first() {
-        if !h.1.1 || h.1.0 < now { return true; }
+        if h.1.1 {
+            if room || h.1.0 < now { return true; }
+        } else if !still(&k.h2, &h.0) {
+            return true;
+        }
         rest = tail;
     }
     false
