@@ -409,7 +409,22 @@ php.ini (D25); 64 upstreams per process, 4 per HTTP/2 connection, 5 s wait then 
 
 ## Open decisions (for the owner)
 
-None.
+Raised by P2 and P3 (2026-12-22); each has a default, applied in the code, which P4 follows unless the
+owner decides otherwise.
+
+- **O1. HTTP_HOST with an absolute-form target.** D11 passes every field as received, but the 421 check
+  (and so D12's `host-known`) looks at the target's authority, not at the Host field, when the target is
+  in absolute form (RFC 9112 3.2.2: the server then ignores Host). Default: `HTTP_HOST` is the checked
+  authority (`req_host`, specs/Php.antt), replacing the Host field's value; `SERVER_NAME` is its name.
+  The alternative, passing the Host field as received, would let an unchecked name reach PHP.
+- **O2. Index names in a location of a PHP site.** D3 serves locations as files only; with the PHP
+  default `index.php index.html` the first name is script-like. Default: a location's folders use the
+  first index name that is not script-like (`index.html` if none).
+- **O3. A front script under a location or a static prefix.** Default: refused per request (404, with
+  `only-php` proved), not at start. P4 may add a start-time refusal if the owner prefers.
+- **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Default:
+  P4 reads them with the wiring, in the same separate pass as the PHP lines.
+
 
 ## Progress
 
@@ -426,3 +441,15 @@ None.
   `passed` (`pass-fields`), `status_of` (`status-range`), `reason_of` (PHP's phrase only when Status
   has a nonempty valid one, D19), `clen_of` (D32, `clen-one`). `./fcgiverdict.sh` passes, 72 of 72
   PHP-FPM checks with the streamed request, 21 new `fcgi*` controls refused.
+- 2026-12-22: P2 and P3 done in the http crate (branch php/config-dispatch, from main 5cf1ff1, before
+  `site/hosts` merged). New module `http/src/php.rt` with `specs/Php.antt`, `proofs/Php.antt`: the PHP
+  lines are a second pass over the file (`pconf`), run once the site parser accepted it, with its own
+  errors (41 to 55); block 0 is the default site, block i the i-th `host` line's, so it needs nothing of
+  `site/hosts` and the merge touches only three `pub`s in site.rt. Until P4, the site parser still
+  refuses `php`, `front`, `static` and several index names, so no server serves `.php` source in the
+  meantime. Proved: `conf-code` (pconf equals its spec), `conf-ok`, `conf-nophp`; `dispatch` over the
+  lookups' kinds as inputs (kp, kix, kf) with `only-php`, `split-sound` (and `split-front`),
+  `front-only-missing`, `no-source` (and `no-source-index`), `dispatch-plain`, `host-known` (HTTP/1.1 and
+  HTTP/2, on main's names; restated with `known ns` when `site/hosts` merges). Open decisions O1 to O4.
+  17 `php:` controls. For P4: kind 4 is ENOENT/ENOTDIR only; give ELOOP its own kind (dispatch answers
+  any other kind 404 without the front controller).

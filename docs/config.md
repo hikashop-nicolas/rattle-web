@@ -33,6 +33,48 @@ valid.
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
 
+## PHP sites (PHP-PLAN.md)
+
+Not served yet: until PHP-PLAN.md phase P4 wires them into tlsweb, the server refuses `php`, `front` and
+`static` as unknown directives, and `index` with more than one name. The http crate already reads and
+checks them (P2) and decides what serves each request (P3); this section is the format they will have.
+
+A site block is the default site (the lines before the first `host` line) or a `host` block. In each:
+
+```
+root /srv/wordpress
+php /run/fpm/php-fpm.sock
+front / /index.php
+static /wp-content/uploads
+index index.php index.html
+```
+
+| Name | Value | Rule |
+|---|---|---|
+| `php` | PHP-FPM's Unix socket | At most once per block. An absolute path of safe segments, at most 107 bytes. Not checked at start: a missing socket is a 502 per request. Unix sockets only. The site's root must have the same path in tlsweb and in FPM (`SCRIPT_FILENAME` is the root, then the script). |
+| `front` | a URL prefix, then a script | The front controller, used when the path names nothing (nginx `try_files $uri $uri/ /index.php`). At most 16 per block, only with `php`. The prefix is `/` or a prefix as `location`'s; the script an absolute path of safe segments whose last, and only the last, ends in `.php`. The line with the longest whole-segment prefix of the path wins. |
+| `static` | a URL prefix | A folder where PHP never runs: a `.php` under it is 404, never run and never sent. At most 16 per block, only with `php`, a prefix as `location`'s. List every upload folder (`/wp-content/uploads`, Joomla's `/images`), and set `security.limit_extensions = .php` in FPM (its default). |
+| `index` | one to four file names | Tried in order for a folder. Default `index.php index.html` with `php`, else `index.html`. A name ending in `.php` sends the folder to PHP. |
+
+Refusals have their own reasons, still with exit code 27: `php: given twice in a site`, `php: the socket
+is an absolute path of plain names, at most 107 bytes`, `front: the script is an absolute path of plain
+names, only its last ending in .php`, `front: at most 16 in a site`, `static: prefix given twice in a
+site`, `index: one to four plain file names`, `front and static need a php line in the same site`, and
+the like.
+
+What serves a request in a PHP site, in this order:
+
+1. A `location` matches: its files, as today, except that a path with a script-like segment is 404.
+   PHP never runs in a location. Its folders get the first index name that is not script-like.
+2. A segment ends in `.php` (exactly, with case): the first one is the script, the rest is
+   `PATH_INFO` (decoded, with the request's final `/`). Under a `static` prefix: 404. The script must
+   be a regular file beneath the root (no symbolic link); missing: 404, never the front controller.
+3. A script-like segment anywhere: 404. Script-like means it holds `.php` or ends in `.phtml`, `.phar`
+   or `.inc`, case ignored (`wp-config.php.bak`, `x.php~`, `x.PHP`). Their source never leaves the server.
+4. Files as today; a folder with `/` tries the index names in order.
+5. The path names nothing (not found, not a folder on the way) and is not under `static`: the longest
+   `front` line's script, with an empty `PATH_INFO`. A 403 or 500 never falls back.
+
 ## Errors
 
 Anything else refuses to start: an unknown name, a missing or extra value, a second `root` or `index`,
