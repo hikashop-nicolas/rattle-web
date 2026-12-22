@@ -9,9 +9,10 @@ from RattleGenerated.Prelude use
 from native.List use get_or, length-append, length-take, length-drop, take-append-drop, take_of_length-le
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, subst, ◌∙◌
-from Rattle.fcgi.specs.Client use St, Step, step, data_of, MAX_ERR
+from Rattle.fcgi.specs.Client use St, Step, step, data_of, MAX_ERR, opening, stdin, stdins, stdin_end, STDIN_MAX, streamed, joined, pieces_ok
 from Rattle.fcgi.specs.Cgi use split, scan, lim, blank_at, starts, head_of, MAX_HEAD
-from Rattle.fcgi.specs.Up use R, Act, Out, begin, over, bad, deliver, headed, whole, ended, on_step, reply, frame, ok
+from Rattle.fcgi.specs.Up use R, Act, Out, begin, over, bad, deliver, headed, whole, ended, on_step, reply, frame, ok, T, opened, wrote, room, give, finish
+from Rattle.fcgi.crate.proofs.Records use bytes-length
 from Rattle.fcgi.crate.proofs.Client use bounded, step-inside, own-id
 from Rattle.fcgi.crate.needs use up-split_from-loop-i-init-goal, up-split_from-returns-goal, up-headed-copy-h-requires-goal,
     up-headed-overflow_sub-rest-goal, up-headed-copy-rest-requires-goal
@@ -220,6 +221,66 @@ fail-status r m h =
       inl p ↦ inl (p, let c2 : ((step r.0 m).1.2 ≡ 2) ⊎ ((step r.0 m).1.2 ≢ 2) = grind in
           elim c2 [ inl a ↦ grind (p, a, h) | inr a ↦ inl (grind (p, a, h)) ])
     | inr p ↦ inr (p, grind (p, h)) ]
+
+-- ---- Sending ----
+
+-- What was done with a request of params p: W the bytes the socket took, cs the pieces of content given.
+pub data Sent (p : List ℕ) : T → List ℕ → List (List ℕ) → Type 0 where
+  sopen : Sent p (opened p) [] []
+  swrote : (t : T) (W : List ℕ) (cs : List (List ℕ)) (n : ℕ) → Sent p t W cs → Sent p (wrote t n) (W ++ take n t.1) cs
+  sgave : (t : T) (W : List ℕ) (cs : List (List ℕ)) (d : List ℕ) → Sent p t W cs → 0 < length d → length d ≤ room t
+      → Sent p (give t d) W (cs ++ [ d ])
+  sdone : (t : T) (W : List ℕ) (cs : List (List ℕ)) → Sent p t W cs → t.0 ≡ 0 → Sent p (finish t) W cs
+
+pub stdins-app : (cs : List (List ℕ)) (d : List ℕ) → stdins (cs ++ [ d ]) ≡ stdins cs ++ stdin d
+stdins-app [] d = append-nil (stdin d)
+stdins-app (c ∷ cs) d = ap (λ x. stdin c ++ x) (stdins-app cs d) ∙ sym (append_assoc (stdin c) (stdins cs) (stdin d))
+
+pub pieces-app : (cs : List (List ℕ)) (d : List ℕ) → pieces_ok cs ≡ true → 0 < length d → length d ≤ STDIN_MAX
+    → pieces_ok (cs ++ [ d ]) ≡ true
+pieces-app [] d h a b = grind (a, b)
+pieces-app (c ∷ cs) d h a b = grind (h, pieces-app cs d (grind (h)) a b)
+
+abbrev pub tail_of : T → List ℕ
+tail_of t = cond (eqb t.0 0) [] stdin_end
+
+-- The bytes taken and the bytes waiting are the opening, the pieces' records and, once ended, the empty one.
+pub sent-is : {p : List ℕ} {t : T} {W : List ℕ} {cs : List (List ℕ)} → Sent p t W cs
+    → (W ++ t.1 ≡ (opening p ++ stdins cs) ++ tail_of t) × (pieces_ok cs ≡ true)
+sent-is {p} sopen = (sym (append-nil (opening p)) ∙ sym (append-nil (opening p ++ [])), refl)
+sent-is (swrote t W cs n s) =
+    let i = sent-is s in
+    (append_assoc W (take n t.1) (drop n t.1) ∙ ap (λ x. W ++ x) (take-append-drop n t.1) ∙ i.0, i.1)
+sent-is {p} (sgave t W cs d s a b) =
+    let i = sent-is s in
+    let R : (t.0 ≡ 0) × (t.1 ≡ []) × (length d ≤ STDIN_MAX) = grind (a, b) in
+    let G : give t d ≡ (0, stdin d) = grind (a, b) in
+    let w : W ≡ opening p ++ stdins cs = grind (i.0, R.0, R.1, append-nil) in
+    (rw (G) (rw (w, stdins-app cs d) (grind (append_assoc (opening p) (stdins cs) (stdin d), append-nil))), pieces-app cs d i.1 a R.2)
+sent-is {p} (sdone t W cs s e) =
+    let i = sent-is s in
+    let w : W ++ t.1 ≡ opening p ++ stdins cs = grind (i.0, e, append-nil) in
+    let G : finish t ≡ (1, t.1 ++ stdin_end) = grind (e) in
+    (rw (G) (sym (append_assoc W t.1 stdin_end) ∙ ap (λ x. x ++ stdin_end) w), i.1)
+
+-- stdin-exact: once ended and all taken, the socket got exactly the streamed request of the pieces given
+-- (request-order-streamed then says what FPM reads).
+pub stdin-exact : {p : List ℕ} {t : T} {W : List ℕ} {cs : List (List ℕ)} → Sent p t W cs → t.0 ≢ 0 → t.1 ≡ []
+    → (W ≡ streamed p cs) × (pieces_ok cs ≡ true)
+stdin-exact {p} {t} {W} {cs} s e n =
+    let i = sent-is s in
+    let T1 : tail_of t ≡ stdin_end = grind (e) in
+    (sym (append-nil W) ∙ ap (λ x. W ++ x) (sym n) ∙ i.0 ∙ ap (λ x. (opening p ++ stdins cs) ++ x) T1, i.1)
+
+-- no-truncated-body: until finish, the socket got no more than the opening and the pieces' records, so a body
+-- cut short never reaches FPM with the empty STDIN record that ends it.
+pub no-truncated-body : {p : List ℕ} {t : T} {W : List ℕ} {cs : List (List ℕ)} → Sent p t W cs → t.0 ≡ 0
+    → W ++ t.1 ≡ opening p ++ stdins cs
+no-truncated-body s e = let i = sent-is s in grind (i.0, e, append-nil)
+
+-- D15, D29: past the opening, what waits is at most one record and the end.
+pub stdin-size : (d : List ℕ) → length d ≤ STDIN_MAX → length (stdin d) ≤ 16392
+stdin-size d h = let l = bytes-length 5 1 d in omega (l, h)
 
 -- ---- The code's goals ----
 

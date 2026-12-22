@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use
     ◌||◌, Bool, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
     ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
-from Rattle.fcgi.specs.Client use St, Step, init, step, data_of, MAX_ERR
+from Rattle.fcgi.specs.Client use St, Step, init, step, data_of, MAX_ERR, opening, stdin, stdin_end, STDIN_MAX
 from Rattle.fcgi.specs.Cgi use split
 
 -- The reply of one request as it comes (PHP-PLAN.md D22 to D24, D32): records in, what the client gets out.
@@ -71,3 +71,29 @@ frame r f = cond (eqb r.2 1) (deliver r.0 f 0 r.3) ((0, 0, 0, []), r)
 -- What every state the engine reaches satisfies.
 abbrev pub ok : R → Bool
 ok r = leb r.0.1 MAX_ERR && (not (eqb r.2 0) || eqb (split r.3).0 0)
+
+-- ---- Sending: the request as the client's content comes (D15, D16) ----
+
+-- (ended, bytes the socket has not taken yet). ended: 1 once the empty STDIN record is among what was queued.
+abbrev pub T : Type 0
+T = ℕ × List ℕ
+
+-- D17: the opening first; content is asked for only once it is written.
+abbrev pub opened : List ℕ → T
+opened p = (0, opening p)
+
+-- The socket took n bytes.
+abbrev pub wrote : T → ℕ → T
+wrote t n = (t.0, drop n t.1)
+
+-- D15: content the next record may take: none while bytes wait, so a slow FPM stops the client.
+abbrev pub room : T → ℕ
+room t = cond (eqb t.0 0 && eqb (length t.1) 0) STDIN_MAX 0
+
+-- One STDIN record of content; an empty piece or one there is no room for changes nothing.
+abbrev pub give : T → List ℕ → T
+give t d = cond (ltb 0 (length d) && leb (length d) (room t)) (0, stdin d) t
+
+-- The content is whole: the empty STDIN record, once. Never called for a body cut short (D16).
+abbrev pub finish : T → T
+finish t = cond (eqb t.0 0) (1, t.1 ++ stdin_end) t

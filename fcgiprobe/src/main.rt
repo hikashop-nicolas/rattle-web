@@ -212,19 +212,32 @@ fn values(fd: u32, out: &mut Vec<u8>) {
 // at most 16384 bytes, each written as made, then the empty STDIN record.
 #[unconfined]
 fn send_streamed(fd: u32, params: &[u8], body: &[u8]) -> bool {
-    let o = fcgi::client::opening(params);
-    if io::write_all(fd, o.as_slice()).is_err() { return false; }
+    let mut t = fcgi::up::opened(params);
     let mut off: usize = 0;
-    while off < body.len() {
-        let n = if body.len() - off > 16384 { 16384 } else { body.len() - off };
-        let c = fcgi::copy(body, off, n);
-        if c.len() == 0 || c.len() > 16384 { return false; }
-        let r = fcgi::client::stdin(c.as_slice());
-        if io::write_all(fd, r.as_slice()).is_err() { return false; }
-        off += n;
+    loop {
+        if t.1.len() > 0 {
+            // At most 5000 bytes a write, so a record goes out in parts.
+            let m = if t.1.len() > 5000 { 5000 } else { t.1.len() };
+            match io::write(fd, t.1.as_slice().split_at(m).0) {
+                Err(_) => return false,
+                Ok(n) => {
+                    if n == 0 || n > t.1.len() { return false; }
+                    t = fcgi::up::wrote(t, n);
+                }
+            }
+        } else if t.0 != 0 {
+            return true;
+        } else if off < body.len() {
+            let r = fcgi::up::room(&t);
+            let n = if body.len() - off > r { r } else { body.len() - off };
+            if n == 0 { return false; }
+            let c = fcgi::copy(body, off, n);
+            t = fcgi::up::give(t, c.as_slice());
+            off += n;
+        } else {
+            t = fcgi::up::finish(t);
+        }
     }
-    let e = fcgi::client::stdin_end();
-    io::write_all(fd, e.as_slice()).is_ok()
 }
 
 // A job's value named n, empty without one.

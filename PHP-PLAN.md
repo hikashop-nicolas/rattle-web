@@ -531,3 +531,16 @@ length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (
   I/O halves come with the upstream. The search for the block's end resumes where it stopped, so a block in small
   records is read once. `tests/fcgi_fpm.py` runs every HTTP reply through it (141 checks: a worker killed before and
   after the head, `Content-Length` too short and too long, 300 small records, reads of 1 and 7 bytes).
+- 2026-12-22: main 4223153 merged (request costs, Expect as a list). P4, the sending side, pure, in `fcgi/src/up.rt`:
+  `opened` (the opening), `wrote`, `room` (no content while bytes wait, D15), `give` (one STDIN record), `finish` (the
+  empty record, once). Proved over any order of these and any partial writes: `stdin-exact` (once ended and all taken,
+  the socket got exactly `streamed` of the pieces given), `no-truncated-body` (until `finish` it got no more than the
+  opening and the pieces' records), `stdin-size`. The probe sends through it, at most 5000 bytes a write (141 checks).
+  tlsweb now depends on the fcgi crate and its scripts sync it; no code of it is called there yet.
+  Next, the I/O half in tlsweb, HTTP/1.1 only: a stage `php` of the slot (client keys and record numbers, the upstream
+  descriptor, `T`, `R`, the bytes read from FPM, the content decoder, what waits for the client); moves for the lookups,
+  `socket`, `connect`, `epoll_ctl` add, a write of `T`'s bytes, a read, a record taken by `reply`, a client record sealed,
+  and the close; a `php` stage is never `closable`, so every end goes through the upstream's close (`upstream-closed`).
+  D17: `continued` is held back when the head is for PHP, and sent by the `php` stage once the opening is written.
+  An event on an upstream steps its slot at once, found by a lookup among upstreams, never through the once-a-second
+  `wake`; the 60 s deadline (D27) stays in the slot's `until`, which `expire` checks on every round.
