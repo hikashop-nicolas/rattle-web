@@ -80,7 +80,7 @@ index index.php index.html
 | `front` | a URL prefix, then a script | The front controller, used when the path names nothing (nginx `try_files $uri $uri/ /index.php`). At most 16 per block, only with `php`. The prefix is `/` or a prefix as `location`'s; the script an absolute path of safe segments whose last, and only the last, ends in `.php`. The line with the longest whole-segment prefix of the path wins. |
 | `static` | a URL prefix | A folder where PHP never runs: a `.php` under it is 404, never run and never sent. At most 16 per block, only with `php`, a prefix as `location`'s. List every upload folder (`/wp-content/uploads`, Joomla's `/images`), and set `security.limit_extensions = .php` in FPM (its default). |
 | `index` | one to four file names | Tried in order for a folder. Default `index.php index.html` with `php`, else `index.html`. A name ending in `.php` sends the folder to PHP. |
-| `body_max` | a size in bytes | At most once per block, only with `php`. Digits with an optional `k`, `m` or `g` (powers of 1024), at least 1, at most 2^63 - 1 bytes. A request sent to PHP whose length is larger gets 413 before any byte goes to FPM: the declared length, or the decoded length of a small chunked body (at most 16384 bytes as sent; a longer chunked body gets 411). Without it, php.ini's `post_max_size` decides. Files keep their own limit. |
+| `body_max` | a size in bytes | At most once per block, only with `php`. Digits with an optional `k`, `m` or `g` (powers of 1024), at least 1, at most 2^63 - 1 bytes. A request sent to PHP whose length is larger gets 413 before any byte goes to FPM: the declared length, or the decoded length of a small chunked body (at most 16384 bytes as sent, chunk framing included; a longer one gets 411, so an upload whose content is just under 16384 bytes can get 411 too). Without it, php.ini's `post_max_size` decides. Files keep their own limit. |
 
 One more line, before the first `host` line and at most once: `server_port PORT` (1 to 65535, default
 443), the port clients use, sent to PHP as `SERVER_PORT` (tlsweb listens on 8443 behind the public port).
@@ -101,7 +101,7 @@ What serves a request in a PHP site, in this order:
 3. A script-like segment anywhere: 404. Script-like means it holds `.php` or ends in `.phtml`, `.phar`
    or `.inc`, case ignored (`wp-config.php.bak`, `x.php~`, `x.PHP`). Their source never leaves the server.
 4. Files as today; a folder with `/` tries the index names in order.
-5. The path names nothing (not found, not a folder on the way) and is not under `static`: the longest
+5. The path names nothing (not found, not a folder on the way, or a name over 255 bytes, which no file can have) and is not under `static`: the longest
    `front` line's script, with an empty `PATH_INFO`. A 403 or 500 never falls back.
 
 ## Errors

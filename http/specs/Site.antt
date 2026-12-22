@@ -282,22 +282,30 @@ abbrev pub hexv : ℕ → ℕ
 hexv c = cond (leb 48 c && leb c 57) (c - 48) (cond (leb 97 c && leb c 102) (c - 97 + 10)
     (cond (leb 65 c && leb c 70) (c - 65 + 10) 0))
 
+-- A segment the scan takes: a safe one; with w (PHP's dispatch), also one that only its length keeps from
+-- being opened. No file has such a name, so it counts as missing (PHP-PLAN.md D8, O7).
+abbrev pub seg_in : Bool → List ℕ → Bool
+seg_in w s = seg_ok s || (w && ltb 255 (length s) && not (eqb (get_or s 0 0) 46) && seg_bytes s)
+
 -- The path after its first '/': segments so far (acc), the current one decoded so far (cur), and the
 -- percent state st (0 plain, 1 after '%', 2 after '%' and one hex digit h).
-abbrev pub pscan : List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → Option (List (List ℕ) × Bool)
-pscan [] acc cur st h = cond (not (eqb st 0)) None (cond (eqb (length cur) 0) (Some (acc, true))
-    (cond (seg_ok cur && ltb (length acc) 32) (Some (acc ++ [ cur ], false)) None))
-pscan (c ∷ r) acc cur st h = cond (eqb st 0)
-    (cond (eqb c 47) (cond (seg_ok cur && ltb (length acc) 32) (pscan r (acc ++ [ cur ]) [] 0 0) None)
-      (cond (eqb c 37) (pscan r acc cur 1 0) (pscan r acc (cur ++ [ c ]) 0 0)))
+abbrev pub pscan : Bool → List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → Option (List (List ℕ) × Bool)
+pscan w [] acc cur st h = cond (not (eqb st 0)) None (cond (eqb (length cur) 0) (Some (acc, true))
+    (cond (seg_in w cur && ltb (length acc) 32) (Some (acc ++ [ cur ], false)) None))
+pscan w (c ∷ r) acc cur st h = cond (eqb st 0)
+    (cond (eqb c 47) (cond (seg_in w cur && ltb (length acc) 32) (pscan w r (acc ++ [ cur ]) [] 0 0) None)
+      (cond (eqb c 37) (pscan w r acc cur 1 0) (pscan w r acc (cur ++ [ c ]) 0 0)))
     (cond (not (hexdig c)) None
-      (cond (eqb st 1) (pscan r acc cur 2 (hexv c)) (pscan r acc (cur ++ [ h * 16 + hexv c ]) 0 0)))
+      (cond (eqb st 1) (pscan w r acc cur 2 (hexv c)) (pscan w r acc (cur ++ [ h * 16 + hexv c ]) 0 0)))
 
 -- The segments a request path names and whether it ends with '/'; None: refused (404). An empty path
 -- (an absolute-form target without one) is "/".
+abbrev pub path_map : Bool → List ℕ → Option (List (List ℕ) × Bool)
+path_map w p = cond (eqb (length p) 0) (Some ([], true))
+    (cond (not (eqb (get_or p 0 0) 47)) None (pscan w (drop 1 p) [] [] 0 0))
+
 abbrev pub map_path : List ℕ → Option (List (List ℕ) × Bool)
-map_path p = cond (eqb (length p) 0) (Some ([], true))
-    (cond (not (eqb (get_or p 0 0) 47)) None (pscan (drop 1 p) [] [] 0 0))
+map_path p = path_map false p
 
 -- The relative path openat2 is given: the segments joined with '/', then NUL.
 abbrev pub rjoin : List (List ℕ) → Bool → List ℕ

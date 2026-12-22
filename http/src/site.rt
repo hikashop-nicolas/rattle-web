@@ -583,13 +583,21 @@ fn hexv(c: u8) -> u8
     if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else if c >= b'A' && c <= b'F' { c - b'A' + 10 } else { 0 }
 }
 
+// A segment the scan takes; w: also a safe one over 255 bytes, which no file can have (S.seg_in).
+#[total]
+fn seg_in(w: bool, s: &[u8]) -> bool
+    ensures { result ≡ S.seg_in w s.now }
+{
+    seg_ok(s) || (w && s.len() > 255 && at(s, 0) != b'.' && seg_bytes(s))
+}
+
 // The segments a path names, percent-decoded and each safe, and whether it ends with '/'.
 // None: the path is refused (404).
 #[total]
-pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
+pub fn path_map(w: bool, p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
     ensures {
-        elim result [ None ↦ S.map_path p.now ≡ None
-          | Some r ↦ S.map_path p.now ≡ Some r ]
+        elim result [ None ↦ S.path_map w p.now ≡ None
+          | Some r ↦ S.path_map w p.now ≡ Some r ]
     }
 {
     if p.len() == 0 { return Some((Vec::new(), true)); }
@@ -603,7 +611,7 @@ pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
         rest = tail;
         if st == 0 {
             if c == b'/' {
-                if !seg_ok(cur.as_slice()) || acc.len() >= 32 { return None; }
+                if !seg_in(w, cur.as_slice()) || acc.len() >= 32 { return None; }
                 acc.push(cur);
                 cur = Vec::new();
                 h = 0;
@@ -628,9 +636,17 @@ pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
     }
     if st != 0 { return None; }
     if cur.len() == 0 { return Some((acc, true)); }
-    if !seg_ok(cur.as_slice()) || acc.len() >= 32 { return None; }
+    if !seg_in(w, cur.as_slice()) || acc.len() >= 32 { return None; }
     acc.push(cur);
     Some((acc, false))
+}
+
+// The same, only segments that may be opened: what every file is sent by.
+#[total]
+pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
+    ensures { result ≡ S.map_path p.now }
+{
+    path_map(false, p)
 }
 
 // The relative path openat2 is given: the segments joined with '/', then NUL.

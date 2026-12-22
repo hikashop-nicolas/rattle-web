@@ -116,6 +116,13 @@ Every decision was settled with the owner on 2026-12-21.
      empty `PATH_INFO`. The front script is itself opened and stat'ed as in step 2 (missing: 404).
      403 and 500 never fall back.
 
+  Amendment (owner, 2026-12-22, O7): a name too long for the kernel is missing, as ENOENT, in every step above. That
+  is ENAMETOOLONG from `openat2`, and any segment over 255 bytes, which is never opened at all: dispatch reads the
+  path with the D3 filter but without its 255-byte limit (`path_map true`), every other rule kept, and `beneath`
+  refuses such a segment. So it goes to the front controller by step 5, a script name (step 2) is a 404, and a long
+  segment after a script is `PATH_INFO`. Files are still sent by the strict filter. ELOOP and EXDEV stay a plain
+  404, and so does a path of more than 32 segments.
+
   Methods: a request that dispatch sends to PHP goes there with every method except TRACE and CONNECT
   (405 as BODIES-PLAN.md D7) and `OPTIONS *` (the server's own 204); OPTIONS on a path goes to PHP (the
   WordPress REST cases send it). Files keep today's method rules (GET and HEAD, else 405).
@@ -245,8 +252,9 @@ Every decision was settled with the owner on 2026-12-21.
   downloads served by PHP show their size. One field, one value of 1*DIGIT (RFC 9110 8.6), else 502.
   The reply then frames with it: no chunking over HTTP/1.1 (keep-alive as today), the field passed
   over HTTP/2. If STDOUT gives more bytes than it says, or END_REQUEST comes with fewer, the reply is
-  cut (D24), never padded or trimmed into looking complete. HEAD, 204 and 304 pass it unchecked
-  (it describes the GET's body; RFC 9110 8.6).
+  cut (D24), never padded or trimmed into looking complete. HEAD and 304 pass it unchecked
+  (it describes the GET's body; RFC 9110 8.6). Amendment (owner, 2026-12-22, O6): a 204 drops it, since
+  RFC 9110 8.6 forbids it there (`no-length-204`).
 - **D23. Backpressure on output.** FPM's socket is read only when what was read before has gone to
   the client: HTTP/1.1 when no record waits in the write buffer, HTTP/2 when the serve layer `want`s
   bytes for that stream (as file pieces, STATIC-PLAN.md D7). A slow client stops FPM (whose output
@@ -433,22 +441,22 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
 - **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Decided:
   P4 reads them with the wiring, in the same separate pass as the PHP lines.
 
-## Decision settled with the owner (2026-12-22)
+## Decisions settled with the owner (2026-12-22)
 
 O5: a chunked body of at most 16384 bytes, which the reader already holds whole, goes to PHP with its decoded
 length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (D14, amended).
+The 16384 bytes are counted as sent, chunk framing included, so an upload whose content is just under 16384 bytes
+can get 411.
+
+O6: PHP's `Content-Length` is dropped on a 204 only; HEAD and 304 keep it (D32, amended).
+
+O7: a name too long for the kernel (ENAMETOOLONG) counts as a missing path: the front controller where the site has
+one, else a plain 404 (D8, amended). Joomla aliases may be up to 400 characters, so a long title can pass 255 bytes,
+and no file can have such a name. ELOOP and EXDEV stay a plain 404. A too-long name ending in `.php` is a missing
+script, never sent to PHP. This is not what P4 had recommended (a plain 404 for all three).
 
 ## Open decisions (raised by P4, for the owner)
 
-- **O6. `Content-Length` on a 204.** D32 passes PHP's `Content-Length` unchecked on HEAD, 204 and 304.
-  RFC 9110 8.6 forbids a server to send it on a 204 (HEAD and 304 may carry it). Recommendation: drop it on
-  a 204 only. Built as recommended while the owner decides (`no-length-204`); undoing it is `prep::passed` returning
-  its fields unchanged.
-- **O7. A path over the kernel's name limit.** `openat2` answers ENAMETOOLONG for a segment over 255 bytes, ELOOP
-  for a symbolic link and EXDEV for a way out of the root. D8 sends only a missing path (ENOENT, ENOTDIR) to the
-  front controller, so these three are now kind 6 and stay a plain 404. nginx's `try_files` would pass a very
-  long segment to the CMS, which also answers 404 or finds a long title's address. Recommendation: keep the
-  404 (WordPress cuts slugs at 200 bytes); the alternative is ENAMETOOLONG as kind 4.
 - **O8. `Expect: 100-continue` with a small body.** The reader holds a body of at most 16384 bytes whole before it
   looks at the site, so that 100 still goes out on the head, before FPM is tried; D17 holds above that size.
   Recommendation: keep it (the client loses at most 16 KiB of upload when FPM is down).
@@ -569,3 +577,6 @@ length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (
   504 after 60 s, no descriptor left). Two bugs it found: a 100 sent when FPM was down, and files refused with 503
   while the places were taken. At most 64 slots have a request at PHP: main's loop invariants
   carry it (`fpm_count`), from the contracts of `links`, `start`, `touch`, `admit` and `depart`. Left in P4: the image moved to PHP 8.4 as planned, the benchmark on the demos box. Open decisions: O6 to O12.
+- 2026-12-22: O5 (its detail), O6 and O7 decided by the owner; D8 and D32 amended. O7 needed more than the error's kind:
+  the path filter refused a segment over 255 bytes before dispatch, so such an address never reached the front
+  controller. Dispatch now has its own reading of the path (`path_map`). Open decisions: O8 to O12.

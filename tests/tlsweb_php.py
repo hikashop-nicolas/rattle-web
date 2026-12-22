@@ -8,7 +8,7 @@ sharing the document root and the socket's folder in two volumes that are remove
 this same file with "client". One PASS or FAIL line per check; exit 1 if any fails. Takes about 70 s: the 60 s limit of
 a silent PHP (504) is one of the checks.
 """
-import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time
+import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.parse
 
 FPM = "php:8.3-fpm@sha256:a629b3a12550adb8957323a4f5169bddc2203c356afe5c06caaa73c85d584bc9"
 CHECK = "rattle-web-check:3237c14"
@@ -62,7 +62,7 @@ SCRIPTS = {
     "clen_two.php": "<?php header('Content-Length: 5, 5'); echo 'hello';",
     "head16k.php": "<?php header_remove(); header('Content-type: text/plain'); header('X-Big: ' . str_repeat('a', (int) $_GET['n'])); echo 'b';",
     "n204.php": "<?php http_response_code(204); header('Content-Length: 9');",
-    "n304.php": "<?php http_response_code(304);",
+    "n304.php": "<?php http_response_code(304); header('Content-Length: 9');",
     "sleep.php": "<?php sleep(20); echo 'late';",
     "cut.php": "<?php echo str_repeat('p', 1000); flush(); sleep(20);",
     "kill.php": "<?php posix_kill(getmypid(), 9);",
@@ -331,6 +331,25 @@ def run(web):
     r = ask("/missing.php"); check("a missing script is 404 from the server", r.code == 404 and b"front" not in r.body, r.body)
     check("the first .php segment is the script", text("/index.php/a/b") == b"front:/index.php/a/b:/index.php:/a/b", text("/index.php/a/b"))
     check("a path that names nothing goes to the front script", text("/some/pretty/url?q=1") == b"front:/some/pretty/url?q=1:/index.php:")
+    # A name no file can have is a missing path (D8, O7).
+    word = "日本語の長いタイトル" * 14
+    alias = urllib.parse.quote(word)
+    long = {"300 bytes": "/" + "a" * 300, "256 bytes": "/" + "a" * 256, "255 bytes": "/" + "a" * 255,
+            "a long folder": "/" + "a" * 300 + "/x", "a final slash": "/" + "a" * 300 + "/", "420 encoded bytes": "/" + alias,
+            "a long name in a real folder": "/dir/" + "b" * 300, "4700 bytes in short names": ("/" + "c" * 234) * 20,
+            "7000 bytes": "/" + "d" * 7000}
+    assert len(word.encode()) == 420
+    for n, p in long.items():
+        r = ask(p); check(f"a too-long address goes to the front script: {n}", (r.code, r.body) == (200, f"front:{p}:/index.php:".encode()), (r.head, r.body[:200]))
+        r = ask(p, host="one.example.com"); check(f"without a front script it is 404: {n}", r.code == 404 and b"front" not in r.body, r.head)
+    p = "/api/" + "a" * 300; check("the longest front prefix wins for it too", text(p) == b"api:" + p.encode())
+    for n, p in {"a script": "/" + "a" * 300 + ".php", "a script, then a path": "/" + "a" * 300 + ".php/x", "under a static folder": "/up/" + "a" * 300,
+                 "in a location": "/files/" + "a" * 300, "a dotfile": "/." + "a" * 300, "script-like": "/" + "a" * 300 + ".php.bak",
+                 "an encoded slash": "/" + "a" * 300 + "%2Fx", "a control byte": "/" + "a" * 300 + "%01"}.items():
+        for h in ("localhost", "one.example.com") if n[:2] == "a " else ("localhost",):
+            r = ask(p, host=h); check(f"a too-long name is 404 from the server: {n}, {h}", r.code == 404 and b"front" not in r.body, (r.head, r.body[:200]))
+    p = "/index.php/" + alias; check("a long PATH_INFO", text(p) == b"front:" + p.encode() + b":/index.php:/" + word.encode(), text(p)[:200])
+    r = ask("/" + "a" * 300, host="plain.example.com"); check("a too-long name on a site without PHP is 404", r.code == 404, r.head)
     check("the longest front prefix wins", text("/api/items/3") == b"api:/api/items/3")
     check("the root's index is index.php", text("/") == b"front:/:/index.php:", text("/"))
     check("a folder's index is index.php", text("/dir/") == b"dir index")
@@ -445,7 +464,8 @@ def run(web):
         with dial() as t:
             t.sendall(req(f"/n{n}.php") + req("/hello.php")); r = Reply(t); s = Reply(t, buf=r.more)
         check(f"{n} has no body", r.code == n and r.get(b"transfer-encoding") is None and s.body == b"hello from php", (r.head, s.head))
-        check(f"{n} has no Content-Length", n == 304 or r.get(b"content-length") is None, r.head)
+        want = None if n == 204 else b"9"
+        check(f"PHP's Content-Length on a {n}: {'dropped' if n == 204 else 'kept'}", r.get(b"content-length") == want, r.head)
     with dial() as t:
         t.sendall(req("/hello.php") + req("/style.css") + req("/sha.php", "POST", body=b"abc") + req("/dir/", close=True))
         out, buf = [], b""
