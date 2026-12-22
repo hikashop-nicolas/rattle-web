@@ -10,7 +10,7 @@ a silent PHP (504) is one of the checks.
 """
 import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.parse
 
-FPM = "php:8.3-fpm@sha256:a629b3a12550adb8957323a4f5169bddc2203c356afe5c06caaa73c85d584bc9"
+FPM = "php:8.4-fpm@sha256:cac1a98c3857bd820ae1d73d09a12e959dfa33fb4c6c1333cf8b2229a52ee25f"
 CHECK = "rattle-web-check:3237c14"
 
 POOLS = """[www]

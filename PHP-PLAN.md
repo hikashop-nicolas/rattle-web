@@ -580,3 +580,5 @@ script, never sent to PHP. This is not what P4 had recommended (a plain 404 for 
 - 2026-12-22: O5 (its detail), O6 and O7 decided by the owner; D8 and D32 amended. O7 needed more than the error's kind:
   the path filter refused a segment over 255 bytes before dispatch, so such an address never reached the front
   controller. Dispatch now has its own reading of the path (`path_map`). Open decisions: O8 to O12.
+- 2026-12-22: both PHP tests run on `php:8.4-fpm` (8.4.29), the digest the rig pins: `tests/tlsweb_php.py` 159 checks,
+  `tests/fcgi_fpm.py` 142. Left in P4: the benchmark on the demos box.

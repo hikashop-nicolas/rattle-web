@@ -4,7 +4,7 @@
 Usage: python3 tests/fcgi_fpm.py PROBE [IMAGE]
 
 PROBE is the fcgiprobe binary (./fcgiprobe.sh builds it to out/fcgiprobe); IMAGE defaults to
-php:8.3-fpm. The driver runs on the host and needs Docker. It starts one throwaway PHP-FPM container
+php:8.4-fpm. The driver runs on the host and needs Docker. It starts one throwaway PHP-FPM container
 with no network, the test scripts and the probe mounted read-only, and FPM listening on a Unix socket
 inside the container. Each case runs the probe there (docker exec): the probe reads a job on stdin,
 makes the request through the proved library (params, request records, reply engine, CGI split and
@@ -237,7 +237,7 @@ def main():
         print(__doc__)
         return 2
     probe = sys.argv[1]
-    image = sys.argv[2] if len(sys.argv) > 2 else "php:8.3-fpm"
+    image = sys.argv[2] if len(sys.argv) > 2 else "php:8.4-fpm@sha256:cac1a98c3857bd820ae1d73d09a12e959dfa33fb4c6c1333cf8b2229a52ee25f"
     fpm = Fpm(probe, image)
     try:
         cases(fpm)
