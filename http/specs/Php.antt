@@ -438,6 +438,59 @@ pick_ix (n ∷ ns) kix = cond (eqb (get_or kix 0 4) 4) (elim ns [ [] ↦ n | _ �
 abbrev pub dispatch : Pb → List Loc → List (List ℕ) → Bool → ℕ → List ℕ → ℕ → Dv
 dispatch k locs s sl kp kix kf = cond k.1 (d_php k locs s sl kp kix kf) (0, [], cond sl (pick_ix k.4 kix) (get_or k.4 0 []), 0)
 
+-- ---- The lookups dispatch needs, one at a time ----
+
+-- The first index name not looked up yet, while every one before it was missing.
+abbrev pub next_name : List (List ℕ) → List ℕ → Option (List ℕ)
+next_name [] ks = None
+next_name (n ∷ ns) [] = Some n
+next_name (n ∷ ns) (x ∷ r) = cond (eqb x 4) (next_name ns r) None
+
+-- What to look up next, given the kinds ks found so far: (0, _) nothing more, (1, ss) the segments ss
+-- beneath the site's folder, (2, ss) the file to send, with the index name in ss when the path ends with '/'.
+abbrev pub Look : Type 0
+Look = ℕ × List (List ℕ)
+
+abbrev pub npath : List (List ℕ) → ℕ
+npath s = cond (eqb (length s) 0) 0 1
+
+-- The kind of the path: the site's folder itself without a lookup; a file asked for with a final '/' is missing.
+abbrev pub kpath : List (List ℕ) → Bool → List ℕ → ℕ
+kpath s sl ks = cond (eqb (length s) 0) 1 (cond (sl && eqb (get_or ks 0 4) 0) 4 (get_or ks 0 4))
+
+abbrev pub look_front : Pb → List (List ℕ) → List ℕ → Look
+look_front k s r = cond (ltb 0 (length r) || under (st_segs k.3) s) (0, [])
+    (elim (front_of k.2 s) [ None ↦ (0, []) | Some p ↦ (1, psplit p) ])
+
+abbrev pub look_ix : List (List ℕ) → List (List ℕ) → List ℕ → Look
+look_ix s ns r = elim (next_name ns r) [ None ↦ (0, []) | Some n ↦ (1, s ++ [ n ]) ]
+
+abbrev pub look_files : Pb → List (List ℕ) → Bool → List ℕ → Look
+look_files k s sl ks = cond (ltb (length ks) (npath s)) (1, s)
+    (cond (eqb (kpath s sl ks) 4) (look_front k s (drop (npath s) ks))
+      (cond (sl && eqb (kpath s sl ks) 1) (look_ix s k.4 (drop (npath s) ks)) (0, [])))
+
+abbrev pub look_php : Pb → List Loc → List (List ℕ) → Bool → List ℕ → Look
+look_php k locs s sl ks = cond (under (loc_segs locs) s)
+    (cond (any_like s || ltb 0 (length ks)) (0, []) (2, cond sl [ loc_ix k.4 ] []))
+    (elim (fphp s 0) [
+        Some i ↦ cond (eqb (length ks) 0) (1, take (i + 1) s) (0, [])
+      | None ↦ cond (any_like s) (0, []) (look_files k s sl ks) ])
+
+abbrev pub look : Pb → List Loc → List (List ℕ) → Bool → List ℕ → Look
+look k locs s sl ks = cond k.1 (look_php k locs s sl ks)
+    (cond sl (elim (next_name k.4 ks) [ None ↦ (0, []) | Some n ↦ (2, [ n ]) ])
+      (cond (eqb (length ks) 0) (2, []) (0, [])))
+
+abbrev pub in_php : Pb → List Loc → List (List ℕ) → Bool
+in_php k locs s = k.1 && not (under (loc_segs locs) s) && elim (fphp s 0) [ Some _ ↦ true | None ↦ false ]
+
+-- dispatch on the kinds of those lookups.
+abbrev pub verdict : Pb → List Loc → List (List ℕ) → Bool → List ℕ → Dv
+verdict k locs s sl ks = cond (in_php k locs s) (dispatch k locs s sl (get_or ks 0 4) [] 4)
+    (cond k.1 (dispatch k locs s sl (kpath s sl ks) (drop (npath s) ks) (get_or (drop (npath s) ks) 0 4))
+      (dispatch k locs s sl 4 ks 4))
+
 -- ---- HTTP_HOST (D12) ----
 
 -- The authority a site request was checked against: the absolute-form target's, else the Host field.
