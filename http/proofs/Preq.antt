@@ -1,13 +1,19 @@
 -- A request for PHP (PHP-PLAN.md D11 to D14): what its CGI values and length guarantee.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ,
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
     ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl
 from native.List use get_or
 from std.List use append-nil
 from Rattle.http.specs use find, origin_form, target_of, before_query, named_host, allows, host_name, count_named, w_host, ieq,
-    route_path, cscan, cinit, framing, w_transfer_encoding
-from Rattle.http.specs.Preq use php_ok, uri_of, from_q, desc, Place, no_host, php_fields, php_len, ch_len, cl_len, php_held
+    route_path, cscan, cinit, framing, w_transfer_encoding, method_of, version_of, token, tchars, target_chars, absolute_form,
+    first_named, Req
+from text.TextBytes use bytes
+from Rattle.http.specs.Site use Ht, sview, hname, site_ix, names_ok, ht_names
+from Rattle.http.crate.proofs.Site use gix-flat
+from Rattle.http.crate.proofs.Grammar use find-after
+from Rattle.http.specs.Preq use php_ok, uri_of, from_q, desc, Place, no_host, php_fields, php_len, ch_len, cl_len, php_held,
+    h2_line, h2_host, h2_php, w_h2v, php_at, pmeth
 
 -- fcgi's params takes 18 values.
 pub desc-18 : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (f : ℕ × ℕ) (p : Place) → length (desc rl fs f p) ≡ 18
@@ -64,3 +70,56 @@ pub chunked-late : (cap : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)
     → eqb (count_named fs w_transfer_encoding) 0 ≡ false → eqb (framing rl fs).0 2 ≡ true
     → eqb (cscan cinit b).0 5 ≡ false → eqb (cscan cinit b).0 6 ≡ false → php_len cap rl fs b ≡ (3, 411)
 chunked-late cap rl fs b t f h5 h6 = grind (t, f, h5, h6)
+
+-- ---- Over HTTP/2 (P5): the request line and fields rebuilt from the pseudo-header fields ----
+
+find-tchars : (m : List ℕ) → tchars m ≡ true → find 32 m ≡ None
+find-tchars [] h = refl
+find-tchars (c ∷ m) h = grind (h, find-tchars m)
+
+find-target : (t : List ℕ) (k : ℕ) → target_chars t k ≡ true → find 32 t ≡ None
+find-target [] k h = refl
+find-target (c ∷ t) zero h = grind (h, find-target t)
+find-target (c ∷ t) (suc k) h = grind (h, find-target t)
+
+take-app : (m r : List ℕ) → take (length m) (m ++ r) ≡ m
+take-app [] r = refl
+take-app (c ∷ m) r = grind (take-app m r)
+
+drop-app : (m : List ℕ) (c : ℕ) (r : List ℕ) → drop (suc (length m)) (m ++ (c ∷ r)) ≡ r
+drop-app [] c r = refl
+drop-app (x ∷ m) c r = grind (drop-app m c r)
+
+-- php-h2-line: the line gives back the method and the target as received, and HTTP/2.0 as the version.
+pub h2-method : (m t : List ℕ) → token m ≡ true → method_of (h2_line m t) ≡ m
+h2-method m t h = grind (find-after m (t ++ w_h2v), find-tchars m, h, take-app m (32 ∷ (t ++ w_h2v)))
+
+h2-after : (m t : List ℕ) → token m ≡ true → Rattle.http.specs.after_of (h2_line m t) ≡ t ++ w_h2v
+h2-after m t h = grind (find-after m (t ++ w_h2v), find-tchars m, h, drop-app m 32 (t ++ w_h2v))
+
+no-space : (t : List ℕ) → origin_form t ≡ true → find 32 t ≡ None
+no-space [] h = absurd (grind (h))
+no-space (c ∷ t) h = grind (h, find-target t 0)
+
+pub h2-target : (m t : List ℕ) → token m ≡ true → origin_form t ≡ true → target_of (h2_line m t) ≡ t
+h2-target m t h o = grind (h2-after m t h, find-after t (bytes "HTTP/2.0"), no-space t o, take-app t w_h2v)
+
+pub h2-version : (m t : List ℕ) → token m ≡ true → origin_form t ≡ true → version_of (h2_line m t) ≡ bytes "HTTP/2.0"
+h2-version m t h o = grind (h2-after m t h, find-after t (bytes "HTTP/2.0"), no-space t o, drop-app t 32 (bytes "HTTP/2.0"))
+
+-- host-known (D12) over HTTP/2: a request that may go to PHP names a host the connection serves.
+pub h2-host-known : (ns : List (List ℕ)) (fl : List Bool) (r : Req) (a : List ℕ)
+    (w : List ℕ × Bool × List (List ℕ × List ℕ) × List ℕ)
+    → h2_php ns fl r ≡ Some w → r.2 ≡ Some a → allows ns (host_name a) ≡ true
+h2-host-known ns fl r a w h e = grind (h, e)
+
+-- Without a site that has PHP no request takes this way.
+pub h2-php-none : (ns : List (List ℕ)) (r : Req) → h2_php ns [] r ≡ None
+h2-php-none ns r = grind
+
+-- The flag read is that of the site dispatch picks: a site without PHP never gets a request this way, and one
+-- with PHP does not lose it (fl has one flag per site, the default site first).
+pub h2-php-site : (hs : List Ht) (s : Option (List ℕ)) (fl : List Bool) (a : Option (List ℕ))
+    → names_ok (ht_names hs) ≡ true
+    → php_at (sview hs s) fl a ≡ (ltb 0 (length fl) && get_or fl (site_ix hs (hname (sview hs s) a)) false)
+h2-php-site hs s fl a o = grind (gix-flat hs (hname (sview hs s) a) o)

@@ -11,9 +11,9 @@ from Rattle.h2.specs use Fr
 from Rattle.h2.specs.Serve use C, Rq, R, Fld, complete, reply_q, pick, with_rqs, with_eng, answer, malformed, cut, open_rq,
     on_block, on_trailers, on_refused, on_body, on_event, live_q, pump, step, stale, note, tail, dec_c, expire, cancel,
     finish_rq, once, sreset, ends, push_q, to_once, add_len, take_q, sk_of, qsum, on_time, late, overdue, rsts, consume,
-    taken, credit, new_rq, idle, ev_bytes
+    taken, credit, new_rq, idle, ev_bytes, php_want, cap_of, big_list
+from Rattle.h2.specs.Close use opt-any
 from Rattle.h2.crate.proofs.ServeTheorems use bool-cases, opt-fs, answer-keeps, reply_q-keeps, complete-takes
-from Rattle.http.specs use stream_max
 
 -- ---- held-bounded (D17): the bytes handlers hold ----
 
@@ -44,9 +44,9 @@ pub qsum-take : (s n : ℕ) (qs : List Rq) → qsum (take_q s n qs) ≤ qsum qs
 qsum-take s n [] = grind
 qsum-take s n (q ∷ qs) = grind (qsum-take s n qs, length-drop n q.4.0)
 
-pub qsum-push : (s : ℕ) (b : List ℕ) (qs : List Rq) → qsum (push_q s b qs) ≤ qsum qs + length b
-qsum-push s b [] = grind
-qsum-push s b (q ∷ qs) = grind (qsum-push s b qs, length-append q.4.0 b)
+pub qsum-push : (m s : ℕ) (b : List ℕ) (qs : List Rq) → qsum (push_q m s b qs) ≤ qsum qs + length b
+qsum-push m s b [] = grind
+qsum-push m s b (q ∷ qs) = grind (qsum-push m s b qs, length-append q.4.0 b)
 
 pub qsum-live : (st : St) (qs : List Rq) → qsum (live_q st qs) ≤ qsum qs
 qsum-live st [] = grind
@@ -72,9 +72,14 @@ once-held c now s e n h = elim (bool-cases (eqb e 1)) [
 pub open-held : (c : C) (now s e : ℕ) (fs : List Fld) → Held c → Held (open_rq c now s e fs).1
 open-held c now s e fs h =
     let q : qsum (c.1 ++ (new_rq c now s fs ∷ [])) ≡ qsum c.1 = grind (qsum-append c.1 (new_rq c now s fs ∷ [])) in
-    elim (bool-cases (eqb e 1)) [
-        inl e1 ↦ grind (e1, complete-held (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now (grind (q, h)))
-      | inr e0 ↦ grind (e0, q, h) ]
+    let k0 : List Fld = cond (big_list fs) [] fs in
+    let q0 : qsum (c.1 ++ ((s, false, k0, 0, ([], now, 0, 1)) ∷ [])) ≡ qsum c.1 = grind (qsum-append c.1 ((s, false, k0, 0, ([], now, 0, 1)) ∷ [])) in
+    elim (opt-any (php_want c.9 e k0)) [ inr w ↦ elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ grind (w.1, e1, append-nil c.1, h)
+      | inr e0 ↦ grind (w.1, e0, q0, h) ]
+      | inl n ↦ elim (bool-cases (eqb e 1)) [
+        inl e1 ↦ grind (n, e1, complete-held (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now (grind (q, h)))
+      | inr e0 ↦ grind (n, e0, q, h) ] ]
 
 pub block-held : (c : C) (now s e : ℕ) → Held c → Held (on_block c now s e).1
 block-held c now s e h = elim (opt-fs (dec_c c).0) [
@@ -105,12 +110,14 @@ body-held c now s e b h =
       | inl m1 ↦ elim (bool-cases (ltb 65535 (qsum c.1 + length b))) [
             inl cc ↦ grind (m1, cc, h)
           | inr nc ↦
-              let hp : Held (with_rqs c (push_q s b c.1)) = grind (nc, qsum-push s b c.1) in
-              let kf = finish-held (with_rqs c (push_q s b c.1)) s now hp in
+              let hp : Held (with_rqs c (push_q (cap_of c.9) s b c.1)) = grind (nc, qsum-push (cap_of c.9) s b c.1) in
+              let kf = finish-held (with_rqs c (push_q (cap_of c.9) s b c.1)) s now hp in
               elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
                 inl sc ↦ grind (m1, nc, sc, h, qsum-pick s c.1)
-              | inr ns ↦ elim (bool-cases (ltb stream_max ((sk_of s c.1).2 + length b))) [
-                    inl ov ↦ grind (m1, nc, ns, ov, ko)
+              | inr ns ↦ elim (bool-cases (ltb (cap_of c.9) ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ elim (opt-any c.9) [
+                        inl z ↦ grind (m1, nc, ns, ov, z, ko)
+                      | inr z ↦ grind (m1, nc, ns, ov, z.1, h, qsum-pick s c.1) ]
                   | inr un ↦ elim (bool-cases (eqb e 1)) [
                         inl e1 ↦ grind (m1, nc, ns, un, e1, kf)
                       | inr e0 ↦ grind (m1, nc, ns, un, e0, hp) ] ] ] ] ]
@@ -163,8 +170,8 @@ idle-held c h = grind (h)
 -- DATA a streaming handler keeps, within the windows and stream_max, sends nothing back: no WINDOW_UPDATE
 -- before the handler takes the bytes (with Engine.window-padding: only the padding is given at once).
 pub stream-held-quiet : (c : C) (now s : ℕ) (b : List ℕ) → (sk_of s c.1).3 ≡ 1
-    → qsum c.1 + length b ≤ 65535 → length (sk_of s c.1).0 + length b ≤ 65535 → (sk_of s c.1).2 + length b ≤ stream_max
-    → on_body c now s 0 b ≡ ([], with_rqs c (push_q s b c.1))
+    → qsum c.1 + length b ≤ 65535 → length (sk_of s c.1).0 + length b ≤ 65535 → (sk_of s c.1).2 + length b ≤ cap_of c.9
+    → on_body c now s 0 b ≡ ([], with_rqs c (push_q (cap_of c.9) s b c.1))
 stream-held-quiet c now s b m q w g = grind (m, q, w, g)
 
 -- What a handler takes goes back to the connection's window and, while the client may still send, the

@@ -1,12 +1,12 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ,
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
     ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
 from native.List use get_or
 from text.TextBytes use bytes
 from Rattle.http.specs use eq_bytes, ieq, find, method_of, target_of, version_of, route_path, before_query, host_ok, expect_bad,
     misdirected, named_host, conn_ok, framing, count_named, first_named, cl_value, cscan, cinit, dscan, split_head, parse_head,
-    w_TRACE, w_CONNECT, w_host, w_transfer_encoding, w_content_length
+    w_TRACE, w_CONNECT, w_HEAD, w_host, w_transfer_encoding, w_content_length, Req, token, origin_form, misdirected_req, gix
 from Rattle.http.specs.Site use decs, low, hname
 from Rattle.http.specs.Php use drun, slashed
 
@@ -116,3 +116,26 @@ no_host (f ∷ fs) = cond (ieq f.0 w_host) (no_host fs) (f ∷ no_host fs)
 
 abbrev pub php_fields : List ℕ → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
 php_fields rl fs = elim (named_host rl fs) [ None ↦ [] | Some a ↦ [ (w_host, a) ] ] ++ no_host fs
+
+-- ---- A request over HTTP/2 (P5) ----
+
+-- " HTTP/2.0"
+abbrev pub w_h2v : List ℕ
+w_h2v = 32 ∷ bytes "HTTP/2.0"
+
+-- As HTTP/1.1 gives it: a request line (its version is SERVER_PROTOCOL's value) and fields, Host being the authority.
+abbrev pub h2_line : List ℕ → List ℕ → List ℕ
+h2_line m t = m ++ (32 ∷ (t ++ w_h2v))
+
+abbrev pub h2_host : Option (List ℕ) → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+h2_host a fs = elim a [ None ↦ [] | Some x ↦ [ (w_host, x) ] ] ++ no_host fs
+
+-- Whether the site of the host a has PHP: fl has one flag per site, the default site first.
+abbrev pub php_at : List (List ℕ) → List Bool → Option (List ℕ) → Bool
+php_at ns fl a = ltb 0 (length fl) && get_or fl (gix (drop 1 ns) (hname ns a)) false
+
+-- A request to a site with PHP, its host one the connection serves: (path, HEAD, its request line under an
+-- empty name and then its fields, host name).
+abbrev pub h2_php : List (List ℕ) → List Bool → Req → Option (List ℕ × Bool × List (List ℕ × List ℕ) × List ℕ)
+h2_php ns fl r = cond (php_at ns fl r.2 && token r.0 && pmeth r.0 && origin_form r.1 && not (misdirected_req ns true r))
+    (Some (before_query r.1, eq_bytes r.0 w_HEAD, ([], h2_line r.0 r.1) ∷ h2_host r.2 r.3, hname ns r.2)) None

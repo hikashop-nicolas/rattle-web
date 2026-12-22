@@ -195,3 +195,38 @@ fn headed(t: u64, keep: bool, u: U, fs: &[(Vec<u8>, Vec<u8>)], f: (u8, usize)) -
     let h = http::prep::php_head(t, keep, fcgi::cgi::status_of(fs), fcgi::cgi::reason_of(fs), fcgi::cgi::passed(fs), f);
     ((1, 0, with_first(h, f, a)), (left, held, s, r2, buf, fl))
 }
+
+// ---- Over HTTP/2 (P5) ----
+
+pub type Head = (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
+// (kind, status, the body bytes that came with the head, the head): see P.Got2.
+pub type Got2 = (usize, usize, Vec<u8>, Head);
+
+#[total]
+fn unfit2() -> Got2
+    ensures { result ≡ P.unfit2 }
+{
+    (5, 502, Vec::new(), (Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+}
+
+// As head, for a reply over HTTP/2: the head's fields apart from the first body bytes.
+#[total]
+pub fn head2(t: u64, u: U, b: &[u8]) -> (Got2, U)
+    ensures { result ≡ P.head2 t u b.now }
+{
+    let fs = match fcgi::cgi::fields_of(b) {
+        None => return (unfit2(), u),
+        Some(fs) => fs,
+    };
+    let c = fcgi::cgi::clen_of(fs.as_slice());
+    let st = fcgi::cgi::status_of(fs.as_slice());
+    if fcgi::cgi::kind_of(fs.as_slice()).0 == 0 || c.0 == 2 {
+        return (unfit2(), u);
+    }
+    let (left, held, s, r, buf, fl) = u;
+    let (a, r2) = fcgi::up::frame(r, http::prep::rframe(fl.1, fl.0, st, c));
+    let u2 = (left, held, s, r2, buf, fl);
+    if a.1 == 5 { return (unfit2(), u2); }
+    let first = if a.1 == 3 { a.3 } else { Vec::new() };
+    ((1, 0, first, http::prep::php_resp(t, st, fcgi::cgi::reason_of(fs.as_slice()), fcgi::cgi::passed(fs.as_slice()))), u2)
+}

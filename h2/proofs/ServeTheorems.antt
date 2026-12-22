@@ -15,8 +15,9 @@ from Rattle.h2.specs.Serve use C, Rq, Pd, R, answer, malformed, cut, complete, r
     h2_answer, h2_fields, reply_h2, cl_ok, w_HEAD, block_of, size_update, henc, open_rq, on_block, on_trailers, on_refused,
     on_body, on_event, add_len, live_q, pump, flush, ids_at_most, step, stale, note, tail, enc_after_of, lower_to, cstart,
     HPACK_TABLE, big_list, decode, dec_c, expire, note, enc_after, live_p, idle, new_rq, finish_rq, once, sreset, ends,
-    push_q, to_once, take_q, sk_of, on_time, late, cancel, ev_bytes, qsum, park, with_fs, cnames
-from Rattle.http.specs use stream_max
+    push_q, to_once, take_q, sk_of, on_time, late, cancel, ev_bytes, qsum, park, with_fs, cnames,
+    php_want, to_php, php_done, sink_done, cap_of
+from Rattle.h2.specs.Close use opt-any
 from Rattle.h2.specs use SETTINGS, ACK, flag, payload
 
 -- ---- Cases ----
@@ -138,7 +139,9 @@ reply-tail-keeps c s now q (Some a) = (grind (answer-keeps), grind (answer-keeps
 pub reply_q-keeps : (c : C) (s now : ℕ) (q : Rq) → ((reply_q c s now q).1.1 ≡ c.1) × ((reply_q c s now q).1.7 ≡ c.7)
 reply_q-keeps c s now q =
     let T = reply-tail-keeps c s now q (h2_answer (cnames c) q.2 q.3 (year_now now)) in
-    (grind only (answer-keeps, T), grind only (answer-keeps, T))
+    elim (opt-any c.9) [
+        inl z ↦ (grind only (answer-keeps, T, z), grind only (answer-keeps, T, z))
+      | inr z ↦ (grind only (answer-keeps, T, z.1), grind only (answer-keeps, T, z.1)) ]
 
 -- one-reply, the request side: completing s takes s's entry out (its reply or RST goes once).
 pub complete-takes : (c : C) (s now : ℕ) → ((complete c s now).1.1 ≡ (pick s c.1).1) × ((complete c s now).1.7 ≡ c.7)
@@ -156,9 +159,9 @@ pub ids-add : (t s n : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids
 ids-add t s n [] h = refl
 ids-add t s n (q ∷ qs) h = grind (h, ids-add t s n qs (grind (h)))
 
-pub ids-push : (t s : ℕ) (b : List ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (push_q s b qs) ≡ true
-ids-push t s b [] h = refl
-ids-push t s b (q ∷ qs) h = grind (h, ids-push t s b qs (grind (h)))
+pub ids-push : (t m s : ℕ) (b : List ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (push_q m s b qs) ≡ true
+ids-push t m s b [] h = refl
+ids-push t m s b (q ∷ qs) h = grind (h, ids-push t m s b qs (grind (h)))
 
 pub ids-once : (t s n : ℕ) (qs : List Rq) → ids_at_most t qs ≡ true → ids_at_most t (to_once s n qs) ≡ true
 ids-once t s n [] h = refl
@@ -200,9 +203,16 @@ open-kept c now s e fs h l =
     let k : Kept (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9)
         (complete (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now).1 =
       complete-kept (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now i2 in
-    elim (bool-cases (eqb e 1)) [
-        inl e1 ↦ (grind (e1, k.0), grind (e1, k.1, l))
-      | inr e0 ↦ (grind (e0, i2), grind (e0, l)) ]
+    let k0 : List Fld = cond (big_list fs) [] fs in
+    let i3 : ids_at_most s (c.1 ++ ((s, false, k0, 0, ([], now, 0, 1)) ∷ [])) ≡ true =
+      ids-snoc s c.1 (s, false, k0, 0, ([], now, 0, 1)) (ids-mono c.7 s c.1 h (grind (l))) (grind) in
+    elim (opt-any (php_want c.9 e k0)) [
+        inr w ↦ elim (bool-cases (eqb e 1)) [
+            inl e1 ↦ (grind (w.1, e1, append-nil c.1, ids-mono c.7 s c.1 h (grind (l))), grind (w.1, l))
+          | inr e0 ↦ (grind (w.1, e0, i3), grind (w.1, l)) ]
+      | inl n ↦ elim (bool-cases (eqb e 1)) [
+            inl e1 ↦ (grind (n, e1, k.0), grind (n, e1, k.1, l))
+          | inr e0 ↦ (grind (n, e0, i2), grind (n, e0, l)) ] ]
 
 pub opt-fs : (o : Option (List Fld)) → (o ≡ None) ⊎ ((fs : List Fld) × (o ≡ Some fs))
 opt-fs None = inl refl
@@ -255,8 +265,8 @@ body-kept c now s e b h =
     let ka = once-kept (with_rqs c (add_len s (length b) c.1)) now s e (length b) (ids-add c.7 s (length b) c.1 h) in
     let ko = once-kept (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b)
       (ids-once c.7 s (length b) c.1 h) in
-    let ip : ids_at_most c.7 (push_q s b c.1) ≡ true = ids-push c.7 s b c.1 h in
-    let kf = finish-kept (with_rqs c (push_q s b c.1)) s now ip in
+    let ip : ids_at_most c.7 (push_q (cap_of c.9) s b c.1) ≡ true = ids-push c.7 (cap_of c.9) s b c.1 h in
+    let kf = finish-kept (with_rqs c (push_q (cap_of c.9) s b c.1)) s now ip in
     let ir : ids_at_most c.7 (pick s c.1).1 ≡ true = ids-pick c.7 s c.1 h in
     elim (bool-cases (eqb (sk_of s c.1).3 1)) [
         inr m0 ↦ (grind (m0, ka.0), grind (m0, ka.1))
@@ -264,8 +274,10 @@ body-kept c now s e b h =
             inl cc ↦ (grind (m1, cc, h), grind (m1, cc))
           | inr nc ↦ elim (bool-cases (ltb 65535 (length (sk_of s c.1).0 + length b))) [
                 inl sc ↦ (grind (m1, nc, sc, ir), grind (m1, nc, sc))
-              | inr ns ↦ elim (bool-cases (ltb stream_max ((sk_of s c.1).2 + length b))) [
-                    inl ov ↦ (grind (m1, nc, ns, ov, ko.0), grind (m1, nc, ns, ov, ko.1))
+              | inr ns ↦ elim (bool-cases (ltb (cap_of c.9) ((sk_of s c.1).2 + length b))) [
+                    inl ov ↦ elim (opt-any c.9) [
+                        inl z ↦ (grind (m1, nc, ns, ov, z, ko.0), grind (m1, nc, ns, ov, z, ko.1))
+                      | inr z ↦ (grind (m1, nc, ns, ov, z.1, ir), grind (m1, nc, ns, ov, z.1)) ]
                   | inr un ↦ elim (bool-cases (eqb e 1)) [
                         inl e1 ↦ (grind (m1, nc, ns, un, e1, kf.0), grind (m1, nc, ns, un, e1, kf.1))
                       | inr e0 ↦ (grind (m1, nc, ns, un, e0, ip), grind (m1, nc, ns, un, e0)) ] ] ] ] ]

@@ -1,0 +1,174 @@
+-- Replies whose content comes in parts (PHP-PLAN.md P5): a long head keeps its bytes across CONTINUATION
+-- frames, content stays within the windows, and only pfin says that the content is whole.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.List use append-nil, append_assoc
+from native.List use length-drop, length-take
+from Rattle.std.specs.Lemmas.Io use take-drop
+from Rattle.http.specs use Resp
+from Rattle.h2.specs use Fr, MAX_FRAME, HEADERS, CONTINUATION, DATA, END_STREAM, END_HEADERS, NO_ERROR, INTERNAL_ERROR
+from Rattle.h2.specs.Engine use St, f_rst, look, sendable, grant, grant_n, avail, cwun
+from Rattle.h2.specs.Serve use C, R, conts, conts_n, head_frames, phead, pgive, pfin, pcut, sreset, sk_of, pick, block_of, h2_fields,
+    Fld, Fs, Wq, Rq, php_want, to_php, open_rq, on_body, reply_q, malformed, php_done, pdrop, credit, big_list, req_h2, cap_of, qsum
+from Rattle.h2.crate.proofs.ServeTheorems use bool-cases
+from Rattle.h2.crate.proofs.ServeStream use Held, qsum-pick
+
+-- ---- A head of any length (§4.3, §6.10) ----
+
+abbrev pub joined : List Fr → List ℕ
+joined [] = []
+joined (f ∷ fs) = f.3 ++ joined fs
+
+-- CONTINUATION frames on s of at most MAX_FRAME bytes, END_HEADERS on the last and on no other.
+abbrev pub conts_ok : ℕ → List Fr → Bool
+conts_ok s [] = false
+conts_ok s (f ∷ fs) = eqb f.0 CONTINUATION && eqb f.2 s && leb (length f.3) MAX_FRAME
+    && cond (eqb (length fs) 0) (eqb f.1 END_HEADERS) (eqb f.1 0 && conts_ok s fs)
+
+pub conts-some : (k s : ℕ) (b : List ℕ) → 0 < length (conts k s b)
+conts-some zero s b = grind
+conts-some (suc k) s b = grind
+
+pub conts-joined : (k s : ℕ) (b : List ℕ) → joined (conts k s b) ≡ b
+conts-joined zero s b = grind (append-nil b)
+conts-joined (suc k) s b = grind (conts-joined k s (drop MAX_FRAME b), take-drop MAX_FRAME b)
+
+pub conts-shape : (k s : ℕ) (b : List ℕ) → length b ≤ (k + 1) * 16384 → conts_ok s (conts k s b) ≡ true
+conts-shape zero s b h = grind (h)
+conts-shape (suc k) s b h =
+    let l : length (drop MAX_FRAME b) ≤ (k + 1) * 16384 = grind (length-drop MAX_FRAME b, h) in
+    grind (conts-shape k s (drop MAX_FRAME b) l, conts-some k s (drop MAX_FRAME b), length-take MAX_FRAME b)
+
+-- php-head-frames: the frames of a head carry its block, whole and in order; a block over MAX_FRAME is a
+-- HEADERS frame without END_HEADERS and then CONTINUATION frames, the last alone with END_HEADERS.
+pub head-joined : (s : ℕ) (b : List ℕ) → joined (head_frames s b) ≡ b
+head-joined s b = elim (bool-cases (leb (length b) MAX_FRAME)) [
+    inl y ↦ grind (y, append-nil b)
+  | inr n ↦ grind (n, conts-joined (conts_n (length b - MAX_FRAME)) s (drop MAX_FRAME b), take-drop MAX_FRAME b) ]
+
+pub conts-room : (n : ℕ) → n ≤ (conts_n n + 1) * 16384
+conts-room n = omega
+
+pub head-shape : (s : ℕ) (b : List ℕ) → 16384 < length b
+    → (cs : List Fr) × (head_frames s b ≡ (HEADERS, 0, s, take MAX_FRAME b) ∷ cs) × (conts_ok s cs ≡ true)
+head-shape s b h = (conts (conts_n (length b - MAX_FRAME)) s (drop MAX_FRAME b), grind (h),
+    conts-shape (conts_n (length b - MAX_FRAME)) s (drop MAX_FRAME b)
+      (grind (length-drop MAX_FRAME b, conts-room (length b - MAX_FRAME))))
+
+pub head-short : (s : ℕ) (b : List ℕ) → length b ≤ 16384 → head_frames s b ≡ (HEADERS, END_HEADERS, s, b) ∷ []
+head-short s b h = grind (h)
+
+-- ---- The content (§6.9, §8.1) ----
+
+-- A frame that ends a stream's reply.
+abbrev pub ends_reply : Fr → Bool
+ends_reply f = (eqb f.0 DATA || eqb f.0 HEADERS) && not (eqb f.1 0 || eqb f.1 END_HEADERS)
+
+abbrev pub no_end : List Fr → Bool
+no_end [] = true
+no_end (f ∷ fs) = not (ends_reply f) && no_end fs
+
+pub no_end-conts : (k s : ℕ) (b : List ℕ) → no_end (conts k s b) ≡ true
+no_end-conts zero s b = grind
+no_end-conts (suc k) s b = grind (no_end-conts k s (drop MAX_FRAME b))
+
+pub no_end-reset : (c : C) (s code : ℕ) → no_end (sreset c s code 0).0 ≡ true
+no_end-reset c s code = elim (bool-cases (ltb 0 (length (sk_of s c.1).0))) [ inl a ↦ grind (a) | inr a ↦ grind (a) ]
+
+-- no-truncated-reply, the frames' part: the head, a piece and a cut never end the reply; only pfin does.
+pub phead-no-end : (c : C) (s : ℕ) (r : Resp) → no_end (phead c s r).0 ≡ true
+phead-no-end c s r = elim (bool-cases (sendable (look s c.0.9).0)) [
+    inr n ↦ grind (n)
+  | inl y ↦ elim (bool-cases (leb (length (block_of c (h2_fields r))) MAX_FRAME)) [
+        inl a ↦ grind (y, a)
+      | inr a ↦ grind (y, a, no_end-conts (conts_n (length (block_of c (h2_fields r)) - MAX_FRAME)) s
+            (drop MAX_FRAME (block_of c (h2_fields r)))) ] ]
+
+pub pgive-no-end : (c : C) (s : ℕ) (b : List ℕ) → no_end (pgive c s b).0 ≡ true
+pgive-no-end c s b = elim (bool-cases (sendable (look s c.0.9).0)) [
+    inr n ↦ grind (n)
+  | inl y ↦ elim (bool-cases (ltb 0 (length b) && eqb (grant_n c.0 s (length b)) (length b))) [
+        inl a ↦ grind (y, a)
+      | inr a ↦ grind (y, a, no_end-reset c s INTERNAL_ERROR) ] ]
+
+pub pcut-no-end : (c : C) (s : ℕ) → no_end (pcut c s).0 ≡ true
+pcut-no-end c s = elim (bool-cases (sendable (look s c.0.9).0)) [
+    inr n ↦ grind (n)
+  | inl y ↦ grind (y, no_end-reset c s INTERNAL_ERROR) ]
+
+-- A piece the windows allow goes out whole, in one frame, within both windows and a frame.
+pub pgive-sent : (c : C) (s : ℕ) (b : List ℕ) → sendable (look s c.0.9).0 ≡ true → 0 < length b
+    → grant_n c.0 s (length b) ≡ length b
+    → ((pgive c s b).0 ≡ (DATA, 0, s, b) ∷ []) × (length b ≤ avail c.0.5) × (length b ≤ avail (look s c.0.9).1)
+      × (length b ≤ 16384)
+pgive-sent c s b y p g = (grind (y, p, g), grind (y, g), grind (y, g), grind (y, g))
+
+-- D18: a reply that is whole while the client still sends ends the stream, then says to stop (NO_ERROR),
+-- and what the body still held goes back to the connection's window.
+pub pfin-early : (c : C) (s : ℕ) → (look s c.0.9).0 ≡ 1
+    → (pfin c s).0 ≡ (DATA, END_STREAM, s, []) ∷ (f_rst s NO_ERROR ∷ cwun (length (sk_of s c.1).0))
+pfin-early c s h = grind (h, append-nil (cwun (length (sk_of s c.1).0)))
+
+pub pfin-ended : (c : C) (s : ℕ) → (look s c.0.9).0 ≡ 2
+    → (pfin c s).0 ≡ (DATA, END_STREAM, s, []) ∷ cwun (length (sk_of s c.1).0)
+pfin-ended c s h = grind (h)
+
+-- Nothing goes out on a stream that is closed or that the client reset.
+pub closed-quiet : (c : C) (s : ℕ) (r : Resp) (b : List ℕ) → sendable (look s c.0.9).0 ≡ false
+    → (phead c s r ≡ ([], c)) × (pgive c s b ≡ ([], c)) × (pfin c s ≡ ([], c)) × (pcut c s ≡ ([], c))
+closed-quiet c s r b h = (grind (h), grind (h), grind (h), grind (h))
+
+-- ---- held-bounded (BODIES-PLAN.md D17) ----
+
+pub phead-held : (c : C) (s : ℕ) (r : Resp) → Held c → Held (phead c s r).1
+phead-held c s r h = elim (bool-cases (sendable (look s c.0.9).0)) [ inl y ↦ grind (y, h) | inr n ↦ grind (n, h) ]
+
+pub sreset-held : (c : C) (s code n : ℕ) → Held c → Held (sreset c s code n).1
+sreset-held c s code n h = grind (h, qsum-pick s c.1)
+
+pub pgive-held : (c : C) (s : ℕ) (b : List ℕ) → Held c → Held (pgive c s b).1
+pgive-held c s b h = elim (bool-cases (sendable (look s c.0.9).0)) [
+    inr n ↦ grind (n, h)
+  | inl y ↦ elim (bool-cases (ltb 0 (length b) && eqb (grant_n c.0 s (length b)) (length b))) [
+        inl a ↦ grind (y, a, h)
+      | inr a ↦ grind (y, a, sreset-held c s INTERNAL_ERROR 0 h) ] ]
+
+pub pfin-held : (c : C) (s : ℕ) → Held c → Held (pfin c s).1
+pfin-held c s h = elim (bool-cases (sendable (look s c.0.9).0)) [
+    inr n ↦ grind (n, h)
+  | inl y ↦ elim (bool-cases (eqb (look s c.0.9).0 1)) [
+        inl a ↦ grind (y, a, sreset-held c s NO_ERROR 0 h)
+      | inr a ↦ grind (y, a, h, qsum-pick s c.1) ] ]
+
+pub pcut-held : (c : C) (s : ℕ) → Held c → Held (pcut c s).1
+pcut-held c s h = elim (bool-cases (sendable (look s c.0.9).0)) [
+    inr n ↦ grind (n, h)
+  | inl y ↦ grind (y, sreset-held c s INTERNAL_ERROR 0 h) ]
+
+-- ---- Requests for PHP ----
+
+-- Without a site that has PHP nothing goes this way, whatever the request.
+pub no-php-same : (ws : List Wq) (ps : List Rattle.h2.specs.Serve.Fp) (ns : List (List ℕ)) (e : ℕ) (fs : List Fld)
+    → php_want (Some (ws, ps, ns, [])) e fs ≡ None
+no-php-same ws ps ns e fs = refl
+
+-- A request to a site with PHP is never answered here: at its head it waits for the host, sending nothing.
+pub php-parked : (c : C) (now s e : ℕ) (fs : List Fld) (w : List ℕ × Bool × List Fld × List ℕ)
+    → php_want c.9 e (cond (big_list fs) [] fs) ≡ Some w
+    → open_rq c now s e fs ≡ ([], to_php c now s e (cond (big_list fs) [] fs) w)
+php-parked c now s e fs w h = grind (h)
+
+-- no-truncated-body: a body for PHP that ends short of its Content-Length, or past it, resets its stream
+-- (PROTOCOL_ERROR, §8.1.1), so the host closes the upstream and PHP never sees the end of STDIN.
+pub php-body-short : (c : C) (s now : ℕ) (q : Rq) (f : List Wq × List Rattle.h2.specs.Serve.Fp × List (List ℕ) × List Bool)
+    → c.9 ≡ Some f → q.1 ≡ false → 0 < q.4.3 → php_done q.2 q.4.2 ≡ false → reply_q c s now q ≡ malformed c s
+php-body-short c s now q f z b m d = grind (z, b, m, d)
+
+pub php-body-whole : (c : C) (s now : ℕ) (q : Rq) (f : List Wq × List Rattle.h2.specs.Serve.Fp × List (List ℕ) × List Bool)
+    → c.9 ≡ Some f → q.1 ≡ false → 0 < q.4.3 → php_done q.2 q.4.2 ≡ true → reply_q c s now q ≡ ([], c)
+php-body-whole c s now q f z b m d = grind (z, b, m, d)
+
+pub pdrop-held : (c : C) (s : ℕ) → Held c → Held (pdrop c s).1
+pdrop-held c s h = grind (h, qsum-pick s c.1)

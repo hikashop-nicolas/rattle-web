@@ -10,7 +10,7 @@ from Rattle.h2.specs.Hpack use hdecode, hlit_enc
 from Rattle.http.specs use w_hsts
 from native.List use get_or
 from RattleGenerated.Prelude use take
-from Rattle.h2.specs.Serve use C, cstart, step, expire, h2_answer, h2_fields, h2_resp, henc, size_update, hts_of, Fld, consume
+from Rattle.h2.specs.Serve use C, cstart, step, expire, h2_answer, h2_fields, h2_resp, henc, size_update, hts_of, Fld, consume, next_want
 
 -- Frames fed one per call at time T; what was sent, and the state after.
 abbrev pub T : ℕ
@@ -299,7 +299,51 @@ unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.sp
 case-sink-end = refl
 
 -- With a site, the same request is not streamed: its DATA goes back at once.
-pub case-sink-site : sent (Rattle.h2.specs.Serve.cstart_site []) (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 0 1 [ 1, 2, 3 ] ∷ []))
+pub case-sink-site : sent (Rattle.h2.specs.Serve.cstart_site [] []) (ready (frame_bytes 1 4 1 sink_block ∷ frame_bytes 0 0 1 [ 1, 2, 3 ] ∷ []))
     ≡ f_settings ∷ f_ack ∷ f_wu 0 3 ∷ f_wu 1 3 ∷ []
 unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
 case-sink-site = refl
+
+-- ---- Requests for PHP (PHP-PLAN.md P5) ----
+
+-- No server_name; the default site has no PHP, the site named a has it or not.
+abbrev pub with_php : Bool → C
+with_php p = Rattle.h2.specs.Serve.cstart_site ([] ∷ ([ 97 ] ∷ ([] ∷ []))) (false ∷ (p ∷ []))
+
+-- GET, and POST with content-length 3, of https://a/i.php.
+abbrev pub get_php : List ℕ
+get_php = [ 130, 135, 1, 1, 97, 4, 6, 47, 105, 46, 112, 104, 112 ]
+
+abbrev pub post_php : List ℕ
+post_php = [ 131, 135, 1, 1, 97, 4, 6, 47, 105, 46, 112, 104, 112, 15, 13, 1, 51 ]
+
+-- The host gets the request at its HEADERS, as HTTP/1.1 would have it: request line, host, fields.
+pub case-php-get : (next_want (after (with_php true) (ready (frame_bytes 1 5 1 get_php ∷ [])))).0
+    ≡ Some (1, [ 47, 105, 46, 112, 104, 112 ], false, ([], [ 71, 69, 84, 32, 47, 105, 46, 112, 104, 112, 32, 72, 84, 84, 80, 47, 50, 46, 48 ]) ∷ (([ 104, 111, 115, 116 ], [ 97 ]) ∷ []), [ 97 ])
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.hcont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-php-get = refl
+
+-- A POST is handed over before its body has come.
+pub case-php-post : (next_want (after (with_php true) (ready (frame_bytes 1 4 1 post_php ∷ [])))).0
+    ≡ Some (1, [ 47, 105, 46, 112, 104, 112 ], false, ([], [ 80, 79, 83, 84, 32, 47, 105, 46, 112, 104, 112, 32, 72, 84, 84, 80, 47, 50, 46, 48 ]) ∷ (([ 104, 111, 115, 116 ], [ 97 ]) ∷ (([ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ], [ 51 ]) ∷ [])), [ 97 ])
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.hcont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-php-post = refl
+
+-- Its DATA is kept for PHP: no WINDOW_UPDATE on arrival (D15).
+pub case-php-held : sent (with_php true) (ready (frame_bytes 1 4 1 post_php ∷ frame_bytes 0 0 1 [ 1, 2 ] ∷ []))
+    ≡ f_settings ∷ f_ack ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.hcont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-php-held = refl
+
+-- PHP takes 2 bytes: both windows get exactly those 2 back.
+pub case-php-take : (consume (after (with_php true) (ready (frame_bytes 1 4 1 post_php ∷ frame_bytes 0 0 1 [ 1, 2 ] ∷ []))) T 1 2).1.0
+    ≡ f_wu 0 2 ∷ f_wu 1 2 ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.hcont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-php-take = refl
+
+-- A body shorter than its content-length ends in a reset, not as whole (no-truncated-body).
+pub case-php-short : (consume (after (with_php true) (ready (frame_bytes 1 4 1 post_php ∷ frame_bytes 0 1 1 [ 1, 2 ] ∷ []))) T 1 9).1.0
+    ≡ f_wu 0 2 ∷ f_rst 1 1 ∷ []
+unfolding check_settings init_of hts_of Rattle.http.specs.year_fuel Rattle.h2.specs.Hpack.hblock Rattle.h2.specs.Hpack.hencode Rattle.h2.specs.Hpack.sfind_from Rattle.h2.specs.Hpack.leq Rattle.h2.specs.Hpack.nfind_from Rattle.h2.specs.Hpack.icont Rattle.h2.specs.Hpack.hcont Rattle.h2.specs.Hpack.octets Rattle.h2.specs.Hpack.hbits Rattle.h2.specs.Hpack.msb native.List.replicate Rattle.h2.specs.Hpack.tsize
+case-php-short = refl
+

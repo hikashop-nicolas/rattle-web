@@ -471,6 +471,15 @@ All five as recommended:
 - **O12. A client that half-closes its side** (FIN after the request) while PHP runs ends the request, as D25 of
   FCGI-PLAN.md has it for a client that goes away.
 
+## Open decisions from P5
+
+- **O13. A small HTTP/2 body without `content-length`.** O5 lets a chunked HTTP/1.1 body of at most 16384 bytes through,
+  with its decoded length as `CONTENT_LENGTH`. D14 says 411 for any HTTP/2 body without a length, however small.
+  Recommendation: the same as O5, for bodies of at most 16384 bytes. The client then gets the same answer over both
+  protocols, and clients that stream a request over HTTP/2 often send no length. The cost is a second way in for a
+  body: the stream would wait for its END_STREAM before the lookup, holding at most 16384 bytes, and go to 411 as soon
+  as it passes them. Until this is decided the code follows D14: 411.
+
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
@@ -610,3 +619,15 @@ All five as recommended:
   client. Before, every event of a waiting client gave it 5 more seconds, so a client that went on sending could wait
   without end. Four controls, one per function, each refused by a proof. `tests/tlsweb_php.py` runs its four parts at the
   same time, each with its own server and PHP-FPM, and can run one of them alone.
+- 2026-12-22: P5, the pure half: what the `h2` and `http` crates need for PHP over HTTP/2. tlsweb does not use it yet:
+  it tells `h2` that no site has PHP, so PHP sites still answer 404 over HTTP/2 (O11).
+  - Requests: `start_site` takes one flag per site. A request to a site with PHP is handed to the host at its HEADERS, with
+    the fields HTTP/1.1 would have (request line with `HTTP/2.0`, `Host` from `:authority`), so the
+    dispatch and description of P4 can be used as they are; `fcgi` already joins separate cookie fields with `; `. Its body is kept and credited only as it is taken (D15),
+    without the 64 MiB cap of other bodies (D13); one that does not match its `content-length` is reset
+    (`php-parked`, `php-body-short`, `php-body-whole`, and evaluated cases on real frames).
+  - Replies: a head of any length with CONTINUATION frames, content cut to both windows and the frame size, an end, an
+    early end (D18) and a broken reply (`ServePhp.antt`): only the end carries END_STREAM, and what is sent is what was given.
+  - O13 is open: a small body without `content-length`.
+  Left in P5: the PHP streams in tlsweb with `H2Order` restated and the goals of P4 for them, the end of the 404
+  stopgap, `tests/h2_php.py`, h2spec with a PHP site, and `release.sh`.

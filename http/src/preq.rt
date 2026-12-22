@@ -2,7 +2,8 @@
 // fcgi's params. Pure; each function is proved equal to its spec in specs/Preq.antt (Q below).
 
 use crate::{put, byte_at, find_byte, parts, route_path, host_ok, expect_bad, misdirected_req, named_host, conn_ok, framing,
-    count_named, first_named, cl_value, cscan_all, dechunk, first_bytes, split_head, parse_head, ieq};
+    count_named, first_named, cl_value, cscan_all, dechunk, first_bytes, split_head, parse_head, ieq, glook, rhost, host_name,
+    is_token, is_origin_form, before_query};
 use crate::site::{decs, low};
 use crate::php::{dval, slashed};
 
@@ -10,6 +11,7 @@ ghost { use Rattle.http.specs.Preq as Q };
 ghost { use Rattle.http.specs.Site as S };
 ghost { use Rattle.http.specs.Php as P };
 ghost { from native.List use get_or };
+ghost { from RattleGenerated.Prelude use ltb, length, drop, false };
 
 // (root, script segments, PATH_INFO, host name, server_port, the peer's address, our address).
 pub type Place = (Vec<u8>, Vec<Vec<u8>>, Vec<u8>, Vec<u8>, usize, Vec<u8>, Vec<u8>);
@@ -244,6 +246,22 @@ pub fn desc(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], f: (u8, usize), p: &Place)
     d
 }
 
+// out, then the fields that are not Host.
+#[total]
+fn no_host(acc: Vec<(Vec<u8>, Vec<u8>)>, fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ acc ++ Q.no_host fields.now }
+{
+    let mut out = acc;
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if !ieq(f.0.as_slice(), b"host") {
+            out.push((bytes(f.0.as_slice()), bytes(f.1.as_slice())));
+        }
+        rest = tail;
+    }
+    out
+}
+
 // O1: the fields PHP gets, Host being the checked authority alone.
 #[total]
 pub fn php_fields(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
@@ -254,12 +272,47 @@ pub fn php_fields(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec
         None => {}
         Some(a) => out.push((bytes(b"host"), bytes(a))),
     }
-    let mut rest = fields;
-    while let Some((f, tail)) = rest.split_first() {
-        if !ieq(f.0.as_slice(), b"host") {
-            out.push((bytes(f.0.as_slice()), bytes(f.1.as_slice())));
-        }
-        rest = tail;
+    no_host(out, fields)
+}
+
+// ---- A request over HTTP/2 (P5) ----
+
+#[total]
+fn php_at(ns: &[Vec<u8>], fl: &[bool], h: &[u8]) -> bool
+    ensures { result ≡ (ltb 0 (length fl.now) && get_or fl.now (specs.gix (drop 1 ns.now) h.now) false) }
+{
+    if fl.len() == 0 { return false; }
+    let g = if ns.len() == 0 { ns } else { ns.split_at(1).1 };
+    let i = match glook(g, h) { None => 0, Some(i) => i };
+    if i < fl.len() { fl[i] } else { false }
+}
+
+// A request to a site with PHP, as HTTP/1.1 gives it: (path, HEAD, its request line under an empty name and
+// then its fields, host name).
+#[total]
+pub fn h2_php(ns: &[Vec<u8>], fl: &[bool], m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)])
+    -> Option<(Vec<u8>, bool, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)>
+    ensures { result ≡ Q.h2_php ns.now fl.now (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let h = match a { None => rhost(ns, b""), Some(x) => rhost(ns, host_name(x)) };
+    if !(php_at(ns, fl, h.as_slice()) && is_token(m) && pmeth(m) && is_origin_form(t) && !misdirected_req(ns, true, m, t, a, fields)) {
+        return None;
     }
+    let mut rl = bytes(m);
+    rl.push(32);
+    put(&mut rl, t);
+    put(&mut rl, b" HTTP/2.0");
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    out.push((Vec::new(), rl));
+    match a { None => {} Some(x) => out.push((bytes(b"host"), bytes(x))) }
+    Some((bytes(before_query(t)), m == b"HEAD", no_host(out, fields), h))
+}
+
+#[total]
+pub fn copies(fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ fs.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for f in fs { out.push((bytes(f.0.as_slice()), bytes(f.1.as_slice()))); }
     out
 }
