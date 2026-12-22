@@ -7,6 +7,7 @@ from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, 
 from native.List use get_or, length-append
 from std.Path use ap, sym, ◌∙◌
 from Rattle.std.specs.System.Io use Exchange
+from Rattle.h2.specs.Close use bool-cases
 from Rattle.http.specs.Php use Pb, Dv, verdict, look, Look
 from Rattle.http.specs.Site use beneath
 from Rattle.http.specs.Plan use Brief, locs_of, dir_of, way
@@ -14,7 +15,7 @@ from Rattle.http.specs.Found use script-found
 from Rattle.tlsweb.specs.Plan use Dec, Here, settle, start, prms, len_of, held_of, owes, flags
 from Rattle.tlsweb.specs use Chains, Keys, Site, Stage, Phase, Move, Seg, Shut, Next, FClose, FOpen, FStat, Probe, Info, Asked, anone, amore, asks, Settled, Mine, goes,
     block, is_file, closable, bare, keyless, wquiet, at_php, stat_of, fd_of, err_kind, stay, step, reading, writing, fresh,
-    hello, flight, fin, req, rep, sink, php, bye, h2s, h2bye
+    hello, flight, fin, req, rep, sink, php, bye, h2s, h2bye, fds, none_of, h2cut, h2hung
 from Rattle.tlsweb.specs use random, more, again, hangup, sent, replied, refused, flown, skipped, keyed, keyed2, opened, fed, continued, resumed, answered, fanswered, chunk, fpiece, fbroke, closing, kept, notify, sunk, sinkfed, sinkopen, sinkdone, sinknotify, pfile, pserved, pown, pdown, pwait, pgo, pact, popen, phund, pout, pback, pdone, pfail, pcut, pcutw, pbye, h2open, h2fed, h2sent, h2back, h2idle, h2filed, h2piece, h2took, h2notify
 
 -- ---- connect-configured, script-checked ----
@@ -119,99 +120,123 @@ script-checked {site = site} {rec = rec} {head = head} {pend = pend} (b, peer, l
 
 -- ---- upstream-closed ----
 
--- The connection to PHP-FPM a stage or a phase holds.
-abbrev pub link_s : Stage → Option ℕ
-link_s (hello rr) = None
-link_s (flight rr rec t4) = None
-link_s (fin rr rec t4 x) = None
-link_s (req rec c s cs ss head pend) = None
-link_s (rep rec c s cs ss rest k pend src) = None
-link_s (sink rec c s cs ss bs buf) = None
-link_s (php rec c s cs ss out k pend up) = Some up.0
-link_s bye = None
-link_s (h2s c s cs ss g buf out) = None
-link_s h2bye = None
+-- The connections to PHP-FPM a stage or a phase holds, by descriptor.
+abbrev pub link_s : Stage → List ℕ
+link_s (hello rr) = []
+link_s (flight rr rec t4) = []
+link_s (fin rr rec t4 x) = []
+link_s (req rec c s cs ss head pend) = []
+link_s (rep rec c s cs ss rest k pend src) = []
+link_s (sink rec c s cs ss bs buf) = []
+link_s (php rec c s cs ss out k pend up) = up.0 ∷ []
+link_s bye = []
+link_s (h2s c s cs ss g buf out p) = fds p.0
+link_s (h2bye fs) = fs
 
-abbrev pub link : Phase → Option ℕ
-link fresh = None
+abbrev pub link : Phase → List ℕ
+link fresh = []
 link (reading st) = link_s st
 link (writing st left) = link_s st
 
-some-eq : (x y : ℕ) → Some x ≡ Some y → x ≡ y
-some-eq x y e = ap (λ o. elim o [ None ↦ 0 | Some z ↦ z ]) e
+-- How many of them are f.
+unfoldable pub times : ℕ → List ℕ → ℕ
+times f [] = 0
+times f (x ∷ r) = cond (eqb x f) (suc (times f r)) (times f r)
 
-none-some : {f : ℕ} → None ≡ Some f → ⊥
-none-some e = absurd (grind (e))
+times-none : (f : ℕ) (l : List ℕ) → none_of l ≡ true → times f l ≡ 0
+unfolding times
+times-none f [] h = refl
+times-none f (x ∷ r) h = absurd (grind (h))
 
--- One move keeps that connection, or closes it as its last call.
+-- Closing the first one.
+drop-link : (f x : ℕ) (r : List ℕ) (m b : List Exchange) → FClose x m b
+    → (times f (x ∷ r) ≤ times f r) ⊎ ((times f (x ∷ r) ≡ suc (times f r)) × (m : List Exchange) × FClose f m b)
+unfolding times
+drop-link f x r m b C = elim (bool-cases (eqb x f)) [
+    inl e ↦ let q : x ≡ f = grind (e) in inr (grind (e), m, rw (q) at C)
+  | inr e ↦ inl (grind (e)) ]
+
+one-link : (f x : ℕ) (m b : List Exchange) → FClose x m b
+    → (times f (x ∷ []) ≤ times f []) ⊎ ((times f (x ∷ []) ≡ suc (times f [])) × (m : List Exchange) × FClose f m b)
+one-link f x m b C = drop-link f x [] m b C
+
+-- One move keeps those connections, or closes one as its last call.
 pub move-link : {ch : Chains} {d : Keys} {site : Site} {fd f : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {q : Phase} {j : List ℕ}
-    → Move ch d site fd a p i b q j → link p ≡ Some f → (link q ≡ Some f) ⊎ ((link q ≡ None) × (m : List Exchange) × FClose f m b)
-move-link (random _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (more _ _ _ _ _ _ _ _) h = inl h
-move-link (again _ _ _ _ _ _ _ _) h = inl h
-move-link (hangup _ _ _ _ _ _ _ _) h = inl h
-move-link (sent _ _ _ _ _ _) h = inl h
-move-link (replied _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (refused _ _ _ _ _) h = absurd (none-some h)
-move-link (flown _ _ _ _ _) h = absurd (none-some h)
-move-link (skipped _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (keyed _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (keyed2 _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (opened _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (fed _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (continued _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (resumed _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (answered _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (chunk _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (fbroke _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (closing _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (kept _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (notify _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (sunk _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (sinkfed _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (sinkopen _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (sinknotify _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pfile _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pserved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pdown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pwait _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pgo _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (pact _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = inl h
-move-link (popen _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = inl h
-move-link (phund _ _ _ _ _ _ _ _ _ _ _ _ _) h = inl h
-move-link (pout _ _ _ _ _ _ _ _ _ _ _ _) h = inl h
-move-link (pback _ _ _ _ _ _ _ _ _ _) h = inl h
-move-link (pdone m _ _ _ _ _ _ _ _ _ up _ _ C) h = inr (refl, m, rw (some-eq up.0 _ h) at C)
-move-link (pfail _ m _ _ _ _ _ _ _ _ up _ _ _ _ C) h = inr (refl, m, rw (some-eq up.0 _ h) at C)
-move-link (pcut m _ _ _ _ _ _ _ _ _ up C) h = inr (refl, m, rw (some-eq up.0 _ h) at C)
-move-link (pcutw m _ _ _ _ _ _ _ _ _ _ up C) h = inr (refl, m, rw (some-eq up.0 _ h) at C)
-move-link (pbye m _ _ _ _ _ _ _ _ up _ C _) h = inr (refl, m, rw (some-eq up.0 _ h) at C)
-move-link (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2sent _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2back _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2idle _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
-move-link (h2notify _ _ _ _ _ _ _ _ _ _ _) h = absurd (none-some h)
+    → Move ch d site fd a p i b q j
+    → (times f (link p) ≤ times f (link q)) ⊎ ((times f (link p) ≡ suc (times f (link q))) × (m : List Exchange) × FClose f m b)
+unfolding times
+move-link (random _ _ _ _ _ _ _) = inl (grind)
+move-link (more _ _ _ _ _ _ _ _) = inl (grind)
+move-link (again _ _ _ _ _ _ _ _) = inl (grind)
+move-link (hangup _ _ _ _ _ _ _ _) = inl (grind)
+move-link (sent _ _ _ _ _ _) = inl (grind)
+move-link (replied _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (refused _ _ _ _ _) = inl (grind)
+move-link (flown _ _ _ _ _) = inl (grind)
+move-link (skipped _ _ _ _ _ _ _) = inl (grind)
+move-link (keyed _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (keyed2 _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (opened _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (fed _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (continued _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (resumed _ _ _ _ _ _ _ _) = inl (grind)
+move-link (answered _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (chunk _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (closing _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (kept _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (notify _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (sunk _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (sinkfed _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (sinkopen _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (sinknotify _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pfile _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pserved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pdown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pwait _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pgo _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pact _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (popen _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (phund _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pout _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (pback _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link {f = f} (pdone m _ _ _ _ _ _ _ _ _ up _ _ C) = one-link f up.0 m _ C
+move-link {f = f} (pfail _ m _ _ _ _ _ _ _ _ up _ _ _ _ C) = one-link f up.0 m _ C
+move-link {f = f} (pcut m _ _ _ _ _ _ _ _ _ up C) = one-link f up.0 m _ C
+move-link {f = f} (pcutw m _ _ _ _ _ _ _ _ _ _ up C) = one-link f up.0 m _ C
+move-link {f = f} (pbye m _ _ _ _ _ _ _ _ up _ C _) = one-link f up.0 m _ C
+move-link (h2open _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2sent _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2back _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2idle _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2notify _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = inl (grind)
+move-link {f = f} (h2hung m _ x fs _ _ C) = drop-link f x fs m _ C
 
--- Along any steps: still held, or closed on the way.
+-- The connection f closed on the way: one of them fewer after its close.
+abbrev pub Dropped : Chains → Keys → Site → ℕ → ℕ → List Exchange → Phase → List ℕ → Type 0
+Dropped ch d site fd f a p i = (m n : List Exchange) × (r1 r2 : Phase) × (l1 l2 : List ℕ) × (l : List Exchange)
+    × Seg ch d site fd a p i l r1 l1 × Move ch d site fd l r1 l1 n r2 l2 × (times f (link r1) ≡ suc (times f (link r2))) × FClose f m n
+
+-- Along any steps: as many of f as before, or one was closed on the way.
 pub seg-link : {ch : Chains} {d : Keys} {site : Site} {fd f : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {q : Phase} {j : List ℕ}
-    → Seg ch d site fd a p i b q j → link p ≡ Some f
-    → (link q ≡ Some f) ⊎ ((m n : List Exchange) × (r : Phase) × (l : List ℕ) × Seg ch d site fd a p i n r l × (link r ≡ None) × FClose f m n)
-seg-link stay h = inl h
-seg-link (step b c p1 p2 i1 i2 g m) h = elim (seg-link g h) [
+    → Seg ch d site fd a p i b q j → (times f (link p) ≤ times f (link q)) ⊎ Dropped ch d site fd f a p i
+seg-link stay = inl (grind)
+seg-link {f = f} (step b c p1 p2 i1 i2 g m) = elim (seg-link {f = f} g) [
     inr z ↦ inr z
-  | inl z ↦ elim (move-link m z) [
-        inl y ↦ inl y
-      | inr y ↦ inr (y.1, c, p2, i2, step b c p1 p2 i1 i2 g m, y.0, y.2) ] ]
+  | inl z ↦ elim (move-link {f = f} m) [
+        inl y ↦ inl (grind (y, z))
+      | inr y ↦ inr (y.1, c, p1, p2, i1, i2, b, g, m, y.0, y.2) ] ]
 
-quiet-link : (p : Phase) → closable p ≡ true → link p ≡ None
+quiet-link : (p : Phase) → closable p ≡ true → none_of (link p) ≡ true
 unfolding closable keyless wquiet
 quiet-link fresh h = refl
 quiet-link (reading (hello rr)) h = refl
@@ -222,8 +247,8 @@ quiet-link (reading (rep rec c s cs ss rest k pend src)) h = refl
 quiet-link (reading (sink rec c s cs ss bs buf)) h = refl
 quiet-link (reading (php rec c s cs ss out k pend up)) h = absurd (grind (h))
 quiet-link (reading bye) h = refl
-quiet-link (reading (h2s c s cs ss g buf out)) h = refl
-quiet-link (reading h2bye) h = refl
+quiet-link (reading (h2s c s cs ss g buf out p)) h = absurd (grind (h))
+quiet-link (reading (h2bye fs)) h = h
 quiet-link (writing (hello rr) l) h = refl
 quiet-link (writing (flight rr rec t4) l) h = refl
 quiet-link (writing (fin rr rec t4 x) l) h = refl
@@ -232,8 +257,8 @@ quiet-link (writing (rep rec c s cs ss rest k pend src) l) h = refl
 quiet-link (writing (sink rec c s cs ss bs buf) l) h = refl
 quiet-link (writing (php rec c s cs ss out k pend up) l) h = absurd (grind (h))
 quiet-link (writing bye l) h = refl
-quiet-link (writing (h2s c s cs ss g buf out) l) h = refl
-quiet-link (writing h2bye l) h = refl
+quiet-link (writing (h2s c s cs ss g buf out p) l) h = grind (h)
+quiet-link (writing (h2bye fs) l) h = grind (h)
 
 bare-closable : (p : Phase) → bare p ≡ true → closable p ≡ true
 unfolding closable bare
@@ -241,7 +266,7 @@ bare-closable fresh h = refl
 bare-closable (reading st) h = h
 bare-closable (writing st l) h = absurd (grind (h))
 
-off-link : (st : Stage) → at_php st ≡ false → link_s st ≡ None
+off-link : (st : Stage) → at_php st ≡ false → none_of (link_s st) ≡ true
 off-link (hello rr) h = refl
 off-link (flight rr rec t4) h = refl
 off-link (fin rr rec t4 x) h = refl
@@ -250,21 +275,20 @@ off-link (rep rec c s cs ss rest k pend src) h = refl
 off-link (sink rec c s cs ss bs buf) h = refl
 off-link (php rec c s cs ss out k pend up) h = absurd (grind (h))
 off-link bye h = refl
-off-link (h2s c s cs ss g buf out) h = refl
-off-link h2bye h = refl
+off-link (h2s c s cs ss g buf out p) h = grind (h)
+off-link (h2bye fs) h = grind (h)
 
--- upstream-closed: a client connection never ends while it holds a connection to PHP-FPM: that one was
--- closed on the way, whatever ended the request or the connection.
+-- upstream-closed: a client connection never ends while it holds a connection to PHP-FPM (over HTTP/1.1 one, over
+-- HTTP/2 up to four): each was closed on the way, by a move that closes that one only, whatever ended the
+-- request, the stream or the connection.
 pub upstream-closed : {ch : Chains} {d : Keys} {site : Site} {fd f : ℕ} {a now : List Exchange} {p : Phase} {i : List ℕ}
-    → Shut ch d site fd a p i now → link p ≡ Some f
-    → (m n : List Exchange) × (r : Phase) × (l : List ℕ) × Seg ch d site fd a p i n r l × (link r ≡ None) × FClose f m n
+    → Shut ch d site fd a p i now → 0 < times f (link p) → Dropped ch d site fd f a p i
 upstream-closed {ch = ch} {d = d} {site = site} {fd = fd} {f = f} {a = a} {p = p} {i = i} S h = elim S [
-    inl z ↦ let (q, j, g, c) = z in off (seg-link g h) (quiet-link q c)
+    inl z ↦ let (q, j, g, c) = z in off {q = q} (seg-link g) (quiet-link q c)
   | inr y ↦ elim y [
-        inl z ↦ let (prev, q, j, g, n, c) = z in off (seg-link g h) (quiet-link q (bare-closable q c))
-      | inr z ↦ let (prev, st, left, j, g, w, c, o) = z in off {q = writing st left} (seg-link g h) (off-link st o) ] ]
+        inl z ↦ let (prev, q, j, g, n, c) = z in off {q = q} (seg-link g) (quiet-link q (bare-closable q c))
+      | inr z ↦ let (prev, st, left, j, g, w, c, o) = z in off {q = writing st left} (seg-link g) (off-link st o) ] ]
   where
-    off : {q : Phase} → (link q ≡ Some f) ⊎ ((m n : List Exchange) × (r : Phase) × (l : List ℕ) × Seg ch d site fd a p i n r l × (link r ≡ None) × FClose f m n)
-        → link q ≡ None → (m n : List Exchange) × (r : Phase) × (l : List ℕ) × Seg ch d site fd a p i n r l × (link r ≡ None) × FClose f m n
-    off (inl x) e = absurd (none-some (sym e ∙ x))
+    off : {q : Phase} → (times f (link p) ≤ times f (link q)) ⊎ Dropped ch d site fd f a p i → none_of (link q) ≡ true → Dropped ch d site fd f a p i
+    off {q = q} (inl x) e = absurd (grind (x, h, times-none f (link q) e))
     off (inr x) e = x
