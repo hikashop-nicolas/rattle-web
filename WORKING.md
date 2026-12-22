@@ -101,10 +101,17 @@ mutant once. Every control ends as exactly one of:
   only naming and typing errors (a missing field or name, privacy, arity): that contract is guarded by
   typing alone, or the mutation only broke a name a proof refers to, and the summary lists it.
 - **survived**: the trial passed ("passes its trial").
+- **elsewhere** (only for `prefix@NAME`, below): the trial failed, but not in the proof of NAME.
 - **harness**: anything else: missing source, a mutation that does not apply, lock or Docker failure,
   timeout (`CONTROLS_TIMEOUT`, default 3600 s per trial), no diagnostic, or diagnostics only in other crates.
 
-Survivors and harness errors fail the run (exit 1); a missing or empty control file, a failed
+A control of the code is refused where its contract says "the code is the spec", which does not show that a theorem
+about the spec could fail. So `prefix@NAME: old ||| new` mutates a spec (prefixes `phpspec`, `servespec`, `model` and
+others; the table is at the top of `controls.sh`) and counts as refused only when the proof of NAME, a theorem or a
+lemma that carries it, is what fails. A spec cannot be mutated without a NAME. The checker stops at the first module
+that fails, so NAME is in the first one; when it is a lemma, the comment above says for which theorem.
+
+Survivors, `elsewhere` and harness errors fail the run (exit 1); a missing or empty control file, a failed
 baseline or a missing trial script fail the setup (exit 2). Results go to `logs/controls-<time>/`
 (or `--log-dir`): one log per control named by its ID (`L<line>-<hash of the line>`), with the
 source revision (`+dirty` and `source.diff` when the checkout had changes) and the outcome at its

@@ -14,13 +14,15 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 make_repo() {
     local r="$top/$1"; mkdir -p "$r/http/src" "$r/tmp" "$r/state"
     cp "$src/controls.sh" "$src/lock.sh" "$r/"
+    mkdir -p "$r/http/specs" "$r/http/proofs"; printf 'spec base\n' > "$r/http/specs/Php.antt"
+    printf 'pub lemma-a : A\nlemma-a = refl\n\n-- the lemma\npub lemma-b : (n : B)\n    → C\nlemma-b n = refl\n' > "$r/http/proofs/Named.antt"
     mkdir -p "$r/src"; printf 'fn base\n' > "$r/http/src/lib.rt"; printf 'fn base\n' > "$r/src/main.rt"
     cat > "$r/dev.sh" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./lock.sh
-c=$(cat http/src/lib.rt src/main.rt)
+c=$(cat http/src/lib.rt src/main.rt http/specs/Php.antt)
 echo "$PWD" >> "$FIXTURE_STATE/trial-dirs"
 case "$c" in
   *SLOW*) touch "$FIXTURE_STATE/started"; sleep 3; c="$(cat http/src/lib.rt) GOAL" ;;
@@ -32,6 +34,8 @@ case "$c" in
   *WEBPROOF*) printf 'error: `grind` found no proof.\n   --> web/proofs/Lib.antt:201:7\n'; exit 1 ;;
   *TACTIC*) printf 'error: change the statement — `grind`: the goal does not follow.\n   --> http/proofs/Lib.antt:7:2\n'; exit 1 ;;
   *FIELD*) printf 'error: record `k` has no field `call-2`\n   --> http/proofs/Lib.antt:8:3\n'; exit 1 ;;
+  *SPECLEMMA*) printf 'error: `grind` found no proof.\n   --> http/proofs/Named.antt:6:2\n\nerror: `f` has goals that its tactic doesn'"'"'t prove\n    --> http/src/lib.rt:1:1\n'; exit 1 ;;
+  *SPECSYNTAX*) printf 'error: this is neither a signature nor a definition\n   --> http/specs/Php.antt:1:1\n'; exit 1 ;;
   *TYPE*) printf 'error: record `R` has no field `x`\n   --> http/src/lib.rt:3:5\n'; exit 1 ;;
   *ELSEWHERE*) printf 'error: `g` has goals that its tactic doesn'"'"'t prove\n   --> tls/src/lib.rt:9:1\n'; exit 1 ;;
   *NOOUT*) echo "Error response from daemon: No such container: rw-dev" >&2; exit 1 ;;
@@ -108,6 +112,24 @@ check "one log per control, with revision and outcome" '[[ $(ls "$top/cls/logs/r
 check "each mutant runs its trial once (3 baselines + 11 trials)" '[[ $(wc -l < "$top/cls/state/trial-dirs") -eq 14 ]]'
 check "trials run in the snapshot, not the checkout" '! grep -qx "$top/cls" "$top/cls/state/trial-dirs"'
 check "checkout untouched, snapshot removed" 'pristine cls && notmp cls'
+
+# 2b. prefix@NAME: the named proof has to fail; a spec mutation must name one.
+make_repo named
+cat > "$top/named/ctl.txt" <<'EOF'
+phpspec@lemma-b: spec base ||| spec base SPECLEMMA
+phpspec@lemma-a: spec base ||| spec base SPECLEMMA
+phpspec@lemma-b: spec base ||| spec base SPECSYNTAX
+phpspec@lemma-b: spec base ||| spec base SURVIVE
+EOF
+run named ctl.txt
+check "a spec mutation that fails the named proof is refused/proof" '[[ $(outcome named 1) == refused/proof ]]'
+check "one that fails only another proof is elsewhere" '[[ $(outcome named 2) == elsewhere/- ]]'
+check "a syntax error in the spec is not a refusal" '[[ $(outcome named 3) == elsewhere/- ]]'
+check "a spec mutation nothing catches is survived" '[[ $(outcome named 4) == survived/- ]]'
+check "elsewhere fails the run and is listed" '[[ $rc -eq 1 ]] && grep -q "^elsewhere: 2$" "$top/named/logs/run/summary.txt" && grep -q "^elsewhere: L2-" "$top/named/logs/run/summary.txt"'
+printf 'phpspec: spec base ||| spec base SPECLEMMA\n' > "$top/named/ctl2.txt"
+run named ctl2.txt
+check "a spec mutation that names no proof fails the setup (exit 2)" '[[ $rc -eq 2 ]]'
 
 # 3. All refused: success.
 make_repo good

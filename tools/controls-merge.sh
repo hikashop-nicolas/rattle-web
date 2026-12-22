@@ -34,11 +34,11 @@ total=$(($(wc -l < "$out/results.tsv") - 1))
 revs=$(awk -F'\t' 'NR > 1 { print $6 }' "$out/results.tsv" | sort -u | tr '\n' ' ')
 {
     echo "controls: $total from $found shards at ${revs% }"
-    for o in refused survived harness; do
+    for o in refused survived elsewhere harness; do
         echo "$o: $(awk -F'\t' -v o="$o" 'NR > 1 && $2 == o' "$out/results.tsv" | wc -l | tr -d ' ')"
     done
     echo "refused by compile errors only: $(awk -F'\t' 'NR > 1 && $3 == "compile"' "$out/results.tsv" | wc -l | tr -d ' ')"
-    for o in survived harness; do
+    for o in survived elsewhere harness; do
         awk -F'\t' -v o="$o" 'NR > 1 && $2 == o { print o ": " $1 " " $4 ": " $7 }' "$out/results.tsv"
     done
     awk -F'\t' 'NR > 1 && $3 == "compile" { print "compile-only: " $1 " " $4 ": " $7 }' "$out/results.tsv"
