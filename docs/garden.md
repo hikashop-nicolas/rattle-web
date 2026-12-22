@@ -74,6 +74,13 @@ branches restore it once `main` has run the job.
    decision for the owner, and the row gets an `O` id until the owner decides (G1 and G2 below went
    that way).
 
+### A known flake
+
+`chunk-size-huge` failed once, on 2026-12-22, and passed on the next run of the same server code: our reading was a
+400 where it is otherwise empty. `expect-100-head-only` had flipped the same way once before. The likely cause is
+in the harness: we answer and close while Garden still sends, and whether it sees the reply is a race. Run the
+job again; if one case keeps failing, it is a discrepancy to triage.
+
 ## The discrepancies, triaged
 
 Run of 2026-12-22 on `http/garden-g1g2`: 214 cases, five references, 265 discrepancies (278
