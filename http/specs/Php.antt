@@ -1,0 +1,366 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or
+from Rattle.http.specs use eq_bytes, ieq, site_host, named_host, host_name, split_head, parse_head, after_on
+from Rattle.http.specs.Site use decs, seg_ok, all_ok, path_ok, pre_ok, words, w_index, w_index_html, Loc, segpre, psplit, site_req,
+    site_k
+
+-- PHP sites (PHP-PLAN.md): the config's PHP lines (P2) and the dispatch of a request (P3). Pure.
+
+-- ---- Names ----
+
+-- ".php"
+abbrev pub w_dphp : List ℕ
+w_dphp = [ 46, 112, 104, 112 ]
+-- ".php/"
+abbrev pub w_dphp_sl : List ℕ
+w_dphp_sl = [ 46, 112, 104, 112, 47 ]
+abbrev pub w_phtml : List ℕ
+w_phtml = [ 46, 112, 104, 116, 109, 108 ]
+abbrev pub w_phar : List ℕ
+w_phar = [ 46, 112, 104, 97, 114 ]
+abbrev pub w_inc : List ℕ
+w_inc = [ 46, 105, 110, 99 ]
+abbrev pub w_index_php : List ℕ
+w_index_php = [ 105, 110, 100, 101, 120, 46, 112, 104, 112 ]
+
+-- s ends with suf, byte for byte.
+abbrev pub ends : List ℕ → List ℕ → Bool
+ends s suf = leb (length suf) (length s) && eq_bytes (drop (length s - length suf) s) suf
+
+-- s ends with suf (lower case), case ignored.
+abbrev pub iends : List ℕ → List ℕ → Bool
+iends s suf = leb (length suf) (length s) && ieq (drop (length s - length suf) s) suf
+
+-- A name ending in ".php", exactly (as FPM's security.limit_extensions compares).
+abbrev pub ends_php : List ℕ → Bool
+ends_php s = ends s w_dphp
+
+-- s holds pat, byte for byte.
+abbrev pub csub : List ℕ → List ℕ → Bool
+csub [] pat = eqb (length pat) 0
+csub (c ∷ r) pat = eq_bytes (take (length pat) (c ∷ r)) pat || csub r pat
+
+-- s holds ".php", case ignored.
+abbrev pub iphp : List ℕ → Bool
+iphp [] = false
+iphp (c ∷ r) = ieq (take 4 (c ∷ r)) w_dphp || iphp r
+
+-- D7: a script-like segment: holds ".php", or ends in ".phtml", ".phar" or ".inc", case ignored.
+abbrev pub like : List ℕ → Bool
+like s = iphp s || iends s w_phtml || iends s w_phar || iends s w_inc
+
+abbrev pub any_like : List (List ℕ) → Bool
+any_like [] = false
+any_like (s ∷ ss) = like s || any_like ss
+
+-- ---- The config's PHP lines (D1, D4, D5, D6) ----
+
+abbrev pub w_php : List ℕ
+w_php = [ 112, 104, 112 ]
+abbrev pub w_front : List ℕ
+w_front = [ 102, 114, 111, 110, 116 ]
+abbrev pub w_static : List ℕ
+w_static = [ 115, 116, 97, 116, 105, 99 ]
+abbrev pub w_host : List ℕ
+w_host = [ 104, 111, 115, 116 ]
+
+-- PHP-FPM's socket: an absolute path of safe segments, at most 107 bytes (sun_path).
+abbrev pub sock_ok : List ℕ → Bool
+sock_ok p = path_ok p && leb (length p) 107
+
+-- A front line's prefix: "/" or a location's prefix.
+abbrev pub fpre_ok : List ℕ → Bool
+fpre_ok p = eq_bytes p [ 47 ] || pre_ok p
+
+-- A front script: an absolute path of safe segments, only its last ending in ".php".
+abbrev pub fscript_ok : List ℕ → Bool
+fscript_ok p = path_ok p && ends_php p && not (csub p w_dphp_sl)
+
+-- A front line (prefix, script, line) and a static line (prefix, line).
+abbrev pub Fr : Type 0
+Fr = List ℕ × List ℕ × ℕ
+abbrev pub Sp : Type 0
+Sp = List ℕ × ℕ
+
+abbrev pub has_fp : List Fr → List ℕ → Bool
+has_fp [] p = false
+has_fp (f ∷ fs) p = eq_bytes f.0 p || has_fp fs p
+
+abbrev pub has_sp : List Sp → List ℕ → Bool
+has_sp [] p = false
+has_sp (f ∷ fs) p = eq_bytes f.0 p || has_sp fs p
+
+abbrev pub max_fs : ℕ
+max_fs = 16
+
+-- A site block's PHP options: (socket, php given, fronts, statics, index names, index given).
+abbrev pub Pb : Type 0
+Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool
+
+abbrev pub pb0 : Pb
+pb0 = ([], false, [], [], [], false)
+
+-- Each directive gives (error, block). Errors: 41 not one path, 42 php twice, 43 bad socket, 44 not two
+-- values, 45 bad front prefix, 46 bad front script, 47 front prefix twice, 48 17th front, 49 not one prefix,
+-- 50 bad static prefix, 51 static prefix twice, 52 17th static, 53 bad index names, 54 index twice,
+-- 55 front or static without php.
+
+-- php SOCKET
+abbrev pub p_php : Pb → List (List ℕ) → ℕ × Pb
+p_php k w = cond (not (eqb (length w) 2)) (41, k) (cond k.1 (42, k)
+    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5))))
+
+-- front PREFIX SCRIPT on line n
+abbrev pub p_front : Pb → ℕ → List (List ℕ) → ℕ × Pb
+p_front k n w = cond (not (eqb (length w) 3)) (44, k)
+    (cond (not (fpre_ok (get_or w 1 []))) (45, k)
+      (cond (not (fscript_ok (get_or w 2 []))) (46, k)
+        (cond (has_fp k.2 (get_or w 1 [])) (47, k)
+          (cond (leb max_fs (length k.2)) (48, k)
+            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5))))))
+
+-- static PREFIX on line n
+abbrev pub p_static : Pb → ℕ → List (List ℕ) → ℕ × Pb
+p_static k n w = cond (not (eqb (length w) 2)) (49, k)
+    (cond (not (pre_ok (get_or w 1 []))) (50, k)
+      (cond (has_sp k.3 (get_or w 1 [])) (51, k)
+        (cond (leb max_fs (length k.3)) (52, k)
+          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5)))))
+
+-- index NAME... (one to four)
+abbrev pub p_index : Pb → List (List ℕ) → ℕ × Pb
+p_index k w = cond (ltb (length w) 2 || ltb 5 (length w)) (53, k) (cond k.5 (54, k)
+    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true))))
+
+-- (lines read, error, line of the error, blocks closed, current block). Block 0 is the default site,
+-- block i the site of the i-th host line.
+abbrev pub Pc : Type 0
+Pc = ℕ × ℕ × ℕ × List Pb × Pb
+
+abbrev pub pc0 : Pc
+pc0 = (0, 0, 0, [], pb0)
+
+abbrev pub pbump : Pc → Pc
+pbump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4)
+
+abbrev pub p_set : Pc → ℕ × Pb → Pc
+p_set s r = cond (eqb r.0 0) (s.0, s.1, s.2, s.3, r.1) (s.0, r.0, s.0, s.3, r.1)
+
+-- A front or static line without php in its block.
+abbrev pub need_php : Pb → Bool
+need_php k = not k.1 && (ltb 0 (length k.2) || ltb 0 (length k.3))
+
+-- The line of its first front line, else of its first static line.
+abbrev pub first_line : Pb → ℕ
+first_line k = cond (ltb 0 (length k.2)) (get_or k.2 0 ([], [], 0)).2 (get_or k.3 0 ([], 0)).1
+
+-- D6: without index, "index.php index.html" in a PHP site, else "index.html".
+abbrev pub dix : Pb → Pb
+dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5)
+
+-- The current block, closed.
+abbrev pub p_close : Pc → Pc
+p_close s = cond (need_php s.4) (s.0, 55, first_line s.4, s.3, s.4) (s.0, s.1, s.2, s.3 ++ [ dix s.4 ], pb0)
+
+-- Other lines (root, location, comments, ...) are the site parser's (specs/Site.antt).
+abbrev pub p_dir : Pc → List (List ℕ) → Pc
+p_dir s w = cond (eq_bytes (get_or w 0 []) w_host) (p_close s)
+    (cond (eq_bytes (get_or w 0 []) w_php) (p_set s (p_php s.4 w))
+      (cond (eq_bytes (get_or w 0 []) w_front) (p_set s (p_front s.4 s.0 w))
+        (cond (eq_bytes (get_or w 0 []) w_static) (p_set s (p_static s.4 s.0 w))
+          (cond (eq_bytes (get_or w 0 []) w_index) (p_set s (p_index s.4 w)) s))))
+
+abbrev pub p_line : Pc → List ℕ → Pc
+p_line s l = cond (not (eqb s.1 0)) s (p_dir (pbump s) (words l))
+
+abbrev pub p_scan : List ℕ → List ℕ → Pc → Pc
+p_scan [] cur s = p_line s cur
+p_scan (c ∷ r) cur s = cond (eqb c 10) (p_scan r [] (p_line s cur)) (p_scan r (cur ++ [ c ]) s)
+
+abbrev pub p_end : Pc → Pc
+p_end s = cond (eqb s.1 0) (p_close s) s
+
+-- The PHP options of every block of a config file. Run once the site parser accepted the file.
+abbrev pub pconf : List ℕ → Pc
+pconf b = p_end (p_scan b [] pc0)
+
+-- Why the PHP lines were refused, by error code.
+abbrev pub p_reason : ℕ → List ℕ
+p_reason e = cond (eqb e 41) [ 112, 104, 112, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 111, 110, 101, 32, 115, 111, 99, 107, 101, 116, 32, 112, 97, 116, 104 ]
+    (cond (eqb e 42) [ 112, 104, 112, 58, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    (cond (eqb e 43) [ 112, 104, 112, 58, 32, 116, 104, 101, 32, 115, 111, 99, 107, 101, 116, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115, 44, 32, 97, 116, 32, 109, 111, 115, 116, 32, 49, 48, 55, 32, 98, 121, 116, 101, 115 ]
+    (cond (eqb e 44) [ 102, 114, 111, 110, 116, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 112, 114, 101, 102, 105, 120, 32, 97, 110, 100, 32, 97, 32, 115, 99, 114, 105, 112, 116 ]
+    (cond (eqb e 45) [ 102, 114, 111, 110, 116, 58, 32, 116, 104, 101, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 47, 32, 111, 114, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115, 44, 32, 119, 105, 116, 104, 111, 117, 116, 32, 37 ]
+    (cond (eqb e 46) [ 102, 114, 111, 110, 116, 58, 32, 116, 104, 101, 32, 115, 99, 114, 105, 112, 116, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115, 44, 32, 111, 110, 108, 121, 32, 105, 116, 115, 32, 108, 97, 115, 116, 32, 101, 110, 100, 105, 110, 103, 32, 105, 110, 32, 46, 112, 104, 112 ]
+    (cond (eqb e 47) [ 102, 114, 111, 110, 116, 58, 32, 112, 114, 101, 102, 105, 120, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    (cond (eqb e 48) [ 102, 114, 111, 110, 116, 58, 32, 97, 116, 32, 109, 111, 115, 116, 32, 49, 54, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    (cond (eqb e 49) [ 115, 116, 97, 116, 105, 99, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 111, 110, 101, 32, 112, 114, 101, 102, 105, 120 ]
+    (cond (eqb e 50) [ 115, 116, 97, 116, 105, 99, 58, 32, 116, 104, 101, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115, 44, 32, 119, 105, 116, 104, 111, 117, 116, 32, 37 ]
+    (cond (eqb e 51) [ 115, 116, 97, 116, 105, 99, 58, 32, 112, 114, 101, 102, 105, 120, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    (cond (eqb e 52) [ 115, 116, 97, 116, 105, 99, 58, 32, 97, 116, 32, 109, 111, 115, 116, 32, 49, 54, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    (cond (eqb e 53) [ 105, 110, 100, 101, 120, 58, 32, 111, 110, 101, 32, 116, 111, 32, 102, 111, 117, 114, 32, 112, 108, 97, 105, 110, 32, 102, 105, 108, 101, 32, 110, 97, 109, 101, 115 ]
+    (cond (eqb e 54) [ 105, 110, 100, 101, 120, 58, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    [ 102, 114, 111, 110, 116, 32, 97, 110, 100, 32, 115, 116, 97, 116, 105, 99, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))
+
+-- rattle.conf:LINE: REASON and a newline.
+abbrev pub p_msg : ℕ → ℕ → List ℕ
+p_msg e line = [ 114, 97, 116, 116, 108, 101, 46, 99, 111, 110, 102, 58 ] ++ (decs line ++ ([ 58, 32 ] ++ (p_reason e ++ [ 10 ])))
+
+-- ---- What an accepted config guarantees (conf-ok, conf-nophp) ----
+
+abbrev pub fronts_ok : List Fr → Bool
+fronts_ok [] = true
+fronts_ok (f ∷ fs) = fpre_ok f.0 && fscript_ok f.1 && fronts_ok fs
+
+abbrev pub statics_ok : List Sp → Bool
+statics_ok [] = true
+statics_ok (f ∷ fs) = pre_ok f.0 && statics_ok fs
+
+-- An open block so far.
+abbrev pub cur_ok : Pb → Bool
+cur_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
+    && leb (length k.3) max_fs && (not k.5 || (all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4))
+
+-- A closed block: front and static lines only with php, one to four safe index names.
+abbrev pub block_ok : Pb → Bool
+block_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
+    && leb (length k.3) max_fs && all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4
+    && (k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0))
+
+abbrev pub blocks_ok : List Pb → Bool
+blocks_ok [] = true
+blocks_ok (k ∷ ks) = block_ok k && blocks_ok ks
+
+abbrev pub pgood : Pc → Bool
+pgood s = blocks_ok s.3 && cur_ok s.4
+
+-- A block without php: no front, no static, and today's index.
+abbrev pub nophp_ok : Pb → Bool
+nophp_ok k = k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0 && (k.5 || eq_bytes (get_or k.4 0 []) w_index_html))
+
+abbrev pub nophps_ok : List Pb → Bool
+nophps_ok [] = true
+nophps_ok (k ∷ ks) = nophp_ok k && nophps_ok ks
+
+-- ---- Dispatch (D7, D8) ----
+
+-- The facts dispatch is given, as kinds of what an openat2 beneath the site's folder found: 0 a
+-- regular file, 1 a folder, 3 forbidden or another kind, 4 missing (ENOENT, ENOTDIR), 5 an error.
+-- kp: the script of step 2, else the path itself (with its final '/'); kix: each index name beneath the
+-- path, in order; kf: the front script.
+
+-- What serves a request: (how, segments, PATH_INFO, step). how: 0 today's files (route) with the index
+-- name in the third place, 1 PHP with the script's segments and PATH_INFO, 3 404, 4 403, 5 500.
+-- step: 0 none, 1 a .php in the path (D8.2), 2 an index name, 3 the front controller.
+abbrev pub Dv : Type 0
+Dv = ℕ × List (List ℕ) × List ℕ × ℕ
+
+-- The first segment ending in ".php" exactly, by position.
+abbrev pub fphp : List (List ℕ) → ℕ → Option ℕ
+fphp [] i = None
+fphp (s ∷ ss) i = cond (ends_php s) (Some i) (fphp ss (i + 1))
+
+-- No segment but the last ends in ".php", and the last does.
+abbrev pub one_php : List (List ℕ) → Bool
+one_php [] = false
+one_php (s ∷ []) = ends_php s
+one_php (s ∷ t ∷ ss) = not (ends_php s) && one_php (t ∷ ss)
+
+-- Some prefix (as segments) is the first segments of qs.
+abbrev pub under : List (List (List ℕ)) → List (List ℕ) → Bool
+under [] qs = false
+under (p ∷ ps) qs = segpre p qs || under ps qs
+
+abbrev pub st_segs : List Sp → List (List (List ℕ))
+st_segs [] = []
+st_segs (f ∷ fs) = psplit f.0 ∷ st_segs fs
+
+abbrev pub loc_segs : List Loc → List (List (List ℕ))
+loc_segs [] = []
+loc_segs (l ∷ ls) = l.0 ∷ loc_segs ls
+
+-- What PHP may run: in a PHP site, safe segments, one .php (the last), under no static prefix and no location.
+abbrev pub runs : Pb → List Loc → List (List ℕ) → Bool
+runs k locs ss = k.1 && all_ok ss && one_php ss && not (under (st_segs k.3) ss) && not (under (loc_segs locs) ss)
+
+-- A lookup's kind that is not a regular file: 403, 500, else 404.
+abbrev pub kerr : ℕ → ℕ
+kerr kd = cond (eqb kd 3) 4 (cond (eqb kd 5) 5 3)
+
+-- The script ss with PATH_INFO pi, at step st, whose lookup found kd.
+abbrev pub php_go : Pb → List Loc → List (List ℕ) → List ℕ → ℕ → ℕ → Dv
+php_go k locs ss pi st kd = cond (runs k locs ss)
+    (cond (eqb kd 0) (1, ss, pi, st) (kerr kd, [], [], st)) (3, [], [], st)
+
+-- The segments joined, each after a '/'.
+abbrev pub slashed : List (List ℕ) → List ℕ
+slashed [] = []
+slashed (s ∷ ss) = 47 ∷ (s ++ slashed ss)
+
+-- PATH_INFO: what follows the script, decoded, with the final '/' (empty when nothing follows).
+abbrev pub pinfo : List (List ℕ) → Bool → List ℕ
+pinfo rest sl = slashed rest ++ cond sl [ 47 ] []
+
+abbrev pub flonger : Option (ℕ × List ℕ) → ℕ → Bool
+flonger None n = true
+flonger (Some b) n = ltb b.0 n
+
+-- The front line with the longest prefix of qs: (its prefix's length, its script).
+abbrev pub fscan : List Fr → List (List ℕ) → Option (ℕ × List ℕ) → Option (ℕ × List ℕ)
+fscan [] qs cur = cur
+fscan (f ∷ fs) qs cur = fscan fs qs (cond (segpre (psplit f.0) qs && flonger cur (length (psplit f.0)))
+    (Some (length (psplit f.0), f.1)) cur)
+
+abbrev pub front_of : List Fr → List (List ℕ) → Option (List ℕ)
+front_of fs qs = elim (fscan fs qs None) [ None ↦ None | Some b ↦ Some b.1 ]
+
+-- D8.5: the path names nothing; the front controller, unless under a static prefix.
+abbrev pub d_front : Pb → List Loc → List (List ℕ) → ℕ → Dv
+d_front k locs s kf = cond (under (st_segs k.3) s) (3, [], [], 0)
+    (elim (front_of k.2 s) [ None ↦ (3, [], [], 3) | Some p ↦ php_go k locs (psplit p) [] 3 kf ])
+
+-- D6: the first index name that exists (its kind is not 4).
+abbrev pub d_ix : Pb → List Loc → List (List ℕ) → List (List ℕ) → List ℕ → Dv
+d_ix k locs s [] kix = (3, [], [], 2)
+d_ix k locs s (n ∷ ns) kix = cond (eqb (get_or kix 0 4) 4) (d_ix k locs s ns (drop 1 kix))
+    (cond (ends_php n) (php_go k locs (s ++ [ n ]) [] 2 (get_or kix 0 4))
+      (cond (like n) (3, [], [], 2) (0, [], n, 2)))
+
+-- The first index name that is not script-like, for a location's folders (D3).
+abbrev pub loc_ix : List (List ℕ) → List ℕ
+loc_ix [] = w_index_html
+loc_ix (n ∷ ns) = cond (like n) (loc_ix ns) n
+
+-- D8.4 and D8.5: files beneath the root, else the front controller.
+abbrev pub d_files : Pb → List Loc → List (List ℕ) → Bool → ℕ → List ℕ → ℕ → Dv
+d_files k locs s sl kp kix kf = cond (eqb kp 4) (d_front k locs s kf)
+    (cond sl (cond (eqb kp 1) (d_ix k locs s k.4 kix) (kerr kp, [], [], 0)) (0, [], loc_ix k.4, 0))
+
+-- A PHP site (D8).
+abbrev pub d_php : Pb → List Loc → List (List ℕ) → Bool → ℕ → List ℕ → ℕ → Dv
+d_php k locs s sl kp kix kf = cond (under (loc_segs locs) s)
+    (cond (any_like s) (3, [], [], 0) (0, [], loc_ix k.4, 0))
+    (elim (fphp s 0) [
+        Some i ↦ cond (under (st_segs k.3) (take (i + 1) s)) (3, [], [], 1)
+          (php_go k locs (take (i + 1) s) (pinfo (drop (i + 1) s) sl) 1 kp)
+      | None ↦ cond (any_like s) (3, [], [], 0) (d_files k locs s sl kp kix kf) ])
+
+-- The first index name whose lookup found something, else the last (a 404, as today).
+abbrev pub pick_ix : List (List ℕ) → List ℕ → List ℕ
+pick_ix [] kix = []
+pick_ix (n ∷ ns) kix = cond (eqb (get_or kix 0 4) 4) (elim ns [ [] ↦ n | _ ∷ _ ↦ pick_ix ns (drop 1 kix) ]) n
+
+-- What serves the path's segments s (sl: it ends with '/') in block k with locations locs.
+abbrev pub dispatch : Pb → List Loc → List (List ℕ) → Bool → ℕ → List ℕ → ℕ → Dv
+dispatch k locs s sl kp kix kf = cond k.1 (d_php k locs s sl kp kix kf) (0, [], cond sl (pick_ix k.4 kix) (get_or k.4 0 []), 0)
+
+-- ---- HTTP_HOST (D12) ----
+
+-- The authority a site request was checked against: the absolute-form target's, else the Host field.
+abbrev pub req_host : List ℕ → Option (List ℕ)
+req_host xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (parse_head hb.0) [ None ↦ None | Some p ↦ named_host p.0 p.1 ] ]
