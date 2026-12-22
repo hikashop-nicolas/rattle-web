@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""tlsweb passing HTTP/1.1 requests to a real PHP-FPM (PHP-PLAN.md P4), and to a stub responder for what PHP cannot do.
+
+  python3 tests/tlsweb_php.py TLSWEB [FPM_IMAGE [CHECK_IMAGE]]
+
+Runs on a host with Docker: one throwaway container with PHP-FPM and one with tlsweb and the client, no network,
+sharing the document root and the socket's folder in two volumes that are removed at the end. The second container runs
+this same file with "client". One PASS or FAIL line per check; exit 1 if any fails. Takes about 70 s: the 60 s limit of
+a silent PHP (504) is one of the checks.
+"""
+import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time
+
+FPM = "php:8.3-fpm@sha256:a629b3a12550adb8957323a4f5169bddc2203c356afe5c06caaa73c85d584bc9"
+CHECK = "rattle-web-check:3237c14"
+
+POOLS = """[www]
+user = www-data
+group = www-data
+listen = /run/fpm/php.sock
+listen.mode = 0666
+pm = static
+pm.max_children = 8
+catch_workers_output = yes
+php_admin_value[post_max_size] = 200M
+php_admin_value[memory_limit] = 512M
+php_admin_value[display_errors] = 0
+php_admin_value[output_buffering] = 0
+[one]
+user = www-data
+group = www-data
+listen = /run/fpm/one.sock
+listen.mode = 0666
+pm = static
+pm.max_children = 1
+request_terminate_timeout = 4s
+"""
+
+SCRIPTS = {
+    "index.php": "<?php echo 'front:', $_SERVER['REQUEST_URI'], ':', $_SERVER['SCRIPT_NAME'], ':', $_SERVER['PATH_INFO'] ?? '';",
+    "api/index.php": "<?php echo 'api:', $_SERVER['REQUEST_URI'];",
+    "dir/index.php": "<?php echo 'dir index';",
+    "hello.php": "<?php echo 'hello from php';",
+    "env.php": "<?php header('Content-Type: application/json'); echo json_encode($_SERVER);",
+    "method.php": "<?php header('X-Method: ' . $_SERVER['REQUEST_METHOD']); echo $_SERVER['REQUEST_METHOD'];",
+    "sha.php": "<?php $b = file_get_contents('php://input'); echo strlen($b), ':', hash('sha256', $b), ':', $_SERVER['CONTENT_LENGTH'] ?? '-';",
+    "noread.php": "<?php echo 'did not read';",
+    "slowread.php": "<?php $f = fopen('php://input', 'r'); $n = 0; usleep(1500000); while (!feof($f)) { $n += strlen(fread($f, 65536)); } echo $n;",
+    "big.php": "<?php for ($i = 0; $i < 32; $i++) { echo str_repeat(chr(97 + $i % 26), 1048576); }",
+    "drip.php": "<?php for ($i = 0; $i < 300; $i++) { echo $i, ','; flush(); }",
+    "status.php": "<?php http_response_code(404); header('X-Test: one'); echo 'not here';",
+    "redirect.php": "<?php header('Location: https://rattle-web.example.com/new');",
+    "local.php": "<?php header('Location: /elsewhere');",
+    "fields.php": (
+        "<?php foreach (['Connection: close', 'Keep-Alive: timeout=5', 'Proxy-Connection: keep-alive',"
+        " 'Transfer-Encoding: chunked', 'TE: trailers', 'Trailer: X-T', 'Upgrade: h2c',"
+        " 'Date: Mon, 01 Jan 2001 00:00:00 GMT', 'Server: php', 'Strict-Transport-Security: max-age=1',"
+        " 'X-Keep: yes'] as $h) { header($h); } setcookie('a', '1'); setcookie('b', '2'); setcookie('c', '3'); echo 'ok';"),
+    "clen.php": "<?php header('Content-Length: 5'); echo 'hello';",
+    "clen_short.php": "<?php header('Content-Length: 10'); echo 'hello';",
+    "clen_long.php": "<?php header('Content-Length: 3'); echo 'hello';",
+    "clen_late.php": "<?php header('Content-Length: 3'); echo 'abc'; flush(); usleep(300000); echo 'defg';",
+    "clen_two.php": "<?php header('Content-Length: 5, 5'); echo 'hello';",
+    "head16k.php": "<?php header_remove(); header('Content-type: text/plain'); header('X-Big: ' . str_repeat('a', (int) $_GET['n'])); echo 'b';",
+    "n204.php": "<?php http_response_code(204); header('Content-Length: 9');",
+    "n304.php": "<?php http_response_code(304);",
+    "sleep.php": "<?php sleep(20); echo 'late';",
+    "cut.php": "<?php echo str_repeat('p', 1000); flush(); sleep(20);",
+    "kill.php": "<?php posix_kill(getmypid(), 9);",
+    "half.php": "<?php usleep(400000); echo 'one at a time';",
+    "count.php": "<?php file_put_contents('/run/fpm/count', 'x', FILE_APPEND); $b = file_get_contents('php://input'); file_put_contents('/run/fpm/got', strlen($b) . \"\\n\", FILE_APPEND); echo 'counted';",
+    "up/evil.php": "<?php echo 'ran';",
+    "up/x.jpg": '<?php echo "ran"; ?>',
+    "wp-config.php.bak": "<?php $secret = 'SOURCE';",
+    "x.PHP": "<?php $secret = 'SOURCE';",
+    "x.phtml": "<?php $secret = 'SOURCE';",
+    "a.inc": "<?php $secret = 'SOURCE';",
+    "style.css": "body{}\n",
+}
+
+
+# ---- the host side ----
+
+def driver(argv):
+    tlsweb = os.path.abspath(argv[0])
+    fpm = (argv[1] if len(argv) > 1 else "") or FPM
+    image = argv[2] if len(argv) > 2 else CHECK
+    here = os.path.dirname(os.path.abspath(__file__))
+    tag = f"rwphp4-{os.getpid()}"
+    run = lambda *a, **k: subprocess.run(["docker", *a], check=True, stdout=subprocess.DEVNULL, **k)
+    www, sock = f"{tag}-www", f"{tag}-run"
+    try:
+        run("volume", "create", www)
+        run("volume", "create", sock)
+        mounts = ["-v", f"{www}:/srv", "-v", f"{sock}:/run/fpm"]
+        run("run", "--rm", "--network", "none", *mounts, "-v", f"{here}:/t:ro", image, "python3", "/t/tlsweb_php.py", "files")
+        run("run", "-d", "--name", f"{tag}-fpm", "--network", "none", *mounts, fpm, "sh", "-c",
+            "cp /run/fpm/pools.conf /usr/local/etc/php-fpm.d/zz.conf; rm -f /usr/local/etc/php-fpm.d/www.conf "
+            "/usr/local/etc/php-fpm.d/docker.conf /usr/local/etc/php-fpm.d/zz-docker.conf; exec php-fpm -F")
+        code = subprocess.run(["docker", "run", "--rm", "--name", f"{tag}-web", "--network", "none", *mounts,
+                               "-v", f"{here}:/t:ro", "-v", f"{tlsweb}:/rel/tlsweb:ro", image,
+                               "timeout", "400", "python3", "/t/tlsweb_php.py", "client", "/rel/tlsweb"]).returncode
+        if code:
+            subprocess.run(["docker", "logs", "--tail", "20", f"{tag}-fpm"])
+    finally:
+        for c in (f"{tag}-web", f"{tag}-fpm"):
+            subprocess.run(["docker", "rm", "-f", c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for v in (www, sock):
+            subprocess.run(["docker", "volume", "rm", "-f", v], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return code
+
+
+def files():
+    for name, text in SCRIPTS.items():
+        p = "/srv/www/" + name
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f: f.write(text)
+    os.symlink("/srv/www/hello.php", "/srv/www/link.php")
+    os.makedirs("/srv/files", exist_ok=True)
+    for name, text in {"f.txt": "a file\n", "s.php": "<?php 'SOURCE';", "index.html": "files index\n"}.items():
+        with open("/srv/files/" + name, "w") as f: f.write(text)
+    os.makedirs("/srv/plain", exist_ok=True)
+    for name, text in {"b.html": "second index\n", "x.php": "<?php 'SOURCE';"}.items():
+        with open("/srv/plain/" + name, "w") as f: f.write(text)
+    with open("/run/fpm/pools.conf", "w") as f: f.write(POOLS)
+    os.chmod("/run/fpm", 0o777)
+
+
+# ---- the client side ----
+
+checks = [0, 0]
+
+
+def check(name, ok, detail=""):
+    checks[0 if ok else 1] += 1
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else f" {str(detail)[:300]}"), flush=True)
+
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+ctx.set_alpn_protocols(["http/1.1"])
+
+
+def dial(rcvbuf=None):
+    for _ in range(200):
+        s = socket.socket()
+        s.settimeout(90)
+        if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        try:
+            s.connect(("127.0.0.1", 8443))
+            return ctx.wrap_socket(s, server_hostname=None)
+        except (ConnectionRefusedError, ConnectionResetError):
+            s.close(); time.sleep(.05)
+    raise SystemExit("FAIL server did not listen")
+
+
+class Reply:
+    """One reply read from a connection: status, fields, body; cut: it ended before its framing says."""
+    def __init__(self, t, method="GET", buf=b"", pause=0):
+        self.cut, self.body, self.more, self.eof = False, b"", b"", False
+        self.t, self.buf, self.pause = t, bytearray(buf), pause
+        while b"\r\n\r\n" not in self.buf:
+            if not self.pull(): break
+        h, sep, rest = bytes(self.buf).partition(b"\r\n\r\n")
+        self.head = h
+        self.buf = bytearray(rest)
+        self.code = int(h[9:12]) if h[9:12].isdigit() else 0
+        self.fields = [tuple(x.strip() for x in l.split(b":", 1)) for l in h.split(b"\r\n")[1:]]
+        if not sep: self.cut = True; return
+        cl, te = self.get(b"content-length"), self.get(b"transfer-encoding")
+        if method == "HEAD" or self.code in (204, 304) or self.code < 200: pass
+        elif te == b"chunked": self.chunks()
+        elif cl is not None:
+            while len(self.buf) < int(cl):
+                if not self.pull(): self.cut = True; break
+            self.body = bytes(self.buf[:int(cl)]); self.buf = self.buf[int(cl):]
+        else:
+            while self.pull(): pass
+            self.body = bytes(self.buf); self.buf = bytearray()
+        self.more = bytes(self.buf)
+
+    def pull(self):
+        if self.pause: time.sleep(self.pause)
+        try: d = self.t.recv(65536)
+        except (ssl.SSLError, OSError): d = b""
+        self.eof = not d
+        self.buf += d
+        return bool(d)
+
+    def chunks(self):
+        out, i = [], 0
+        while True:
+            while (j := self.buf.find(b"\r\n", i)) < 0:
+                if not self.pull(): self.cut = True; self.body = b"".join(out); return
+            n = int(self.buf[i:j], 16)
+            while len(self.buf) < j + 2 + n + 2:
+                if not self.pull(): self.cut = True; self.body = b"".join(out); return
+            out.append(bytes(self.buf[j + 2:j + 2 + n])); i = j + 2 + n + 2
+            if n == 0: break
+            if i > 1 << 20: del self.buf[:i]; i = 0
+        self.body = b"".join(out); self.buf = self.buf[i:]
+
+    def get(self, name):
+        v = [x[1] for x in self.fields if x[0].lower() == name]
+        return v[0] if v else None
+
+    def all(self, name): return [x[1] for x in self.fields if x[0].lower() == name]
+
+
+def req(path, method="GET", host="localhost", extra="", body=b"", close=False):
+    cl = f"Content-Length: {len(body)}\r\n" if body or method in ("POST", "PUT") else ""
+    return (f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}{cl}" + ("Connection: close\r\n" if close else "") + "\r\n").encode() + body
+
+
+def ask(path, method="GET", **k):
+    with dial() as t:
+        t.sendall(req(path, method, **k))
+        return Reply(t, method)
+
+
+def chunked(parts, path="/sha.php", host="localhost"):
+    b = b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in parts) + b"0\r\n\r\n"
+    return b, f"POST {path} HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n".encode() + b
+
+
+def rss(pid):
+    with open(f"/proc/{pid}/status") as f:
+        return int(re.search(r"VmRSS:\s+(\d+)", f.read()).group(1))
+
+
+# ---- a stub FastCGI responder ----
+
+def rec(t, b, i=1, pad=0): return struct.pack(">BBHHBB", 1, t, i, len(b), pad, 0) + b + bytes(pad)
+END = rec(3, bytes(8))
+OK = b"Content-Type: text/plain\r\n\r\n"
+
+STUBS = {
+    "good": rec(6, OK + b"stub") + rec(6, b"") + END,
+    "bytes": rec(6, OK + b"in pieces") + rec(6, b"") + END,
+    "badver": b"\x02" + rec(6, OK + b"x")[1:],
+    "badtype": rec(99, b"zz") + rec(6, OK + b"after") + END,
+    "otherid": rec(6, OK + b"x", i=2) + END,
+    "barecr": rec(6, b"X-A: a\rb\r\n\r\nx") + END,
+    "s100": rec(6, b"Status: 100 Continue\r\n\r\n") + END,
+    "s103": rec(6, b"Status: 103 Early\r\n\r\nx") + END,
+    "max": rec(6, OK + b"m" * (65535 - len(OK))) + rec(6, b"n" * 65535, pad=255) + END,
+    "stderr": rec(6, OK) + rec(7, b"e" * 60000) + rec(6, b"after stderr") + END,
+    "stderr2": rec(6, OK) + b"".join(rec(7, b"e" * 60000) for _ in range(5)) + rec(6, b"after stderr") + END,
+    "overload": rec(3, b"\0\0\0\0\x02\0\0\0"),
+    "nohead": rec(6, b"") + END,
+    "eof": b"",
+    "latecut": rec(6, OK + b"half"),
+    "hang": None,
+}
+
+
+def stub(path):
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path); srv.listen(128)
+    held = []
+
+    def one(c):
+        b, params, done = b"", b"", False
+        while not done:
+            d = c.recv(65536)
+            if not d: c.close(); return
+            b += d
+            while len(b) >= 8:
+                n, p = struct.unpack(">HB", b[4:7])
+                if len(b) < 8 + n + p: break
+                if b[1] == 4: params += b[8:8 + n]
+                if b[1] == 5 and n == 0: done = True
+                b = b[8 + n + p:]
+        name = re.search(rb"/([a-z0-9]+)\.php", params).group(1).decode()
+        out = STUBS[name]
+        if out is None: held.append(c); return
+        try:
+            if name == "bytes":
+                for i in range(len(out)): c.sendall(out[i:i + 1]); time.sleep(.002)
+            else: c.sendall(out)
+        except OSError: pass
+        c.close()
+
+    def loop():
+        while True:
+            c, _ = srv.accept()
+            threading.Thread(target=one, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def client(binary):
+    os.makedirs("/config", exist_ok=True); os.makedirs("/certs", exist_ok=True); os.makedirs("/run/stub", exist_ok=True)
+    os.makedirs("/opt/stub", exist_ok=True)
+    for n in STUBS: open(f"/opt/stub/{n}.php", "w").write("<?php")
+    if not os.path.exists("/certs/privkey.pem"):
+        subprocess.run("openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out /certs/privkey.pem && "
+                       "openssl req -x509 -new -key /certs/privkey.pem -subj /CN=localhost -days 2 -out /certs/fullchain.pem",
+                       shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    dead = socket.socket(socket.AF_UNIX); dead.bind("/run/stub/dead.sock"); dead.close()
+    stub("/run/stub/stub.sock")
+    with open("/config/rattle.conf", "w") as f:
+        f.write("server_port 443\nroot /srv/www\nphp /run/fpm/php.sock\nfront / /index.php\nfront /api /api/index.php\n"
+                "static /up\nlocation /files /srv/files\n\n"
+                "host small.example.com\nroot /srv/www\nphp /run/fpm/php.sock\nbody_max 10000\n\n"
+                "host none.example.com\nroot /srv/www\nphp /run/stub/none.sock\n\n"
+                "host dead.example.com\nroot /srv/www\nphp /run/stub/dead.sock\n\n"
+                "host one.example.com\nroot /srv/www\nphp /run/fpm/one.sock\n\n"
+                "host stub.example.com\nroot /opt/stub\nphp /run/stub/stub.sock\n\n"
+                "host plain.example.com\nroot /srv/plain\nindex a.html b.html\n")
+    for _ in range(200):
+        if os.path.exists("/run/fpm/php.sock") and os.path.exists("/run/fpm/one.sock"): break
+        time.sleep(.05)
+    web = subprocess.Popen([binary])
+    try:
+        run(web)
+    finally:
+        check("the server is still running", web.poll() is None, web.returncode)
+        web.kill()
+
+
+def run(web):
+    text = lambda path, **k: ask(path, **k).body
+    # The 64 places at PHP, taken by requests nobody answers: 504 after 60 s, and 503 for one that waits 5 s.
+    hang, waited = [], []
+
+    def hold():
+        t0 = time.time(); r = ask("/hang.php", host="stub.example.com"); hang.append((r.code, time.time() - t0))
+
+    # ---- dispatch ----
+    r = ask("/hello.php")
+    check("a script answers", (r.code, r.body) == (200, b"hello from php"), (r.head, r.body))
+    check("its reply is framed", r.get(b"transfer-encoding") == b"chunked" and r.get(b"content-length") is None, r.head)
+    r = ask("/missing.php"); check("a missing script is 404 from the server", r.code == 404 and b"front" not in r.body, r.body)
+    check("the first .php segment is the script", text("/index.php/a/b") == b"front:/index.php/a/b:/index.php:/a/b", text("/index.php/a/b"))
+    check("a path that names nothing goes to the front script", text("/some/pretty/url?q=1") == b"front:/some/pretty/url?q=1:/index.php:")
+    check("the longest front prefix wins", text("/api/items/3") == b"api:/api/items/3")
+    check("the root's index is index.php", text("/") == b"front:/:/index.php:", text("/"))
+    check("a folder's index is index.php", text("/dir/") == b"dir index")
+    for p in ("/x.PHP", "/wp-config.php.bak", "/x.phtml", "/a.inc", "/link.php", "/up/evil.php", "/up/x.jpg/y.php", "/files/s.php"):
+        r = ask(p); check(f"{p} is 404 without source", r.code == 404 and b"SOURCE" not in r.body and b"ran" != r.body, (r.code, r.body))
+    r = ask("/up/x.jpg"); check("a file under static is sent, not run", (r.code, r.body) == (200, SCRIPTS["up/x.jpg"].encode()), r.head)
+    r = ask("/style.css"); check("a file of the site is a file", (r.code, r.body) == (200, b"body{}\n"), r.head)
+    r = ask("/files/f.txt"); check("a location's file", (r.code, r.body) == (200, b"a file\n"), r.head)
+    r = ask("/files/"); check("a location's index is not PHP", (r.code, r.body) == (200, b"files index\n"), r.head)
+    r = ask("/", host="plain.example.com"); check("the second index name", (r.code, r.body) == (200, b"second index\n"), (r.head, r.body))
+    r = ask("/style.css", "POST", body=b"x"); check("POST to a file is 405", r.code == 405, r.head)
+    for m in ("OPTIONS", "DELETE", "PUT", "PATCH", "PROPFIND"):
+        r = ask("/method.php", m); check(f"{m} reaches PHP", (r.code, r.body) == (200, m.encode()), r.head)
+    r = ask("/method.php", "HEAD"); check("HEAD has PHP's fields and no body", r.code == 200 and r.get(b"x-method") == b"HEAD" and not r.more, r.head)
+    r = ask("/method.php", "TRACE"); check("TRACE does not reach PHP", r.code != 200 and b"TRACE" not in r.body, r.head)
+
+    # ---- params ----
+    e = json.loads(text("/env.php/in%20fo?a=1&b=%32", extra="Proxy: evil\r\nX-Two: 1\r\nX-Two: 2\r\nCookie: k=v\r\nContent-Type: text/x\r\n"))
+    want = {"SCRIPT_FILENAME": "/srv/www/env.php", "SCRIPT_NAME": "/env.php", "PATH_INFO": "/in fo", "QUERY_STRING": "a=1&b=%32",
+            "REQUEST_URI": "/env.php/in%20fo?a=1&b=%32", "DOCUMENT_ROOT": "/srv/www", "SERVER_NAME": "localhost", "SERVER_PORT": "443",
+            "SERVER_PROTOCOL": "HTTP/1.1", "REMOTE_ADDR": "127.0.0.1", "SERVER_ADDR": "127.0.0.1", "HTTPS": "on", "REQUEST_METHOD": "GET",
+            "GATEWAY_INTERFACE": "CGI/1.1", "HTTP_HOST": "localhost", "HTTP_COOKIE": "k=v"}
+    for k, v in want.items(): check(f"param {k}", e.get(k) == v, e.get(k))
+    check("param REMOTE_PORT", e.get("REMOTE_PORT", "").isdigit() and int(e["REMOTE_PORT"]) > 1023, e.get("REMOTE_PORT"))
+    check("no HTTP_PROXY", "HTTP_PROXY" not in e)
+    check("two fields of one name", e.get("HTTP_X_TWO") in ("1, 2", "1,2"), e.get("HTTP_X_TWO"))
+    check("no CONTENT_TYPE without content", e.get("CONTENT_TYPE", "") == "" and "HTTP_CONTENT_TYPE" not in e, e.get("CONTENT_TYPE"))
+    e = json.loads(text("/env.php", method="POST", body=b"abc", extra="Content-Type: text/x\r\n"))
+    check("CONTENT_TYPE and CONTENT_LENGTH with content", (e.get("CONTENT_TYPE"), e.get("CONTENT_LENGTH")) == ("text/x", "3"), (e.get("CONTENT_TYPE"), e.get("CONTENT_LENGTH")))
+
+    # ---- bodies ----
+    sums = lambda b: b"%d:%s:%d" % (len(b), hashlib.sha256(b).hexdigest().encode(), len(b))
+    for n in (0, 1, 16383, 16384, 16385, 1 << 20, 8 << 20):
+        b = os.urandom(n); r = ask("/sha.php", "POST", body=b)
+        check(f"a body of {n} bytes", (r.code, r.body) == (200, sums(b)), (r.head, r.body))
+    b = os.urandom(100 << 20); r = ask("/sha.php", "POST", body=b)
+    check("a body of 100 MiB", (r.code, r.body) == (200, sums(b)), (r.head, r.body))
+    check("the server held little of it", rss(web.pid) < 40000, rss(web.pid))
+    b = os.urandom(20000)
+    with dial() as t:
+        q = req("/sha.php", "POST", body=b)
+        for i in range(0, len(q), 997): t.sendall(q[i:i + 997]); time.sleep(.001)
+        check("a body in small pieces", Reply(t).body == sums(b))
+    # Chunked (D14, O5): at most 16384 bytes as sent, framing included.
+    whole = {}
+    for n in range(16300, 16384):
+        size = len(chunked([b"z" * n])[0])
+        whole[size] = n
+    cases = [("small", [b"hello ", b"chunks"]), ("empty", []), ("of 16384 bytes as sent", [b"z" * whole[16384]])]
+    for name, parts in cases:
+        wire, q = chunked(parts); b = b"".join(parts)
+        with dial() as t: t.sendall(q); r = Reply(t)
+        check(f"a chunked body, {name}", (r.code, r.body) == (200, sums(b)), (len(wire), r.head, r.body))
+    wire, q = chunked([b"z" * (whole[16384] + 1)])
+    with dial() as t: t.sendall(q); r = Reply(t)
+    check("a chunked body of 16385 bytes as sent is 411", len(wire) == 16385 and r.code == 411, (len(wire), r.head))
+    _, q = chunked([b"z" * 10001], host="small.example.com")
+    with dial() as t: t.sendall(q); r = Reply(t)
+    check("a chunked body over body_max is 413", r.code == 413, r.head)
+    _, q = chunked([b"z" * 10000], host="small.example.com")
+    with dial() as t: t.sendall(q); r = Reply(t)
+    check("a chunked body of body_max bytes", r.code == 200, r.head)
+    r = ask("/count.php", "POST", host="small.example.com", body=b"z" * 10001)
+    check("a body over body_max is 413 and PHP sees nothing", r.code == 413 and not os.path.exists("/run/fpm/count"), r.head)
+    # A client cut mid-body: PHP never gets a complete request.
+    with dial() as t:
+        t.sendall(b"POST /count.php HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\n" + b"z" * 50000); time.sleep(.3)
+    time.sleep(.5)
+    got = open("/run/fpm/got").read().split() if os.path.exists("/run/fpm/got") else []
+    check("a body cut short is never whole at PHP", "100000" not in got, got)
+    r = ask("/noread.php", "POST", body=b"z" * (4 << 20))
+    check("a script that answers without reading", r.code == 200 and r.body == b"did not read", (r.head, r.body))
+    with dial() as t:
+        t.sendall(b"POST /sha.php HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000\r\nExpect: 100-continue\r\n\r\n")
+        r = Reply(t); check("100 when PHP is there", r.code == 100, r.head)
+        t.sendall(b"y" * 20000); r = Reply(t, buf=r.more)
+        check("then the reply", (r.code, r.body) == (200, sums(b"y" * 20000)), (r.head, r.body))
+    with dial() as t:
+        t.sendall(b"POST /sha.php HTTP/1.1\r\nHost: none.example.com\r\nContent-Length: 20000\r\nExpect: 100-continue\r\n\r\n")
+        r = Reply(t); check("no 100 when PHP is down: 502", r.code == 502, r.head)
+
+    # ---- backpressure ----
+    r = ask("/slowread.php", "POST", body=b"z" * (32 << 20))
+    check("PHP reading slowly gets it all", r.body == str(32 << 20).encode(), (r.head, r.body))
+    with dial(rcvbuf=4096) as t:
+        t.sendall(req("/big.php")); time.sleep(1); held = rss(web.pid); r = Reply(t)
+    check("a slow reader gets 32 MiB", r.code == 200 and len(r.body) == 32 << 20 and not r.cut
+          and r.body == b"".join(bytes([97 + i % 26]) * 1048576 for i in range(32)), (r.head, len(r.body)))
+    check("the server did not hold it", held < 40000 and rss(web.pid) < 40000, (held, rss(web.pid)))
+
+    # ---- replies ----
+    r = ask("/drip.php"); check("300 flushes", r.body == b"".join(b"%d," % i for i in range(300)) and not r.cut, r.body[-40:])
+    r = ask("/status.php"); check("PHP's status", (r.code, r.get(b"x-test"), r.body) == (404, b"one", b"not here"), r.head)
+    r = ask("/redirect.php"); check("Location gives 302", (r.code, r.get(b"location")) == (302, b"https://rattle-web.example.com/new"), r.head)
+    r = ask("/local.php"); check("a local Location", (r.code, r.get(b"location")) == (302, b"/elsewhere"), r.head)
+    r = ask("/fields.php")
+    check("three Set-Cookie", [c[:4] for c in r.all(b"set-cookie")] == [b"a=1", b"b=2", b"c=3"] or len(r.all(b"set-cookie")) == 3, r.head)
+    check("fields PHP may not set", r.get(b"x-keep") == b"yes" and r.get(b"te") is None and r.get(b"trailer") is None and r.get(b"upgrade") is None
+          and r.get(b"keep-alive") is None and r.get(b"proxy-connection") is None and b"2001" not in r.head and r.all(b"server") != [b"php"]
+          and r.all(b"strict-transport-security") != [b"max-age=1"] and r.all(b"transfer-encoding") == [b"chunked"], r.head)
+    with dial() as t:
+        t.sendall(req("/clen.php")); r = Reply(t)
+        check("PHP's exact Content-Length", (r.code, r.get(b"content-length"), r.body) == (200, b"5", b"hello") and r.get(b"transfer-encoding") is None, r.head)
+        t.sendall(req("/hello.php")); r = Reply(t, buf=r.more); check("the connection is kept", r.body == b"hello from php", r.head)
+    r = ask("/clen_short.php"); check("a body shorter than its Content-Length is cut", r.cut, (r.head, r.body))
+    r = ask("/clen_long.php"); check("a body longer than its Content-Length from the start is 502", r.code == 502, (r.head, r.body, r.more))
+    r = ask("/clen_late.php"); check("one that grows longer later: none sent past it", r.code == 200 and r.body == b"abc" and not r.more, (r.head, r.body, r.more))
+    r = ask("/clen_two.php"); check("two Content-Length values are 502", r.code == 502, r.head)
+    r = ask("/head16k.php?n=15000"); check("a header block under 16 KiB", r.code == 200 and len(r.get(b"x-big") or b"") == 15000, r.head[:200])
+    r = ask("/head16k.php?n=16400"); check("a header block over 16 KiB is 502", r.code == 502, r.head[:200])
+    for n in (204, 304):
+        with dial() as t:
+            t.sendall(req(f"/n{n}.php") + req("/hello.php")); r = Reply(t); s = Reply(t, buf=r.more)
+        check(f"{n} has no body", r.code == n and r.get(b"transfer-encoding") is None and s.body == b"hello from php", (r.head, s.head))
+        check(f"{n} has no Content-Length", n == 304 or r.get(b"content-length") is None, r.head)
+    with dial() as t:
+        t.sendall(req("/hello.php") + req("/style.css") + req("/sha.php", "POST", body=b"abc") + req("/dir/", close=True))
+        out, buf = [], b""
+        for _ in range(4): r = Reply(t, buf=buf); buf = r.more; out.append(r.body)
+    check("four requests sent at once, answered in order", out == [b"hello from php", b"body{}\n", sums(b"abc"), b"dir index"], out)
+    r = ask("/hello.php", close=True); check("Connection: close", r.get(b"connection") == b"close" and not r.more, r.head)
+    with dial() as t:
+        t.sendall(b"GET /hello.php HTTP/1.0\r\nHost: localhost\r\n\r\n"); r = Reply(t)
+    check("HTTP/1.0 gets no chunks", r.get(b"transfer-encoding") is None and r.body == b"hello from php" and r.eof, (r.head, r.body))
+
+    # ---- failures ----
+    r = ask("/hello.php", host="none.example.com"); check("no socket is 502", r.code == 502, r.head)
+    r = ask("/hello.php", host="dead.example.com"); check("a socket nobody listens on is 502", r.code == 502, r.head)
+    r = ask("/style.css", host="none.example.com"); check("files are served without PHP", r.body == b"body{}\n", r.head)
+    r = ask("/sleep.php", host="one.example.com"); check("PHP killed before any output is 502", r.code == 502, r.head)
+    r = ask("/cut.php", host="one.example.com"); check("PHP killed after some output: the reply is cut", r.code == 200 and r.cut, (r.head, r.body))
+    r = ask("/kill.php"); check("PHP that dies is 502", r.code == 502, r.head)
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(ask("/half.php", host="one.example.com").body)) for _ in range(6)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    check("one PHP worker serves six clients", out == [b"one at a time"] * 6, out)
+
+    # ---- the stub ----
+    s = lambda n: ask(f"/{n}.php", host="stub.example.com")
+    r = s("good"); check("stub: a good reply", (r.code, r.body) == (200, b"stub"), r.head)
+    r = s("bytes"); check("stub: byte by byte", (r.code, r.body) == (200, b"in pieces"), (r.head, r.body))
+    for n in ("badver", "barecr", "s100", "s103", "nohead", "eof"):
+        r = s(n); check(f"stub: {n} is 502", r.code == 502, (r.head, r.body))
+    r = s("otherid"); check("stub: another request's record is not the reply", r.body != b"x", (r.head, r.body))
+    r = s("badtype"); check("stub: an unknown record type", r.code == 502 or r.body == b"after", (r.head, r.body))
+    r = s("max"); check("stub: records of 65535 bytes", len(r.body) == 2 * 65535 - len(OK) and not r.cut, (r.head, len(r.body)))
+    r = s("stderr"); check("stub: STDERR under 64 KiB is dropped", r.body == b"after stderr" and not r.cut, (r.head, r.body))
+    r = s("stderr2"); check("stub: STDERR over 64 KiB cuts the reply", r.cut or r.code == 502, (r.head, r.body))
+    r = s("overload"); check("stub: OVERLOADED is 503", r.code == 503, r.head)
+    r = s("latecut"); check("stub: an end without END_REQUEST cuts the reply", r.cut, (r.head, r.body))
+
+    # ---- HTTP/2 has no PHP yet (P5): no source over it ----
+    c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c2.check_hostname = False; c2.verify_mode = ssl.CERT_NONE; c2.set_alpn_protocols(["h2"])
+    with c2.wrap_socket(socket.create_connection(("127.0.0.1", 8443), timeout=10), server_hostname=None) as t:
+        path = b"/hello.php"
+        hp = b"\x82\x87\x04" + bytes([len(path)]) + path + b"\x01\x09localhost"
+        t.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\0\0\0\4\0\0\0\0\0" + len(hp).to_bytes(3, "big") + b"\1\5\0\0\0\1" + hp)
+        t.settimeout(2); b = b""
+        try:
+            while d := t.recv(65536): b += d
+        except OSError: pass
+    st = None
+    while len(b) >= 9:
+        n = int.from_bytes(b[:3], "big")
+        if b[3] == 1: st = b[9]
+        b = b[9 + n:]
+    check("HTTP/2: a script is 404 (:status index 13), never its source", st == 0x8d, st)
+
+    # ---- the 64 places, the 5 s wait and the 60 s limit ----
+    ts = [threading.Thread(target=hold) for _ in range(64)]
+    for t in ts: t.start()
+    time.sleep(2)
+    t0 = time.time(); r = ask("/hello.php"); w = time.time() - t0
+    check("no place at PHP: 503 after 5 s", r.code == 503 and 4 <= w <= 9, (r.code, w))
+    t0 = time.time(); r = ask("/style.css"); check("files go on meanwhile", r.body == b"body{}\n" and time.time() - t0 < 1, r.head)
+    t0 = time.time(); r = ask("/missing.php"); check("so do the server's own replies", r.code == 404 and time.time() - t0 < 1, r.head)
+    for t in ts: t.join()
+    check("a silent PHP is 504 after 60 s", len(hang) == 64 and all(c == 504 and 58 <= w <= 70 for c, w in hang), sorted(hang)[:3] + sorted(hang)[-3:])
+    r = ask("/hello.php"); check("the places are free again", r.body == b"hello from php", r.head)
+    fds = os.listdir(f"/proc/{web.pid}/fd")
+    check("no descriptor is left behind", len(fds) < 40, len(fds))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a: raise SystemExit(__doc__)
+    if a[0] == "files": files(); raise SystemExit
+    if a[0] == "client":
+        client(a[1]); print(f"{checks[0]} passed, {checks[1]} failed"); raise SystemExit(1 if checks[1] else 0)
+    raise SystemExit(driver(a))

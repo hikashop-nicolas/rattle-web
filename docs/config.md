@@ -60,10 +60,9 @@ is at most 255 bytes.
 
 ## PHP sites (PHP-PLAN.md)
 
-Not served yet: until PHP-PLAN.md phase P4 is complete, the server reads and checks these lines, then
-refuses to start when a site has a `php` line or more than one `index` name (`php and several index names are
-not served yet`), so no script's source is ever sent as a file. `server_port` alone is accepted. This section
-is the format they will have.
+Served over HTTP/1.1. HTTP/2 does not reach PHP yet (PHP-PLAN.md phase P5): over HTTP/2 every request to a site
+with a `php` line, or with more than one `index` name, is a 404, its files included, so no script's source is ever sent
+as a file.
 
 A site block is the default site (the lines before the first `host` line) or a `host` block. In each:
 

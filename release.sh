@@ -41,7 +41,7 @@ empty_certs=" tlsweb_ticketkey "
 # Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites"
-not_alone=" tlsweb_h2cases tlsweb_sni_certs "
+not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
 h2image=$H2_IMAGE
@@ -73,7 +73,7 @@ tc_images "$work/snap"
 tc_volume
 flags=("${tc_flags[@]}")
 pkgs=(http tls tlsweb); [[ -d "$work/snap/h2" ]] && pkgs+=(h2)
-# FastCGI library: verdict build only; its PHP-FPM test waits for tlsweb integration (FCGI-PLAN.md F7).
+# FastCGI library, which tlsweb uses for PHP.
 [[ -d "$work/snap/fcgi" ]] && pkgs+=(fcgi)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
@@ -164,6 +164,14 @@ fi
 # A certificate per site by server_name (HOSTS-PLAN.md H9 to H13): openssl s_client and curl, HTTP/1.1 and HTTP/2.
 [[ -f "$work/snap/tests/tlsweb_sni_certs.py" ]] || bad "tests/tlsweb_sni_certs.py missing at $rev"
 suite tlsweb_sni_certs tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/tlsweb_sni_certs.py /rel/tlsweb
+# PHP (PHP-PLAN.md P4): tlsweb and a real PHP-FPM, pinned by digest in the test, two containers sharing a socket.
+[[ -f "$work/snap/tests/tlsweb_php.py" ]] || bad "tests/tlsweb_php.py missing at $rev"
+if python3 "$work/snap/tests/tlsweb_php.py" "$dir/tlsweb" "" "$image" > "$dir/logs/tlsweb_php.log" 2>&1; then
+    note "suite tlsweb_php: pass ($(grep -c '^PASS' "$dir/logs/tlsweb_php.log" || true) passed, 0 failed) on tlsweb, logs/tlsweb_php.log"
+else
+    bad "suite tlsweb_php: $(grep -c '^FAIL' "$dir/logs/tlsweb_php.log" || true) failed on tlsweb, logs/tlsweb_php.log"
+    grep -E '^FAIL|Error|Traceback' "$dir/logs/tlsweb_php.log" | head -5 || true
+fi
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.
@@ -185,7 +193,7 @@ fi
 
 # Every field must be there before the evidence counts.
 for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 controls_summary \
-         "suite smoke" "suite conformance" "suite tlsweb_h2" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite tlsweb_php" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
     grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
 done
 if [[ $fail -ne 0 ]]; then
