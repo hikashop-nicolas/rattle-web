@@ -1,5 +1,6 @@
 """tlsweb serving several sites by host name (HOSTS-PLAN.md): host lines in rattle.conf, names matched
-without case and without the port, the default site for the built-in names, 421 for any other name,
+without case, without the port and without one final dot, the default site for the built-in names (unless
+a host site is given one), no cap on sites, names or locations, 421 for any other name,
 traversal attempts per site, locations inside a site, pieces of a large file of a host site, and bad
 configs refused with their line. HTTP/1.1; tests/h2_hosts_sites.py has the HTTP/2 side. Not run by check.sh.
 
@@ -93,7 +94,9 @@ try:
               (b"localhost", b"/", b"default index\n"), (b"localhost:8443", b"/only-default.txt", b"default only\n"),
               (b"rattle-web.example.com", b"/", b"default index\n"), (b"RATTLE-WEB.example.com:8443", b"/", b"default index\n"),
               (b"a.example.com", b"/docs/x.txt", b"a docs x\n"), (b"a.example.com", b"/docs/", b"a docs index\n"),
-              (b"localhost", b"/docs/x.txt", b"default docs x\n"), (b"a.example.com", b"/do%63s/x.txt", b"a docs x\n")]
+              (b"localhost", b"/docs/x.txt", b"default docs x\n"), (b"a.example.com", b"/do%63s/x.txt", b"a docs x\n"),
+              # One final dot is the DNS root's (H17): the same name.
+              (b"a.example.com.", b"/", b"a index\n"), (b"B.example.org.:8443", b"/", b"b home\n"), (b"localhost.", b"/", b"default index\n")]
     for h, p, want in served:
         r = ask(get(h, p))
         check("serves %s %s" % (h.decode(), p.decode()), code(r) == b"200" and body_of(r) == want and only(r, want), head_of(r) + b" " + body_of(r)[:30])
@@ -104,7 +107,7 @@ try:
         r = ask(get(h, p))
         check("absolute form names the site: " + p.decode(), code(r) == b"200" and body_of(r) == want, head_of(r))
     for h in [b"example.com", b"c.example.com", b"example.org", b"a.example.org", b"b.example.com", b"xa.example.com",
-              b"a.example.com.", b"www.b.example.org", b"127.0.0.1:8443", b"[::1]:8443"]:
+              b"www.b.example.org", b"127.0.0.1:8443", b"[::1]:8443"]:
         r = ask(get(h, b"/"))
         check("421 for " + h.decode(), code(r) == b"421" and only(r, []), head_of(r))
     r = ask(get(b"localhost", b"https://c.example.org/"))
@@ -153,15 +156,39 @@ try:
 finally:
     srv.kill(); srv.wait()
 
-# 16 host sites with 8 names each start; the last name of the last one answers.
-for i in range(17): os.makedirs("/srv/h/%d" % i, exist_ok=True)
-write("/srv/h/15/index.html", b"h15\n")
-sixteen = "root /srv/site\n" + "".join("host " + " ".join("n%d.s%d.example.com" % (j, i) for j in range(8)) + "\nroot /srv/h/%d\n" % i for i in range(16))
-conf(sixteen)
+# No cap (H18): 40 host sites of 12 names and a wildcard each, 100 locations; the last ones answer.
+for i in range(40): os.makedirs("/srv/h/%d" % i, exist_ok=True)
+write("/srv/h/39/index.html", b"h39\n")
+many = ("root /srv/site\n" + "".join("location /d%d /srv/h/0\n" % k for k in range(40))
+        + "".join("host " + " ".join("n%d.s%d.example.com" % (j, i) for j in range(12)) + " *.w%d.example.com\nroot /srv/h/%d\n" % (i, i)
+                  for i in range(40))
+        + "".join("location /m%d /srv/h/39/m%d\n" % (k, k) for k in range(60)))
+for k in range(60): os.makedirs("/srv/h/39/m%d" % k, exist_ok=True)
+conf(many)
 srv = subprocess.Popen([BIN])
 try:
-    r = ask(get(b"N7.S15.example.com", b"/"))
-    check("16 host sites of 8 names start", code(r) == b"200" and body_of(r) == b"h15\n", head_of(r))
+    r = ask(get(b"N11.S39.example.com", b"/"))
+    check("40 host sites of 13 names start", code(r) == b"200" and body_of(r) == b"h39\n", head_of(r))
+    r = ask(get(b"any.w39.example.com", b"/"))
+    check("the last site's wildcard answers", code(r) == b"200" and body_of(r) == b"h39\n", head_of(r))
+    write("/srv/h/39/m59/f.txt", b"h39 m59\n")
+    r = ask(get(b"n0.s39.example.com", b"/m59/f.txt"))
+    check("the 100th location answers", code(r) == b"200" and body_of(r) == b"h39 m59\n", head_of(r))
+    r = ask(get(b"n12.s39.example.com", b"/"))
+    check("a name no site holds is still 421", code(r) == b"421", head_of(r))
+finally:
+    srv.kill(); srv.wait()
+
+# A built-in name given to a host site (H19): that site serves it; the other built-in name stays the default's.
+conf("root /srv/site\nhost localhost a.example.com\nroot /srv/a\n")
+srv = subprocess.Popen([BIN])
+try:
+    r = ask(get(b"localhost:8443", b"/"))
+    check("localhost given to a host site", code(r) == b"200" and body_of(r) == b"a index\n", head_of(r))
+    r = ask(get(b"rattle-web.example.com", b"/"))
+    check("the other built-in name stays the default site's", code(r) == b"200" and body_of(r) == b"default index\n", head_of(r))
+    r = ask(b"GET / HTTP/1.0\r\n\r\n")
+    check("no Host, no server_name: the default site", code(r) == b"200" and body_of(r) == b"default index\n", head_of(r))
 finally:
     srv.kill(); srv.wait()
 
@@ -172,14 +199,12 @@ def refused(name, text, line, reason):
     check("refused config: " + name, p.returncode == 27 and want in p.stderr, p.stderr)
 
 base = "root /srv/site\n"
-refused("17 host sites", sixteen + "host x.example.com\nroot /srv/h/16\n", 34, "host: at most 16")
-refused("9 names", base + "host " + " ".join("n%d.example.com" % j for j in range(9)) + "\nroot /srv/a\n", 2, "host: expected one to 8 names")
-refused("no name", base + "host\nroot /srv/a\n", 2, "host: expected one to 8 names")
+refused("no name", base + "host\nroot /srv/a\n", 2, "host: expected a name")
 refused("name twice on a line", base + "host a.example.com A.example.com\nroot /srv/a\n", 2, "host: name given twice")
 refused("name twice across sites", base + "host a.example.com\nroot /srv/a\nhost b.example.org a.EXAMPLE.com\nroot /srv/b\n", 4, "host: name given twice")
-refused("built-in name localhost", base + "host localhost\nroot /srv/a\n", 2, "host: name given twice")
-refused("built-in name rattle-web.example.com", base + "host Rattle-Web.example.com\nroot /srv/a\n", 2, "host: name given twice")
-for bad in ["*.example.com", "a_b.example.com", "a.example.com:8443", "a.example.com.", ".a.example.com", "a..example.com",
+refused("built-in name in two sites", base + "host localhost\nroot /srv/a\nhost LOCALHOST\nroot /srv/b\n", 4, "host: name given twice")
+refused("wildcard twice", base + "host *.w.example.com\nroot /srv/a\nhost *.W.Example.com\nroot /srv/b\n", 4, "host: name given twice")
+for bad in ["*", "*.", "**.example.com", "*example.com", "a.*.example.com", "*.*.example.com", "*.example.com.", "a_b.example.com", "a.example.com:8443", "a.example.com.", ".a.example.com", "a..example.com",
             "-a.example.com", "a-.example.com", "a" * 64 + ".example.com", "a/b.example.com"]:
     refused("bad name " + bad[:20], base + "host " + bad + "\nroot /srv/a\n", 2, "host: a name is letters, digits, '-' and '.'")
 refused("site without root, then another", base + "host a.example.com\nindex a.txt\n\nhost b.example.org\nroot /srv/b\n", 2, "host: the site has no root")
@@ -190,8 +215,6 @@ refused("location of a site does not open", base + "host a.example.com\nroot /sr
 refused("default root missing", "host a.example.com\nroot /srv/a\n", 0, "root is missing")
 refused("root twice in a site", base + "host a.example.com\nroot /srv/a\nroot /srv/b\n", 4, "directive given twice")
 refused("prefix twice in a site", base + "host a.example.com\nroot /srv/a\nlocation /d /srv/adocs\nlocation /d /srv/ddocs\n", 5, "location: prefix given twice")
-refused("65 locations across sites", base + "".join("location /m%d /srv/h/0\n" % i for i in range(40)) + "host a.example.com\nroot /srv/a\n"
-        + "".join("location /m%d /srv/h/1\n" % i for i in range(25)), 68, "location: at most 64")
 refused("unknown directive in a site", base + "host a.example.com\nroot /srv/a\nlisten 80\n", 4, "unknown directive")
 os.remove("/config/rattle.conf")
 sys.exit(fail)

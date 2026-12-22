@@ -7,13 +7,13 @@ from native.List use get_or, length-append
 from Rattle.std.specs.System.Linux use is_string, ends_at_first_zero
 from std.List use append-nil, append_assoc
 from std.Path use ap, sym, ◌∙◌
-from Rattle.http.specs use lower, ieq, known, allows, site_host, in_names, w_site, w_localhost
+from Rattle.http.specs use lower, ieq, known, allows, site_host, in_names, w_site, w_localhost, trim_dot, wild, wmatch, nmatch, gfind, glook, gix, find
 from Rattle.http.specs.Site use clean, good, bump, words, seg_byte, seg_bytes, seg_ok, all_ok, pscan, map_path, rjoin, rel, hexv,
     Cf, conf, cscan, conf_line, c0, need_root, dflt_index, w_index_html, path_ok, psegs, site_segs,
-    locs_ok, nodup_from, has_pre, pre_ok, max_locs, Lc, Loc, segpre, longer, bscan, best, route, lopen, blen, bdir, tpath,
+    locs_ok, nodup_from, has_pre, pre_ok, Lc, Loc, segpre, longer, bscan, best, route, lopen, blen, bdir, tpath,
     target, sinf, Info, Bk, Hs, b_root, b_index, b_loc, blk, d_blk, bk_ok, bk_done, hs_ok, nlocs, all_names, dflt_ix, close,
     d_host2, d_host, low, lows, hs0, fail, d_words, fresh, nd_names, ldh, lscan, names_ok, conf_good, host_line, d_cert, cert_ok, nohost, end_host,
-    Ht, pick_in, pick, hroute, ht_names, site_ix, sview, cert_file, w_privkey, w_fullchain
+    Ht, hname, nfind, hpick, hfind, pick, hlook, hroute, ht_names, ht_flat, site_ix, sview, cert_file, w_privkey, w_fullchain, hname_ok, name_ok
 
 -- ---- The path filter gives safe segments only (path-safe) ----
 
@@ -81,7 +81,7 @@ b_index-ok k w g = (grind (g), grind)
 
 pub b_loc-ok : (k : Bk) (n nl : ℕ) (w : List (List ℕ)) → bk_ok k ≡ true
     → (bk_ok (b_loc k n nl w).1 ≡ true)
-      × (eqb (b_loc k n nl w).0 0 ≡ true → (length (b_loc k n nl w).1.4 ≡ length k.4 + 1) × (nl < max_locs))
+      × (eqb (b_loc k n nl w).0 0 ≡ true → length (b_loc k n nl w).1.4 ≡ length k.4 + 1)
       × (eqb (b_loc k n nl w).0 0 ≡ false → (b_loc k n nl w).1 ≡ k)
 b_loc-ok k n nl w g =
     let x : Lc = (get_or w 1 [], get_or w 2 [], n) in
@@ -98,7 +98,7 @@ d_blk-good s w g =
     grind (g, R.0, R.1, I.0, I.1, L.0, L.1, L.2)
 
 pub hs_ok-snoc : (xs : List Hs) (h : Hs) → hs_ok xs ≡ true
-    → (ltb 0 (length h.0) && leb (length h.0) 8 && names_ok h.0 && bk_done h.2 && cert_ok h.3) ≡ true → hs_ok (xs ++ [ h ]) ≡ true
+    → (ltb 0 (length h.0) && names_ok h.0 && bk_done h.2 && cert_ok h.3) ≡ true → hs_ok (xs ++ [ h ]) ≡ true
 hs_ok-snoc [] h a b = grind (b)
 hs_ok-snoc (y ∷ ys) h a b = grind (a, hs_ok-snoc ys h (grind (a)) b)
 
@@ -167,7 +167,7 @@ nd-app seen (x ∷ xs) ys = grind (nd-app (seen ++ [ x ]) xs ys, append_assoc se
 
 pub fresh-nd : (seen ns : List (List ℕ)) → fresh seen ns ≡ nd_names seen (lows ns)
 fresh-nd seen [] = refl
-fresh-nd seen (n ∷ ns) = grind (fresh-nd (seen ++ [ low n ]) ns, known-low seen n)
+fresh-nd seen (n ∷ ns) = grind (fresh-nd (seen ++ [ low n ]) ns, in_names-low seen n)
 
 pub ldh-low : (c : ℕ) → (ldh (lower c) ≡ ldh c) × (eqb (lower c) 46 ≡ eqb c 46) × (eqb (lower c) 45 ≡ eqb c 45)
 ldh-low c = (grind, grind, grind)
@@ -176,9 +176,17 @@ pub lscan-low : (r : List ℕ) (k : ℕ) (d : Bool) → lscan (low r) k d ≡ ls
 lscan-low [] k d = refl
 lscan-low (c ∷ r) k d = let X = ldh-low c in grind (X.0, X.1, X.2, lscan-low r 0 false, lscan-low r (k + 1) (eqb c 45))
 
+pub name_ok-low : (n : List ℕ) → name_ok (low n) ≡ name_ok n
+name_ok-low n = grind (length-low n, lscan-low n 0 false)
+
+pub hname_ok-low : (n : List ℕ) → hname_ok (low n) ≡ hname_ok n
+hname_ok-low [] = refl
+hname_ok-low (a ∷ []) = grind (name_ok-low (a ∷ []))
+hname_ok-low (a ∷ b ∷ r) = grind (name_ok-low (a ∷ b ∷ r), name_ok-low r, length-low r)
+
 pub names_ok-lows : (ns : List (List ℕ)) → names_ok (lows ns) ≡ names_ok ns
 names_ok-lows [] = refl
-names_ok-lows (n ∷ ns) = grind (names_ok-lows ns, length-low n, lscan-low n 0 false)
+names_ok-lows (n ∷ ns) = grind (names_ok-lows ns, hname_ok-low n)
 
 pub length-lows : (ns : List (List ℕ)) → length (lows ns) ≡ length ns
 length-lows [] = refl
@@ -224,9 +232,9 @@ pub c0-good : good c0 ≡ true
 c0-good = refl
 
 -- Headline (conf-ok): an accepted config (error 0) has, in the default site and every host site, a root
--- that is an absolute path of safe segments, a safe index and safe locations without a prefix twice; at
--- most 64 locations in all and 16 host sites; every host site 1 to 8 good names, and no name twice or
--- built in, as requests compare them.
+-- that is an absolute path of safe segments, a safe index and safe locations without a prefix twice; every
+-- host site at least one good name (a DNS name or a one-level wildcard), and no name twice, as requests
+-- compare them. There is no cap on sites, names or locations (H18): the 64 KiB file bounds them.
 pub conf-ok : (b : List ℕ) → eqb (conf b).1 0 ≡ true → conf_good (conf b) ≡ true
 conf-ok b e = go (ltb 65536 (length b)) refl
   where
@@ -513,46 +521,62 @@ route-plain root q index = go (seg_ok index) refl (map_path q) refl
 pub sinf-plain : (inf : Info) → sinf false inf ≡ inf
 sinf-plain inf = refl
 
--- ---- The site of a host name (HOSTS-PLAN.md H2): headline 1 ----
+-- ---- The site of a host name (HOSTS-PLAN.md H2, H16, H17, H19): headline 1 ----
 
 -- With no configured name, the hosts the server answers for are today's (H3).
 pub known-nil : (h : List ℕ) → known [] h ≡ site_host h
 known-nil h = grind
 
--- An empty or built-in name goes to the default site.
-pub hroute-builtin : (root : ℕ) (index : List ℕ) (locs : List Loc) (hs : List Ht) (h q : List ℕ) → site_host h ≡ true
-    → hroute root index locs hs h q ≡ route root locs q index
-hroute-builtin root index locs hs h q e = grind (e)
+pub allows-nil : (h : List ℕ) → allows [] h ≡ site_host (trim_dot h)
+allows-nil h = refl
 
 -- Headline 3, the routing half: without host sites every request goes to the default site, as before.
 pub hroute-plain : (root : ℕ) (index : List ℕ) (locs : List Loc) (h q : List ℕ) → hroute root index locs [] h q ≡ route root locs q index
 hroute-plain root index locs h q = grind
 
+-- The route is the chosen site's: a host site's, or the default site's when none is chosen.
+pub hroute-pick : (root : ℕ) (index : List ℕ) (locs : List Loc) (hs : List Ht) (h q : List ℕ)
+    → ((x : Ht) → pick hs h ≡ Some x → hroute root index locs hs h q ≡ route x.1 x.3 q x.2)
+      × (pick hs h ≡ None → hroute root index locs hs h q ≡ route root locs q index)
+hroute-pick root index locs hs h q = (λ x e. grind (e), λ e. grind (e))
+
 pub in_names-app : (xs ys : List (List ℕ)) (h : List ℕ) → in_names (xs ++ ys) h ≡ (in_names xs h || in_names ys h)
 in_names-app [] ys h = refl
 in_names-app (x ∷ xs) ys h = grind (in_names-app xs ys h)
 
--- The host site chosen holds the name.
-pub pick_in-holds : (hs : List Ht) (h : List ℕ) (x : Ht) → pick_in hs h ≡ Some x → in_names x.0 h ≡ true
-pick_in-holds [] h x e = absurd (grind (e))
-pick_in-holds (y ∷ ys) h x e = go (in_names y.0 h) refl (pick_in-holds ys h x)
+pub nfind-app : (w : Bool) (xs ys : List (List ℕ)) (h : List ℕ) → nfind w (xs ++ ys) h ≡ (nfind w xs h || nfind w ys h)
+nfind-app w [] ys h = refl
+nfind-app w (x ∷ xs) ys h = grind (nfind-app w xs ys h)
+
+pub ht_names-app : (xs ys : List Ht) → ht_names (xs ++ ys) ≡ ht_names xs ++ ht_names ys
+ht_names-app [] ys = refl
+ht_names-app (x ∷ xs) ys = grind (ht_names-app xs ys, append_assoc x.0 (ht_names xs) (ht_names ys))
+
+-- The host site chosen has a name that holds h.
+-- A position is at most the number of host sites.
+pub hfind-le : (w : Bool) (hs : List Ht) (h : List ℕ) (k : ℕ) → hfind w hs h (suc k) ≤ k + length hs
+hfind-le w [] h k = omega
+hfind-le w (x ∷ xs) h k = grind (hfind-le w xs h (suc k))
+
+pub site_ix-le : (hs : List Ht) (h : List ℕ) → site_ix hs h ≤ length hs
+site_ix-le hs h = grind (hfind-le false hs (trim_dot h) 0, hfind-le true hs (trim_dot h) 0)
+
+pub hpick-holds : (w : Bool) (hs : List Ht) (h : List ℕ) (x : Ht) → hpick w hs h ≡ Some x → nfind w x.0 h ≡ true
+hpick-holds w [] h x e = absurd (grind (e))
+hpick-holds w (y ∷ ys) h x e = go (nfind w y.0 h) refl (hpick-holds w ys h x)
   where
-    go : (z : Bool) → in_names y.0 h ≡ z → (pick_in ys h ≡ Some x → in_names x.0 h ≡ true) → in_names x.0 h ≡ true
+    go : (z : Bool) → nfind w y.0 h ≡ z → (hpick w ys h ≡ Some x → nfind w x.0 h ≡ true) → nfind w x.0 h ≡ true
     go true t r = grind (e, t)
     go false t r = r (grind (e, t))
 
--- No host site chosen: none holds the name.
-pub pick_in-none : (hs : List Ht) (h : List ℕ) → pick_in hs h ≡ None → in_names (ht_names hs) h ≡ false
-pick_in-none [] h e = refl
-pick_in-none (y ∷ ys) h e = grind (e, in_names-app y.0 (ht_names ys) h, pick_in-none ys h (grind (e)))
-
--- Headline 1: a host name that is not built in goes to a host site holding it (the first: names are
--- never twice, conf-ok), and to the default site only when no host site holds it.
-pub hroute-pick : (root : ℕ) (index : List ℕ) (locs : List Loc) (hs : List Ht) (h q : List ℕ) → site_host h ≡ false
-    → ((x : Ht) → pick_in hs h ≡ Some x → (in_names x.0 h ≡ true) × (hroute root index locs hs h q ≡ route x.1 x.3 q x.2))
-      × (pick_in hs h ≡ None → (in_names (ht_names hs) h ≡ false) × (hroute root index locs hs h q ≡ route root locs q index))
-hroute-pick root index locs hs h q b =
-    (λ x e. (pick_in-holds hs h x e, grind (b, e)), λ e. (pick_in-none hs h e, grind (b, e)))
+-- No host site's names hold h: none is chosen, and its position is 0.
+pub hpick-none : (w : Bool) (hs : List Ht) (h : List ℕ) → nfind w (ht_names hs) h ≡ false
+    → (hpick w hs h ≡ None) × ((k : ℕ) → hfind w hs h k ≡ 0)
+hpick-none w [] h e = (refl, λ k. refl)
+hpick-none w (y ∷ ys) h e =
+    let A : (nfind w y.0 h || nfind w (ht_names ys) h) ≡ false = sym (nfind-app w y.0 (ht_names ys) h) ∙ e in
+    let R = hpick-none w ys h (grind (A)) in
+    (grind (A, R.0), λ k. grind (A, R.1 (suc k)))
 
 -- ---- Names are never twice, so the site chosen is the one (headline 1, uniqueness) ----
 
@@ -572,135 +596,157 @@ ieq-self [] (a ∷ xs) x = absurd (grind (x))
 ieq-self (c ∷ hs) [] x = absurd (grind (x))
 ieq-self (c ∷ hs) (a ∷ xs) x = grind (x, lower-idem c, ieq-self hs xs (grind (x)))
 
--- A name y that h matches is among seen when h is.
-pub in_names-same : (seen : List (List ℕ)) (h y : List ℕ) → ieq h y ≡ true → in_names seen h ≡ true → in_names seen y ≡ true
-in_names-same [] h y m e = absurd (grind (e))
-in_names-same (n ∷ ns) h y m e = go (ieq h n) refl (in_names-same ns h y m)
-  where
-    go : (z : Bool) → ieq h n ≡ z → (in_names ns h ≡ true → in_names ns y ≡ true) → in_names (n ∷ ns) y ≡ true
-    go true t r = let E : n ≡ y = ieq-det h n y t m in grind (E, ieq-self h y m)
-    go false t r = grind (r (grind (e, t)))
+-- A wildcard is "*." and the rest.
+pub wild-form : (a : List ℕ) → (wild a && leb 2 (length a)) ≡ true → a ≡ 42 ∷ 46 ∷ drop 2 a
+wild-form [] e = absurd (grind (e))
+wild-form (x ∷ []) e = absurd (grind (e))
+wild-form (x ∷ y ∷ r) e = grind (e)
 
--- If h matches a name already seen, a later name h matches is given twice.
-pub nd-match : (seen ys : List (List ℕ)) (h : List ℕ) → in_names seen h ≡ true → in_names ys h ≡ true → nd_names seen ys ≡ false
-nd-match seen [] h s e = absurd (grind (e))
-nd-match seen (y ∷ r) h s e = go (ieq h y) refl (nd-match (seen ++ [ y ]) r h (grind (in_names-app seen [ y ] h, s)))
+pub ieq-star : (r : List ℕ) → ieq r r ≡ true → ieq (42 ∷ 46 ∷ r) (42 ∷ 46 ∷ r) ≡ true
+ieq-star r e = grind (e)
+
+-- Two wildcards a host name matches have the same rest (the part after its first label).
+pub wm-tail : (a b h : List ℕ) → wmatch a h ≡ true → wmatch b h ≡ true
+    → (drop 2 a ≡ drop 2 b) × (ieq (drop 2 a) (drop 2 a) ≡ true)
+wm-tail a b h x y = go (find 46 h) refl
   where
-    go : (z : Bool) → ieq h y ≡ z → (in_names r h ≡ true → nd_names (seen ++ [ y ]) r ≡ false) → nd_names seen (y ∷ r) ≡ false
-    go true t k = grind (in_names-same seen h y t s)
+    go : (o : Option ℕ) → find 46 h ≡ o → (drop 2 a ≡ drop 2 b) × (ieq (drop 2 a) (drop 2 a) ≡ true)
+    go None f = absurd (grind (x, f))
+    go (Some i) f =
+      let X : ieq (drop (suc i) h) (drop 2 a) ≡ true = grind (x, f) in
+      let Y : ieq (drop (suc i) h) (drop 2 b) ≡ true = grind (y, f) in
+      (ieq-det (drop (suc i) h) (drop 2 a) (drop 2 b) X Y, ieq-self (drop (suc i) h) (drop 2 a) X)
+
+-- Two names a host name matches the same way (exactly, or as wildcards) are the same name, in lower case.
+pub nmatch-det : (w : Bool) (a b h : List ℕ) → nmatch w a h ≡ true → nmatch w b h ≡ true → (a ≡ b) × (ieq a a ≡ true)
+nmatch-det false a b h x y = (ieq-det h a b (grind (x)) (grind (y)), ieq-self h a (grind (x)))
+nmatch-det true a b h x y =
+    let FA = wild-form a (grind (x)) in
+    let FB = wild-form b (grind (y)) in
+    let T = wm-tail a b h (grind (x)) (grind (y)) in
+    (FA ∙ (ap (λ z. 42 ∷ 46 ∷ z) T.0 ∙ sym FB), ap (λ z. ieq z z) FA ∙ ieq-star (drop 2 a) T.1)
+
+-- A name a that matches h is among ns when a name of ns matches h the same way.
+pub nfind-in : (w : Bool) (ns : List (List ℕ)) (a h : List ℕ) → nmatch w a h ≡ true → nfind w ns h ≡ true → in_names ns a ≡ true
+nfind-in w [] a h m e = absurd (grind (e))
+nfind-in w (n ∷ ns) a h m e = go (nmatch w n h) refl (nfind-in w ns a h m)
+  where
+    go : (z : Bool) → nmatch w n h ≡ z → (nfind w ns h ≡ true → in_names ns a ≡ true) → in_names (n ∷ ns) a ≡ true
+    go true t r = let D = nmatch-det w a n h m t in grind (D.0, D.1)
+    go false t r = grind (t, r (grind (e, t)))
+
+-- If h matches a name already seen, a later name h matches the same way is given twice.
+pub nd-match : (w : Bool) (seen ys : List (List ℕ)) (h : List ℕ) → nfind w seen h ≡ true → nfind w ys h ≡ true → nd_names seen ys ≡ false
+nd-match w seen [] h s e = absurd (grind (e))
+nd-match w seen (y ∷ r) h s e =
+    go (nmatch w y h) refl (nd-match w (seen ++ [ y ]) r h (grind (nfind-app w seen [ y ] h, s)))
+  where
+    go : (z : Bool) → nmatch w y h ≡ z → (nfind w r h ≡ true → nd_names (seen ++ [ y ]) r ≡ false) → nd_names seen (y ∷ r) ≡ false
+    go true t k = grind (nfind-in w seen y h t s)
     go false t k = grind (k (grind (e, t)))
 
-pub ht_names-app : (xs ys : List Ht) → ht_names (xs ++ ys) ≡ ht_names xs ++ ht_names ys
-ht_names-app [] ys = refl
-ht_names-app (x ∷ xs) ys = grind (ht_names-app xs ys, append_assoc x.0 (ht_names xs) (ht_names ys))
-
-pick-unique-go : (seen : List (List ℕ)) (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names seen (ht_names (pre ++ (x ∷ post))) ≡ true
-    → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x
-pick-unique-go seen [] post x h n e = grind (e)
-pick-unique-go seen (y ∷ pre) post x h n e =
-    go (in_names y.0 h) refl (pick-unique-go (seen ++ y.0) pre post x h)
+hpick-go : (w : Bool) (seen : List (List ℕ)) (pre post : List Ht) (x : Ht) (h : List ℕ) (k : ℕ)
+    → nd_names seen (ht_names (pre ++ (x ∷ post))) ≡ true → nfind w x.0 h ≡ true
+    → (hpick w (pre ++ (x ∷ post)) h ≡ Some x) × (hfind w (pre ++ (x ∷ post)) h k ≡ k + length pre)
+hpick-go w seen [] post x h k n e = (grind (e), grind (e))
+hpick-go w seen (y ∷ pre) post x h k n e =
+    go (nfind w y.0 h) refl (hpick-go w (seen ++ y.0) pre post x h (suc k))
       (sym (nd-app seen y.0 (ht_names (pre ++ (x ∷ post)))) ∙ n)
   where
-    go : (z : Bool) → in_names y.0 h ≡ z
-      → (nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) ≡ true → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x)
+    go : (z : Bool) → nfind w y.0 h ≡ z
+      → (nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) ≡ true → nfind w x.0 h ≡ true
+          → (hpick w (pre ++ (x ∷ post)) h ≡ Some x) × (hfind w (pre ++ (x ∷ post)) h (suc k) ≡ suc k + length pre))
       → (nd_names seen y.0 && nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post)))) ≡ true
-      → pick_in ((y ∷ pre) ++ (x ∷ post)) h ≡ Some x
+      → (hpick w ((y ∷ pre) ++ (x ∷ post)) h ≡ Some x) × (hfind w ((y ∷ pre) ++ (x ∷ post)) h k ≡ k + length (y ∷ pre))
     go true t r n2 =
-      let I1 : in_names (seen ++ y.0) h ≡ true = grind (in_names-app seen y.0 h, t) in
-      let I2 : in_names (ht_names (pre ++ (x ∷ post))) h ≡ true =
-        grind (ht_names-app pre (x ∷ post), in_names-app (ht_names pre) (ht_names (x ∷ post)) h, in_names-app x.0 (ht_names post) h, e) in
-      absurd (grind (n2, nd-match (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) h I1 I2))
-    go false t r n2 = grind (t, r (grind (n2)) e)
+      let I1 : nfind w (seen ++ y.0) h ≡ true = grind (nfind-app w seen y.0 h, t) in
+      let I2 : nfind w (ht_names (pre ++ (x ∷ post))) h ≡ true =
+        grind (ht_names-app pre (x ∷ post), nfind-app w (ht_names pre) (ht_names (x ∷ post)) h, nfind-app w x.0 (ht_names post) h, e) in
+      absurd (grind (n2, nd-match w (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) h I1 I2))
+    go false t r n2 = let R = r (grind (n2)) e in (grind (t, R.0), grind (t, R.1))
 
--- Headline 1, uniqueness: with no name twice (conf-ok), a host site x whose names hold h is the one chosen.
-pub pick-unique : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
-    → in_names x.0 h ≡ true → pick_in (pre ++ (x ∷ post)) h ≡ Some x
-pick-unique pre post x h n e = pick-unique-go [] pre post x h n e
+-- Headline 1, an exact name (H2, H19): with no name twice (conf-ok), the host site x with a name equal to
+-- h (less one final dot, any case) is the one chosen, and its certificate is entry 1 + its position. This
+-- holds for a built-in name (localhost) too: given to a host site, that site serves it.
+pub pick-exact : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
+    → nfind false x.0 (trim_dot h) ≡ true
+    → (pick (pre ++ (x ∷ post)) h ≡ Some x) × (site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre))
+pick-exact pre post x h n e =
+    let G = hpick-go false [] pre post x (trim_dot h) 1 n e in
+    (grind (G.0), grind (G.1))
 
+-- Headline 1, a built-in name no host site was given goes to the default site.
+pub pick-builtin : (hs : List Ht) (h : List ℕ) → nfind false (ht_names hs) (trim_dot h) ≡ false → site_host (trim_dot h) ≡ true
+    → (pick hs h ≡ None) × (site_ix hs h ≡ 0) × (hlook hs h ≡ Some 0)
+pick-builtin hs h a b = let N = hpick-none false hs (trim_dot h) a in (grind (N.0, b), grind (N.1 1, b), grind (N.1 1, b))
 
--- ---- The certificate's site and the connection's names (HOSTS-PLAN.md H11, H12) ----
+-- Headline 1, a wildcard (H16): no exact name, not built in, and host site x has a wildcard for h (one
+-- label, then the wildcard's rest): x is chosen, and its certificate.
+pub pick-wild : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
+    → nfind false (ht_names (pre ++ (x ∷ post))) (trim_dot h) ≡ false → site_host (trim_dot h) ≡ false
+    → nfind true x.0 (trim_dot h) ≡ true
+    → (pick (pre ++ (x ∷ post)) h ≡ Some x) × (site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre))
+pick-wild pre post x h n a b e =
+    let N = hpick-none false (pre ++ (x ∷ post)) (trim_dot h) a in
+    let G = hpick-go true [] pre post x (trim_dot h) 1 n e in
+    (grind (N.0, b, G.0), grind (N.1 1, b, G.1))
 
--- A host site chosen: some host site's names hold the name.
-pub pick_in-in : (hs : List Ht) (h : List ℕ) (x : Ht) → pick_in hs h ≡ Some x → in_names (ht_names hs) h ≡ true
-pick_in-in [] h x e = absurd (grind (e))
-pick_in-in (y ∷ ys) h x e = go (in_names y.0 h) refl (pick_in-in ys h x)
-  where
-    go : (z : Bool) → in_names y.0 h ≡ z → (pick_in ys h ≡ Some x → in_names (ht_names ys) h ≡ true) → in_names (ht_names (y ∷ ys)) h ≡ true
-    go true t r = grind (t, in_names-app y.0 (ht_names ys) h)
-    go false t r = grind (t, in_names-app y.0 (ht_names ys) h, r (grind (e, t)))
+-- An unknown name: no host site, and the default site's certificate; the 421 check refuses it (sni-allows).
+pub pick-unknown : (hs : List Ht) (h : List ℕ) → nfind false (ht_names hs) (trim_dot h) ≡ false → site_host (trim_dot h) ≡ false
+    → nfind true (ht_names hs) (trim_dot h) ≡ false
+    → (pick hs h ≡ None) × (site_ix hs h ≡ 0) × (hlook hs h ≡ None)
+pick-unknown hs h a b c =
+    let N = hpick-none false hs (trim_dot h) a in
+    let W = hpick-none true hs (trim_dot h) c in
+    (grind (N.0, b, W.0), grind (N.1 1, b, W.1 1), grind (N.1 1, b, W.1 1))
 
--- No host site holds the server_name exactly when its site is the default one.
-pub site_ix-none : (hs : List Ht) (h : List ℕ) → site_ix hs h ≡ 0 → in_names (ht_names hs) h ≡ false
-site_ix-none [] h e = refl
-site_ix-none (y ∷ ys) h e = go (in_names y.0 h) refl (site_ix-none ys h)
-  where
-    go : (z : Bool) → in_names y.0 h ≡ z → (site_ix ys h ≡ 0 → in_names (ht_names ys) h ≡ false) → in_names (ht_names (y ∷ ys)) h ≡ false
-    go true t r = absurd (grind (e, t))
-    go false t r = grind (t, e, in_names-app y.0 (ht_names ys) h, r (grind (e, t)))
+-- ---- The connection's names (HOSTS-PLAN.md H12): headline 4 ----
 
-pub site_ix-zero : (hs : List Ht) (h : List ℕ) → in_names (ht_names hs) h ≡ false → site_ix hs h ≡ 0
-site_ix-zero [] h e = refl
-site_ix-zero (y ∷ ys) h e =
-    let A : (in_names y.0 h || in_names (ht_names ys) h) ≡ false = sym (in_names-app y.0 (ht_names ys) h) ∙ e in
-    grind (A, site_ix-zero ys h (grind (A)))
+-- A host site's names are never empty, so the flat list's empty names close the sites.
+pub gfind-app : (w : Bool) (ns r : List (List ℕ)) (h : List ℕ) (k : ℕ) → names_ok ns ≡ true
+    → gfind w (ns ++ ([] ∷ r)) h k ≡ cond (nfind w ns h) k (gfind w r h (suc k))
+gfind-app w [] r h k o = grind
+gfind-app w ([] ∷ ns) r h k o = absurd (grind (o))
+gfind-app w ((c ∷ n) ∷ ns) r h k o = grind (gfind-app w ns r h k (grind (o)))
 
-siu-go : (seen : List (List ℕ)) (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names seen (ht_names (pre ++ (x ∷ post))) ≡ true
-    → in_names x.0 h ≡ true → site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre)
-siu-go seen [] post x h n e = grind (e)
-siu-go seen (y ∷ pre) post x h n e =
-    go (in_names y.0 h) refl (siu-go (seen ++ y.0) pre post x h)
-      (sym (nd-app seen y.0 (ht_names (pre ++ (x ∷ post)))) ∙ n)
-  where
-    go : (z : Bool) → in_names y.0 h ≡ z
-      → (nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) ≡ true → in_names x.0 h ≡ true → site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre))
-      → (nd_names seen y.0 && nd_names (seen ++ y.0) (ht_names (pre ++ (x ∷ post)))) ≡ true
-      → site_ix ((y ∷ pre) ++ (x ∷ post)) h ≡ suc (length (y ∷ pre))
-    go true t r n2 =
-      let I1 : in_names (seen ++ y.0) h ≡ true = grind (in_names-app seen y.0 h, t) in
-      let I2 : in_names (ht_names (pre ++ (x ∷ post))) h ≡ true =
-        grind (ht_names-app pre (x ∷ post), in_names-app (ht_names pre) (ht_names (x ∷ post)) h, in_names-app x.0 (ht_names post) h, e) in
-      absurd (grind (n2, nd-match (seen ++ y.0) (ht_names (pre ++ (x ∷ post))) h I1 I2))
-    go false t r n2 = grind (t, r (grind (n2)) e)
+pub names_ok-app : (xs ys : List (List ℕ)) → names_ok (xs ++ ys) ≡ (names_ok xs && names_ok ys)
+names_ok-app [] ys = refl
+names_ok-app (x ∷ xs) ys = grind (names_ok-app xs ys)
 
--- Headline 3: with no name twice (conf-ok), a host site x whose names hold the server_name h is the one
--- whose certificate is chosen (entry 1 + its position), and the connection is held to x's names.
-pub site_ix-unique : (pre post : List Ht) (x : Ht) (h : List ℕ) → nd_names [] (ht_names (pre ++ (x ∷ post))) ≡ true
-    → in_names x.0 h ≡ true
-    → (site_ix (pre ++ (x ∷ post)) h ≡ suc (length pre)) × (sview (pre ++ (x ∷ post)) (Some h) ≡ [] ∷ x.0)
-site_ix-unique pre post x h n e = (siu-go [] pre post x h n e, grind (pick-unique pre post x h n e))
+pub gfind-flat : (w : Bool) (hs : List Ht) (h : List ℕ) (k : ℕ) → names_ok (ht_names hs) ≡ true → gfind w (ht_flat hs) h k ≡ hfind w hs h k
+gfind-flat w [] h k o = refl
+gfind-flat w (x ∷ xs) h k o =
+    let A : (names_ok x.0 && names_ok (ht_names xs)) ≡ true = sym (names_ok-app x.0 (ht_names xs)) ∙ o in
+    grind (gfind-app w x.0 (ht_flat xs) h k (grind (A)), gfind-flat w xs h (suc k) (grind (A)))
 
--- Headline 3, the default: a server_name no host site holds gets the default site's certificate, and the
--- connection the built-in names only.
-pub site_ix-default : (hs : List Ht) (h : List ℕ) → in_names (ht_names hs) h ≡ false
-    → (site_ix hs h ≡ 0) × (sview hs (Some h) ≡ [])
-site_ix-default hs h e = go (pick_in hs h) refl
-  where
-    go : (o : Option Ht) → pick_in hs h ≡ o → (site_ix hs h ≡ 0) × (sview hs (Some h) ≡ [])
-    go None p = (site_ix-zero hs h e, grind (p))
-    go (Some x) p =
-      let I : in_names x.0 h ≡ true = pick_in-holds hs h x p in
-      absurd (grind (e, pick_in-in hs h x p))
+-- What allows reads from the flat list is the site lookup.
+pub glook-flat : (hs : List Ht) (h : List ℕ) → names_ok (ht_names hs) ≡ true → glook (ht_flat hs) h ≡ hlook hs h
+glook-flat hs h o = grind (gfind-flat false hs (trim_dot h) 1 o, gfind-flat true hs (trim_dot h) 1 o)
 
--- Headline 4: on a connection whose server_name host site x holds, a host x's names do not hold, built-in
--- or another site's, is refused (421); one they hold is allowed.
-pub sni-mismatch : (hs : List Ht) (s h : List ℕ) (x : Ht) → pick_in hs s ≡ Some x → in_names x.0 h ≡ false
-    → allows (sview hs (Some s)) h ≡ false
-sni-mismatch hs s h x p e = grind (p, e)
+pub gix-flat : (hs : List Ht) (h : List ℕ) → names_ok (ht_names hs) ≡ true → gix (ht_flat hs) h ≡ site_ix hs h
+gix-flat hs h o = rw (glook-flat hs h o) refl
 
-pub sni-match : (hs : List Ht) (s h : List ℕ) (x : Ht) → pick_in hs s ≡ Some x → in_names x.0 h ≡ true
-    → allows (sview hs (Some s)) h ≡ true
-sni-match hs s h x p e = grind (p, e)
+-- Headline 4: on a connection with server_name s, a Host h is allowed exactly when it names a known site
+-- and that site is s's (site_ix: an unknown s is the default site, which answers the built-in names only).
+-- So a host of another site, or an unknown one, is refused (421), with wildcards and one final dot read
+-- the same way on both sides.
+pub sni-allows : (hs : List Ht) (s h : List ℕ) → names_ok (ht_names hs) ≡ true → ltb 0 (length s) ≡ true → ltb 0 (length h) ≡ true
+    → allows (sview hs (Some s)) h ≡ elim (hlook hs h) [ None ↦ false | Some j ↦ eqb j (site_ix hs s) ]
+sni-allows hs s h o l m = rw (glook-flat hs h o) (rw (gix-flat hs s o) (grind (l, m)))
 
--- A server_name of the default site: only the built-in names.
-pub sni-default : (hs : List Ht) (s h : List ℕ) → pick_in hs s ≡ None → allows (sview hs (Some s)) h ≡ site_host h
-sni-default hs s h p = grind (p)
+-- Decision 7 (H20): a request without a host (none, or an empty one) on a connection with server_name s
+-- is allowed and asks for s, so it goes to s's site (pick, site_ix: the default site when s names none);
+-- without a server_name, to the default site.
+pub sni-nohost : (hs : List Ht) (s : List ℕ) → names_ok (ht_names hs) ≡ true → ltb 0 (length s) ≡ true
+    → (allows (sview hs (Some s)) [] ≡ true) × (hname (sview hs (Some s)) None ≡ s) × (hname (sview hs None) None ≡ [])
+sni-nohost hs s o l =
+    (grind, grind (l), grind)
 
--- Without a server_name the check is phase 1's: every configured and built-in name (no configured name is
--- empty: nd_names refuses built-in names, the empty one among them).
-pub sni-none : (hs : List Ht) (h : List ℕ) → nd_names [] (ht_names hs) ≡ true
-    → allows (sview hs None) h ≡ known (ht_names hs) h
-sni-none hs h n = go (ht_names hs) refl
-  where
-    go : (ns : List (List ℕ)) → ht_names hs ≡ ns → allows (sview hs None) h ≡ known (ht_names hs) h
-    go [] q = grind (q)
-    go (m ∷ ms) q = grind (q, n)
+-- Without a server_name, every known host: a configured name, or a built-in one.
+pub sni-none : (hs : List Ht) (h : List ℕ) → names_ok (ht_names hs) ≡ true
+    → allows (sview hs None) h ≡ (eqb (length h) 0 || elim (hlook hs h) [ None ↦ false | Some j ↦ true ])
+sni-none hs h o = rw (glook-flat hs h o) (grind)
+
+-- Headline 3, the check half: without host sites, the built-in names, as before.
+pub sni-plain : (s : Option (List ℕ)) (h : List ℕ) → allows (sview [] s) h ≡ site_host (trim_dot h)
+sni-plain s h = grind

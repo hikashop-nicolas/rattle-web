@@ -941,11 +941,51 @@ in_names (n ∷ ns) h = ieq h n || in_names ns h
 abbrev pub known : List (List ℕ) → List ℕ → Bool
 known ns h = site_host h || in_names ns h
 
--- The hosts a connection may ask for (HOSTS-PLAN.md H12): ns as known takes it, or, behind a leading empty
--- name (a server_name naming a host site), only the names after it.
+-- One final dot is the DNS root's (RFC 1034 3.1): "example.com." is "example.com" (HOSTS-PLAN.md H17).
+abbrev pub trim_dot : List ℕ → List ℕ
+trim_dot h = cond (ltb 0 (length h) && eqb (get_or h (length h - 1) 0) 46) (take (length h - 1) h) h
+
+-- A wildcard name "*.REST" (H16).
+abbrev pub wild : List ℕ → Bool
+wild n = eqb (get_or n 0 0) 42 && eqb (get_or n 1 0) 46
+
+-- h is one label, a dot, then the wildcard's REST: "*.example.com" holds www.example.com, not
+-- a.b.example.com nor example.com.
+abbrev pub wmatch : List ℕ → List ℕ → Bool
+wmatch n h = leb 2 (length n) && elim (find 46 h) [ None ↦ false | Some i ↦ ltb 0 i && ieq (drop (suc i) h) (drop 2 n) ]
+
+-- Name n holds h: exactly (w false; a wildcard never does) or as a wildcard (w true).
+abbrev pub nmatch : Bool → List ℕ → List ℕ → Bool
+nmatch w n h = cond w (wild n && wmatch n h) (not (wild n) && ieq h n)
+
+-- The host sites' names as one list, each site closed by an empty name: the k-th site from k on, the
+-- first site with a name that holds h (as nmatch w), 0 when none.
+abbrev pub gfind : Bool → List (List ℕ) → List ℕ → ℕ → ℕ
+gfind w [] h k = 0
+gfind w (n ∷ g) h k = cond (eqb (length n) 0) (gfind w g h (suc k)) (cond (nmatch w n h) k (gfind w g h k))
+
+-- The site of host h (H2, H16, H17): None unknown, Some 0 the default site, Some k the k-th host site.
+-- Without its final dot, an exact name wins, then a built-in name, then a wildcard.
+abbrev pub glook : List (List ℕ) → List ℕ → Option ℕ
+glook g h = cond (ltb 0 (gfind false g (trim_dot h) 1)) (Some (gfind false g (trim_dot h) 1))
+    (cond (site_host (trim_dot h)) (Some 0)
+      (cond (ltb 0 (gfind true g (trim_dot h) 1)) (Some (gfind true g (trim_dot h) 1)) None))
+
+-- The site of a server_name s, 0 (the default site) when no site holds it (H11).
+abbrev pub gix : List (List ℕ) → List ℕ → ℕ
+gix g s = elim (glook g s) [ None ↦ 0 | Some i ↦ i ]
+
+-- The host a request asks for (H20): an empty one is the connection's tag, its server_name (empty without),
+-- so its site serves it, or the default site.
+abbrev pub rhost : List (List ℕ) → List ℕ → List ℕ
+rhost ns h = cond (eqb (length h) 0) (get_or ns 0 []) h
+
+-- The hosts a connection may ask for (H12): with no host site, the built-in names; else, behind a tag (empty
+-- without server_name, else the server_name), the host sites' names as gfind reads them: a host some site
+-- holds, and with a server_name only one of the server_name's site. An empty host passes (rhost, H20).
 abbrev pub allows : List (List ℕ) → List ℕ → Bool
-allows [] h = site_host h
-allows (n ∷ ns) h = cond (eqb (length n) 0) (in_names ns h) (known (n ∷ ns) h)
+allows [] h = site_host (trim_dot h)
+allows (t ∷ g) h = eqb (length h) 0 || elim (glook g h) [ None ↦ false | Some j ↦ eqb (length t) 0 || eqb j (gix g t) ]
 
 -- The authority of an absolute-form target "scheme://authority...".
 abbrev pub authority_of : List ℕ → Option (List ℕ)

@@ -2,7 +2,7 @@
 // function is proved equal to its spec in specs/Site.antt (S below).
 
 use crate::{put, put_status, put_field, has, date_field, range_set, is_int_range, is_suffix_range, find_byte, rfind_byte,
-    ieq, count_named, first_named, is_token, etagc, imf, stamp, hsts, known, lower, site_host, in_names};
+    ieq, count_named, first_named, is_token, etagc, imf, stamp, hsts, known, lower, site_host, in_names, trim_dot, wild, nmatch};
 
 ghost { use Rattle.http.specs.Site as S };
 ghost { from native.List use get_or };
@@ -196,7 +196,6 @@ fn b_loc(k: &mut Bk, n: usize, nl: usize, w: &[Vec<u8>]) -> u8
     if !pre_ok(word(w, 1)) { return 9; }
     if !path_ok(word(w, 2)) { return 10; }
     if has_pre(k.4.as_slice(), word(w, 1)) { return 11; }
-    if nl >= 64 { return 12; }
     let e = (bytes(word(w, 1)), bytes(word(w, 2)), n);
     k.4.push(e);
     0
@@ -222,7 +221,7 @@ fn d_blk(s: &mut Cf, w: &[Vec<u8>])
     let e = if s.6 { b_dir(&mut s.5.2, line, nl, w) } else { b_dir(&mut s.3, line, nl, w) };
     if e != 0 { return fail(s, e); }
     let d = word(w, 0);
-    if d != b"root" && d != b"index" { s.7 = s.7 + 1; }
+    if d != b"root" && d != b"index" && s.7 < 1000000 { s.7 = s.7 + 1; }
 }
 
 #[total]
@@ -269,13 +268,21 @@ fn name_ok(n: &[u8]) -> bool
     k > 0 && !d
 }
 
+// A host line's name: a DNS name, or "*." and one (H16).
+#[total]
+fn hname_ok(n: &[u8]) -> bool
+    ensures { result ≡ S.hname_ok n.now }
+{
+    name_ok(n) || (wild(n) && n.len() >= 2 && name_ok(n.split_at(2).1))
+}
+
 #[total]
 fn names_ok(ns: &[Vec<u8>]) -> bool
     ensures { result ≡ S.names_ok ns.now }
 {
     let mut rest = ns;
     while let Some((n, tail)) = rest.split_first() {
-        if !name_ok(n.as_slice()) { return false; }
+        if !hname_ok(n.as_slice()) { return false; }
         rest = tail;
     }
     true
@@ -326,14 +333,14 @@ fn all_names(hs: &[Hs]) -> Vec<Vec<u8>>
     v
 }
 
-// No name is built in, among acc, or twice.
+// No name among acc or twice; a built-in name may be given (H19).
 #[total]
 fn fresh(acc: &mut Vec<Vec<u8>>, ns: &[Vec<u8>]) -> bool
     ensures { result ≡ S.fresh acc.old ns.now }
 {
     let mut rest = ns;
     while let Some((n, tail)) = rest.split_first() {
-        if known(acc.as_slice(), n.as_slice()) { return false; }
+        if in_names(acc.as_slice(), n.as_slice()) { return false; }
         acc.push(low(n.as_slice()));
         rest = tail;
     }
@@ -368,12 +375,11 @@ fn close(s: &mut Cf)
 fn d_host2(s: &mut Cf, w: &[Vec<u8>])
     ensures { s.new ≡ S.d_host2 s.old w.now }
 {
-    if w.len() < 2 || w.len() > 9 { return fail(s, 15); }
+    if w.len() < 2 { return fail(s, 15); }
     let ns = w.split_at(1).1;
     if !names_ok(ns) { return fail(s, 16); }
     let mut seen = all_names(s.4.as_slice());
     if !fresh(&mut seen, ns) { return fail(s, 17); }
-    if s.4.len() >= 16 { return fail(s, 18); }
     s.5 = (lows(ns), s.0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0);
     s.6 = true;
 }
@@ -488,13 +494,13 @@ fn conf_reason(e: u8) -> &'static [u8]
     else if e == 9 { b"location: the prefix is an absolute path of plain names, without %" }
     else if e == 10 { b"location: the folder is an absolute path of plain names" }
     else if e == 11 { b"location: prefix given twice" }
-    else if e == 12 { b"location: at most 64" }
+    else if e == 12 { b"location: too many" }
     else if e == 13 { b"location: expected a prefix and a folder" }
     else if e == 14 { b"location: the folder cannot be opened" }
-    else if e == 15 { b"host: expected one to 8 names" }
+    else if e == 15 { b"host: expected a name" }
     else if e == 16 { b"host: a name is letters, digits, '-' and '.'" }
     else if e == 17 { b"host: name given twice" }
-    else if e == 18 { b"host: at most 16" }
+    else if e == 18 { b"host: too many" }
     else if e == 19 { b"host: the site has no root" }
     else if e == 20 { b"host: the site's root cannot be opened" }
     else if e == 21 { b"cert: only in a host site; the default site's is /certs" }
@@ -1402,39 +1408,81 @@ pub fn psplit(p: &[u8]) -> Vec<Vec<u8>>
 // A host site as tlsweb holds it: (names in lower case, root's descriptor, index, locations).
 pub type Ht = (Vec<Vec<u8>>, u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<u8>, usize);
 
-// The first host site whose names hold the host name h.
+// Some name of ns holds h: exactly (w false) or as a wildcard (w true).
 #[total]
-fn pick_in<'a>(hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
+fn nfind(w: bool, ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ S.nfind w ns.now h.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if nmatch(w, n.as_slice(), h) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// The first host site with a name that holds h.
+#[total]
+fn hpick<'a>(w: bool, hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
     ensures {
-        elim result [ None ↦ S.pick_in hs.now h.now ≡ None
-          | Some x ↦ S.pick_in hs.now h.now ≡ Some x.now ]
+        elim result [ None ↦ S.hpick w hs.now h.now ≡ None
+          | Some x ↦ S.hpick w hs.now h.now ≡ Some x.now ]
     }
 {
     let mut rest = hs;
     while let Some((x, tail)) = rest.split_first() {
-        if in_names(x.0.as_slice(), h) { return Some(x); }
+        if nfind(w, x.0.as_slice(), h) { return Some(x); }
         rest = tail;
     }
     None
 }
 
-// route in the site of the host name h (H2): the default site (root, index, locs) for an empty or
-// built-in name, else the host site whose names hold it.
+// Its position from 1, 0 when none.
+#[total]
+fn hfind(w: bool, hs: &[Ht], h: &[u8]) -> usize
+    ensures { result ≡ S.hfind w hs.now h.now 1 }
+{
+    let mut i: usize = 0;
+    let mut rest = hs;
+    while let Some((x, tail)) = rest.split_first() {
+        if nfind(w, x.0.as_slice(), h) { return i + 1; }
+        i = i + 1;
+        rest = tail;
+    }
+    0
+}
+
+// The site of h (H2, H16, H17, H19): the host site with an exact name for it, else none (the default site) for
+// an empty or built-in name, else the host site with a wildcard for it.
+#[total]
+fn pick<'a>(hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
+    ensures {
+        elim result [ None ↦ S.pick hs.now h.now ≡ None
+          | Some x ↦ S.pick hs.now h.now ≡ Some x.now ]
+    }
+{
+    let t = trim_dot(h);
+    match hpick(false, hs, t) {
+        Some(x) => return Some(x),
+        None => {}
+    }
+    if site_host(t) { return None; }
+    hpick(true, hs, t)
+}
+
+// route in the site of the host name h (H2).
 #[total]
 pub fn hroute(root: u32, index: &[u8], locs: &[(Vec<Vec<u8>>, u32)], hs: &[Ht], h: &[u8], q: &[u8]) -> (u32, Option<(Vec<u8>, Vec<u8>, bool)>, bool)
     ensures value { result ≡ S.hroute root index.now locs.now hs.now h.now q.now }
     ensures string { is_string (S.tpath (S.hroute root index.now locs.now hs.now h.now q.now).1) ≡ true }
 {
-    if site_host(h) {
-        return route(root, locs, q, index);
-    }
-    match pick_in(hs, h) {
+    match pick(hs, h) {
         None => route(root, locs, q, index),
         Some(x) => route(x.1, x.3.as_slice(), q, x.2.as_slice()),
     }
 }
 
-// The names of the host sites, for the 421 check (H3).
+// The names of the host sites.
 #[total]
 pub fn ht_names(hs: &[Ht]) -> Vec<Vec<u8>>
     ensures { result ≡ S.ht_names hs.now }
@@ -1446,36 +1494,41 @@ pub fn ht_names(hs: &[Ht]) -> Vec<Vec<u8>>
     v
 }
 
-// The site of a server_name h (H11): 1 + the position of the host site whose names hold it, 0 for the default site.
+// The site of a server_name h (H11): its position as hlook gives it, 0 for the default site or an unknown name.
 #[total]
 pub fn site_ix(hs: &[Ht], h: &[u8]) -> usize
     ensures { result ≡ S.site_ix hs.now h.now }
 {
-    let mut i: usize = 0;
-    let mut rest = hs;
-    while let Some((x, tail)) = rest.split_first() {
-        i = i + 1;
-        if in_names(x.0.as_slice(), h) { return i; }
-        rest = tail;
-    }
-    0
+    let t = trim_dot(h);
+    let e = hfind(false, hs, t);
+    if e > 0 { return e; }
+    if site_host(t) { return 0; }
+    hfind(true, hs, t)
 }
 
-// The hosts a connection with server_name n may ask for (H12): the names of the host site holding n behind an
-// empty name, or none (the built-in names only).
+// The hosts a connection with server_name s may ask for (H12): the tag (empty without s), then every host site's
+// names, each site closed by an empty name.
 #[total]
-pub fn sview_some(hs: &[Ht], n: &[u8]) -> Vec<Vec<u8>>
-    ensures { result ≡ S.sview hs.now (Some n.now) }
+pub fn sview(hs: &[Ht], s: Option<&[u8]>) -> Vec<Vec<u8>>
+    ensures { result ≡ S.sview hs.now (elim s [ None ↦ None | Some n ↦ Some n.now ]) }
 {
     let mut v: Vec<Vec<u8>> = Vec::new();
-    match pick_in(hs, n) {
-        None => {}
-        Some(x) => {
-            v.push(Vec::new());
-            push_all(&mut v, x.0.as_slice());
-        }
+    match s {
+        None => v.push(Vec::new()),
+        Some(n) => v.push(bytes(n)),
     }
+    push_flat(&mut v, hs);
     v
+}
+
+#[total]
+fn push_flat(v: &mut Vec<Vec<u8>>, hs: &[Ht])
+    ensures { v.new ≡ v.old ++ S.ht_flat hs.now }
+{
+    for x in hs {
+        push_all(v, x.0.as_slice());
+        v.push(Vec::new());
+    }
 }
 
 // What the lookup found: a folder when q is a location's prefix itself.

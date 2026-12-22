@@ -19,13 +19,20 @@ location /docs /srv/a-docs
 host b.example.org
 root /srv/b
 index home.html
+
+# A wildcard: one label before .c.example.net (www.c.example.net, not a.b.c.example.net or c.example.net)
+host *.c.example.net
+root /srv/c
 ```
 
 ## Format
 
 - One directive per line: a name, then its value, separated by spaces or tabs.
 - A line that starts with `#` is a comment. Blank lines are allowed, and so is a CR before the LF.
-- The file is at most 64 KiB.
+- The file is at most 64 KiB. There is no other cap on sites, names or locations: the tables are sized
+  from the file at start. Each site's root and each location is a descriptor held open for the life of
+  the process, so they count against the open-files limit (`ulimit -n`); a folder that cannot be opened,
+  for that reason too, stops the start with its line.
 
 ## Directives
 
@@ -33,8 +40,8 @@ index home.html
 |---|---|---|
 | `root` | the site's folder | Required, once. An absolute path of safe segments (see below), at most 1024 bytes. The folder must open when the server starts. |
 | `index` | the file served for a folder | At most once; default `index.html`. One safe segment. |
-| `location` | a URL prefix, then a folder | Any number up to 64 in the whole file, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once in its site. The folder is a path as for `root`, and must open when the server starts. |
-| `host` | one to 8 host names | Starts a site; up to 16. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above (its `root` is required). A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port, no wildcard. Names are compared without case, and each is given once in the file; `localhost` and `rattle-web.example.com` belong to the default site and cannot be given. |
+| `location` | a URL prefix, then a folder | Any number, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once in its site. The folder is a path as for `root`, and must open when the server starts. |
+| `host` | one or more host names | Starts a site; any number of sites and names. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above (its `root` is required). A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port. A wildcard is `*.` then such a name, and stands for exactly one label in its place. Names are compared without case, and each is given once in the file (a wildcard too). `localhost` and `rattle-web.example.com` belong to the default site unless a host site is given one: then that site serves it. |
 | `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 
 The lines before the first `host` line are the default site, which answers `localhost`,
@@ -54,8 +61,8 @@ is at most 255 bytes.
 ## Errors
 
 Anything else refuses to start: an unknown name, a missing or extra value, a second `root` or `index`
-in a site, a bad value, a prefix given twice in a site, a 65th `location`, a bad host name or one given
-twice, a 17th `host`, a host site without `root`, or a folder that does not open. The server writes one
+in a site, a bad value, a prefix given twice in a site, a bad host name or one given twice (in two host
+sites), a `host` line without a name, a host site without `root`, or a folder that does not open. The server writes one
 line to stderr and exits with code 27 (28 for a `cert` folder whose files fail, below):
 
 ```
@@ -99,13 +106,17 @@ without a default `root`.
   prefix itself answers 301 to the prefix with a `/`, which answers the folder's index file. A location
   hides a file or folder of the same name under `root`.
 - Sites: the request's host name (the authority of an absolute target, else `Host`; `:authority` over
-  HTTP/2), without its port and compared without case, picks the site, and the rules above apply in that
-  site's folders only. `localhost`, `rattle-web.example.com` or no name: the default site. A name of no
-  site: 421, as without a config. Every file is opened beneath a folder of the chosen site.
-- Certificates: the TLS server_name (SNI) picks the pair of the host site that has the name, compared as
-  the host name is; no server_name, an unknown name or a built-in one gets the default pair. On a
-  connection with a server_name, a request whose host name belongs to another site (the default site
-  included) gets 421. A connection without a server_name is matched by the host name alone, and a
-  request without a host name is served by the default site.
+  HTTP/2), without its port and without one final dot (`a.example.com.` is `a.example.com`), compared
+  without case, picks the site, and the rules above apply in that site's folders only. In this order: the
+  host site that has the name itself; else `localhost` or `rattle-web.example.com`, the default site;
+  else the host site with a wildcard for it. A name of no site: 421, as without a config. Every file is
+  opened beneath a folder of the chosen site.
+- Certificates: the TLS server_name (SNI) picks the pair of its site, by the same rules (one final dot
+  dropped, exact name, built-in name, wildcard); no server_name, an unknown name, a built-in one or a site
+  without `cert` gets the default pair. On a connection with a server_name, a request whose host name
+  belongs to another site (the default site included) gets 421. A connection without a server_name is
+  matched by the host name alone.
+- A request without a host name (HTTP/1.0 without `Host`) is served by the site of the connection's
+  server_name; without one, or for a name of no site, by the default site.
 - The same over HTTP/1.1 and HTTP/2. A file that changes while it is sent is cut short: over HTTP/1.1
   the connection closes, over HTTP/2 the stream is reset and the connection lives on.

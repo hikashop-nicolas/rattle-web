@@ -1516,15 +1516,105 @@ pub fn known(ns: &[Vec<u8>], h: &[u8]) -> bool
     site_host(h) || in_names(ns, h)
 }
 
-/// The hosts a connection may ask for (HOSTS-PLAN.md H12): behind a leading empty name, only the names after it.
+/// One final dot dropped (HOSTS-PLAN.md H17).
+#[total]
+pub fn trim_dot(h: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.trim_dot h.now }
+{
+    match h.split_last() {
+        None => h,
+        Some((&c, init)) => if c == b'.' { init } else { h },
+    }
+}
+
+/// A wildcard name, "*.REST" (H16).
+#[total]
+pub fn wild(n: &[u8]) -> bool
+    ensures { result ≡ specs.wild n.now }
+{
+    byte_at(n, 0) == b'*' && byte_at(n, 1) == b'.'
+}
+
+/// h is one label, a dot, then the wildcard's REST.
+#[total]
+fn wmatch(n: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ specs.wmatch n.now h.now }
+{
+    if n.len() < 2 { return false; }
+    match find_byte(h, b'.') {
+        None => false,
+        Some(i) => i > 0 && ieq(h.split_at(i + 1).1, n.split_at(2).1),
+    }
+}
+
+#[total]
+pub fn nmatch(w: bool, n: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ specs.nmatch w n.now h.now }
+{
+    if w { wild(n) && wmatch(n, h) } else { !wild(n) && ieq(h, n) }
+}
+
+/// The first site of g (each closed by an empty name), from 1, with a name holding h, 0 when none.
+#[total]
+fn gfind(w: bool, g: &[Vec<u8>], h: &[u8]) -> usize
+    ensures { result ≡ specs.gfind w g.now h.now 1 }
+{
+    let mut k: usize = 0;
+    let mut rest = g;
+    while let Some((n, tail)) = rest.split_first() {
+        if n.len() == 0 {
+            k = k + 1;
+        } else if nmatch(w, n.as_slice(), h) {
+            return k + 1;
+        }
+        rest = tail;
+    }
+    0
+}
+
+/// The site of host h (H2, H16, H17): None unknown, Some(0) the default site, Some(k) the k-th host site.
+#[total]
+pub fn glook(g: &[Vec<u8>], h: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.glook g.now h.now }
+{
+    let t = trim_dot(h);
+    let e = gfind(false, g, t);
+    if e > 0 { return Some(e); }
+    if site_host(t) { return Some(0); }
+    let x = gfind(true, g, t);
+    if x > 0 { return Some(x); }
+    None
+}
+
+/// The hosts a connection may ask for (H12): see specs.allows.
 #[total]
 pub fn allows(ns: &[Vec<u8>], h: &[u8]) -> bool
     ensures { result ≡ specs.allows ns.now h.now }
 {
     match ns.split_first() {
-        None => site_host(h),
-        Some((n, rest)) => if n.len() == 0 { in_names(rest, h) } else { known(ns, h) },
+        None => site_host(trim_dot(h)),
+        Some((t, g)) => h.len() == 0 || match glook(g, h) {
+            None => false,
+            Some(j) => t.len() == 0 || j == match glook(g, t.as_slice()) { None => 0, Some(i) => i },
+        },
     }
+}
+
+/// The host a request asks for (H20): an empty one is the connection's server_name, ns's tag.
+#[total]
+pub fn rhost(ns: &[Vec<u8>], h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.rhost ns.now h.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    if h.len() == 0 {
+        match ns.first() {
+            None => {}
+            Some(t) => put(&mut v, t.as_slice()),
+        }
+    } else {
+        put(&mut v, h);
+    }
+    v
 }
 
 #[total]
@@ -1797,11 +1887,10 @@ pub fn site_req(ns: &[Vec<u8>], xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(
                     Some(q) => {
                         let mut v: Vec<u8> = Vec::new();
                         put(&mut v, q);
-                        let mut hn: Vec<u8> = Vec::new();
-                        match named_host(rl.as_slice(), fields.as_slice()) {
-                            None => {}
-                            Some(a) => put(&mut hn, host_name(a)),
-                        }
+                        let hn = match named_host(rl.as_slice(), fields.as_slice()) {
+                            None => rhost(ns, b""),
+                            Some(a) => rhost(ns, host_name(a)),
+                        };
                         Some((v, head_m(rl.as_slice()), keep, fields, hn))
                     }
                 }

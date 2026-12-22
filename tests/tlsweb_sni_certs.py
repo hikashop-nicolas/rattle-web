@@ -5,7 +5,8 @@ openssl s_client and Python's ssl see each site's certificate for each of its na
 unknown one and a built-in one get the default pair from /certs; curl --resolve verifies each site
 against its own certificate over HTTP/1.1 and HTTP/2; a Host or :authority naming another site than the
 server_name gets 421 on both; a connection without server_name is matched by Host alone; a config whose
-pair is missing or bad is refused at start with the line of its `cert` line.
+pair is missing or bad is refused at start with the line of its `cert` line. Phase 3: wildcards, one
+final dot, localhost given to a host site, and HTTP/1.0 without Host served by the server_name's site.
 
 Writes /config/rattle.conf and folders under /srv, so run it only in a throwaway container, as release.sh does:
   docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-h2tools:local python3 /t/tests/tlsweb_sni_certs.py /t/out/tlsweb
@@ -146,6 +147,78 @@ try:
                             ("b.example.org", "b.example.org", "200"), ("c.example.net", "a.example.com", "421")]:
         st, _ = h1(sni, host)
         check("HTTP/1.1 server_name %s, Host %s: %s" % (sni, host, want), st == want, st)
+finally:
+    srv.kill(); srv.wait()
+
+# Phase 3 (H16, H17, H19, H20): one-level wildcards, an exact name beats a wildcard and a built-in name
+# beats a wildcard, one final dot dropped, localhost given to a host site, and a request without a host
+# served by its server_name's site; the same rules for the certificate and for the 421 check.
+write("/srv/w/index.html", b"w index\n")
+write("/srv/x/index.html", b"x index\n")
+write("/srv/e/index.html", b"e index\n")
+make_pair("/srv/certs/w", "*.w.example.com", ["*.w.example.com"])
+make_pair("/srv/certs/x", "x.w.example.com", ["x.w.example.com", "localhost"])
+W, X = der_of("/srv/certs/w"), der_of("/srv/certs/x")
+write("/config/rattle.conf", ("root /srv/site\n"
+      "host *.w.example.com\nroot /srv/w\ncert /srv/certs/w\n"
+      "host x.w.example.com localhost\nroot /srv/x\ncert /srv/certs/x\n"
+      "host *.example.com\nroot /srv/e\n").encode())
+
+def h10(sni):
+    """(status, body) of an HTTP/1.0 GET without Host, with this server_name."""
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+    c.set_alpn_protocols(["http/1.1"])
+    with socket.create_connection(("127.0.0.1", 8443), timeout=10) as s:
+        with c.wrap_socket(s, server_hostname=sni) as t:
+            t.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            r = b""
+            while True:
+                d = t.recv(65536)
+                if not d: break
+                r += d
+    head, _, body = r.partition(b"\r\n\r\n")
+    return head[9:12].decode(), body
+
+srv = subprocess.Popen([BIN])
+try:
+    wait_up()
+    for sni, want, what in [("www.w.example.com", W, "wildcard"), ("Other.W.Example.com", W, "wildcard"),
+                            ("x.w.example.com", X, "exact over wildcard"), ("localhost", X, "localhost's host site"),
+                            ("a.b.w.example.com", DEF, "default (two labels)"), ("w.example.com", DEF, "default (site e has none)"),
+                            ("rattle-web.example.com", DEF, "default (built-in over wildcard)"), (None, DEF, "default")]:
+        got = peer(sni)
+        check("phase 3: server_name %s gets the %s certificate" % (sni, what), got == want, hashlib.sha256(got).hexdigest()[:16])
+    check("s_client -servername x.w.example.com. (final dot)", s_client("-servername", "x.w.example.com.") == "CN=x.w.example.com",
+          s_client("-servername", "x.w.example.com."))
+    check("s_client -servername www.w.example.com. (final dot)", s_client("-servername", "www.w.example.com.") == "CN=*.w.example.com",
+          s_client("-servername", "www.w.example.com."))
+    for sni, host, want, body in [("www.w.example.com", "www.w.example.com", "200", b"w index\n"),
+                                  ("www.w.example.com", "other.w.example.com:8443", "200", b"w index\n"),
+                                  ("www.w.example.com", "x.w.example.com", "421", None),
+                                  ("x.w.example.com", "www.w.example.com", "421", None),
+                                  ("x.w.example.com", "LOCALHOST", "200", b"x index\n"),
+                                  ("localhost", "x.w.example.com.", "200", b"x index\n"),
+                                  ("rattle-web.example.com", "localhost", "421", None),
+                                  ("rattle-web.example.com", "rattle-web.example.com.", "200", b"default index\n"),
+                                  (None, "a.b.w.example.com", "421", None), (None, "w.example.com", "200", b"e index\n"),
+                                  (None, "rattle-web.example.com", "200", b"default index\n"), (None, "localhost", "200", b"x index\n"),
+                                  (None, "WWW.W.EXAMPLE.COM.:8443", "200", b"w index\n"), (None, "example.com", "421", None)]:
+        st, b = h1(sni, host)
+        check("phase 3: HTTP/1.1 server_name %s, Host %s: %s" % (sni, host, want), st == want and (body is None or b == body), (st, b[:30]))
+    # Decision 7: no Host, the server_name's site; an unknown server_name or none, the default site.
+    for sni, body in [("www.w.example.com", b"w index\n"), ("x.w.example.com", b"x index\n"), ("localhost", b"x index\n"),
+                      ("unknown.example.org", b"default index\n"), (None, b"default index\n")]:
+        st, b = h10(sni)
+        check("phase 3: HTTP/1.0 without Host, server_name %s" % sni, st == "200" and b == body, (st, b[:30]))
+    for proto in ["--http1.1", "--http2"]:
+        st, body = curl("www.w.example.com", proto, ca="/srv/certs/w/fullchain.pem")
+        check("phase 3: curl %s www.w.example.com verified by the wildcard certificate" % proto, st == "200" and body == b"w index\n", (st, body[:30]))
+        st, body = curl("x.w.example.com", proto, ca="/srv/certs/x/fullchain.pem")
+        check("phase 3: curl %s x.w.example.com verified by its own certificate" % proto, st == "200" and body == b"x index\n", (st, body[:30]))
+        st, body = curl("www.w.example.com", proto, host="x.w.example.com")
+        check("phase 3: curl %s server_name www.w, :authority x.w: 421" % proto, st == "421", st)
+        st, body = curl("other.w.example.com", proto, host="www.w.example.com.")
+        check("phase 3: curl %s wildcard site, final dot: same site" % proto, st == "200" and body == b"w index\n", (st, body[:30]))
 finally:
     srv.kill(); srv.wait()
 
