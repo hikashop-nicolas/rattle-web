@@ -60,9 +60,7 @@ is at most 255 bytes.
 
 ## PHP sites (PHP-PLAN.md)
 
-Served over HTTP/1.1. HTTP/2 does not reach PHP yet (PHP-PLAN.md phase P5): over HTTP/2 every request to a site
-with a `php` line, or with more than one `index` name, is a 404, its files included, so no script's source is ever sent
-as a file.
+Served over HTTP/1.1 and HTTP/2, scripts and static files alike.
 
 A site block is the default site (the lines before the first `host` line) or a `host` block. In each:
 

@@ -3,9 +3,9 @@
 [![Source and runner checks](https://github.com/hikashop-nicolas/rattle-web/actions/workflows/checks.yml/badge.svg)](https://github.com/hikashop-nicolas/rattle-web/actions/workflows/checks.yml)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-126653)](LICENSE)
 
-**A web server with machine-checked proofs, from Linux socket calls to HTTP replies.** Rattle Web implements TLS 1.3, HTTP/1.1 and HTTP/2 in [Rattle](https://github.com/anthropics/rattle). The specifications and proofs live alongside the code, written in AnTT.
+**A web server with machine-checked proofs, from Linux socket calls to HTTP replies.** Rattle Web implements TLS 1.3, HTTP/1.1 and HTTP/2 in [Rattle](https://github.com/anthropics/rattle), serves folders of files and runs PHP sites through PHP-FPM. The specifications and proofs live alongside the code, written in AnTT.
 
-[Try the demo](#try-the-demo) · [Read a proof](#read-a-proof) · [Explore the code](#follow-a-request) · [Contribute](CONTRIBUTING.md)
+[Try the demo](#try-the-demo) · [See what works](#what-works-today) · [Read a proof](#read-a-proof) · [Explore the code](#follow-a-request) · [Contribute](CONTRIBUTING.md)
 
 > [!WARNING]
 > **Research preview.** Run locally with disposable data. The [Rattle authors](https://github.com/anthropics/rattle#readme) advise against production use.
@@ -52,6 +52,32 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 
 </details>
 
+## What works today
+
+| | |
+| --- | --- |
+| **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
+| **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
+| **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
+| **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
+
+One [configuration file](docs/config.md) describes it all. A PHP site next to a plain one:
+
+```text
+root /srv/site
+
+host blog.example.com
+root /srv/blog
+cert /certs/blog
+php /run/fpm/php-fpm.sock
+front / /index.php
+static /uploads
+```
+
+PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. The comparison with nginx on real WordPress and Joomla sites, using the [PHP rig](rigs/php/README.md), is under way and has no result yet.
+
+**Not supported today:** configurable redirects, access rules and extra headers, `.htaccess` files, reverse proxying and automatic certificates.
+
 ## Read a proof
 
 **What if the socket accepts only half a reply?** On an HTTP/1.1 connection, another request may already be waiting. The server must keep the replies in order across partial writes.
@@ -67,6 +93,7 @@ Together those bytes must match the replies to a prefix of the requests received
 | What else can you check? | Evidence |
 | --- | --- |
 | Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Lib.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
+| Can a PHP reply that was cut short look complete? | [Reply and upload proofs](tlsweb/proofs/Streams.antt) |
 | Where does one request body end and the next request begin? | [Framing rules and proofs](BODIES-PLAN.md#status) |
 | When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
@@ -74,11 +101,15 @@ Together those bytes must match the replies to a prefix of the requests received
 
 The [requirements matrix](conformance/requirements.md) tracks **769 requirements across six RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
 
-| Proved | Tested | Not applicable | Excluded |
-| ---: | ---: | ---: | ---: |
-| 418 | 3 | 310 | 38 |
+| Proved | Not applicable | Excluded |
+| ---: | ---: | ---: |
+| 421 | 310 | 38 |
 
-The [recorded h2spec run](conformance/h2spec.md) passed **146 of 146** HTTP/2 tests. That run exercises a particular build. The proofs establish properties under explicit models and assumptions about the toolchain, Linux and hardware. Neither establishes complete RFC compliance or deployment security.
+Proofs only help if they notice mistakes. The project keeps [more than 1,100 deliberate bugs](controls.txt), and checks that each one makes the build fail.
+
+Every [release build](WORKING.md#releasing-tlsweb) must pass **146 of 146** [h2spec](conformance/h2spec.md) tests for HTTP/2, on top of the project's own socket tests. [HTTP Garden](docs/garden.md) compares how our HTTP/1.1 parser and five other servers read the same requests. [GitHub Actions](docs/ci.md) runs all of these checks.
+
+Tests exercise a particular build. The proofs establish properties under explicit models and assumptions about the toolchain, Linux and hardware. Neither establishes complete RFC compliance or deployment security.
 
 ## Follow a request
 
@@ -89,11 +120,13 @@ flowchart TD
     B <--> D["HTTP/2 · streams and HPACK"]
     C <--> E["Shared HTTP handler"]
     D <--> E
+    E <--> F["Files"]
+    E <--> G["PHP-FPM · FastCGI"]
 ```
 
-The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies.
+The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
-**Next up** · The [FastCGI client library](fcgi/) is in the repository. [Connecting it to PHP-FPM](FCGI-PLAN.md) is a step toward serving existing CMS applications. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+**Next up** · Finish the [PHP plan](PHP-PLAN.md) with WordPress and Joomla, then add redirects, access rules and extra headers. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 
