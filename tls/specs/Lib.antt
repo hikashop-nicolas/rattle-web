@@ -195,6 +195,30 @@ sbox8 v = (sbox v.0, sbox v.1, sbox v.2, sbox v.3, sbox v.4, sbox v.5, sbox v.6,
 abbrev pub cat8 : Col → Col → N8
 cat8 a b = (a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3)
 
+-- One exchange of the transposition (BearSSL's SWAPN): where m has bit j, bit j + d of a and bit j of b trade places.
+abbrev pub swa : ℕ → ℕ → ℕ → ℕ → ℕ
+swa d m a b = bit_xor a (bit_and (bit_xor (a / 2 ^ d) b) m * 2 ^ d % 2 ^ 64)
+
+abbrev pub swb : ℕ → ℕ → ℕ → ℕ → ℕ
+swb d m a b = bit_xor b (bit_and (bit_xor (a / 2 ^ d) b) m)
+
+-- The three stages: exchanges at distance 1, 2 and 4, between words k and k + d.
+unfoldable pub tr1 : N8 → N8
+tr1 w = (swa 1 6148914691236517205 w.0 w.1, swb 1 6148914691236517205 w.0 w.1, swa 1 6148914691236517205 w.2 w.3, swb 1 6148914691236517205 w.2 w.3,
+    swa 1 6148914691236517205 w.4 w.5, swb 1 6148914691236517205 w.4 w.5, swa 1 6148914691236517205 w.6 w.7, swb 1 6148914691236517205 w.6 w.7)
+
+unfoldable pub tr2 : N8 → N8
+tr2 w = (swa 2 3689348814741910323 w.0 w.2, swa 2 3689348814741910323 w.1 w.3, swb 2 3689348814741910323 w.0 w.2, swb 2 3689348814741910323 w.1 w.3,
+    swa 2 3689348814741910323 w.4 w.6, swa 2 3689348814741910323 w.5 w.7, swb 2 3689348814741910323 w.4 w.6, swb 2 3689348814741910323 w.5 w.7)
+
+unfoldable pub tr4 : N8 → N8
+tr4 w = (swa 4 1085102592571150095 w.0 w.4, swa 4 1085102592571150095 w.1 w.5, swa 4 1085102592571150095 w.2 w.6, swa 4 1085102592571150095 w.3 w.7,
+    swb 4 1085102592571150095 w.0 w.4, swb 4 1085102592571150095 w.1 w.5, swb 4 1085102592571150095 w.2 w.6, swb 4 1085102592571150095 w.3 w.7)
+
+-- Eight words transposed in every lane: bit j of lane i of word k becomes bit k of lane i of word j.
+unfoldable pub tr8 : N8 → N8
+tr8 w = tr4 (tr2 (tr1 w))
+
 -- A state in two words: columns 0 and 1 in the lanes of a, 2 and 3 in those of b.
 abbrev pub pv : ℕ → ℕ → St
 pv a b = ((lane 0 a, lane 1 a, lane 2 a, lane 3 a), (lane 4 a, lane 5 a, lane 6 a, lane 7 a),
@@ -286,6 +310,46 @@ rk_rounds (k ∷ (k2 ∷ rest)) s = rk_rounds (k2 ∷ rest) (add_key (mix_column
 unfoldable pub aes_rk : List St → St → St
 aes_rk [] b = b
 aes_rk (k ∷ ks) b = rk_rounds ks (add_key b k)
+
+-- Four blocks in eight bit planes (aes4). Bit k of lane i of w:
+abbrev pub gb : ℕ → ℕ → ℕ → ℕ
+gb i k w = lane i w / 2 ^ k % 2
+
+-- The byte whose bit j is bit k of lane i of plane j.
+unfoldable pub bq : ℕ → ℕ → N8 → ℕ
+bq i k q = gb i k q.0 + 2 * gb i k q.1 + 4 * gb i k q.2 + 8 * gb i k q.3 + 16 * gb i k q.4 + 32 * gb i k q.5
+    + 64 * gb i k q.6 + 128 * gb i k q.7
+
+-- A state from its words of even and odd columns: row r of column c in lane 2 r + c / 2.
+abbrev pub eo : ℕ → ℕ → St
+eo e o = ((lane 0 e, lane 2 e, lane 4 e, lane 6 e), (lane 0 o, lane 2 o, lane 4 o, lane 6 o),
+    (lane 1 e, lane 3 e, lane 5 e, lane 7 e), (lane 1 o, lane 3 o, lane 5 o, lane 7 o))
+
+-- Block b of eight planes: byte (r, c) at lane 2 r + c / 2, bit 4 (c % 2) + b of each plane.
+unfoldable pub qb : ℕ → N8 → St
+qb b q = ((bq 0 b q, bq 2 b q, bq 4 b q, bq 6 b q), (bq 0 (4 + b) q, bq 2 (4 + b) q, bq 4 (4 + b) q, bq 6 (4 + b) q),
+    (bq 1 b q, bq 3 b q, bq 5 b q, bq 7 b q), (bq 1 (4 + b) q, bq 3 (4 + b) q, bq 5 (4 + b) q, bq 7 (4 + b) q))
+
+abbrev pub St4 : Type 0
+St4 = St × St × St × St
+
+abbrev pub q4 : N8 → St4
+q4 q = (qb 0 q, qb 1 q, qb 2 q, qb 3 q)
+
+abbrev pub map4 : (St → St) → St4 → St4
+map4 f s = (f s.0, f s.1, f s.2, f s.3)
+
+abbrev pub add4 : St4 → St4 → St4
+add4 s k = (add_key s.0 k.0, add_key s.1 k.1, add_key s.2 k.2, add_key s.3 k.3)
+
+-- ShiftRows on one plane, as sr1 computes it.
+abbrev pub sr1 : ℕ → ℕ
+sr1 x = bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_and x 65535) (bit_and x 4293918720 / 2 ^ 4))
+    (bit_and x 983040 * 2 ^ 12 % 2 ^ 64)) (bit_and x 280375465082880 / 2 ^ 8)) (bit_and x 1095216660480 * 2 ^ 8 % 2 ^ 64))
+    (bit_and x 17293822569102704640 / 2 ^ 12)) (bit_and x 1152640029630136320 * 2 ^ 4 % 2 ^ 64)
+
+abbrev pub rotr64 : ℕ → ℕ → ℕ
+rotr64 n x = rotate_right 64 x n
 
 -- GCM (NIST SP 800-38D). A block is a natural below 2^128; the standard's bit 0 is its top bit.
 abbrev pub mask128 : ℕ → ℕ
