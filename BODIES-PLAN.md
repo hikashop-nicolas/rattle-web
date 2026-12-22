@@ -178,6 +178,7 @@ is too slow is ended (B-2).
   to the connection. The idle rule (10 s without progress) and the slow-reader rules are unchanged.
   Time spent paused by our own handler is not excused: the test sink takes 1 MiB/s, far above the floor;
   a handler slower than 16 KiB/s would need the floor lowered.
+  Amended for PHP over HTTP/2 (PHP-PLAN.md O14): the time bytes wait for PHP-FPM is not counted.
 - **D16. The test sink, decided by the owner (2026-12-21), 204 for PUT included.** POST or PUT to `/.rattle/sink` on a server with no rattle.conf (the
   built-in page; any configured site never has it). It takes at most 1 MiB per second of the loop's
   clock per connection (`SINK_RATE`; on HTTP/2 one sink stream a second takes that share), discards it,

@@ -33,6 +33,14 @@ listen.mode = 0666
 pm = static
 pm.max_children = 1
 request_terminate_timeout = 4s
+[lazy]
+user = www-data
+group = www-data
+listen = /run/fpm/lazy.sock
+listen.mode = 0666
+pm = static
+pm.max_children = 8
+php_admin_value[enable_post_data_reading] = 0
 """
 
 SCRIPTS = {
@@ -324,10 +332,11 @@ def client(binary, part, parts=None):
                 "host none.example.com\nroot /srv/www\nphp /run/stub/none.sock\n\n"
                 "host dead.example.com\nroot /srv/www\nphp /run/stub/dead.sock\n\n"
                 "host one.example.com\nroot /srv/www\nphp /run/fpm/one.sock\n\n"
+                "host lazy.example.com\nroot /srv/www\nphp /run/fpm/lazy.sock\n\n"
                 "host stub.example.com\nroot /opt/stub\nphp /run/stub/stub.sock\n\n"
                 "host plain.example.com\nroot /srv/plain\nindex a.html b.html\n")
     for _ in range(200):
-        if os.path.exists("/run/fpm/php.sock") and os.path.exists("/run/fpm/one.sock"): break
+        if all(os.path.exists(f"/run/fpm/{n}.sock") for n in ("php", "one", "lazy")): break
         time.sleep(.05)
     web = subprocess.Popen([binary])
     try:

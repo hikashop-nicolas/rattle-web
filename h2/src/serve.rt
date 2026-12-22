@@ -14,7 +14,7 @@ ghost { from native.List use get_or };
 // A field (name, value), as HPACK gives it.
 pub type Fld = (Vec<u8>, Vec<u8>);
 // A body as its handler takes it (BODIES-PLAN.md D14): (bytes not taken, head time, DATA bytes, mode).
-pub type Sk = (Vec<u8>, u64, usize, usize);
+pub type Sk = (Vec<u8>, (u64, Option<u64>), usize, usize);
 // A request being read: (stream, over the list size, fields, DATA bytes, body).
 pub type Rq = (usize, bool, Vec<Fld>, usize, Sk);
 // A reply waiting for the window: (stream, content left).
@@ -671,7 +671,7 @@ fn to_php(c: Conn, now: u64, s: usize, end: usize, kept: Vec<Fld>, w: (Vec<u8>, 
 {
     let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
     let mut q2 = q;
-    if end != 1 { q2.push((s, false, kept, 0, (Vec::new(), now, 0, 1))); }
+    if end != 1 { q2.push((s, false, kept, 0, (Vec::new(), (now, None), 0, 1))); }
     let f2 = match fz {
         None => None,
         Some((ws, ps, ns, fl)) => {
@@ -694,7 +694,7 @@ fn open_rq(c: Conn, now: u64, s: usize, end: usize, big: bool, kept: Vec<Fld>) -
     let (e, q, p, enc, due, seen, t0, _top, hp, fz) = c;
     let mode = if sink_req(&fz, kept.as_slice()) { 1 } else { 0 };
     let mut q2 = q;
-    q2.push((s, big, kept, 0, (Vec::new(), now, 0, mode)));
+    q2.push((s, big, kept, 0, (Vec::new(), (now, None), 0, mode)));
     let c2 = (e, q2, p, enc, due, seen, t0, s, hp, fz);
     if end == 1 { complete(c2, s, now) } else { (Vec::new(), c2) }
 }
@@ -1617,12 +1617,77 @@ pub fn expire(c: Conn, now: u64) -> (Vec<u8>, Conn)
     (out, (e2, keep, p, enc, due, seen, t0, top, hp, fz))
 }
 
+// Whether a body's time is stopped (PHP-PLAN.md O14).
+#[total]
+fn stopped(k: &(u64, Option<u64>)) -> bool
+    ensures { result ≡ S.stopped k.now }
+{
+    match &k.1 {
+        None => false,
+        Some(_) => true,
+    }
+}
+
+// A body's time stopped (on), or going on where it was.
+#[total]
+fn stop_clk(t: u64, on: bool, k: (u64, Option<u64>)) -> (u64, Option<u64>)
+    ensures { result ≡ S.stop_clk t on k }
+{
+    match k.1 {
+        None => (k.0, if on { Some(t) } else { None }),
+        Some(a) => {
+            if on { return (k.0, Some(a)); }
+            (if k.0 <= a && a <= t { k.0 + (t - a) } else { k.0 }, None)
+        }
+    }
+}
+
+#[total]
+fn stop_q(t: u64, s: usize, on: bool, qs: Vec<Rq>) -> Vec<Rq>
+    ensures { result ≡ S.stop_q t s on qs }
+{
+    let mut out: Vec<Rq> = Vec::new();
+    for q in qs {
+        let (id, big, fs, b, k) = q;
+        if id == s {
+            let (bs, c, g, mode) = k;
+            out.push((id, big, fs, b, (bs, stop_clk(t, on, c), g, mode)));
+        } else {
+            out.push((id, big, fs, b, k));
+        }
+    }
+    out
+}
+
+// Whether s's content is still coming and its time is not as on says (O14).
+#[total]
+pub fn unset(c: &Conn, s: usize, on: bool) -> bool
+    ensures { result ≡ S.unset c.now s on }
+{
+    let mut rest = c.1.as_slice();
+    while let Some((q, tail)) = rest.split_first() {
+        if q.0 == s { return q.4.3 == 1 && stopped(&q.4.1) != on; }
+        rest = tail;
+    }
+    false
+}
+
+// The host says at t whether s's content waits for the host (on), so that the time is not the client's.
+#[total]
+pub fn stop(c: Conn, t: u64, s: usize, on: bool) -> Conn
+    ensures { result ≡ S.stop c t s on }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    (e, stop_q(t, s, on, q), p, enc, due, seen, t0, top, hp, fz)
+}
+
 // D15: a body not yet ended gets BODY_WAIT seconds from its head, and one more per 16384 bytes.
 #[total]
 fn overdue(now: u64, q: &Rq) -> bool
     ensures { result ≡ S.overdue now q.now }
 {
-    q.4.3 != 2 && q.4.1 < now && now - q.4.1 > BODY_WAIT + (q.4.2 / 16384) as u64
+    let born = q.4.1.0;
+    q.4.3 != 2 && !stopped(&q.4.1) && born < now && now - born > BODY_WAIT + (q.4.2 / 16384) as u64
 }
 
 // Overdue bodies: RST_STREAM CANCEL, what their handlers held back to the connection, requests dropped.

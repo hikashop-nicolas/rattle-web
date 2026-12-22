@@ -5,7 +5,7 @@
 
 Runs as tests/tlsweb_php.py does, with the same scripts and sites, in the image with curl, nghttp and h2spec. The client
 here sends no frame a test did not ask for, but for window updates where a test turns them on (curl and nghttp always
-send more, which hides a reply that waits for the client's next frame). Takes about 70 s, for the 60 s limit of PHP.
+send more, which hides a reply that waits for the client's next frame). Takes about 90 s, for the 60 s limit of PHP.
 """
 import hashlib, json, os, random, re, socket, ssl, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -15,6 +15,7 @@ from tlsweb_php import check, cpu, rss, sums, OK
 TOOLS = "rattle-h2tools:local"
 P.SCRIPTS.update({
     "pause.php": "<?php sleep(12); echo 'after 12 s';",
+    "late.php": "<?php sleep((int) $_GET['s']); echo hash('sha256', file_get_contents('php://input'));",
     "ends.php": "<?php register_shutdown_function(function () { file_put_contents('/run/fpm/ended', 'x', FILE_APPEND); }); header('X-A: 1'); while (true) { echo str_repeat('e', 8192); flush(); }",
     # Its byte takes 13 bits in HPACK's code: a block of 16 KiB from PHP becomes more than one frame.
     "wide.php": "<?php header('X-Big: ' . str_repeat('~', 16000)); echo 'b';",
@@ -177,13 +178,13 @@ class H2:
         self.t.sendall(b"".join(frame(9 if i else 1, (1 if end and not i else 0) | (4 if i == len(fs) - 1 else 0), s, x) for i, x in enumerate(fs)))
         return s
 
-    def data(self, s, b, end=True, piece=16384):
+    def data(self, s, b, end=True, piece=16384, wait=30):
         """The body within the windows the server gives; stops when the stream is over."""
         i = 0; r = self.st[s]
         while i < len(b) and not r.over() and not self.closed:
             n = min(piece, len(b) - i, self.win, self.sw[s])
             if n <= 0:
-                if not self.run(lambda: r.over() or min(self.win, self.sw[s]) > 0, 30): return i
+                if not self.run(lambda: r.over() or min(self.win, self.sw[s]) > 0, wait): return i
                 continue
             self.t.settimeout(60); self.t.sendall(frame(0, 1 if end and i + n == len(b) else 0, s, b[i:i + n]))
             i += n; self.win -= n; self.sw[s] -= n
@@ -509,6 +510,39 @@ def stalled(web):
         check("no CPU while it waits", cpu(web.pid) - a < 300, cpu(web.pid) - a)
 
 
+def slow(web):
+    """O14: the time an upload has does not run while PHP is the one that takes nothing, and runs when the client is.
+    This pool reads no content before the script: FPM takes about 280 KB, which would give the client 47 s, no more."""
+    got = {}; b = os.urandom(1 << 20)
+
+    def case(name, path, send):
+        with H2() as t:
+            t0 = time.time(); s = t.head(path, "POST", host="lazy.example.com", end=False, length=len(b)); r = t.st[s]; send(t, s, r)
+            t.run(lambda: r.over() or t.closed, 95); got[name] = (time.time() - t0, r)
+
+    def trickle(first):
+        def send(t, s, r):
+            t.data(s, b[:first], end=False, wait=60); end = time.time() + 95
+            while not r.over() and not t.closed and time.time() < end: t.data(s, b"z", end=False); t.run(r.over, 1)
+        return send
+
+    whole_ = lambda t, s, r: t.data(s, b, wait=60)
+    a = cpu(web.pid)
+    ts = [threading.Thread(target=case, args=x) for x in (
+        ("late", "/late.php?s=52", whole_), ("never", "/late.php?s=90", whole_),
+        ("stops", "/sha.php", lambda t, s, r: t.data(s, b[:200000], end=False)),
+        ("trickles", "/sha.php", trickle(1000)), ("both", "/late.php?s=20", trickle(500000)))]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    w, r = got["late"]; check("1 MiB for a script that reads nothing for 52 s", r.code == 200 and bytes(r.body) == hashlib.sha256(b).hexdigest().encode() and whole(r) and w >= 52, (w, r))
+    w, r = got["never"]; check("a script that reads nothing for 60 s is 504", r.code == 504 and 58 <= w <= 72, (w, r))
+    w, r = got["stops"]; check("a client that stops sending is cut off after 10 s", r.rst is not None and not r.code and 9 <= w <= 16, (w, r))
+    w, r = got["trickles"]; check("one that sends a byte a second after 30 s", r.rst == 8 and 29 <= w <= 38, (w, r))
+    # 30 s, a second for each 16 KiB of the 500000 bytes, and the 20 s of PHP.
+    w, r = got["both"]; check("PHP's time is given back once, no more", r.rst == 8 and 75 <= w <= 90, (w, r))
+    check("little CPU while they wait", cpu(web.pid) - a < 1000, cpu(web.pid) - a)
+
+
 def spec(web):
     for args, name in ((["-P", "/style.css"], "a file of a PHP site"), (["-P", "/hello.php"], "a script")):
         p = subprocess.run(["h2spec", "-t", "-k", "-h", "127.0.0.1", "-p", "8443", "-o", "3", *args], capture_output=True, timeout=300, env=dict(os.environ, GODEBUG="tls13=1"))
@@ -517,7 +551,7 @@ def spec(web):
         if m: print(m.group(0), flush=True)
 
 
-PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "streams": streams, "places": places, "stalled": stalled, "spec": spec}
+PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "streams": streams, "places": places, "stalled": stalled, "slow": slow, "spec": spec}
 
 
 if __name__ == "__main__":

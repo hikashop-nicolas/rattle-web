@@ -1218,7 +1218,7 @@ h2engine: let pad = p.len() - bl; ||| let pad = p.len();
 # the per-stream deadline resets with CANCEL
 h2serve: out.extend_from_copies(rst_frame(q.0, 8).as_slice()); ||| out.extend_from_copies(rst_frame(q.0, 0).as_slice());
 # the deadline grows with the bytes received
-h2serve: now - q.4.1 > BODY_WAIT + (q.4.2 / 16384) as u64 ||| now - q.4.1 > BODY_WAIT
+h2serve: now - born > BODY_WAIT + (q.4.2 / 16384) as u64 ||| now - born > BODY_WAIT
 # a dropped stream's queue is credited to the connection
 h2serve: if q.4.0.len() > 0 { out.extend_from_copies(window_frame(0, q.4.0.len()).as_slice()); } ||| 
 # credit only what the handler took
@@ -1533,7 +1533,7 @@ prep: own_fields(&mut all, now, true, (0, 0)); ||| own_fields(&mut all, now, fal
 h2serve: Some(v) => { let (ok, n) = http::php::dval(v); ok && n == got } ||| Some(v) => { let (ok, n) = http::php::dval(v); ok && n >= got }
 h2serve: return if php_done(q.2.as_slice(), q.4.2) { (Vec::new(), c) } else { malformed(c, s) }; ||| return (Vec::new(), c);
 # a body for PHP not kept for it: credited at once, and lost
-h2serve: q2.push((s, false, kept, 0, (Vec::new(), now, 0, 1))); ||| q2.push((s, false, kept, 0, (Vec::new(), now, 0, 0)));
+h2serve: q2.push((s, false, kept, 0, (Vec::new(), (now, None), 0, 1))); ||| q2.push((s, false, kept, 0, (Vec::new(), (now, None), 0, 0)));
 # an upload cut at 64 MiB (D13)
 h2serve: match fz { None => http::STREAM_MAX, Some(_) => PHP_MAX } ||| match fz { None => http::STREAM_MAX, Some(_) => http::STREAM_MAX }
 # the server answers itself and keeps what the body held from the connection's window
@@ -1597,3 +1597,26 @@ h2php:     if l.1 && l.0 < now { return turned_down(site, g, (w, l), 503, room);
 h2php:     if h.4.0 < now {\n        // The client's own |||     if h.4.0 < now && !h.1.1 {\n        // The client's own
 # ten minutes for FPM instead of one (D27)
 h2php: crate::upstream::soon(now, 10) } else { crate::upstream::soon(now, 60) } ||| crate::upstream::soon(now, 10) } else { crate::upstream::soon(now, 240) }
+# ---- The time of a body whose bytes wait for PHP-FPM (O14) ----
+# time stopped counts against the client all the same once it goes on
+h2serve: { k.0 + (t - a) } else { k.0 } ||| { k.0 } else { k.0 }
+# 30 new seconds each time FPM takes bytes
+h2serve: { k.0 + (t - a) } else { k.0 } ||| { t } else { k.0 }
+# asked again while stopped, it begins anew
+h2serve:             if on { return (k.0, Some(a)); } |||             if on { return (k.0, Some(t)); }
+# a stopped one cut off all the same
+h2serve:     q.4.3 != 2 && !stopped(&q.4.1) && born < now |||     q.4.3 != 2 && (!stopped(&q.4.1) || born + 60 < now) && born < now
+# never overdue for a client that sent more than 16 KiB
+h2serve:     q.4.3 != 2 && !stopped(&q.4.1) && born < now |||     q.4.3 != 2 && !stopped(&q.4.1) && q.4.2 <= 16384 && born < now
+# a request to PHP begins with its time stopped, so that one that waits for its end or a place has no limit
+h2serve: kept, 0, (Vec::new(), (now, None), 0, 1))); } ||| kept, 0, (Vec::new(), (now, Some(now)), 0, 1))); }
+# the time of a whole body asked for without end
+h2serve:         if q.0 == s { return q.4.3 == 1 && stopped(&q.4.1) != on; } |||         if q.0 == s { return stopped(&q.4.1) != on; }
+# the last byte that waits for FPM forgotten: the client pays for it
+h2php:     if h2::serve::unset(&g, h.0, h.1.2.2.1.len() > 0) { |||     if h2::serve::unset(&g, h.0, h.1.2.2.1.len() > 1) {
+# stopped for good, whether or not FPM has all
+h2php:     let on = h.1.2.2.1.len() > 0; |||     let on = h.1.2.2.1.len() >= 0;
+# another stream's time stopped
+h2php:     let g2 = h2::serve::stop(g, t, h.0, on); |||     let g2 = h2::serve::stop(g, t, h.0 + 2, on);
+# FPM's own 60 s begun again by it
+h2php:     let g2 = h2::serve::stop(g, t, h.0, on);\n    (Vec::new(), g2, h, true) |||     let g2 = h2::serve::stop(g, t, h.0, on);\n    let mut h = h;\n    h.4.0 = h.4.0 + 60;\n    (Vec::new(), g2, h, true)

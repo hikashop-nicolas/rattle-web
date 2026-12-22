@@ -14,7 +14,8 @@ pub from Rattle.tls.specs use vals
 pub from Rattle.h2.specs.Serve use h2_resp
 from Rattle.http.specs use count_named, w_content_length
 from Rattle.http.specs.Site use decs
-from Rattle.h2.specs.Serve use sk_of, C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume, phead, pgive, pfin, pcut as pabort, pdrop
+from Rattle.h2.specs.Serve use sk_of, C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume, phead, pgive, pfin, pcut as pabort, pdrop, stop as bstop
+pub from Rattle.h2.specs.Serve use unset
 pub from Rattle.h2.specs.Engine use sendable, look, grant_n
 pub from Rattle.h2.specs.Serve use Wq, next_want, want, wants
 from Rattle.std.specs.System.Linux use Appends, request as syscall
@@ -410,6 +411,8 @@ pub data Act : Type 0 where
   qend : ℕ → Act
   qcut : ℕ → Act
   qleave : ℕ → Act
+  -- O14: at clock reading t, whether the content of s waits for PHP-FPM, so that the time is not the client's.
+  qstop : ℕ → ℕ → Bool → Act
   qnote : Act
 
 -- The server answers s itself: what its body held is given back first.
@@ -431,6 +434,7 @@ act g buf (qgive s b) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pgive g s b)).0, (
 act g buf (qend s) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pfin g s)).0, (rb (pfin g s)).1, buf)
 act g buf (qcut s) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pabort g s)).0, (rb (pabort g s)).1, buf)
 act g buf (qleave s) = cond (eqb g.0.0 3) ([], g, buf) ((rb (pdrop g s)).0, (rb (pdrop g s)).1, buf)
+act g buf (qstop t s on) = cond (eqb g.0.0 3) ([], g, buf) ([], bstop g t s on, buf)
 act g buf qnote = ([], g, buf)
 
 -- The bytes opened, and the clock readings, of some acts.
@@ -449,6 +453,7 @@ gots (qgive s b ∷ xs) = gots xs
 gots (qend s ∷ xs) = gots xs
 gots (qcut s ∷ xs) = gots xs
 gots (qleave s ∷ xs) = gots xs
+gots (qstop t s on ∷ xs) = gots xs
 gots (qnote ∷ xs) = gots xs
 
 unfoldable pub clocks : List Act → List ℕ
@@ -466,6 +471,7 @@ clocks (qgive s b ∷ xs) = clocks xs
 clocks (qend s ∷ xs) = clocks xs
 clocks (qcut s ∷ xs) = clocks xs
 clocks (qleave s ∷ xs) = clocks xs
+clocks (qstop t s on ∷ xs) = t ∷ clocks xs
 clocks (qnote ∷ xs) = clocks xs
 
 -- ---- Requests for PHP over HTTP/2 (PHP-PLAN.md P5) ----
@@ -519,9 +525,17 @@ sends g s = sendable (look s g.0.9).0
 abbrev pub Deaf : ℕ → List Exchange → List Exchange → Type 0
 Deaf f prev now = (r : Reads f 16384 prev now) × (count_of r.call ≡ 0)
 
+-- Whether bytes of a request wait for FPM to take them.
+abbrev pub unsent : Up → Bool
+unsent up = ltb 0 (length up.2.2.1)
+
 -- One step of one request at PHP, whose stream is not over: what the serve layer is given for it, and what it is then.
 pub data Hstep (g : C) : List Exchange → Hup → List Exchange → Act → Hup → Type 0 where
   hnone : (now : List Exchange) (s : ℕ) (up : Up) (w : List ℕ) (x y : Note) → Hstep g now (s, up, w, false, x) now qnote (s, up, w, false, y)
+  -- O14: the time of its body stops while bytes wait for FPM, and goes on once FPM has them all.
+  hstop : (prev now : List Exchange) (s : ℕ) (up : Up) (w : List ℕ) (x : Note) (t : ℕ)
+    → Ticked prev now t
+    → Hstep g prev (s, up, w, false, x) now (qstop t s (unsent up)) (s, up, w, false, x)
   -- One call on its connection to FPM, or one record of what FPM gave.
   hact : (prev now : List Exchange) (s f : ℕ) (hd hd2 : Bool) (u u2 : Slot) (w w2 : List ℕ) (x y : Note)
     → PhpAct f false prev w hd u now w2 hd2 u2 []

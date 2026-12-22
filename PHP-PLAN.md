@@ -478,18 +478,12 @@ All as recommended (O13 during P5):
   deadline (30 s, plus 1 s per 16 KiB; then RST_STREAM) and takes no place at PHP. What a connection can hold this way:
   at most 65535 bytes over all its streams, since the connection's window is given back only as PHP takes the
   bytes (`Held` in `h2/proofs/ServeStream.antt`, proved); so not streams times 16384.
-
-## Open decisions from P5
-
-- **O14. The time an HTTP/2 body has, when PHP is the slow one** (open). Over HTTP/1.1 the client's body deadline (30 s
-  plus 1 s per 16 KiB, BODIES-PLAN.md D15) counts only while FPM has taken all it was given; else the 60 s of D27 rule.
-  Over HTTP/2 that deadline is the `h2` crate's own, and it counts from the head on whatever FPM does. A PHP script that
-  reads nothing for its first 34 s or so therefore loses an upload larger than the 65535-byte window: the stream is ended
-  although its client did nothing wrong. Uploads that fit the window, and scripts that start with a complete `$_POST`
-  (PHP reads the content before the script runs), are not affected unless every PHP worker is busy that long. It cannot be
-  changed in tlsweb alone: `expire` of `h2/specs/Serve.antt` states the rule. Recommendation: change the rule there, so
-  that the time a stream's bytes wait at the server for FPM is not counted, with the 60 s of D27 as the bound of that
-  time; a slice of its own, not needed for WordPress or Joomla at normal load.
+- **O14. The time an HTTP/2 body has, when PHP is the slow one** (2026-12-22). Decided: the time a stream's bytes wait at the
+  server for FPM does not count against the client's body deadline (30 s plus 1 s per 16 KiB, BODIES-PLAN.md D15); the 60 s
+  of D27 bound it. The time counts when nothing of the stream waits for FPM, as over HTTP/1.1, and also while the request
+  waits for its end without `content-length` (O13) or for a place at PHP (at most 5 s, D28). Before, the deadline ran whatever FPM
+  did: a script that read nothing for 47 s lost its upload (FPM's socket takes about 280 KB meanwhile). It takes a pool
+  with `enable_post_data_reading` off, or every PHP worker busy: else PHP reads the content before the script runs.
 
 ## Progress
 
@@ -665,3 +659,20 @@ All as recommended (O13 during P5):
     100000 one-byte records of PHP over HTTP/2 cost 200 to 360 ms of CPU, as over HTTP/1.1. `release.sh` runs and requires
     the suite.
   - No assumption added and no contract weakened. Open: O14. Left for P6 and P7 as planned.
+- 2026-12-22: O14, on its own branch after P5.
+  - Rule (`h2/specs/Serve.antt`): a body has a start and, while it is stopped, the time since when. A stopped one is never overdue;
+    when it goes on, its start moves by the time it was stopped (`stop_clk`). tlsweb stops it when FPM would not take
+    all the bytes it was given, and lets it go on once FPM has them all (`hstop` in `Hstep`), in a step of its own that is taken
+    only when the two disagree: an upload FPM keeps up with never asks for it.
+  - Proved (`h2/proofs/BodyTime.antt`): after a stop from a to t a body is overdue exactly t - a later than it would have been
+    (`stop-uncounted`); asked twice changes nothing; a body never stopped has the old rule (`running-as-before`); and nothing
+    a client sends, no sweep and no other call of the host stops one (`step-clear` and its like), so sites without PHP and the
+    test sink keep their rule. In tlsweb: a request with nothing left to do has its time as its bytes for FPM say (`timed` of
+    `step`), and stopping it leaves FPM's own deadline alone (`clock`).
+  - So a client cannot stay by it: a byte it sends is taken by FPM, and its time runs, or is not, and FPM's 60 s run, which only
+    progress renews (FPM takes or gives bytes, or the client takes output of PHP), never more bytes from the client. Not proved: that bound over a whole connection in one theorem.
+  - Specs changed: `overdue` (D15) has the new condition, `Hstep` one more move. No assumption added, no other contract changed.
+  - Tested against PHP-FPM (`slow` in `tests/h2_php.py`): 1 MiB to a script that reads nothing for 52 s arrives whole; one that reads
+    nothing for 60 s is 504; a client that stops sending is cut off after 10 s, one that sends a byte a second after 30 s; and
+    20 s of PHP are given back once. The build before fails the first, the second and the last of these. The part takes 80 s beside
+    `places`, which takes as long. Eleven new controls, each refused by a proof.

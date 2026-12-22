@@ -286,8 +286,12 @@ h2_fields r = (w_status, r.0) ∷ lfields r.2
 -- when the request's head came, the DATA bytes so far (up to stream_max + 1), and the mode: 0 the
 -- handler takes the body at once (its DATA is given back on arrival), 1 streaming, 2 streaming and the
 -- body ended (what is left waits for the handler).
+-- Its time (PHP-PLAN.md O14): when it began, later by all the time it was stopped, and since when it is stopped.
+abbrev pub Clk : Type 0
+Clk = ℕ × Option ℕ
+
 abbrev pub Sk : Type 0
-Sk = List ℕ × ℕ × ℕ × ℕ
+Sk = List ℕ × Clk × ℕ × ℕ
 
 -- The connection beyond the engine: 0 engine, 1 requests being read (stream, over the list size,
 -- fields, DATA bytes up to body_max + 1, body as its handler takes it), 2 replies waiting for the window (stream, content left), 3 our encoder's
@@ -445,7 +449,7 @@ complete c s now = elim (pick s c.1).0 [
 
 -- s's body as its handler takes it (mode 0 when s has no request).
 abbrev pub sk_of : ℕ → List Rq → Sk
-sk_of s [] = ([], 0, 0, 0)
+sk_of s [] = ([], (0, None), 0, 0)
 sk_of s (q ∷ qs) = cond (eqb q.0 s) q.4 (sk_of s qs)
 
 -- The bytes every handler has still to take: what the client may not send again yet.
@@ -464,7 +468,7 @@ finish_rq c s now = cond (ltb 0 (sk_of s c.1).3 && ltb 0 (length (sk_of s c.1).0
 
 abbrev pub new_rq : C → ℕ → ℕ → List Fld → Rq
 new_rq c now s fs = (s, big_list fs, cond (big_list fs) [] fs, 0,
-    ([], now, 0, cond (sink_req c.9 (cond (big_list fs) [] fs)) 1 0))
+    ([], (now, None), 0, cond (sink_req c.9 (cond (big_list fs) [] fs)) 1 0))
 
 -- PHP-PLAN.md D13: a request to a site with PHP waits for the host from its head on, its body (e is not 1)
 -- streaming: (path, HEAD, its request line and fields as HTTP/1.1 has them, host name).
@@ -479,15 +483,15 @@ push_w None w = None
 push_w (Some f) w = Some (f.0 ++ (w ∷ []), f.1, f.2, f.3)
 
 abbrev pub to_php : C → ℕ → ℕ → ℕ → List Fld → List ℕ × Bool × List Fld × List ℕ → C
-to_php c now s e k w = (c.0, c.1 ++ cond (eqb e 1) [] ((s, false, k, 0, ([], now, 0, 1)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8,
+to_php c now s e k w = (c.0, c.1 ++ cond (eqb e 1) [] ((s, false, k, 0, ([], (now, None), 0, 1)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8,
     push_w c.9 (s, w.0, w.1, w.2, w.3))
 
 -- open_rq from what is kept of the fields: whether they are oversized, and else the fields.
 abbrev pub open_kept : C → ℕ → ℕ → ℕ → Bool → List Fld → R
 open_kept c now s e b k = elim (php_want c.9 e k) [
     None ↦ cond (eqb e 1)
-      (complete (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
-      ([], (c.0, c.1 ++ ((s, b, k, 0, ([], now, 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
+      (complete (c.0, c.1 ++ ((s, b, k, 0, ([], (now, None), 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now)
+      ([], (c.0, c.1 ++ ((s, b, k, 0, ([], (now, None), 0, cond (sink_req c.9 k) 1 0)) ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9))
   | Some w ↦ ([], to_php c now s e k w) ]
 
 abbrev pub open_rq : C → ℕ → ℕ → ℕ → List Fld → R
@@ -850,8 +854,30 @@ BODY_WAIT = 30
 abbrev pub CANCEL : ℕ
 CANCEL = 8
 
+-- Never while its time is stopped (O14).
+abbrev pub stopped : Clk → Bool
+stopped k = elim k.1 [ None ↦ false | Some a ↦ true ]
+
 abbrev pub overdue : ℕ → Rq → Bool
-overdue now q = not (eqb q.4.3 2) && ltb (q.4.1 + BODY_WAIT + q.4.2 / 16384) now
+overdue now q = not (eqb q.4.3 2) && not (stopped q.4.1) && ltb (q.4.1.0 + BODY_WAIT + q.4.2 / 16384) now
+
+-- O14: while the content of s waits for its host, not for its client, its time is stopped (on); then it goes on where
+-- it was. Only the host asks for it, and answers for how long. A clock that went back in between gives nothing.
+abbrev pub stop_clk : ℕ → Bool → Clk → Clk
+stop_clk t on k = elim k.1 [
+    None ↦ (k.0, cond on (Some t) None)
+  | Some a ↦ cond on k (cond (leb k.0 a && leb a t) (k.0 + (t - a)) k.0, None) ]
+
+abbrev pub stop_q : ℕ → ℕ → Bool → List Rq → List Rq
+stop_q t s on [] = []
+stop_q t s on (q ∷ qs) = cond (eqb q.0 s) (q.0, q.1, q.2, q.3, (q.4.0, stop_clk t on q.4.1, q.4.2, q.4.3)) q ∷ stop_q t s on qs
+
+abbrev pub stop : C → ℕ → ℕ → Bool → C
+stop c t s on = with_rqs c (stop_q t s on c.1)
+
+-- Whether s's content is still coming and its time is not as on says.
+abbrev pub unset : C → ℕ → Bool → Bool
+unset c s on = eqb (sk_of s c.1).3 1 && cond on (not (stopped (sk_of s c.1).1)) (stopped (sk_of s c.1).1)
 
 abbrev pub late : ℕ → List Rq → List Rq
 late now [] = []
