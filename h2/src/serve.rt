@@ -2,7 +2,7 @@
 // function is proved equal to its spec in specs/Serve.antt (S below).
 
 use crate::{flag, frame_parse, b2, b4, rst_frame, goaway_frame, headers_frame, data_frame, window_frame};
-use crate::engine::{Eng, Ev, recv, look, grant, grant_n, finish, with_ph, drop_strm, sub, shutdown, recent};
+use crate::engine::{Eng, Ev, Strm, recv, look, grant, grant_n, finish, with_ph, drop_strm, sub, shutdown, recent};
 use crate::hpack;
 
 ghost { use Rattle.h2.specs.Serve as S };
@@ -955,15 +955,43 @@ fn live_p(st: &Eng, ps: Vec<Pd>) -> Vec<Pd>
     out
 }
 
+/// Whether the ids rise and no state is 0: putting back what look finds then changes nothing.
+#[total]
+fn tidy(t: &[Strm]) -> bool
+    ensures { result ≡ true → (s : ℕ) → E.put s (E.look s t.now).0 (E.look s t.now).1 t.now ≡ t.now }
+{
+    let mut prev: usize = 0;
+    for &x in t {
+        if x.0 <= prev || x.1 == 0 { return false; }
+        prev = x.0;
+    }
+    true
+}
+
+/// Whether nothing may go on stream s now and grant would leave the connection as it is.
+#[total]
+fn blocked(st: &Eng, ord: bool, s: usize, want: usize) -> bool
+    requires { ord ≡ true → (s : ℕ) → E.put s (E.look s st.now.9).0 (E.look s st.now.9).1 st.now.9 ≡ st.now.9 }
+    ensures { result ≡ true → E.grant st.now s want ≡ (0, st.now) }
+{
+    ord && grant_n(st, s, want) == 0
+}
+
 #[total]
 fn flush(st0: Eng, ps: Vec<Pd>) -> (Vec<u8>, Eng, Vec<Pd>)
     ensures { result ≡ S.flb [] [] (S.flush st0 ps) }
 {
     let mut st = st0;
+    let mut ord = tidy(st.9.as_slice());
     let mut out: Vec<u8> = Vec::new();
     let mut keep: Vec<Pd> = Vec::new();
     for p in ps {
         let want = p.1.len();
+        // A reply that waits costs a look at the streams, not a new table.
+        if blocked(&st, ord, p.0, want) {
+            keep.push(p);
+            continue;
+        }
         let (n, g) = grant(st, p.0, want);
         if n == 0 {
             st = g;
@@ -976,6 +1004,7 @@ fn flush(st0: Eng, ps: Vec<Pd>) -> (Vec<u8>, Eng, Vec<Pd>)
             keep.push((p.0, sub(p.1.as_slice(), n, want - n)));
             st = g;
         }
+        ord = tidy(st.9.as_slice());
     }
     (out, st, keep)
 }
@@ -988,8 +1017,10 @@ fn dead_wu(st: &Eng, qs: &[Rq]) -> Vec<u8>
     let mut out: Vec<u8> = Vec::new();
     let mut rest = qs;
     while let Some((q, tail)) = rest.split_first() {
-        let a = look(st.9.as_slice(), q.0).0;
-        if !(a == 1 || a == 2) && q.4.0.len() > 0 { out.extend_from_copies(window_frame(0, q.4.0.len()).as_slice()); }
+        if q.4.0.len() > 0 {
+            let a = look(st.9.as_slice(), q.0).0;
+            if !(a == 1 || a == 2) { out.extend_from_copies(window_frame(0, q.4.0.len()).as_slice()); }
+        }
         rest = tail;
     }
     out
