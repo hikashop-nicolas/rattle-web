@@ -8,6 +8,7 @@ here sends no frame a test did not ask for, but for window updates where a test 
 send more, which hides a reply that waits for the client's next frame). Takes about 90 s, for the 60 s limit of PHP.
 """
 import hashlib, json, os, random, re, socket, ssl, struct, subprocess, sys, threading, time
+from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tlsweb_php as P
 from tlsweb_php import check, cpu, rss, sums, OK
@@ -242,6 +243,8 @@ def dispatch(web):
     for k, v in want.items(): check(f"param {k}", e.get(k) == v, e.get(k))
     check("param REMOTE_PORT", e.get("REMOTE_PORT", "").isdigit() and int(e["REMOTE_PORT"]) > 1023, e.get("REMOTE_PORT"))
     check("no HTTP_PROXY, and no pseudo-field", "HTTP_PROXY" not in e and not [k for k in e if ":" in k or k.startswith("HTTP__")], sorted(e))
+    again = json.loads(text(quote(e["SCRIPT_NAME"] + e["PATH_INFO"]) + "?" + e["QUERY_STRING"]))  # RFC 3875 3.3: the Script-URI
+    check("the Script-URI gives the same script and path info", all(again.get(k) == e.get(k) for k in ("SCRIPT_NAME", "PATH_INFO", "QUERY_STRING", "SCRIPT_FILENAME")), again)
     check("two fields of one name", e.get("HTTP_X_TWO") in ("1, 2", "1,2"), e.get("HTTP_X_TWO"))
     check("no CONTENT_TYPE without content", e.get("CONTENT_TYPE", "") == "" and "HTTP_CONTENT_TYPE" not in e, e.get("CONTENT_TYPE"))
     e = json.loads(text("/env.php", method="POST", body=b"abc", extra=[("content-type", "text/x")]))

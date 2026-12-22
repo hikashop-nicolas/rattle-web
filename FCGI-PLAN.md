@@ -73,7 +73,7 @@ As for `h2/`: one spec definition per rule, the specification's text quoted abov
 | F4 | CGI reply | `split-exact`, Status and Location cases |
 | F5 | PHP-FPM test harness | hello, POST echo, headers and Status, big reply, STDERR, a dying script, FPM limits |
 | F6 | Controls, release, matrix | `fcgi*` controls refused; harness decision recorded |
-| F7 (later, other session) | tlsweb integration | URL mapping, front controller, 502 and 504 replies |
+| F7 (done) | tlsweb integration | PHP-PLAN.md P2 to P5: URL mapping, front controller, 502 and 504 replies |
 
 ## Requirements (FastCGI 1.0 and RFC 3875, client side)
 
@@ -114,12 +114,12 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 | C-001 | RFC 3875 §4.1.2 | CONTENT_LENGTH: the body's length; not set without a body | Proved |
 | C-002 | §4.1.3 | CONTENT_TYPE: the request's Content-Type; not set without one | Proved |
 | C-003 | §4.1.4 | GATEWAY_INTERFACE = CGI/1.1 | Proved |
-| C-004 | §4.1.5 | PATH_INFO as given by the URL mapping | Proved (passed through) |
+| C-004 | §4.1.5 | PATH_INFO as given by the URL mapping | Proved: `php-reads`, `php-reads2` (the value is what `verdict` answers for the request's own path), `split-sound`, `split-front`; to the socket as C-007 |
 | C-005 | §4.1.7 | QUERY_STRING always set, empty when there is none | Proved |
-| C-006 | §4.1.8 | REMOTE_ADDR | Proved (passed through) |
-| C-007 | §4.1.12 | REQUEST_METHOD | Proved (passed through) |
-| C-008 | §4.1.13 | SCRIPT_NAME | Proved (passed through) |
-| C-009 | §4.1.14, §4.1.15, §4.1.16 | SERVER_NAME, SERVER_PORT, SERVER_PROTOCOL | Proved (passed through) |
+| C-006 | §4.1.8 | REMOTE_ADDR (and REMOTE_PORT, SERVER_ADDR) | Proved from the connection's state on (`php-reads`: the peer the state holds, as `ip4`); Tested from the socket to the state: no theorem ties that peer to the address accept4 gave (PHP-PLAN.md O15) |
+| C-007 | §4.1.12 | REQUEST_METHOD | Proved: `php-reads`, `php-reads2` (the request line's method), `h2-method` (`:method` as received). To the socket: `request-exact` with `stdin-exact1` over HTTP/1.1, `streams-exact` with `stdin-exact2` over HTTP/2: FPM's socket got the start of `opening` of those params, which `nv-list-enc` reads back |
+| C-008 | §4.1.13 | SCRIPT_NAME | Proved: `php-reads`, `php-reads2`, `split-sound`, `only-php`; to the socket as C-007 |
+| C-009 | §4.1.14, §4.1.15, §4.1.16 | SERVER_NAME, SERVER_PORT, SERVER_PROTOCOL | Proved: `php-reads`, `php-reads2`; the name is one the connection serves (`php-host`, `h2-host-known`), the port the configuration's `server_port` (`conf-port`), the protocol the request line's version or HTTP/2.0 (`h2-version`); to the socket as C-007 |
 | C-010 | §4.1.17 | SERVER_SOFTWARE set | Proved |
 | C-011 | §4.1.18 | HTTP_* from header fields: upper case, `-` to `_` | Proved |
 | C-012 | §4.1.18 | Content-Type and Content-Length not repeated as HTTP_* | Proved |
@@ -127,7 +127,7 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 | C-014 | httpoxy | No HTTP_PROXY, whatever the request | Proved |
 | C-015 | D8 | Field names with `_` dropped | Proved |
 | C-016 | §4.1.1, §4.1.6, §4.1.9 to §4.1.11 | AUTH_TYPE, PATH_TRANSLATED, REMOTE_HOST, REMOTE_IDENT, REMOTE_USER | Excluded (optional, not set) |
-| C-017 | PHP | SCRIPT_FILENAME, DOCUMENT_ROOT, REQUEST_URI, HTTPS=on | Proved (passed through), Tested |
+| C-017 | PHP | SCRIPT_FILENAME, DOCUMENT_ROOT, REQUEST_URI, HTTPS=on | Proved: `php-reads`, `php-reads2` (HTTPS and all four values), `script-checked`, `script-checked2` (the file was opened beneath the site's folder and is a regular file), `uri-origin`, `h2-target` (the target as received); to the socket as C-007. Tested |
 | C-018 | §6.2 | Reply: header lines, a blank line, the body | Proved |
 | C-019 | §6.3 | A header line is `name ":" value`; malformed blocks refused | Proved |
 | C-020 | §6.3.3 | Status: a three-digit code and a reason | Proved, Tested |
@@ -137,12 +137,39 @@ Status: **Proved** (a theorem or a code contract equal to the spec), **Tested** 
 | C-024 | §6.3 | No CR, LF or NUL in a header value we pass on (response splitting) | Proved |
 | C-025 | D6 | Header block larger than 16384 bytes refused | Proved, Tested |
 
+### The server's side (RFC 3875, since tlsweb serves PHP)
+
+What RFC 3875 asks of the server beyond the values above. Theorems are in `fcgi/proofs`, `http/proofs`, `h2/proofs` and `tlsweb/proofs`.
+
+| ID | Source | Requirement | Status |
+|---|---|---|---|
+| C-026 | §3.1 | No script unless the request passes the access controls | N/A: the server has no authentication |
+| C-027 | §3.3 | The Script-URI, asked for again, gives the same SCRIPT_NAME, PATH_INFO and QUERY_STRING | Tested: `tests/tlsweb_php.py` and `tests/h2_php.py` ask for it again; no theorem (PHP-PLAN.md O17) |
+| C-028 | §4.1.5 | The case of the path is kept | Proved: `split-sound` (script and PATH_INFO are the path's own segments, joined), `php-reads`, `php-reads2` |
+| C-029 | §4.1.15 | SERVER_PORT is the port the request came in on | Excluded: it is the configured `server_port`, the public port, also when a port mapping stands before the server |
+| C-030 | §4.1.17 | SERVER_SOFTWARE as reported to the client, if at all | Proved: a constant; our own fields hold no Server field (`own_fields`, `own-h2`) |
+| C-031 | §4.1.18 | Fields with authentication information should not be passed | Excluded: `Authorization` is passed (`vec-kept`), since PHP applications do their own authentication |
+| C-032 | §4.1.18 | A field over several lines is merged into one | Proved: no such request gets here, the head parser refuses obs-fold (`head-sound`) |
+| C-033 | §4.2 | CONTENT_LENGTH bytes can be read | Proved: `stdin-exact1`, `stdin-exact2` (the client's content, each byte once and in order; the end record only after all of it), `no-truncated-body` |
+| C-034 | §4.2 | Transfer codings removed and CONTENT_LENGTH recomputed, or the request refused | Proved: `chunked-whole`, `chunked-late` (411 past 16384 bytes, O5); over HTTP/2 the same for a body without `content-length` (O13) |
+| C-035 | §4.3.3 | The script's body is dropped for HEAD | Proved: `reply-exact` (nothing is given when the reply has no body). Tested over HTTP/1.1 and HTTP/2 |
+| C-036 | §4.4 | The search string as command line | N/A: FastCGI has no command line |
+| C-037 | §5 | NPH scripts | Excluded (optional) |
+| C-038 | §6.2.1 | The output is made to fit the client's protocol | Proved: `head-wf`, `resp-wf`, `code3-ok`, `reason-ok`, `no-length-204`, `te-once`, `te-only`, `close-ends`, `chunks-done`, `own-h2` |
+| C-039 | §6.2.2 | A local redirect is answered with what its URL would give | Excluded: it is sent as a 302 with that Location (PHP-PLAN.md), which a browser follows |
+| C-040 | §6.2.3 | A client redirect is a 302 | Proved: `status_of`, `vec-kind-client` |
+| C-041 | §6.3.1 | The server does not guess a missing content type | Proved: `own_fields` and `own-h2` name every field we add, and none is Content-Type |
+| C-042 | §6.3.4 | Conflicts between the script's fields and ours are resolved | Proved: `passed-all`, `te-once`, `no-length-204` |
+| C-043 | §6.3.5 | All the script sends is read, and its body sent unmodified | Proved while the client stays and the deadlines hold: `reply-exact`, `reply-length`, `no-truncated-reply`, `reply-exact2`; a reply cut short never looks whole |
+| C-044 | §7.2 | LF and CR LF both end a header line | Proved: `vec-split-lf`, `vec-split-crlf`, `vec-lf-head` |
+| C-045 | §7.2 | The working directory is the script's | N/A: PHP-FPM sets it |
+
 ## Open items
 
 - O-1: closed; see "Test harness".
-- O-4: a FastCGI step in `release.sh`. Only the verdict build of `//fcgi:fcgi` is there now; the PHP-FPM run joins the release when tlsweb serves PHP (F7), since a release proves the server, not a test tool.
+- O-4: closed: `release.sh` builds `//fcgiprobe:fcgiprobe` and requires `tests/fcgi_fpm.py` on it.
 - O-2: GET_VALUES at start-up, to size the pool from FCGI_MAX_CONNS, belongs to the integration.
-- O-3: the reply's `Content-Length` from PHP and hop-by-hop fields: filtered by the integration, which owns framing.
+- O-3: closed: PHP's `Content-Length` and hop-by-hop fields are filtered by `http::prep` (PHP-PLAN.md P4).
 
 ## Test harness
 

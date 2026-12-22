@@ -484,6 +484,24 @@ All as recommended (O13 during P5):
   waits for its end without `content-length` (O13) or for a place at PHP (at most 5 s, D28). Before, the deadline ran whatever FPM
   did: a script that read nothing for 47 s lost its upload (FPM's socket takes about 280 KB meanwhile). It takes a pool
   with `enable_post_data_reading` off, or every PHP worker busy: else PHP reads the content before the script runs.
+- **O15. REMOTE_ADDR from the socket** (P6, open). The params carry the peer and local addresses the connection's state holds
+  (`php-reads`), but no theorem says that these are the ones `accept4` and `getsockname` gave. The suites check it, with a
+  client address that differs from the server's. Options: (a) leave it tested; (b) keep both addresses in the contracts of
+  `start` and of the accept loop and in `Settled`, so that `php-reads` starts at the system call, with no change of
+  code; (c) also put the address in the trace. Recommended: (a) for going live, then (b).
+- **O16. How long a client can stay, over a whole connection** (P6, open). One number does not exist: a connection may ask
+  again as long as it finishes its requests, and each one renews the 10 s of idle time. What each step proves is
+  that no deadline is set more than 60 s ahead while PHP works (`bound`), that a request past its deadline ends in that
+  step (`late`), that the wait for a place is not renewed (`waits`), and that the sweep leaves no slot past its deadline
+  (`sweep-done`). A theorem over the connection would need the clock readings in the trace, which records no time
+  today, an invariant that only progress moves a deadline, and a measure of progress (bytes FPM took or gave,
+  bytes the client took). Options: (a) leave it at the contracts of each step; (b) prove "time at PHP is at most 60 s plus 60 s per
+  step of progress"; (c) add a limit to the code (requests or time per connection), which a proof could then
+  state as one number. Recommended: (a) now, and (c) if one number is wanted, as it also bounds a slow client in practice.
+- **O17. The Script-URI asked for again** (P6, open; RFC 3875 §3.3, FCGI-PLAN.md C-027). `SCRIPT_NAME`, `PATH_INFO` and
+  `QUERY_STRING` should name a URL that runs the same script with the same values. Options: (a) the test that asks
+  again, over HTTP/1.1 and HTTP/2, as now; (b) a theorem that `dispatch` of the script's segments followed by PATH_INFO's gives the same split.
+  Recommended: (a), and (b) if the owner wants the row proved.
 
 ## Progress
 
@@ -676,3 +694,19 @@ All as recommended (O13 during P5):
     nothing for 60 s is 504; a client that stops sending is cut off after 10 s, one that sends a byte a second after 30 s; and
     20 s of PHP are given back once. The build before fails the first, the second and the last of these. The part takes 80 s beside
     `places`, which takes as long. Eleven new controls, each refused by a proof.
+- 2026-12-22: P6, controls, matrix rows and release evidence.
+  - Controls: 115 new, 1262 in all. Until now most mutated the code, which shows only that the code is its spec; `prefix@NAME`
+    mutates a spec and is refused only when the proof of NAME, a theorem of the goals or a lemma that carries it, is
+    what fails. One control had survived on main (what epoll watches when a slot starts to write): `on_event` now says it
+    (`Watched`), with no change of code.
+  - Proved: the params are the encoding of the request's own values (`params-sent`), over HTTP/1.1 (`php-reads`) and HTTP/2
+    (`php-reads2`); and over HTTP/1.1 FPM's socket gets the start of the request made for the client's bytes, each once and in
+    order (`request-exact`, `stdin-exact1` in `tlsweb/proofs/Http1.antt`), which P5 had for HTTP/2 only. So the values of
+    C-004, C-007, C-008, C-009 and C-017 go from the request to FPM's socket. `own-h2` names the two fields we add.
+  - Not proved: the address of the client from `accept4` (O15), one bound on a connection's life (O16), the Script-URI (O17,
+    tested), the rows of RFC 3875 marked Excluded in FCGI-PLAN.md.
+  - Not covered by a control of its own: `php-bounded`, `upstream-deadline` and `conf-code` have no theorem; they are contracts
+    of the code, and controls of the code break those.
+  - `release.sh` now builds `fcgiprobe` and requires `tests/fcgi_fpm.py` (FCGI-PLAN.md O-4), and requires the HTTP/2 file, mapping and
+    host suites and the SNI suite, which ran only if present. The PHP suites call from an address that is not the server's.
+  - Contracts: `on_event` stronger, none weaker. No assumption added.
