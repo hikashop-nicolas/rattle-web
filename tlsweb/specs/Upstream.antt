@@ -1,0 +1,88 @@
+-- One connection to PHP-FPM, call by call (PHP-PLAN.md D13 to D27), and the replies it can give.
+from RattleGenerated.Prelude use Bool, List, ℕ, [], ◌∷◌, ◌++◌, true, false, ◌≡◌, ◌<◌, ◌⊎◌, length, drop, pos
+from native.List use get_or
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, count_of
+from Rattle.http.specs use secs_of
+use Rattle.tlsweb.specs.Php as P
+from Rattle.tlsweb.specs.Php use Slot
+
+-- ---- The clock (RFC 9110 6.6.1) ----
+
+-- One clock_gettime(CLOCK_REALTIME) before each response, into 16 zero bytes. The reading is
+-- tv_sec of what the call gave, over those zeros.
+abbrev pub zeros16 : List ℕ
+zeros16 = [ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub clock_bytes : Exchange → List ℕ
+clock_bytes c = get_or c.received 0 [] ++ drop (length (get_or c.received 0 [])) zeros16
+
+abbrev pub Clock : List Exchange → List Exchange → Type 0
+Clock prev now = Appends (syscall "clock_gettime" [ 0 ] []) prev now
+
+abbrev pub Ticked : List Exchange → List Exchange → ℕ → Type 0
+Ticked prev now t = (it : Clock prev now) × (t ≡ secs_of (clock_bytes it.call))
+
+-- ---- The connection (D26) ----
+
+-- sockaddr_un: AF_UNIX, the path, a zero byte.
+abbrev pub unix_addr : List ℕ → List ℕ
+unix_addr p = 1 ∷ 0 ∷ (p ++ (0 ∷ []))
+
+-- socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+abbrev pub Socket : List Exchange → List Exchange → Type 0
+Socket prev now = Appends (syscall "socket" [ 1,526337,0 ] []) prev now
+
+-- connect to the socket at path p.
+abbrev pub Dial : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Dial f p prev now = Appends (syscall "connect" [ f,1,length (unix_addr p) ] [ unix_addr p ]) prev now
+
+-- (descriptor, PHP's head went out, the request's state).
+abbrev pub Up : Type 0
+Up = ℕ × Bool × Slot
+
+abbrev pub no_up : Up
+no_up = (0, false, P.idle)
+
+-- One call on the connection f, or one record of what it gave: from (the bytes that wait for the client,
+-- whether the head is out, the state) to the next, with the clock reading it took.
+pub data PhpAct (f : ℕ) (keep : Bool) : List Exchange → List ℕ → Bool → Slot → List Exchange → List ℕ → Bool → Slot → List ℕ → Type 0 where
+  awrote : (prev now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot) (w : Writes f u.2.1 prev now)
+    → PhpAct f keep prev out hd u now out hd (P.wrote u (count_of w.call)) []
+  -- The socket is full.
+  afull : (prev now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot) (w : Writes f u.2.1 prev now) → count_of w.call ≡ 0
+    → PhpAct f keep prev out hd u now out hd u []
+  -- FPM reads no more (D18): nothing more is sent.
+  adeaf : (prev now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot) (w : Writes f u.2.1 prev now) → count_of w.call ≡ 0
+    → PhpAct f keep prev out hd u now out hd (P.shut u) []
+  aheard : (prev now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot) (r : Reads f 16384 prev now) → 0 < count_of r.call
+    → PhpAct f keep prev out hd u now out hd (P.heard u (bytes_read r.call)) []
+  aquiet : (prev now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot) (r : Reads f 16384 prev now) → count_of r.call ≡ 0
+    → PhpAct f keep prev out hd u now out hd u []
+  -- A record of the reply: body bytes only after the head.
+  anext : (now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot)
+    → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → (hd ≡ true) ⊎ ((P.next u).0.2 ≡ [])
+    → PhpAct f keep now out hd u now (out ++ (P.next u).0.2) hd (P.next u).1 []
+  -- The record that ends PHP's header block: our head, at clock reading t.
+  ahead : (prev now : List Exchange) (u : Slot) (t : ℕ)
+    → Ticked prev now t → (P.next u).0.0 ≡ 2 → (P.head t keep (P.next u).1 (P.next u).0.2).0.0 ≡ 1
+    → PhpAct f keep prev [] false u now (P.head t keep (P.next u).1 (P.next u).0.2).0.2 true (P.head t keep (P.next u).1 (P.next u).0.2).1 (t ∷ [])
+
+-- What PHP's reply a is so far, begun from u0, with the head at clock reading t once hd: only what the
+-- request's own state made of the bytes FPM gave.
+pub data Reply (u0 : Slot) (keep : Bool) (t : ℕ) : List ℕ → Bool → Slot → Type 0 where
+  rgo : Reply u0 keep t [] false u0
+  rwrote : (a : List ℕ) (hd : Bool) (u : Slot) (n : ℕ) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.wrote u n)
+  rshut : (a : List ℕ) (hd : Bool) (u : Slot) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.shut u)
+  rcontent : (a : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.content u m)
+  rcont : (a : List ℕ) (hd : Bool) (u : Slot) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.cont u)
+  rheard : (a : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.heard u m)
+  rnext : (a : List ℕ) (hd : Bool) (u : Slot) → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1)
+    → Reply u0 keep t a hd u → Reply u0 keep t (a ++ (P.next u).0.2) hd (P.next u).1
+  rhead : (u : Slot) → (P.next u).0.0 ≡ 2 → (P.head t keep (P.next u).1 (P.next u).0.2).0.0 ≡ 1 → Reply u0 keep t [] false u
+    → Reply u0 keep t (P.head t keep (P.next u).1 (P.next u).0.2).0.2 true (P.head t keep (P.next u).1 (P.next u).0.2).1
+
+-- The whole reply (FPM ended the request, D24), or the start of one: the connection is then cut.
+abbrev pub Given : Slot → Bool → ℕ → List ℕ → Type 0
+Given u0 keep t a = (b : List ℕ) × (u : Slot) × Reply u0 keep t b true u
+    × ((((P.next u).0.0 ≡ 4) × (a ≡ b ++ (P.next u).0.2)) ⊎ ((z : List ℕ) × (b ≡ a ++ z)))
