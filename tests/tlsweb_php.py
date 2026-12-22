@@ -221,6 +221,11 @@ def chunked(parts, path="/sha.php", host="localhost"):
     return b, f"POST {path} HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n".encode() + b
 
 
+def cpu(pid):
+    """CPU time of the server so far, in ms."""
+    with open(f"/proc/{pid}/schedstat") as f: return int(f.read().split()[0]) / 1e6
+
+
 def rss(pid):
     with open(f"/proc/{pid}/status") as f:
         return int(re.search(r"VmRSS:\s+(\d+)", f.read()).group(1))
@@ -244,6 +249,11 @@ STUBS = {
     "max": rec(6, OK + b"m" * (65535 - len(OK))) + rec(6, b"n" * 65535, pad=255) + END,
     "stderr": rec(6, OK) + rec(7, b"e" * 60000) + rec(6, b"after stderr") + END,
     "stderr2": rec(6, OK) + b"".join(rec(7, b"e" * 60000) for _ in range(5)) + rec(6, b"after stderr") + END,
+    # The same bytes in small records and in large ones, for the CPU they cost.
+    "tiny": rec(6, OK) + rec(6, b"x") * 100000 + END,
+    "wide": rec(6, OK) + rec(6, b"x" * 12500) * 8 + END,
+    "tinyerr": rec(6, OK) + rec(7, b"e") * 30000 + rec(6, b"after stderr") + END,
+    "widebytes": rec(6, OK) + rec(6, b"x" * 13500) * 20 + END,
     "overload": rec(3, b"\0\0\0\0\x02\0\0\0"),
     "nohead": rec(6, b"") + END,
     "eof": b"",
@@ -502,6 +512,19 @@ def run(web):
     r = s("stderr2"); check("stub: STDERR over 64 KiB cuts the reply", r.cut or r.code == 502, (r.head, r.body))
     r = s("overload"); check("stub: OVERLOADED is 503", r.code == 503, r.head)
     r = s("latecut"); check("stub: an end without END_REQUEST cuts the reply", r.cut, (r.head, r.body))
+
+    # ---- the CPU many small records cost: each limit is a few times what was measured (PHP-PLAN.md D29) ----
+    def cost(n, size):
+        best = 1e9
+        for _ in range(3):
+            c = cpu(web.pid); r = s(n); best = min(best, cpu(web.pid) - c)
+            if len(r.body) != size or r.cut: return 1e9
+        return best
+    for name, limit, a, b in (("100000 body bytes, one to a record", 400, ("tiny", 100000), ("wide", 100000)),
+                              ("30000 one-byte STDERR records", 8, ("tinyerr", 12), ("widebytes", 270000))):
+        x, y = cost(*a), cost(*b)
+        check(f"CPU of {name}: at most {limit} times that of large records", x <= limit * y and y < 1e9, f"{x:.1f} ms against {y:.1f} ms")
+        print(f"     {x:.1f} ms against {y:.1f} ms", flush=True)
 
     # ---- HTTP/2 has no PHP yet (P5): no source over it ----
     c2 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c2.check_hostname = False; c2.verify_mode = ssl.CERT_NONE; c2.set_alpn_protocols(["h2"])

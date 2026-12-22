@@ -582,3 +582,17 @@ script, never sent to PHP. This is not what P4 had recommended (a plain 404 for 
   controller. Dispatch now has its own reading of the path (`path_map`). Open decisions: O8 to O12.
 - 2026-12-22: both PHP tests run on `php:8.4-fpm` (8.4.29), the digest the rig pins: `tests/tlsweb_php.py` 159 checks,
   `tests/fcgi_fpm.py` 142. Left in P4: the benchmark on the demos box.
+- 2026-12-22: what many small FPM records cost (review of P4). `php::next` copies what is left of a 16 KiB read for every
+  record it takes. Measured in Docker on the development Mac (small runs, not a load test), CPU of tlsweb per reply:
+
+  | 100000 body bytes, in records of | 16000 | 1000 | 100 | 16 | 4 | 1 |
+  |---|---|---|---|---|---|---|
+  | CPU, ms | 2.7 | 2.9 | 5.8 | 22 | 79 | 292 |
+
+  So 2.9 us for a one-byte record. The same copying with nothing sent, 30000 one-byte STDERR records, costs at most
+  0.25 us a record, parsing included: the copying is at most 9 %, and the rest is mostly one TLS record sealed and
+  written for each. The code stays. A turn of 256 steps is 128 such records, about 0.4 ms. Another
+  connection's request beside that load took 0.8 ms at the median and 3.2 ms at worst, against 1.0 and 3.5 ms beside
+  16000-byte records. `tests/tlsweb_php.py` bounds both ratios (161 checks). Not done: records already read could share one
+  TLS record, which would cut most of this cost; it would also lift a limit, since a reply of more than 1048576 small
+  records is cut at the connection's record limit.
