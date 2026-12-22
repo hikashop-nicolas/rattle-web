@@ -466,7 +466,7 @@ All five as recommended:
 - **O9. A streamed body closes the connection.** After a body over 16384 bytes the reply says `Connection: close`,
   so nothing is ever mistaken for a next request. HTTP/1.1 only; HTTP/2 has no such cost.
 - **O10. Waiting for a place at PHP goes by slot, not by arrival** (D28, amended). The wait is at most 5 s either way.
-- **O11. PHP sites over HTTP/2 until P5.** Every request to a site with PHP gets 404 over HTTP/2, its static files
+- **O11. PHP sites over HTTP/2 until P5** (over: P5 serves them, see its progress notes). Every request to a site with PHP gets 404 over HTTP/2, its static files
   too, so no source can leak and no page comes without its files. No `php` line on a live site before P5.
 - **O12. A client that half-closes its side** (FIN after the request) while PHP runs ends the request, as D25 of
   FCGI-PLAN.md has it for a client that goes away.
@@ -476,7 +476,17 @@ All five as recommended:
 - **O13. A small HTTP/2 body without `content-length`** (decided by the owner, 2026-12-22: as O5; D14 amended). A stream
   whose request has content but no length waits for its END_STREAM before the lookup, holding at most 16384 bytes, and
   goes to PHP with the length it had as `CONTENT_LENGTH`; past 16384 bytes it is 411. The client gets the same answer
-  over both protocols. Until its slice lands the code still answers 411.
+  over both protocols. In the code since P5; 16385 bytes get 411 whether or not they came whole, so the answer
+  does not depend on timing.
+- **O14. The time an HTTP/2 body has, when PHP is the slow one** (open). Over HTTP/1.1 the client's body deadline (30 s
+  plus 1 s per 16 KiB, BODIES-PLAN.md D15) counts only while FPM has taken all it was given; else the 60 s of D27 rule.
+  Over HTTP/2 that deadline is the `h2` crate's own, and it counts from the head on whatever FPM does. A PHP script that
+  reads nothing for its first 34 s or so therefore loses an upload larger than the 65535-byte window: the stream is ended
+  although its client did nothing wrong. Uploads that fit the window, and scripts that start with a complete `$_POST`
+  (PHP reads the content before the script runs), are not affected unless every PHP worker is busy that long. It cannot be
+  changed in tlsweb alone: `expire` of `h2/specs/Serve.antt` states the rule. Recommendation: change the rule there, so
+  that the time a stream's bytes wait at the server for FPM is not counted, with the 60 s of D27 as the bound of that
+  time; a slice of its own, not needed for WordPress or Joomla at normal load.
 
 ## Progress
 
@@ -629,3 +639,26 @@ All five as recommended:
   - O13 is decided (as O5) and not in the code yet: a small body without `content-length`.
   Left in P5: the PHP streams in tlsweb with `H2Order` restated and the goals of P4 for them, the end of the 404
   stopgap, `tests/h2_php.py`, h2spec with a PHP site, and `release.sh`.
+- 2026-12-22: P5, the tlsweb half. Requests to a site with PHP that come over HTTP/2 go through the same lookups and
+  the same description as over HTTP/1.1, its static files too, and reach PHP-FPM.
+  - How: a connection (tag 4) keeps two lists, the requests at PHP (at most 4) and those that wait. Each at PHP has its
+    own connection to FPM and moves one step at a time, in turn, at most 256 steps per turn of the connection. A request
+    waits at most 5 s for a place, then gets 503; the 64 places are shared with HTTP/1.1. A body without
+    `content-length` waits for its end first (O13).
+  - The 404 of O11 is gone. One line of it stays on purpose: on a site with PHP, only paths the dispatch refuses reach
+    the plain file code, which answers 404, so that code cannot send a source file even by mistake.
+  - Proved. `H2Order` has the PHP moves (`Pm`, `Hstep`). `connect-configured2` and `script-checked2`: the socket is the
+    site's own and the script was found just before. `streams-exact`, over a whole connection: every stream at PHP follows
+    `Trip`, from which `reply-exact2` (its DATA is the start of what PHP's records gave, after exactly one head, and END_STREAM
+    comes only with all of it and after END_REQUEST with REQUEST_COMPLETE) and `stdin-exact2` (FPM's socket got the records of
+    the client's content and nothing else, the empty one only after all of it). `upstream-closed` covers up to four
+    connections to FPM per client. `php-bounded`: at most 4 per connection and 64 in total. `upstream-deadline`: contracts on
+    every step (a deadline never later than 60 s from now, a request past its deadline is ended in that step) and on the
+    wait (5 s, never renewed).
+  - Only tested: the deadlines in real time, fairness between streams and connections, the costs, what PHP itself does, and
+    events for a descriptor closed or reused within one epoll batch.
+  - `tests/h2_php.py`, 190 checks against PHP-FPM 8.4 and the stub, h2spec 146 of 146 on a file and on a script of a PHP
+    site. Its client sends no frame a test did not ask for, so a reply that waits for the client's next frame fails.
+    100000 one-byte records of PHP over HTTP/2 cost 200 to 360 ms of CPU, as over HTTP/1.1. `release.sh` runs and requires
+    the suite.
+  - No assumption added and no contract weakened. Open: O14. Left for P6 and P7 as planned.
