@@ -14,7 +14,7 @@ from native.List use take, drop, length-append, get_or, get_elem?
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, leb, Bool, ◌⊎◌, cond
 from Rattle.tls.specs use keys_of, tk_out_t as tk_out, ap_in_t as ap_in, ap_out_t as ap_out, ap_alert_t as ap_alert, pem_der, p256_key
-from Rattle.tlsweb.specs use key_path, chain_path, tk_path, Slurped, Ticketed, Boot, Certs, Legal, Sock, Opted, Reused, Bound, Accepted, addr, Site
+from Rattle.tlsweb.specs use key_path, chain_path, tk_path, Slurped, Ticketed, Boot, Certs, Legal, Sock, Opted, Reused, Bound, Accepted, AcceptCall, addr, Site
 from Rattle.tlsweb.specs use Chains, Keys, Booted, CLoad, CLoading, CFailed, Slurping, all_certs, cview, cix, cix0, sni_rec, cnone, cdflt, cfile
 from Rattle.http.specs.Site use Hs, Ht, hs_ok, cert_ok, cert_file, site_ix, hfind
 from Rattle.http.specs use trim_dot
@@ -2674,9 +2674,10 @@ pub within-step : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w w2 : Li
     → Step ch d site s ep w a w2 now → Within ch d site s ep w a now
 within-step st = (_, _, run-one st, inl refl)
 
-pub accepted-of : {s fd : ℕ} {a b : List Exchange} (it : Appends (syscall "accept4_no_address" [ s,0,0,2048 ] []) a b) (r : ℤ)
-    → r ≡ it.call.result → pos 3 ≤ℤ r → fd ≡ positive_part r → ¬ (fd ≡ s) → Accepted s fd a b
-accepted-of it r g h f n = (it, sym g ∙ (atleast3 r h).0 ∙ ap pos (sym f), rw (f) (atleast3 r h).1, n)
+pub accepted-of : {s fd : ℕ} {a m b : List Exchange} (it : AcceptCall s a m) (r : ℤ)
+    → r ≡ it.call.result → pos 3 ≤ℤ r → fd ≡ positive_part r → ¬ (fd ≡ s)
+    → Appends (syscall "getsockname" [ fd,1 ] [ [ 128,0,0,0 ] ]) m b → Accepted s fd a b
+accepted-of it r g h f n gs = (_, it, sym g ∙ (atleast3 r h).0 ∙ ap pos (sym f), rw (f) (atleast3 r h).1, n, gs)
 
 pub set-back : (w : List Live) (i : ℕ) (l : Live) → get_or w i free ≡ free → set (set w i l) i free ≡ w
 set-back w i l g = set-set w i l free ∙ ap (set w i) (sym g) ∙ set-get_or w i free
@@ -2689,58 +2690,64 @@ every-set (x ∷ l) (suc i) a E p = (E.0, every-set l i a E.1 p)
 
 -- ---- admit ----
 
-pub admit-accept4_no_address-incoming-always {𝓁} : needs.admit-accept4_no_address-incoming-always-goal {𝓁}
-admit-accept4_no_address-incoming-always k = own_steps λ _ e. within-step (tried _ _ _ e)
+pub admit-accept4-incoming-always {𝓁} : needs.admit-accept4-incoming-always-goal {𝓁}
+admit-accept4-incoming-always k = own_steps λ _ e. within-step (tried _ _ _ e)
 
 pub admit-returns-then-incoming-gt {𝓁} : needs.admit-returns-then-incoming-gt-goal {𝓁}
 admit-returns-then-incoming-gt k =
-    rw (k.end-conns) (record { plain = (k.requires.plain, refl); io = run-one (tried _ _ _ k.accept4_no_address-incoming.ensures.io.0) })
+    rw (k.end-conns) (record { plain = (k.requires.plain, refl); io = run-one (tried _ _ _ k.accept4-incoming.ensures.io.0) })
 
 pub admit-returns-then-holds {𝓁} : needs.admit-returns-then-holds-goal {𝓁}
 admit-returns-then-holds k =
-    rw (k.end-conns) (record { plain = (k.requires.plain, refl); io = run-one (tried _ _ _ k.accept4_no_address-incoming.ensures.io.0) })
+    rw (k.end-conns) (record { plain = (k.requires.plain, refl); io = run-one (tried _ _ _ k.accept4-incoming.ensures.io.0) })
+
+pub admit-getsockname-always {𝓁} : needs.admit-getsockname-always-goal {𝓁}
+admit-getsockname-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. (_, _, origin, inr (inr (inr (inr (_, U, k.if-fd-ep.is, accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is e)))))
 
 pub admit-close-always {𝓁} : needs.admit-close-always-goal {𝓁}
 admit-close-always k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inl refl) e)
 
 pub admit-returns-in-None {𝓁} : needs.admit-returns-in-None-goal {𝓁}
 admit-returns-in-None k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     rw (k.end-conns) (record { plain = (k.requires.plain, refl);
       io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inl refl) k.close.ensures.io.0) })
 
 pub admit-epoll_ctl_add-always {𝓁} : needs.admit-epoll_ctl_add-always-goal {𝓁}
 admit-epoll_ctl_add-always k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e. (_, _, origin, inr (inr (inr (_, _, _, U, k.if-fd-ep.is, AC, e))))
+    own_steps λ _ e. (_, _, origin, inr (inr (inr (inl (_, _, _, U, k.if-fd-ep.is, AC, e)))))
 
 pub admit-close-then-epoll_ctl_add-ne0-always {𝓁} : needs.admit-close-then-epoll_ctl_add-ne0-always-goal {𝓁}
 admit-close-then-epoll_ctl_add-ne0-always k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inr (_, k.epoll_ctl_add.ensures.io.0)) e)
 
 pub admit-returns-then-epoll_ctl_add-ne0 {𝓁} : needs.admit-returns-then-epoll_ctl_add-ne0-goal {𝓁}
 admit-returns-then-epoll_ctl_add-ne0 k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     rw (k.end-conns) (record { plain = (k.requires.plain, refl);
       io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inr (_, k.epoll_ctl_add.ensures.io.0)) k.close-then-epoll_ctl_add-ne0.ensures.io.0) })
 
 pub admit-start-always {𝓁} : needs.admit-start-always-goal {𝓁}
 admit-start-always k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
     let W = map cm k.args.conns.old in
@@ -2752,8 +2759,8 @@ admit-start-always k =
 
 pub admit-shutdown-always {𝓁} : needs.admit-shutdown-always-goal {𝓁}
 admit-shutdown-always k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
     let W = map cm k.args.conns.old in
@@ -2766,8 +2773,8 @@ admit-shutdown-always k =
 
 pub admit-close-in-None-always {𝓁} : needs.admit-close-in-None-always-goal {𝓁}
 admit-close-in-None-always k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
     let W = map cm k.args.conns.old in
@@ -2780,8 +2787,8 @@ admit-close-in-None-always k =
 
 pub admit-returns {𝓁} : needs.admit-returns-goal {𝓁}
 admit-returns k =
-    let A = k.accept4_no_address-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is in
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     let VC = rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.vacancy.ensures).value in
     let W = map cm k.args.conns.old in

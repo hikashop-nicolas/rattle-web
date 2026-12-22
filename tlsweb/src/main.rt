@@ -402,6 +402,9 @@ struct Conn {
     bs: http::Bs,
     sunk: u64,
     quota: (u64, u64),
+    // The client's address (accept4) and ours (getsockname), as the kernel gave them (PHP-PLAN.md D11).
+    peer: Vec<u8>,
+    local: Vec<u8>,
 }
 
 #[total]
@@ -412,13 +415,13 @@ fn vacant() -> Conn
         fd: 0, tag: 0, x: false, rr: Vec::new(), rec: Vec::new(), t4: Vec::new(), c: Vec::new(), s: Vec::new(), kc: tls::no_keys(), ks: tls::no_keys(),
         cs: 0, ss: 0, head: Vec::new(), state: http::reader(), pend: Vec::new(), inbox: Vec::new(), until: 0, born: 0, done: false, alpn: 0,
         h2: h2::serve::start(), wb: Vec::new(), src: (Vec::new(), 0, 0, 0, 0, 0, Vec::new()),
-        bs: (0, 0, (0, Vec::new(), 0), 0), sunk: 0, quota: (0, 0),
+        bs: (0, 0, (0, Vec::new(), 0), 0), sunk: 0, quota: (0, 0), peer: Vec::new(), local: Vec::new(),
     }
 }
 
 // A new connection: 64 random bytes, then it waits for the ClientHello.
 #[never_panics]
-fn start(fd: u32, until: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site) -> Option<Conn>
+fn start(fd: u32, until: u64, peer: &[u8], local: &[u8], chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site) -> Option<Conn>
     always io { specs.Own (specs.Next fd specs.fresh [] io.old) io.log }
     ensures io {
         elim result [
@@ -440,6 +443,8 @@ fn start(fd: u32, until: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: 
     k.tag = 1;
     k.rr = copy(rr.as_slice());
     k.until = until;
+    k.peer = copy(peer);
+    k.local = copy(local);
     Some(k)
 }
 
@@ -1764,7 +1769,9 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec
     ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.inbox k.wb) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.inbox k.wb) conns.new) io.new }
     ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
 {
-    let incoming = linux::accept4_no_address(server, 0, 0, 2048);
+    let mut pa = [0u8; 128];
+    let mut pl = [128u8, 0, 0, 0];
+    let incoming = linux::accept4(server, &mut pa, &mut pl, 2048);
     if incoming < 3 || incoming > 0x7fff_ffff {
         return;
     }
@@ -1772,6 +1779,10 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec
     if fd == server || fd == ep || holds(conns.as_slice(), fd) {
         return;
     }
+    // Our own address on this connection (several copies, any local address).
+    let mut la = [0u8; 128];
+    let mut ll = [128u8, 0, 0, 0];
+    let _ = linux::getsockname(fd, &mut la, &mut ll);
     let i = match vacancy(conns.as_slice()) {
         None => {
             // No owning file object exists for this descriptor. Never retry close.
@@ -1785,7 +1796,7 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec
         unsafe { linux::close(fd) };
         return;
     }
-    match start(fd, later(now), chain, d, site) {
+    match start(fd, later(now), pa.as_slice().split_at(16).0, la.as_slice().split_at(16).0, chain, d, site) {
         None => {
             linux::shutdown(fd, 1);
             // No owning file object exists for this descriptor. Never retry close.

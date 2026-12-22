@@ -901,11 +901,16 @@ Bound s b now = (prev : List Exchange) × Reused s b prev
 
 -- ---- Many connections in one thread (epoll) ----
 
--- accept4 with SOCK_NONBLOCK: a read with nothing waiting gives EAGAIN, a write that would wait fails.
+-- accept4 with SOCK_NONBLOCK and the peer's address: a read with nothing waiting gives EAGAIN, a write
+-- that would wait fails.
+abbrev pub AcceptCall : ℕ → List Exchange → List Exchange → Type 0
+AcceptCall s prev now = Appends (syscall "accept4" [ s,1,2048 ] [ [ 128,0,0,0 ] ]) prev now
+
+-- Then our own address on it (getsockname, whatever it answers; PHP-PLAN.md D11).
 abbrev pub Accepted : ℕ → ℕ → List Exchange → List Exchange → Type 0
-Accepted s fd prev now =
-  (it : Appends (syscall "accept4_no_address" [ s,0,0,2048 ] []) prev now)
-  × (it.call.result ≡ pos fd) × (3 ≤ fd) × (fd ≢ s)
+Accepted s fd prev now = (mid : List Exchange)
+  × (it : AcceptCall s prev mid) × (it.call.result ≡ pos fd) × (3 ≤ fd) × (fd ≢ s)
+  × Appends (syscall "getsockname" [ fd,1 ] [ [ 128,0,0,0 ] ]) mid now
 
 -- A slot of the connection table.
 pub data Live : Type 0 where
@@ -961,7 +966,7 @@ pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live
   clocked : (w : List Live) (prev now : List Exchange)
     → Appends (syscall "clock_gettime" [ 1 ] []) prev now → Step chain d site s ep w prev w now
   tried : (w : List Live) (prev now : List Exchange)
-    → Appends (syscall "accept4_no_address" [ s,0,0,2048 ] []) prev now → Step chain d site s ep w prev w now
+    → AcceptCall s prev now → Step chain d site s ep w prev w now
   -- A new connection takes a free slot. Its descriptor is in no other.
   joined : (w : List Live) (i fd : ℕ) (prev mid now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ free → i < length w → Unheld fd w → fd ≢ ep → Accepted s fd prev mid
@@ -1002,6 +1007,7 @@ Partway chain d site s ep w prev now =
     × Shut chain d site fd prev ph ib sent × Appends (syscall "shutdown" [ fd,1 ] []) sent now)
   ⊎ ((fd : ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd prev mid
     × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
+  ⊎ ((fd : ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd prev now)
 
 -- Some steps from (w, a), then partway through one more.
 abbrev pub Within : Chains → Keys → Site → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
