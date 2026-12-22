@@ -1,0 +1,99 @@
+from RattleGenerated.Prelude use
+    ◌||◌, Bool, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
+    ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.fcgi.specs.Client use St, Step, init, step, data_of, MAX_ERR, opening, stdin, stdin_end, STDIN_MAX
+from Rattle.fcgi.specs.Cgi use split
+
+-- The reply of one request as it comes (PHP-PLAN.md D22 to D24, D32): records in, what the client gets out.
+-- Pure: the caller reads the socket, keeps time and frames the bytes for HTTP.
+
+-- (engine state, framing, phase, bytes held). Phases: 0 in the header block (the bytes held are its start),
+-- 1 the block was given and the framing is awaited (they are the body's start), 2 in the body, 3 over.
+-- Framing, as http's rframe: (0, _) no body sent, (1, n) n bytes left, (2, _) and (3, _) no length known.
+abbrev pub R : Type 0
+R = St × (ℕ × ℕ) × ℕ × List ℕ
+
+-- (bytes used, kind, status, data). Kinds: 0 more bytes needed, 1 nothing for the client, 2 the header block
+-- is data, 3 body bytes data, 4 the reply is whole, 5 it failed: the server's own reply with status, or,
+-- status 0, the head is out and the reply must be cut.
+abbrev pub Act : Type 0
+Act = ℕ × ℕ × ℕ × List ℕ
+
+abbrev pub Out : Type 0
+Out = Act × R
+
+abbrev pub begin : R
+begin = (init, (0, 0), 0, [])
+
+abbrev pub over : St → ℕ → ℕ → ℕ → Out
+over st u k n = ((u, k, n, []), (st, (0, 0), 3, []))
+
+-- D24: a failure is the server's status before the head, a cut after it.
+abbrev pub bad : ℕ → ℕ → ℕ
+bad ph n = cond (eqb ph 0) n 0
+
+-- Body bytes d under framing w; more than PHP's Content-Length says is a failure (D32).
+abbrev pub deliver : St → ℕ × ℕ → ℕ → List ℕ → Out
+deliver st w u d = cond (eqb w.0 0 || eqb (length d) 0) ((u, 1, 0, []), (st, w, 2, []))
+    (cond (eqb w.0 1)
+      (cond (ltb w.1 (length d)) (over st u 5 0) ((u, 3, 0, d), (st, (1, w.1 - length d), 2, [])))
+      ((u, 3, 0, d), (st, w, 2, [])))
+
+-- The STDOUT bytes b so far, the block's end found or not (D21).
+abbrev pub headed : St → ℕ → List ℕ → ℕ × ℕ → Out
+headed st u b k = cond (eqb k.0 0) ((u, 1, 0, []), (st, (0, 0), 0, b))
+    (cond (eqb k.0 2) (over st u 5 502)
+      ((u, 2, 0, take k.1 b), (st, (0, 0), 1, drop k.1 b)))
+
+-- D24: whole only on END_REQUEST with REQUEST_COMPLETE (0), in the body, with no byte of its length missing.
+abbrev pub whole : R → ℕ → Bool
+whole r p = eqb p 0 && eqb r.2 2 && (not (eqb r.1.0 1) || eqb r.1.1 0)
+
+-- FCGI_OVERLOADED (2) is 503, every other failure 502.
+abbrev pub ended : R → St → ℕ → ℕ → Out
+ended r st u p = cond (whole r p) (over st u 4 0) (over st u 5 (bad r.2 (cond (eqb p 2) 503 502)))
+
+abbrev pub on_step : R → List ℕ → Step → Out
+on_step r m s = cond (eqb s.1.0 0) ((0, 0, 0, []), r)
+    (cond (eqb s.1.0 1)
+      (cond (eqb r.2 0) (headed s.2 s.0 (r.3 ++ data_of s m) (split (r.3 ++ data_of s m))) (deliver s.2 r.1 s.0 (data_of s m)))
+    (cond (eqb s.1.0 2) ((s.0, 1, 0, []), (s.2, r.1, r.2, r.3))
+    (cond (eqb s.1.0 3) (ended r s.2 s.0 s.1.2) (over s.2 s.0 5 (bad r.2 502)))))
+
+-- The record at the start of m.
+abbrev pub reply : R → List ℕ → Out
+reply r m = cond (eqb r.2 0 || eqb r.2 2) (on_step r m (step r.0 m)) ((0, 0, 0, []), r)
+
+-- The framing f chosen for the block given: the body bytes that came with it.
+abbrev pub frame : R → ℕ × ℕ → Out
+frame r f = cond (eqb r.2 1) (deliver r.0 f 0 r.3) ((0, 0, 0, []), r)
+
+-- What every state the engine reaches satisfies.
+abbrev pub ok : R → Bool
+ok r = leb r.0.1 MAX_ERR && (not (eqb r.2 0) || eqb (split r.3).0 0)
+
+-- ---- Sending: the request as the client's content comes (D15, D16) ----
+
+-- (ended, bytes the socket has not taken yet). ended: 1 once the empty STDIN record is among what was queued.
+abbrev pub T : Type 0
+T = ℕ × List ℕ
+
+-- D17: the opening first; content is asked for only once it is written.
+abbrev pub opened : List ℕ → T
+opened p = (0, opening p)
+
+-- The socket took n bytes.
+abbrev pub wrote : T → ℕ → T
+wrote t n = (t.0, drop n t.1)
+
+-- D15: content the next record may take: none while bytes wait, so a slow FPM stops the client.
+abbrev pub room : T → ℕ
+room t = cond (eqb t.0 0 && eqb (length t.1) 0) STDIN_MAX 0
+
+-- One STDIN record of content; an empty piece or one there is no room for changes nothing.
+abbrev pub give : T → List ℕ → T
+give t d = cond (ltb 0 (length d) && leb (length d) (room t)) (0, stdin d) t
+
+-- The content is whole: the empty STDIN record, once. Never called for a body cut short (D16).
+abbrev pub finish : T → T
+finish t = cond (eqb t.0 0) (1, t.1 ++ stdin_end) t

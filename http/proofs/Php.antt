@@ -10,8 +10,15 @@ from Rattle.http.specs use Req, allows, site_host, host_name, named_host, split_
 from Rattle.http.specs.Site use Loc, psplit, site_req, site_k, site_route
 from Rattle.http.specs.Php use Dv, runs, php_go, kerr, d_front, d_ix, d_files, d_php, dispatch, loc_ix, pick_ix, like, any_like, fphp, one_php,
     ends_php, under, st_segs, loc_segs, slashed, pinfo, front_of, req_host,
-    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf,
-    pbump, dix, need_php, first_line, cur_ok, block_ok, blocks_ok, fronts_ok, statics_ok, nophp_ok, nophps_ok, sock_ok, fpre_ok, fscript_ok
+    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf, p_bmax, p_port, port_ok, size_of,
+    pbump, dix, need_php, first_line, cur_ok, block_ok, blocks_ok, fronts_ok, statics_ok, nophp_ok, nophps_ok, sock_ok, fpre_ok, fscript_ok,
+    plain, plains
+from Rattle.http.specs use by_method, decide, eq_bytes, w_GET, w_HEAD, w_TRACE, w_CONNECT, framing, routed, misdirected, after_body, early, cscan, body_max, version_of, host_ok, expect_bad, method_of, target_of, route_path
+from Rattle.http.crate.proofs.Site use wide-none
+from Rattle.http.specs.Site use map_path, path_map, Ht
+from Rattle.http.specs.Preq use php_ok, php_req, pmeth
+from Rattle.http.specs.Plan use brief
+from std.Path use sym
 
 -- ---- Lists ----
 
@@ -56,9 +63,15 @@ p_static-ok k n w g = grind (g, statics_ok-snoc k.3 (get_or w 1 [], n), length-a
 pub p_index-ok : (k : Pb) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_index k w).1 ≡ true
 p_index-ok k w g = grind (g)
 
+pub size-pos : (v : List ℕ) → (size_of v).0 ≡ true → 0 < (size_of v).1
+size-pos v h = grind (h)
+
+pub p_bmax-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_bmax k n w).1 ≡ true
+p_bmax-ok k n w g = grind (g, size-pos (get_or w 1 []))
+
 -- What the parser keeps true: the closed blocks are good and a block without php has no PHP option.
 abbrev pub pinv : Pc → Bool
-pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4
+pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4 && port_ok s.5
 
 pub dix-ok : (k : Pb) → cur_ok k ≡ true → need_php k ≡ false → (block_ok (dix k) ≡ true) × (nophp_ok (dix k) ≡ true)
 dix-ok k g n = grind (g, n)
@@ -74,6 +87,9 @@ p_close-ok s g = p_close-go s g (need_php s.4) refl
 pub p_set-ok : (s : Pc) (r : ℕ × Pb) → pinv s ≡ true → cur_ok r.1 ≡ true → pinv (p_set s r) ≡ true
 p_set-ok s r g c = grind (g, c)
 
+pub p_port-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_port s w) ≡ true
+p_port-ok s w g = grind (g)
+
 pub p_dir-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_dir s w) ≡ true
 p_dir-ok s w g =
     let A = p_close-ok s g in
@@ -81,7 +97,9 @@ p_dir-ok s w g =
     let C = p_set-ok s (p_front s.4 s.0 w) g (p_front-ok s.4 s.0 w (grind (g))) in
     let D = p_set-ok s (p_static s.4 s.0 w) g (p_static-ok s.4 s.0 w (grind (g))) in
     let E = p_set-ok s (p_index s.4 w) g (p_index-ok s.4 w (grind (g))) in
-    grind only (g, A, B, C, D, E)
+    let F = p_set-ok s (p_bmax s.4 s.0 w) g (p_bmax-ok s.4 s.0 w (grind (g))) in
+    let G = p_port-ok s w g in
+    grind only (g, A, B, C, D, E, F, G)
 
 pub p_line-ok : (s : Pc) (l : List ℕ) → pinv s ≡ true → pinv (p_line s l) ≡ true
 p_line-ok s l g = grind (g, p_dir-ok (pbump s) (words l) (grind (g)))
@@ -94,7 +112,7 @@ p_scan-ok (c ∷ r) cur s g = grind (p_scan-ok r [] (p_line s cur) (p_line-ok s 
 -- of safe segments of at most 107 bytes; front and static lines come only with php, at most 16 each, with
 -- safe prefixes, front scripts ending in .php; one to four safe index names; and a block without php has no
 -- front, no static, and the index line's names or index.html as today.
-pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true)
+pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true) × (port_ok (pconf b).5 ≡ true)
 pconf-ok b = let G = p_scan-ok b [] pc0 refl in grind (G, p_close-ok (p_scan b [] pc0) G)
 
 -- Names the plan gives these (PHP-PLAN.md): the parser equals its spec by pconf's `value` (conf-code).
@@ -103,6 +121,10 @@ conf-ok b = (pconf-ok b).0
 
 pub conf-nophp : (b : List ℕ) → nophps_ok (pconf b).3 ≡ true
 conf-nophp b = (pconf-ok b).1
+
+-- D30, D31: an accepted config's server_port is 1 to 65535, and a body_max is at least one byte (block_ok).
+pub conf-port : (b : List ℕ) → port_ok (pconf b).5 ≡ true
+conf-port b = (pconf-ok b).2
 
 -- ---- PHP runs only what it may (only-php) ----
 
@@ -282,6 +304,101 @@ pick-one (n ∷ m ∷ r) kix h = absurd (grind (h))
 pub dispatch-plain : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
     → k.1 ≡ false → length k.4 ≡ 1 → dispatch k locs s sl kp kix kf ≡ (0, [], get_or k.4 0 [], 0)
 dispatch-plain k locs s sl kp kix kf p h = grind (p, pick-one k.4 kix h)
+
+pub plains-at : (ks : List Pb) (i : ℕ) (d : Pb) → plains ks ≡ true → i < length ks → plain (get_or ks i d) ≡ true
+plains-at [] i d h l = absurd (grind (l))
+plains-at (k ∷ ks) zero d h l = grind (h)
+plains-at (k ∷ ks) (suc i) d h l = grind (h, plains-at ks i d (grind (h)) (grind (l)))
+
+pub plain-today : (k : Pb) (locs : List Loc) (s : List (List ℕ)) (sl : Bool) (kp : ℕ) (kix : List ℕ) (kf : ℕ)
+    → plain k ≡ true → (k.1 ≡ false) × (dispatch k locs s sl kp kix kf ≡ (0, [], get_or k.4 0 [], 0))
+plain-today k locs s sl kp kix kf h = (grind (h), dispatch-plain k locs s sl kp kix kf (grind (h)) (grind (h)))
+
+-- ---- What a site with PHP never answers as a file (static-none) ----
+
+-- One word has one spelling.
+one-word : (m a b : List ℕ) → eq_bytes m a ≡ true → eq_bytes m b ≡ true → eq_bytes a b ≡ true
+one-word [] [] b h g = g
+one-word [] (x ∷ a) b h g = absurd (grind (h))
+one-word (c ∷ m) [] b h g = absurd (grind (h))
+one-word (c ∷ m) (x ∷ a) [] h g = absurd (grind (g))
+one-word (c ∷ m) (x ∷ a) (y ∷ b) h g = grind (h, g, one-word m a b (grind (h)) (grind (g)))
+
+-- A method the static files answer is one PHP may see.
+get-pmeth : (m t : List ℕ) → site_k (by_method m t) ≡ true → pmeth m ≡ true
+get-pmeth m t h = go (eq_bytes m w_GET) (eq_bytes m w_HEAD) (eq_bytes m w_TRACE) (eq_bytes m w_CONNECT) refl refl refl refl
+  where
+    go : (g d x c : Bool) → eq_bytes m w_GET ≡ g → eq_bytes m w_HEAD ≡ d → eq_bytes m w_TRACE ≡ x → eq_bytes m w_CONNECT ≡ c → pmeth m ≡ true
+    go g d x true eg ed ex ec = absurd (grind (h, ec))
+    go g d false false eg ed ex ec = grind (ex, ec)
+    go true d true false eg ed ex ec = absurd (grind (one-word m w_GET w_TRACE eg ex))
+    go false true true false eg ed ex ec = absurd (grind (one-word m w_HEAD w_TRACE ed ex))
+    go false false true false eg ed ex ec = absurd (grind (h, eg, ed, ex, ec))
+
+-- A code the static files answer comes from the method alone, every check passed.
+dec-go : (v o f x : Bool) (n m : ℕ) → (f ≡ true → site_k n ≡ false)
+    → site_k (cond (not v) 7 (cond (not o) 3 (cond f n (cond x 15 m)))) ≡ true
+    → (v ≡ true) × (o ≡ true) × (x ≡ false) × (site_k m ≡ true)
+dec-go false o f x n m g h = absurd (grind (h))
+dec-go true false f x n m g h = absurd (grind (h))
+dec-go true true true x n m g h = absurd (grind only (h, g refl))
+dec-go true true false true n m g h = absurd (grind (h))
+dec-go true true false false n m g h = (refl, refl, refl, h)
+
+framing-code : (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (framing rl fs).0 3 ≡ true → site_k (framing rl fs).1 ≡ false
+framing-code rl fs h = grind (h)
+
+on-go : (m : Bool) (a : ℕ) → site_k (cond (routed a && m) 11 a) ≡ true → (m ≡ false) × (site_k a ≡ true)
+on-go true a h = absurd (grind (h))
+on-go false a h = (refl, grind (h))
+
+after-go : (e f l g p q z : Bool) (d : ℕ) → site_k (cond e d (cond f (cond l 3 d) (cond g (cond p d (cond q 3 (cond z 10 3))) d))) ≡ true → site_k d ≡ true
+after-go true f l g p q z d h = h
+after-go false true true g p q z d h = absurd (grind (h))
+after-go false true false g p q z d h = h
+after-go false false l true true q z d h = h
+after-go false false l true false true z d h = absurd (grind (h))
+after-go false false l true false false true d h = absurd (grind (h))
+after-go false false l true false false false d h = absurd (grind (h))
+after-go false false l false p q z d h = h
+
+ok-go : (v o x p r m : Bool) → v ≡ true → o ≡ true → x ≡ false → p ≡ true → r ≡ true → m ≡ false → (v && o && not x && p && r && not m) ≡ true
+ok-go v o x p r m a b c d e f = grind (a, b, c, d, e, f)
+
+static-core : (ns : List (List ℕ)) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b q : List ℕ)
+    → site_k (after_on ns true rl fs b) ≡ true → route_path (target_of rl) ≡ Some q → php_ok ns rl fs ≡ true
+static-core ns rl fs b q h e =
+    let A = on-go (misdirected ns true rl fs) (after_body rl fs b) h in
+    let D = after-go (early rl fs) (eqb (framing rl fs).0 1) (ltb (length b) (framing rl fs).1) (eqb (framing rl fs).0 2)
+        (eqb (cscan (0, [], 0) b).0 5) (eqb (cscan (0, [], 0) b).0 6) (leb body_max (length b)) (decide rl fs) A.1 in
+    let G = dec-go (eqb (get_or (version_of rl) 5 0) 49) (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48))) (eqb (framing rl fs).0 3)
+        (expect_bad rl fs) (framing rl fs).1 (by_method (method_of rl) (target_of rl)) (framing-code rl fs) D in
+    ok-go (eqb (get_or (version_of rl) 5 0) 49) (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48))) (expect_bad rl fs) (pmeth (method_of rl))
+      (elim (route_path (target_of rl)) [ None ↦ false | Some _ ↦ true ]) (misdirected ns true rl fs)
+      G.0 G.1 G.2 (get-pmeth (method_of rl) (target_of rl) G.3) (rw (e) refl) A.0
+
+static-go2 : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ) (hb : List ℕ × List ℕ)
+    → split_head xs ≡ Some hb → (o : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hb.0 ≡ o
+    → site_req ns xs ≡ Some r → brief ns hs xs ≡ None → map_path r.0 ≡ None
+static-go2 ns hs xs r hb e None e2 h1 h2 = absurd (grind (e, e2, h1))
+static-go2 ns hs xs r hb e (Some p) e2 h1 h2 =
+    let RP : route_path (target_of p.0) ≡ Some r.0 = grind (e, e2, h1) in
+    let K : site_k (after_on ns true p.0 p.1 hb.1) ≡ true = grind (e, e2, h1) in
+    let OK = static-core ns p.0 p.1 hb.1 r.0 K RP in
+    let Q : php_req ns xs ≡ Some (p.0, p.1, hb.1) = grind (e, e2, OK) in
+    let W : path_map true r.0 ≡ None = grind (h2, Q, RP) in
+    wide-none r.0 W
+
+static-go : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ) (o : Option (List ℕ × List ℕ))
+    → split_head xs ≡ o → site_req ns xs ≡ Some r → brief ns hs xs ≡ None → map_path r.0 ≡ None
+static-go ns hs xs r None e h1 h2 = absurd (grind (e, h1))
+static-go ns hs xs r (Some hb) e h1 h2 = static-go2 ns hs xs r hb e (parse_head hb.0) refl h1 h2
+
+-- static-none: a request the static files would answer and PHP's reader refuses has no path a file could have,
+-- so on a site with PHP no script's source is sent past dispatch.
+pub static-none : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ)
+    → site_req ns xs ≡ Some r → brief ns hs xs ≡ None → map_path r.0 ≡ None
+static-none ns hs xs r h1 h2 = static-go ns hs xs r (split_head xs) refl h1 h2
 
 -- ---- HTTP_HOST is a known name (host-known) ----
 

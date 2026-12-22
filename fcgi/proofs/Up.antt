@@ -1,0 +1,305 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Up ⦃this_target : ThisTarget⦄ where
+
+-- The reply engine: what the client gets is exactly PHP's STDOUT, and a reply is whole only at its end.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, take, drop, ℕ,
+    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌&&◌, ◌||◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append, length-take, length-drop, take-append-drop, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, subst, ◌∙◌
+from Rattle.fcgi.specs.Client use St, Step, step, data_of, MAX_ERR, opening, stdin, stdins, stdin_end, STDIN_MAX, streamed, joined, pieces_ok
+from Rattle.fcgi.specs.Cgi use split, scan, lim, blank_at, starts, head_of, MAX_HEAD
+from Rattle.fcgi.specs.Up use R, Act, Out, begin, over, bad, deliver, headed, whole, ended, on_step, reply, frame, ok, T, opened, wrote, room, give, finish
+from Rattle.fcgi.crate.proofs.Records use bytes-length
+from Rattle.fcgi.crate.proofs.Client use bounded, step-inside, own-id
+from Rattle.fcgi.crate.needs use up-split_from-loop-i-init-goal, up-split_from-returns-goal, up-headed-copy-h-requires-goal,
+    up-headed-overflow_sub-rest-goal, up-headed-copy-rest-requires-goal
+from Rattle.fcgi.crate.proofs.Cgi use scan-pos, scan-zero, scan-none, split-exact, opt-cases-n
+
+-- ---- The header search resumes where it stopped ----
+
+pub get-take : (j : ℕ) (m : List ℕ) (i : ℕ) → i < j → get_or (take j m) i 0 ≡ get_or m i 0
+get-take zero m i h = absurd (omega (h))
+get-take (suc j) [] i h = grind
+get-take (suc j) (x ∷ m) zero h = grind
+get-take (suc j) (x ∷ m) (suc i) h = grind (get-take j m i (omega (h)))
+
+pub blank-take : (j : ℕ) (m : List ℕ) (i : ℕ) → i < j → blank_at (take j m) i ≡ blank_at m i
+blank-take j m i h =
+    let a = get-take j m i h in
+    let b = get-take j m (i - 1) (omega (h)) in
+    let c = get-take j m (i - 1 - 1) (omega (h)) in
+    grind (a, b, c)
+
+pub scan-skip : (j k : ℕ) (m : List ℕ) (i : ℕ) → ((l : ℕ) → i ≤ l → l < i + j → blank_at m l ≡ false)
+    → scan (j + k) m i ≡ scan k m (i + j)
+unfolding scan
+scan-skip zero k m i h =
+    let e : i ≡ i + 0 = omega in
+    let z : 0 + k ≡ k = omega in
+    ap (λ x. scan x m i) z ∙ ap (λ x. scan k m x) e
+scan-skip (suc j) k m i h =
+    let b : blank_at m i ≡ false = h i (omega) (omega) in
+    let r = scan-skip j k m (i + 1) (λ l h1 h2. h l (omega (h1)) (omega (h2))) in
+    let e : i + 1 + j ≡ i + suc j = omega in
+    let z : suc j + k ≡ suc (j + k) = omega in
+    let q : scan (suc (j + k)) m i ≡ scan (j + k) m (i + 1) = rw (b) refl in
+    ap (λ x. scan x m i) z ∙ q ∙ r ∙ ap (λ x. scan k m x) e
+
+pub split-none : (m : List ℕ) → split m ≡ (0, 0) → (scan (lim m) m 0 ≡ None) × (length m < MAX_HEAD)
+split-none m h = elim (opt-cases-n (scan (lim m) m 0)) [
+    inl n ↦ (n, grind (h, n))
+  | inr s ↦ absurd (grind (h, s.1)) ]
+
+pub resume : (j : ℕ) (m : List ℕ) → j ≤ length m → split (take j m) ≡ (0, 0)
+    → (scan (lim m) m 0 ≡ scan (lim m - j) m j) × (j ≤ lim m)
+resume j m h s =
+    let L : length (take j m) ≡ j = grind (length-take j m, h) in
+    let N = split-none (take j m) s in
+    let J : j < MAX_HEAD = grind (N.1, L) in
+    let B : j ≤ lim m = grind (h, J) in
+    let M : lim (take j m) ≡ j = grind (L, J) in
+    let F = scan-none (lim (take j m)) (take j m) 0 N.0 in
+    let K = scan-skip j (lim m - j) m 0 (λ l h1 h2. sym (blank-take j m l (omega (h2))) ∙ F l h1 (rw (M) (omega (h2)))) in
+    let e : j + (lim m - j) ≡ lim m = omega (B) in
+    let z : 0 + j ≡ j = omega in
+    (sym (ap (λ x. scan x m 0) e) ∙ K ∙ ap (λ x. scan (lim m - j) m x) z, B)
+
+pub up-split_from-loop-i-init {𝓁} : up-split_from-loop-i-init-goal {𝓁}
+up-split_from-loop-i-init known =
+    let r = resume known.args.j known.args.m.now known.requires.0 known.requires.1 in
+    grind (r.0, r.1)
+
+pub up-split_from-returns {𝓁} : up-split_from-returns-goal {𝓁}
+up-split_from-returns known =
+    let inv = known.loop-i.invariant in
+    let z : known.if-len-lt16384.lim - known.loop-i.i ≡ 0 = omega (inv.1, known.loop-i-test.is) in
+    let e = inv.0 ∙ ap (λ k. scan k known.args.m.now known.loop-i.i) z ∙ scan-zero known.args.m.now known.loop-i.i in
+    grind (e)
+
+pub split-in : (m : List ℕ) → (split m).0 ≢ 0 → (split m).0 ≢ 2 → (split m ≡ (1, (split m).1)) × ((split m).1 ≤ length m)
+split-in m a b = elim (opt-cases-n (scan (lim m) m 0)) [
+    inl n ↦ absurd (grind (n, a, b))
+  | inr s ↦ let e : split m ≡ (1, (split m).1) = grind (s.1) in (e, (split-exact m (split m).1 e).3) ]
+
+-- ---- What the engine keeps ----
+
+bool-or : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-or true = inl refl
+bool-or false = inr refl
+
+-- php-bounded, the engine's part: the header block held is under MAX_HEAD bytes, and every state it
+-- reaches is one it takes.
+pub held-small : (r : R) → ok r ≡ true → r.2 ≡ 0 → length r.3 < MAX_HEAD
+held-small r h p = elim (opt-cases-n (scan (lim r.3) r.3 0)) [
+    inl n ↦ grind (h, p, n)
+  | inr s ↦ absurd (grind (h, p, s.1)) ]
+
+pub deliver-ok : (st : St) (w : ℕ × ℕ) (u : ℕ) (d : List ℕ) → st.1 ≤ MAX_ERR → ok (deliver st w u d).1 ≡ true
+deliver-ok st w u d h = grind (h)
+
+pub headed-ok : (st : St) (u : ℕ) (b : List ℕ) → st.1 ≤ MAX_ERR → ok (headed st u b (split b)).1 ≡ true
+headed-ok st u b h =
+    elim (bool-or (eqb (split b).0 0)) [ inl z ↦ grind (h, z) | inr z ↦ grind (h, z) ]
+
+pub ended-ok : (r : R) (st : St) (u p : ℕ) → st.1 ≤ MAX_ERR → ok (ended r st u p).1 ≡ true
+ended-ok r st u p h = elim (bool-or (whole r p)) [ inl z ↦ grind (h, z) | inr z ↦ grind (h, z) ]
+
+on_step-ok : (r : R) (m : List ℕ) (s : Step) → s.2.1 ≤ MAX_ERR → ok r ≡ true → ok (on_step r m s).1 ≡ true
+on_step-ok r m s b h =
+    let D = deliver-ok s.2 r.1 s.0 (data_of s m) b in
+    let H = headed-ok s.2 s.0 (r.3 ++ data_of s m) b in
+    let E = ended-ok r s.2 s.0 s.1.2 b in
+    elim (bool-or (eqb s.1.0 0)) [
+      inl a ↦ rw (a) h
+    | inr a ↦ elim (bool-or (eqb s.1.0 1)) [
+        inl o ↦ elim (bool-or (eqb r.2 0)) [ inl z ↦ rw (a, o, z) H | inr z ↦ rw (a, o, z) D ]
+      | inr o ↦ elim (bool-or (eqb s.1.0 2)) [
+          inl t ↦ rw (a, o, t) (let L : leb s.2.1 MAX_ERR ≡ true = grind only (b) in grind only (h, L))
+        | inr t ↦ elim (bool-or (eqb s.1.0 3)) [ inl e ↦ rw (a, o, t, e) E | inr e ↦ rw (a, o, t, e) (grind only (b)) ] ] ] ]
+
+pub reply-ok : (r : R) (m : List ℕ) → ok r ≡ true → ok (reply r m).1 ≡ true
+reply-ok r m h =
+    let S = on_step-ok r m (step r.0 m) (bounded r.0 m (grind (h))) h in
+    elim (bool-or (eqb r.2 0 || eqb r.2 2)) [ inl z ↦ rw (z) S | inr z ↦ rw (z) h ]
+
+pub frame-ok : (r : R) (f : ℕ × ℕ) → ok r ≡ true → ok (frame r f).1 ≡ true
+frame-ok r f h = grind (h)
+
+-- ---- The head ----
+
+-- The STDOUT bytes of the record at the start of m, as the engine reads it.
+abbrev pub out_of : R → List ℕ → List ℕ
+out_of r m = cond (eqb (step r.0 m).1.0 1) (data_of (step r.0 m) m) []
+
+-- head-exact: the block given and the bytes kept for the body are STDOUT so far, cut at its first empty line.
+pub head-exact : (r : R) (m : List ℕ) → (reply r m).0.1 ≡ 2
+    → (r.2 ≡ 0) × ((reply r m).0.3 ++ (reply r m).1.3 ≡ r.3 ++ out_of r m)
+    × (split (r.3 ++ out_of r m) ≡ (1, length (reply r m).0.3)) × ((reply r m).1.2 ≡ 1)
+head-exact r m h =
+    let b = r.3 ++ data_of (step r.0 m) m in
+    let P : r.2 ≡ 0 = grind (h) in
+    let E : (step r.0 m).1.0 ≡ 1 = grind (h, P) in
+    let I = split-in b (grind (h, P, E)) (grind (h, P, E)) in
+    let T = take-append-drop (split b).1 b in
+    let L = length-take (split b).1 b in
+    (P, grind (P, E, I.0, T), grind (P, E, I.0, I.1, L), grind (P, E, I.0))
+
+-- Before the head nothing reaches the client.
+pub no-early-body : (r : R) (m : List ℕ) → r.2 ≡ 0 → (reply r m).0.1 ≢ 3
+no-early-body r m p h = grind (p, h)
+
+-- ---- The body ----
+
+-- S: the STDOUT bytes read since the block h was found, h included; D: the body bytes given to the caller.
+pub data Got (h : List ℕ) (f : ℕ × ℕ) : R → List ℕ → List ℕ → Type 0 where
+  framed : (r : R) → r.2 ≡ 1 → (frame r f).0.1 ≢ 5 → Got h f (frame r f).1 (h ++ r.3) (frame r f).0.3
+  more : (r : R) (S D m : List ℕ) → Got h f r S D → ((reply r m).0.1 ≡ 1) ⊎ ((reply r m).0.1 ≡ 3)
+      → Got h f (reply r m).1 (S ++ out_of r m) (D ++ (reply r m).0.3)
+
+abbrev pub Kept : List ℕ → ℕ × ℕ → R → List ℕ → List ℕ → Type 0
+Kept h f r S D = (r.2 ≡ 2) × (r.1.0 ≡ f.0) × (f.0 ≢ 0 → S ≡ h ++ D) × (f.0 ≡ 0 → D ≡ []) × (f.0 ≡ 1 → length D + r.1.1 ≡ f.1)
+
+pub deliver-kept : (st : St) (w : ℕ × ℕ) (u : ℕ) (d : List ℕ) → (deliver st w u d).0.1 ≢ 5
+    → ((deliver st w u d).1.2 ≡ 2) × ((deliver st w u d).1.1.0 ≡ w.0)
+    × (w.0 ≢ 0 → (deliver st w u d).0.3 ≡ d) × (w.0 ≡ 0 → (deliver st w u d).0.3 ≡ [])
+    × (w.0 ≡ 1 → length (deliver st w u d).0.3 + (deliver st w u d).1.1.1 ≡ w.1)
+deliver-kept st w u d h = (grind (h), grind (h), λ z. grind (h, z), λ z. grind (h, z), λ z. grind (h, z))
+
+pub got-kept : {h : List ℕ} {f : ℕ × ℕ} {r : R} {S D : List ℕ} → Got h f r S D → Kept h f r S D
+got-kept {h} {f} (framed r p n) =
+    let k = deliver-kept r.0 f 0 r.3 (grind (p, n)) in
+    (grind (p, k.0), grind (p, k.1), λ z. grind (p, k.2 z), λ z. grind (p, k.3 z), λ z. grind (p, k.4 z))
+got-kept {h} {f} (more r S D m g q) =
+    let i = got-kept g in
+    let ne : (reply r m).0.1 ≢ 5 = λ e. elim q [ inl a ↦ grind (a, e) | inr a ↦ grind (a, e) ] in
+    let cs : ((step r.0 m).1.0 ≡ 1) ⊎ ((step r.0 m).1.0 ≢ 1) = grind in
+    elim cs [
+      inl o ↦
+        let k = deliver-kept (step r.0 m).2 r.1 (step r.0 m).0 (data_of (step r.0 m) m) (λ e. ne (grind (i.0, o, e))) in
+        let R1 : reply r m ≡ deliver (step r.0 m).2 r.1 (step r.0 m).0 (data_of (step r.0 m) m) = grind (i.0, o) in
+        let l = length-append D (reply r m).0.3 in
+        (grind (R1, k.0), grind (R1, k.1, i.1),
+         λ z. grind (R1, k.2 (grind (z, i.1)), i.2 z, o, append_assoc h D (data_of (step r.0 m) m)),
+         λ z. grind (R1, k.3 (grind (z, i.1)), i.3 z),
+         λ z. grind (R1, k.4 (grind (z, i.1)), i.4 z, l))
+    | inr o ↦
+        let R2 : ((reply r m).0.3 ≡ []) × ((reply r m).1.1 ≡ r.1) × ((reply r m).1.2 ≡ 2) = grind (i.0, o, ne, q) in
+        let O : out_of r m ≡ [] = grind (o) in
+        (R2.2, grind (R2.1, i.1),
+         λ z. grind (R2.0, O, i.2 z, append-nil), λ z. grind (R2.0, i.3 z, append-nil), λ z. grind (R2.0, R2.1, i.4 z, append-nil)) ]
+
+-- reply-exact: the body given is STDOUT after the header block, nothing added, lost or reordered; with no
+-- body to send (HEAD, 204, 304) it is empty.
+pub reply-exact : {h : List ℕ} {f : ℕ × ℕ} {r : R} {S D : List ℕ} → Got h f r S D
+    → (f.0 ≢ 0 → S ≡ h ++ D) × (f.0 ≡ 0 → D ≡ [])
+reply-exact g = let k = got-kept g in (k.2, k.3)
+
+-- no-truncated-reply: whole is said only on END_REQUEST with REQUEST_COMPLETE, in the body.
+pub whole-end : (r : R) (m : List ℕ) → (reply r m).0.1 ≡ 4
+    → ((step r.0 m).1.0 ≡ 3) × ((step r.0 m).1.2 ≡ 0) × (r.2 ≡ 2) × (r.1.0 ≡ 1 → r.1.1 ≡ 0)
+whole-end r m h =
+    let W : whole r (step r.0 m).1.2 ≡ true = grind (h) in
+    (grind (h), grind (h), grind (h), λ z. grind only (W, z))
+
+-- reply-length: with PHP's Content-Length n, a whole reply has exactly n bytes.
+pub reply-length : {h : List ℕ} {f : ℕ × ℕ} {r : R} {S D : List ℕ} (m : List ℕ) → Got h f r S D
+    → f.0 ≡ 1 → (reply r m).0.1 ≡ 4 → length D ≡ f.1
+reply-length {h} {f} {r} m g z e =
+    let k = got-kept g in
+    let w = whole-end r m e in
+    grind (k.4 z, w.3 (grind (k.1, z)))
+
+-- D24: a failure before the head is a 502 or a 503; after it there is no status, only the cut.
+pub fail-status : (r : R) (m : List ℕ) → (reply r m).0.1 ≡ 5
+    → ((r.2 ≡ 0) × (((reply r m).0.2 ≡ 502) ⊎ ((reply r m).0.2 ≡ 503))) ⊎ ((r.2 ≡ 2) × ((reply r m).0.2 ≡ 0))
+fail-status r m h =
+    let cs : (r.2 ≡ 0) ⊎ (r.2 ≡ 2) = grind (h) in
+    elim cs [
+      inl p ↦ inl (p, let c2 : ((step r.0 m).1.2 ≡ 2) ⊎ ((step r.0 m).1.2 ≢ 2) = grind in
+          elim c2 [ inl a ↦ grind (p, a, h) | inr a ↦ inl (grind (p, a, h)) ])
+    | inr p ↦ inr (p, grind (p, h)) ]
+
+-- ---- Sending ----
+
+-- What was done with a request of params p: W the bytes the socket took, cs the pieces of content given.
+pub data Sent (p : List ℕ) : T → List ℕ → List (List ℕ) → Type 0 where
+  sopen : Sent p (opened p) [] []
+  swrote : (t : T) (W : List ℕ) (cs : List (List ℕ)) (n : ℕ) → Sent p t W cs → Sent p (wrote t n) (W ++ take n t.1) cs
+  sgave : (t : T) (W : List ℕ) (cs : List (List ℕ)) (d : List ℕ) → Sent p t W cs → 0 < length d → length d ≤ room t
+      → Sent p (give t d) W (cs ++ [ d ])
+  sdone : (t : T) (W : List ℕ) (cs : List (List ℕ)) → Sent p t W cs → t.0 ≡ 0 → Sent p (finish t) W cs
+
+pub stdins-app : (cs : List (List ℕ)) (d : List ℕ) → stdins (cs ++ [ d ]) ≡ stdins cs ++ stdin d
+stdins-app [] d = append-nil (stdin d)
+stdins-app (c ∷ cs) d = ap (λ x. stdin c ++ x) (stdins-app cs d) ∙ sym (append_assoc (stdin c) (stdins cs) (stdin d))
+
+pub pieces-app : (cs : List (List ℕ)) (d : List ℕ) → pieces_ok cs ≡ true → 0 < length d → length d ≤ STDIN_MAX
+    → pieces_ok (cs ++ [ d ]) ≡ true
+pieces-app [] d h a b = grind (a, b)
+pieces-app (c ∷ cs) d h a b = grind (h, pieces-app cs d (grind (h)) a b)
+
+abbrev pub tail_of : T → List ℕ
+tail_of t = cond (eqb t.0 0) [] stdin_end
+
+-- The bytes taken and the bytes waiting are the opening, the pieces' records and, once ended, the empty one.
+pub sent-is : {p : List ℕ} {t : T} {W : List ℕ} {cs : List (List ℕ)} → Sent p t W cs
+    → (W ++ t.1 ≡ (opening p ++ stdins cs) ++ tail_of t) × (pieces_ok cs ≡ true)
+sent-is {p} sopen = (sym (append-nil (opening p)) ∙ sym (append-nil (opening p ++ [])), refl)
+sent-is (swrote t W cs n s) =
+    let i = sent-is s in
+    (append_assoc W (take n t.1) (drop n t.1) ∙ ap (λ x. W ++ x) (take-append-drop n t.1) ∙ i.0, i.1)
+sent-is {p} (sgave t W cs d s a b) =
+    let i = sent-is s in
+    let R : (t.0 ≡ 0) × (t.1 ≡ []) × (length d ≤ STDIN_MAX) = grind (a, b) in
+    let G : give t d ≡ (0, stdin d) = grind (a, b) in
+    let w : W ≡ opening p ++ stdins cs = grind (i.0, R.0, R.1, append-nil) in
+    (rw (G) (rw (w, stdins-app cs d) (grind (append_assoc (opening p) (stdins cs) (stdin d), append-nil))), pieces-app cs d i.1 a R.2)
+sent-is {p} (sdone t W cs s e) =
+    let i = sent-is s in
+    let w : W ++ t.1 ≡ opening p ++ stdins cs = grind (i.0, e, append-nil) in
+    let G : finish t ≡ (1, t.1 ++ stdin_end) = grind (e) in
+    (rw (G) (sym (append_assoc W t.1 stdin_end) ∙ ap (λ x. x ++ stdin_end) w), i.1)
+
+-- stdin-exact: once ended and all taken, the socket got exactly the streamed request of the pieces given
+-- (request-order-streamed then says what FPM reads).
+pub stdin-exact : {p : List ℕ} {t : T} {W : List ℕ} {cs : List (List ℕ)} → Sent p t W cs → t.0 ≢ 0 → t.1 ≡ []
+    → (W ≡ streamed p cs) × (pieces_ok cs ≡ true)
+stdin-exact {p} {t} {W} {cs} s e n =
+    let i = sent-is s in
+    let T1 : tail_of t ≡ stdin_end = grind (e) in
+    (sym (append-nil W) ∙ ap (λ x. W ++ x) (sym n) ∙ i.0 ∙ ap (λ x. (opening p ++ stdins cs) ++ x) T1, i.1)
+
+-- no-truncated-body: until finish, the socket got no more than the opening and the pieces' records, so a body
+-- cut short never reaches FPM with the empty STDIN record that ends it.
+pub no-truncated-body : {p : List ℕ} {t : T} {W : List ℕ} {cs : List (List ℕ)} → Sent p t W cs → t.0 ≡ 0
+    → W ++ t.1 ≡ opening p ++ stdins cs
+no-truncated-body s e = let i = sent-is s in grind (i.0, e, append-nil)
+
+-- D15, D29: past the opening, what waits is at most one record and the end.
+pub stdin-size : (d : List ℕ) → length d ≤ STDIN_MAX → length (stdin d) ≤ 16392
+stdin-size d h = let l = bytes-length 5 1 d in omega (l, h)
+
+-- ---- The code's goals ----
+
+pub up-headed-copy-h-requires {𝓁} : up-headed-copy-h-requires-goal {𝓁}
+up-headed-copy-h-requires known =
+    let V : known.split_from-k.result ≡ split known.args.b = grind (known.split_from-k.ensures.value, known.as_slice.ensures.value) in
+    let I = split-in known.args.b (rw (sym V) known.if-k-eq0.is) (rw (sym V) known.if-k-eq2.is) in
+    grind (V, I.1, known.as_slice-2.ensures.value)
+
+pub up-headed-overflow_sub-rest {𝓁} : up-headed-overflow_sub-rest-goal {𝓁}
+up-headed-overflow_sub-rest known =
+    let V : known.split_from-k.result ≡ split known.args.b = grind (known.split_from-k.ensures.value, known.as_slice.ensures.value) in
+    let I = split-in known.args.b (rw (sym V) known.if-k-eq0.is) (rw (sym V) known.if-k-eq2.is) in
+    grind (V, I.1, known.len.ensures.value)
+
+pub up-headed-copy-rest-requires {𝓁} : up-headed-copy-rest-requires-goal {𝓁}
+up-headed-copy-rest-requires known =
+    let V : known.split_from-k.result ≡ split known.args.b = grind (known.split_from-k.ensures.value, known.as_slice.ensures.value) in
+    let I = split-in known.args.b (rw (sym V) known.if-k-eq0.is) (rw (sym V) known.if-k-eq2.is) in
+    let L : known.len.result ≡ length known.args.b = grind (known.len.ensures.value) in
+    let E : known.as_slice-3.result.now ≡ known.args.b = grind (known.as_slice-3.ensures.value) in
+    rw (E) (omega (V, I.1, L, ap (λ x. x.1) V))

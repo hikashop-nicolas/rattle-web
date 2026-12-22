@@ -1,0 +1,87 @@
+-- One request at PHP-FPM, without its system calls (PHP-PLAN.md D13 to D24).
+from RattleGenerated.Prelude use Bool, List, Option, Some, None, ℕ, [], true, false, cond, eqb, ltb, leb, not, length, take, drop,
+    ◌++◌, ◌-◌, ◌&&◌, ◌||◌
+use Rattle.fcgi.specs.Up as E
+use Rattle.fcgi.specs.Cgi as G
+use Rattle.http.specs.Prep as H
+
+-- (content bytes the client still owes, content in hand, sending side, reply engine, bytes read from FPM
+-- and not used, (HEAD, HTTP/1.1, a 100 owed to the client)).
+abbrev pub Slot : Type 0
+Slot = ℕ × List ℕ × E.T × E.R × List ℕ × (Bool × Bool × Bool)
+
+-- (kind, status, bytes for the client). Kinds: 0 more bytes needed, 1 bytes for the client (or none),
+-- 2 PHP's header block, 4 the reply is whole, 5 it failed: the server's own status, or 0 for a cut.
+abbrev pub Got : Type 0
+Got = ℕ × ℕ × List ℕ
+
+abbrev pub ended : Slot → Slot
+ended u = cond (eqb u.0 0 && eqb (length u.1) 0) (u.0, u.1, E.finish u.2, u.3, u.4, u.5) u
+
+abbrev pub feed : Slot → Slot
+feed u = cond (ltb 0 (length u.1) && ltb 0 (E.room u.2))
+    (ended (u.0, drop 16384 u.1, E.give u.2 (take 16384 u.1), u.3, u.4, u.5)) (ended u)
+
+abbrev pub begin : List ℕ → List ℕ → ℕ → Bool × Bool × Bool → Slot
+begin ps held left fl = feed (left, held, E.opened ps, E.begin, [], fl)
+
+-- The reply engine holds no more than it may.
+abbrev pub okay : Slot → Bool
+okay u = E.ok u.3
+
+-- No request at PHP.
+abbrev pub idle : Slot
+idle = (0, [], (1, []), E.begin, [], (false, false, false))
+
+abbrev pub wrote : Slot → ℕ → Slot
+wrote u n = feed (u.0, u.1, E.wrote u.2 n, u.3, u.4, u.5)
+
+abbrev pub shut : Slot → Slot
+shut u = (0, [], (1, []), u.3, u.4, (u.5.0, u.5.1, false))
+
+abbrev pub content : Slot → List ℕ → Slot
+content u m = feed (u.0 - length (take u.0 m), u.1 ++ take u.0 m, u.2, u.3, u.4, u.5)
+
+abbrev pub cont : Slot → Slot
+cont u = (u.0, u.1, u.2, u.3, u.4, (u.5.0, u.5.1, false))
+
+abbrev pub heard : Slot → List ℕ → Slot
+heard u m = (u.0, u.1, u.2, u.3, u.4 ++ m, u.5)
+
+-- ---- The reply ----
+
+abbrev pub framed : ℕ × ℕ → List ℕ → List ℕ
+framed f d = cond (eqb f.0 2) (H.chunk d) d
+
+abbrev pub tail : ℕ × ℕ → List ℕ
+tail f = cond (eqb f.0 2) H.last_chunk []
+
+abbrev pub got : ℕ × ℕ → E.Act → Got
+got f a = cond (eqb a.1 0) (0, a.2, []) (cond (eqb a.1 2) (2, 0, a.3) (cond (eqb a.1 3) (1, 0, framed f a.3)
+    (cond (eqb a.1 4) (4, 0, tail f) (a.1, a.2, []))))
+
+abbrev pub next : Slot → Got × Slot
+next u = (got u.3.1 (E.reply u.3 u.4).0,
+    (u.0, u.1, u.2, (E.reply u.3 u.4).1, cond (eqb (E.reply u.3 u.4).0.1 0) u.4 (drop (E.reply u.3 u.4).0.0 u.4), u.5))
+
+-- PHP's fields give no head: a malformed block, or a Content-Length that is not one number (D19, D32).
+abbrev pub unfit : List (List ℕ × List ℕ) → Bool
+unfit fs = eqb (G.kind_of fs).0 0 || eqb (G.clen_of fs).0 2
+
+abbrev pub frame_of : Slot → List (List ℕ × List ℕ) → ℕ × ℕ
+frame_of u fs = H.rframe u.5.1 u.5.0 (G.status_of fs) (G.clen_of fs)
+
+abbrev pub with_r : Slot → E.R → Slot
+with_r u r = (u.0, u.1, u.2, r, u.4, u.5)
+
+abbrev pub head_of : ℕ → Bool → List (List ℕ × List ℕ) → ℕ × ℕ → List ℕ
+head_of t keep fs f = H.php_head t keep (G.status_of fs) (G.reason_of fs) (G.passed fs) f
+
+abbrev pub headed : ℕ → Bool → Slot → List (List ℕ × List ℕ) → ℕ × ℕ → E.Out → Got × Slot
+headed t keep u fs f o = cond (eqb o.0.1 5) ((5, 502, []), with_r u o.1)
+    ((1, 0, head_of t keep fs f ++ cond (eqb o.0.1 3) (framed f o.0.3) []), with_r u o.1)
+
+abbrev pub head : ℕ → Bool → Slot → List ℕ → Got × Slot
+head t keep u b = elim (G.fields_of b) [
+    None ↦ ((5, 502, []), u)
+  | Some fs ↦ cond (unfit fs) ((5, 502, []), u) (headed t keep u fs (frame_of u fs) (E.frame u.3 (frame_of u fs))) ]

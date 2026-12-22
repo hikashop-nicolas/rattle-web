@@ -1,0 +1,118 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.http.specs use eq_bytes, ieq, find, method_of, target_of, version_of, route_path, before_query, host_ok, expect_bad,
+    misdirected, named_host, conn_ok, framing, count_named, first_named, cl_value, cscan, cinit, dscan, split_head, parse_head,
+    w_TRACE, w_CONNECT, w_host, w_transfer_encoding, w_content_length
+from Rattle.http.specs.Site use decs, low, hname
+from Rattle.http.specs.Php use drun, slashed
+
+-- A request for PHP (PHP-PLAN.md D11 to D14): what the server reads from its head. Pure.
+
+-- ---- Which requests may go to PHP ----
+
+-- Every method but TRACE and CONNECT; "OPTIONS *" has no path (route_path).
+abbrev pub pmeth : List ℕ → Bool
+pmeth m = not (eq_bytes m w_TRACE || eq_bytes m w_CONNECT)
+
+-- HTTP/1.x with a good Host (and no Expect the server refuses), a path, and a host the connection serves (D12).
+abbrev pub php_ok : List (List ℕ) → List ℕ → List (List ℕ × List ℕ) → Bool
+php_ok ns rl fs = eqb (get_or (version_of rl) 5 0) 49 && host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48))
+    && not (expect_bad rl fs) && pmeth (method_of rl) && elim (route_path (target_of rl)) [ None ↦ false | Some _ ↦ true ]
+    && not (misdirected ns true rl fs)
+
+-- The request line, the fields, and the bytes read after the head.
+abbrev pub php_req : List (List ℕ) → List ℕ → Option (List ℕ × List (List ℕ × List ℕ) × List ℕ)
+php_req ns xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ None
+      | Some p ↦ cond (php_ok ns p.0 p.1) (Some (p.0, p.1, hb.1)) None ] ]
+
+-- Whether the connection may stay open after the reply.
+abbrev pub php_keep : List ℕ → List (List ℕ × List ℕ) → Bool
+php_keep rl fs = eqb (get_or (version_of rl) 7 0) 49 && conn_ok fs
+
+-- ---- The target, raw (D11) ----
+
+-- From the first '?' on, that byte included.
+abbrev pub from_q : List ℕ → List ℕ
+from_q t = elim (find 63 t) [ None ↦ [] | Some i ↦ drop i t ]
+
+-- QUERY_STRING: what follows the first '?'.
+abbrev pub query_of : List ℕ → List ℕ
+query_of t = drop 1 (from_q t)
+
+-- REQUEST_URI: an absolute-form target gives its path ("/" for none, RFC 9112 3.2.1) and query.
+abbrev pub uri_of : List ℕ → List ℕ
+uri_of t = elim (route_path t) [ None ↦ [] | Some p ↦ cond (eqb (length p) 0) [ 47 ] p ++ from_q t ]
+
+-- ---- The content's length (D13, D14, D31) ----
+
+-- Before any content, for a site whose cap is cap: (0, 0) no content; (1, n) n bytes, declared; (2, n) a chunked
+-- body the reader holds whole (at most 16384 bytes as sent), n bytes decoded; (3, s) the reply is status s:
+-- 411 for a longer chunked body, whose length is not known yet (D14).
+abbrev pub cl_len : ℕ → Option (List ℕ) → ℕ × ℕ
+cl_len cap v = elim v [
+    None ↦ (3, 400)
+  | Some v ↦ cond ((drun (true, 0) v).0 && leb (drun (true, 0) v).1 cap) (1, (drun (true, 0) v).1) (3, 413) ]
+
+abbrev pub ch_len : ℕ → List ℕ → ℕ × ℕ
+ch_len cap b = cond (eqb (cscan cinit b).0 6) (3, 400)
+    (cond (eqb (cscan cinit b).0 5)
+      (cond (leb (length (dscan cinit b)) cap) (2, length (dscan cinit b)) (3, 413)) (3, 411))
+
+abbrev pub php_len : ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ × ℕ
+php_len cap rl fs b = cond (eqb (count_named fs w_transfer_encoding) 0)
+    (cond (eqb (count_named fs w_content_length) 0) (0, 0) (cl_len cap (cl_value fs)))
+    (cond (eqb (framing rl fs).0 2) (ch_len cap b) (3, cond (eqb (framing rl fs).1 6) 501 400))
+
+-- The content bytes held with the head, given php_len's answer.
+abbrev pub php_held : ℕ × ℕ → List ℕ → List ℕ
+php_held f b = cond (eqb f.0 1) (take f.1 b) (cond (eqb f.0 2) (dscan cinit b) [])
+
+-- ---- The description of fcgi's params (D11) ----
+
+-- An IPv4 socket address (family, port, address): "a.b.c.d", and its port.
+abbrev pub ip4 : List ℕ → List ℕ
+ip4 a = decs (get_or a 4 0) ++ (46 ∷ (decs (get_or a 5 0) ++ (46 ∷ (decs (get_or a 6 0) ++ (46 ∷ decs (get_or a 7 0))))))
+
+abbrev pub port4 : List ℕ → List ℕ
+port4 a = decs (get_or a 2 0 * 256 + get_or a 3 0)
+
+-- SERVER_NAME: the request's host name in lower case, localhost without one.
+abbrev pub sname : List ℕ → List ℕ
+sname h = cond (eqb (length h) 0) (bytes "localhost") (low h)
+
+abbrev pub w_content_type : List ℕ
+w_content_type = bytes "content-type"
+
+-- Only a request with content has a type and a length.
+abbrev pub ctype_v : List (List ℕ × List ℕ) → ℕ × ℕ → List ℕ
+ctype_v fs f = cond (eqb f.0 0) [] (elim (first_named fs w_content_type) [ None ↦ [] | Some v ↦ v ])
+
+abbrev pub clen_v : ℕ × ℕ → List ℕ
+clen_v f = cond (eqb f.0 0) [] (decs f.1)
+
+-- The root's folder and the script's segments, PATH_INFO, the host name, server_port, the peer's and our address.
+abbrev pub Place : Type 0
+Place = List ℕ × List (List ℕ) × List ℕ × List ℕ × ℕ × List ℕ × List ℕ
+
+-- The 18 values in params' order.
+abbrev pub desc : List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ → Place → List (List ℕ)
+desc rl fs f p =
+    method_of rl ∷ ((p.0 ++ slashed p.1) ∷ (slashed p.1 ∷ (p.2 ∷ (query_of (target_of rl) ∷ (uri_of (target_of rl)
+    ∷ (p.0 ∷ (sname p.3 ∷ (decs p.4 ∷ (version_of rl ∷ (ip4 p.5 ∷ (port4 p.5
+    ∷ (ctype_v fs f ∷ (clen_v f
+    ∷ (bytes "https" ∷ (ip4 p.6 ∷ (slashed p.1 ∷ [ bytes "200" ]))))))))))))))))
+
+-- O1: the fields PHP gets, Host being the checked authority alone.
+abbrev pub no_host : List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+no_host [] = []
+no_host (f ∷ fs) = cond (ieq f.0 w_host) (no_host fs) (f ∷ no_host fs)
+
+abbrev pub php_fields : List ℕ → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+php_fields rl fs = elim (named_host rl fs) [ None ↦ [] | Some a ↦ [ (w_host, a) ] ] ++ no_host fs

@@ -113,7 +113,7 @@ b_root k w = cond (not (eqb (length w) 2)) (2, k) (cond k.1 (3, k)
 
 -- index NAME
 abbrev pub b_index : Bk → List (List ℕ) → ℕ × Bk
-b_index k w = cond (not (eqb (length w) 2)) (2, k) (cond k.3 (3, k)
+b_index k w = cond (not (leb 2 (length w) && leb (length w) 5)) (5, k) (cond k.3 (3, k)
     (cond (not (seg_ok (get_or w 1 []))) (5, k) (0, (k.0, k.1, get_or w 1 [], true, k.4))))
 
 -- A prefix is matched byte for byte against decoded segments, so it holds no '%'.
@@ -231,6 +231,11 @@ d_cert s w = cond (not s.6) (fail s 21) (cond (not (eqb (length w) 2)) (fail s 2
 abbrev pub d_host : Cf → List (List ℕ) → Cf
 d_host s w = cond (eqb (close s).1 0) (d_host2 (close s) w) (close s)
 
+-- The PHP lines, read by their own pass (specs/Php.antt, pconf): php, front, static, body_max, server_port.
+abbrev pub php_word : List ℕ → Bool
+php_word n = eq_bytes n [ 112, 104, 112 ] || eq_bytes n [ 102, 114, 111, 110, 116 ] || eq_bytes n [ 115, 116, 97, 116, 105, 99 ]
+    || eq_bytes n [ 98, 111, 100, 121, 95, 109, 97, 120 ] || eq_bytes n [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116 ]
+
 -- A line's words: none (blank), a comment, or a directive.
 abbrev pub d_words : Cf → List (List ℕ) → Cf
 d_words s w = cond (eqb (length w) 0) s
@@ -238,7 +243,8 @@ d_words s w = cond (eqb (length w) 0) s
       (cond (blk_word (get_or w 0 [])) (d_blk s w)
         (cond (eq_bytes (get_or w 0 []) w_host_d) (d_host s w)
           (cond (eq_bytes (get_or w 0 []) w_cert) (d_cert s w)
-            (cond (reserved (get_or w 0 [])) (fail s 6) (fail s 1))))))
+            (cond (php_word (get_or w 0 [])) s
+              (cond (reserved (get_or w 0 [])) (fail s 6) (fail s 1)))))))
 
 -- One line: counted, then read, unless an error came first.
 abbrev pub conf_line : Cf → List ℕ → Cf
@@ -276,22 +282,30 @@ abbrev pub hexv : ℕ → ℕ
 hexv c = cond (leb 48 c && leb c 57) (c - 48) (cond (leb 97 c && leb c 102) (c - 97 + 10)
     (cond (leb 65 c && leb c 70) (c - 65 + 10) 0))
 
+-- A segment the scan takes: a safe one; with w (PHP's dispatch), also one that only its length keeps from
+-- being opened. No file has such a name, so it counts as missing (PHP-PLAN.md D8, O7).
+abbrev pub seg_in : Bool → List ℕ → Bool
+seg_in w s = seg_ok s || (w && ltb 255 (length s) && not (eqb (get_or s 0 0) 46) && seg_bytes s)
+
 -- The path after its first '/': segments so far (acc), the current one decoded so far (cur), and the
 -- percent state st (0 plain, 1 after '%', 2 after '%' and one hex digit h).
-abbrev pub pscan : List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → Option (List (List ℕ) × Bool)
-pscan [] acc cur st h = cond (not (eqb st 0)) None (cond (eqb (length cur) 0) (Some (acc, true))
-    (cond (seg_ok cur && ltb (length acc) 32) (Some (acc ++ [ cur ], false)) None))
-pscan (c ∷ r) acc cur st h = cond (eqb st 0)
-    (cond (eqb c 47) (cond (seg_ok cur && ltb (length acc) 32) (pscan r (acc ++ [ cur ]) [] 0 0) None)
-      (cond (eqb c 37) (pscan r acc cur 1 0) (pscan r acc (cur ++ [ c ]) 0 0)))
+abbrev pub pscan : Bool → List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → Option (List (List ℕ) × Bool)
+pscan w [] acc cur st h = cond (not (eqb st 0)) None (cond (eqb (length cur) 0) (Some (acc, true))
+    (cond (seg_in w cur && ltb (length acc) 32) (Some (acc ++ [ cur ], false)) None))
+pscan w (c ∷ r) acc cur st h = cond (eqb st 0)
+    (cond (eqb c 47) (cond (seg_in w cur && ltb (length acc) 32) (pscan w r (acc ++ [ cur ]) [] 0 0) None)
+      (cond (eqb c 37) (pscan w r acc cur 1 0) (pscan w r acc (cur ++ [ c ]) 0 0)))
     (cond (not (hexdig c)) None
-      (cond (eqb st 1) (pscan r acc cur 2 (hexv c)) (pscan r acc (cur ++ [ h * 16 + hexv c ]) 0 0)))
+      (cond (eqb st 1) (pscan w r acc cur 2 (hexv c)) (pscan w r acc (cur ++ [ h * 16 + hexv c ]) 0 0)))
 
 -- The segments a request path names and whether it ends with '/'; None: refused (404). An empty path
 -- (an absolute-form target without one) is "/".
+abbrev pub path_map : Bool → List ℕ → Option (List (List ℕ) × Bool)
+path_map w p = cond (eqb (length p) 0) (Some ([], true))
+    (cond (not (eqb (get_or p 0 0) 47)) None (pscan w (drop 1 p) [] [] 0 0))
+
 abbrev pub map_path : List ℕ → Option (List (List ℕ) × Bool)
-map_path p = cond (eqb (length p) 0) (Some ([], true))
-    (cond (not (eqb (get_or p 0 0) 47)) None (pscan (drop 1 p) [] [] 0 0))
+map_path p = path_map false p
 
 -- The relative path openat2 is given: the segments joined with '/', then NUL.
 abbrev pub rjoin : List (List ℕ) → Bool → List ℕ
@@ -692,7 +706,7 @@ conf_reason e = cond (eqb e 1) [ 117, 110, 107, 110, 111, 119, 110, 32, 100, 105
     (cond (eqb e 2) [ 101, 120, 112, 101, 99, 116, 101, 100, 32, 111, 110, 101, 32, 118, 97, 108, 117, 101 ]
     (cond (eqb e 3) [ 100, 105, 114, 101, 99, 116, 105, 118, 101, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101 ]
     (cond (eqb e 4) [ 114, 111, 111, 116, 58, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115 ]
-    (cond (eqb e 5) [ 105, 110, 100, 101, 120, 58, 32, 97, 32, 112, 108, 97, 105, 110, 32, 102, 105, 108, 101, 32, 110, 97, 109, 101 ]
+    (cond (eqb e 5) [ 105, 110, 100, 101, 120, 58, 32, 111, 110, 101, 32, 116, 111, 32, 102, 111, 117, 114, 32, 112, 108, 97, 105, 110, 32, 102, 105, 108, 101, 32, 110, 97, 109, 101, 115 ]
     (cond (eqb e 6) [ 110, 111, 116, 32, 115, 117, 112, 112, 111, 114, 116, 101, 100, 32, 121, 101, 116 ]
     (cond (eqb e 7) [ 114, 111, 111, 116, 32, 105, 115, 32, 109, 105, 115, 115, 105, 110, 103 ]
     (cond (eqb e 8) [ 116, 104, 101, 32, 102, 105, 108, 101, 32, 105, 115, 32, 111, 118, 101, 114, 32, 54, 52, 32, 75, 105, 66 ]
@@ -840,6 +854,10 @@ blen (Some b) = b.0
 abbrev pub lopen : List (List ℕ) → Bool → List ℕ → Option (List ℕ × List ℕ × Bool)
 lopen segs sl index = cond (leb (length (rel (site_segs segs sl index))) 4096)
     (Some (rel (site_segs segs sl index), last_seg (site_segs segs sl index), sl)) None
+
+-- The segments ss beneath a folder; None: not safe, or too long.
+abbrev pub beneath : List (List ℕ) → Option (List ℕ × List ℕ × Bool)
+beneath ss = cond (all_ok ss) (lopen ss false w_index_html) None
 
 -- A request q: the folder's descriptor, what to open beneath it, and whether q is a location's prefix
 -- itself without the final '/' (a folder, so 301 with no lookup, M3).

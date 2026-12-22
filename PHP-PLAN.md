@@ -116,6 +116,13 @@ Every decision was settled with the owner on 2026-12-21.
      empty `PATH_INFO`. The front script is itself opened and stat'ed as in step 2 (missing: 404).
      403 and 500 never fall back.
 
+  Amendment (owner, 2026-12-22, O7): a name too long for the kernel is missing, as ENOENT, in every step above. That
+  is ENAMETOOLONG from `openat2`, and any segment over 255 bytes, which is never opened at all: dispatch reads the
+  path with the D3 filter but without its 255-byte limit (`path_map true`), every other rule kept, and `beneath`
+  refuses such a segment. So it goes to the front controller by step 5, a script name (step 2) is a 404, and a long
+  segment after a script is `PATH_INFO`. Files are still sent by the strict filter. ELOOP and EXDEV stay a plain
+  404, and so does a path of more than 32 segments.
+
   Methods: a request that dispatch sends to PHP goes there with every method except TRACE and CONNECT
   (405 as BODIES-PLAN.md D7) and `OPTIONS *` (the server's own 204); OPTIONS on a path goes to PHP (the
   WordPress REST cases send it). Files keep today's method rules (GET and HEAD, else 405).
@@ -176,13 +183,20 @@ Every decision was settled with the owner on 2026-12-21.
 - **D31. `body_max SIZE`.** In a PHP site block, at most once: a decimal number of bytes with an
   optional `k`, `m` or `g` suffix (powers of 1024), at least 1. Applies to requests dispatch sends
   to PHP; files keep `body_max` 16384 of BODIES-PLAN.md D1.
-- **D14. Unknown lengths get 411** (decided 2026-12-21). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
+- **D14. Unknown lengths get 411** (decided 2026-12-21; amended by the owner, 2026-12-22, O5). PHP-FPM reads `CONTENT_LENGTH` bytes of STDIN and
   ignores a body without it, so a chunked HTTP/1.1 body, or HTTP/2 DATA without `content-length` and
   without END_STREAM on HEADERS, cannot be streamed. Default: 411 Length Required before content, on
   both protocols (HTTP/2: the stream gets a 411 reply and the rest of its DATA is counted, credited and
   dropped, as at the cap today). Browsers and curl send a length for forms, `fetch` and uploads; nginx
   instead buffers the whole body to a file. The alternative is buffering in memory up to a small cap
   (for example 1 MiB) to learn the length.
+  Amendment: an HTTP/1.1 chunked body of at most 16384 bytes, which the reader already holds whole, goes to PHP
+  decoded, with its decoded length as `CONTENT_LENGTH` (0 for an empty one); 411 stays only for a chunked body over
+  16384 bytes. The 16384 bytes are counted as sent, chunk sizes, CRLFs and trailers included, since that is where
+  the reader stops (`body_max` of the http crate): in one chunk that is 16371 bytes of content, and 16384 bytes of
+  content get 411. The site's own `body_max` still applies, to the decoded length: over it the reply is 413, also
+  when `body_max` is below 16384 (`len-cap`). A chunked body that does not end within 16384 bytes gets 411
+  whatever `body_max` is, since its length is never known. A malformed one gets 400.
 - **D15. STDIN in step with the client.** `fcgi::client::request(p, b)` renders the whole request at
   once; P1 splits it into `opening(p)` (BEGIN_REQUEST and the PARAMS stream), `stdin(c)` (one
   STDIN record, `0 < |c| ≤ 16384`) and `stdin_end` (the empty one), and restates `request-order` over
@@ -238,8 +252,9 @@ Every decision was settled with the owner on 2026-12-21.
   downloads served by PHP show their size. One field, one value of 1*DIGIT (RFC 9110 8.6), else 502.
   The reply then frames with it: no chunking over HTTP/1.1 (keep-alive as today), the field passed
   over HTTP/2. If STDOUT gives more bytes than it says, or END_REQUEST comes with fewer, the reply is
-  cut (D24), never padded or trimmed into looking complete. HEAD, 204 and 304 pass it unchecked
-  (it describes the GET's body; RFC 9110 8.6).
+  cut (D24), never padded or trimmed into looking complete. HEAD and 304 pass it unchecked
+  (it describes the GET's body; RFC 9110 8.6). Amendment (owner, 2026-12-22, O6): a 204 drops it, since
+  RFC 9110 8.6 forbids it there (`no-length-204`).
 - **D23. Backpressure on output.** FPM's socket is read only when what was read before has gone to
   the client: HTTP/1.1 when no record waits in the write buffer, HTTP/2 when the serve layer `want`s
   bytes for that stream (as file pieces, STATIC-PLAN.md D7). A slow client stops FPM (whose output
@@ -337,8 +352,9 @@ FCGI-PLAN.md, and D10.
     static file: 405; OPTIONS on a path: PHP's reply;
   - params: a script that prints `$_SERVER` as JSON, each value of D11 checked, `HTTP_PROXY` absent,
     duplicate fields merged, HTTP/2 cookie crumbs joined, `:authority` as `HTTP_HOST`;
-  - bodies: 0, 1, 16383, 16384, 16385 bytes, 1 MiB, 8 MiB (SHA-256 echoed by PHP); chunked: 411;
-    over a site's `body_max`: 413 without FPM seeing a request; a 100 MiB body with no `body_max` reaches PHP; `Expect: 100-continue` with FPM down: 502 and no
+  - bodies: 0, 1, 16383, 16384, 16385 bytes, 1 MiB, 8 MiB (SHA-256 echoed by PHP); chunked (D14): a
+    small one, an empty one (`CONTENT_LENGTH` 0) and exactly 16384 bytes as sent reach PHP decoded, 16385: 411,
+    over a `body_max` below 16384: 413; over a site's `body_max`: 413 without FPM seeing a request; a 100 MiB body with no `body_max` reaches PHP; `Expect: 100-continue` with FPM down: 502 and no
     100; a client cut mid-body: PHP never logs a complete request; a script that answers without
     reading a 4 MiB body;
   - backpressure: PHP reading STDIN slowly (the client's sends stall, the server's memory stays flat),
@@ -425,6 +441,35 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
 - **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Decided:
   P4 reads them with the wiring, in the same separate pass as the PHP lines.
 
+## Decisions settled with the owner (2026-12-22)
+
+O5: a chunked body of at most 16384 bytes, which the reader already holds whole, goes to PHP with its decoded
+length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (D14, amended).
+The 16384 bytes are counted as sent, chunk framing included, so an upload whose content is just under 16384 bytes
+can get 411.
+
+O6: PHP's `Content-Length` is dropped on a 204 only; HEAD and 304 keep it (D32, amended).
+
+O7: a name too long for the kernel (ENAMETOOLONG) counts as a missing path: the front controller where the site has
+one, else a plain 404 (D8, amended). Joomla aliases may be up to 400 characters, so a long title can pass 255 bytes,
+and no file can have such a name. ELOOP and EXDEV stay a plain 404. A too-long name ending in `.php` is a missing
+script, never sent to PHP. This is not what P4 had recommended (a plain 404 for all three).
+
+## Open decisions (raised by P4, for the owner)
+
+- **O8. `Expect: 100-continue` with a small body.** The reader holds a body of at most 16384 bytes whole before it
+  looks at the site, so that 100 still goes out on the head, before FPM is tried; D17 holds above that size.
+  Recommendation: keep it (the client loses at most 16 KiB of upload when FPM is down).
+- **O9. A streamed body closes the connection.** After a body over 16384 bytes the reply says `Connection: close`,
+  so nothing is ever mistaken for a next request. Recommendation: keep it for HTTP/1.1; HTTP/2 has no such cost.
+- **O10. Waiting for a place at PHP goes by slot, not by arrival.** D28 says arrival order. The wait is at most 5 s
+  either way, and a queue would add state to prove. Recommendation: keep slot order.
+- **O11. PHP sites over HTTP/2 until P5.** Every request to a site with PHP gets 404 over HTTP/2, its static files
+  too, so no source can leak and no page comes without its files. Recommendation: do not configure `php` on a
+  live site before P5.
+- **O12. A client that half-closes its side** (FIN after the request) while PHP runs ends the request, as D25 of
+  FCGI-PLAN.md has it for a client that goes away. Browsers and curl do not half-close. Recommendation: keep it.
+
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
@@ -460,3 +505,94 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
   the i-th `host` line's). `host-core`, `host-known` and `host-known-h2` restated over the sites names:
   `site_req ns` / `site_route ns` imply `allows ns (host_name a)` (not `known ns`, which misses wildcard
   matches; an empty name is the server_name, `rhost`, so P4 builds `SERVER_NAME` from `hname`).
+- 2026-12-22: P4 started (branch php/p4-tlsweb, from main f7e6fab), in slices that each pass. Done:
+  `admit` calls `accept4` with an address buffer, then `getsockname` on the new connection, and the slot
+  keeps both addresses (cf397e8; `Accepted` in specs/Lib.antt is now accept4 then getsockname, one more
+  `Partway` state; 2 controls refused by proof). `pconf` reads `server_port` (D30) and `body_max` (D31) as
+  O4 decided (f95370c; errors 56 to 60; `conf-ok` also gives a body_max of at least one byte, new
+  `conf-port`; 7 controls refused by proof, one equivalent mutant found and its redundant check removed).
+  Left for P4, in this order: the site parser accepting the PHP lines together with tlsweb running `pconf`
+  and keeping each site's options; a `php_req` in the http crate (every method but TRACE and CONNECT,
+  raw target and query, framing, `req_host` for O1, `hname` for `SERVER_NAME`); ELOOP as its own lookup
+  kind; the description of D11 and the HTTP/1.1 reply head and chunks as pure functions; then the
+  upstream in the trace model: a PHP stage of the slot holding the upstream descriptor, new `Move`s for
+  socket, connect, epoll_ctl_add, its writes, reads and close, PHP stages not `closable` (so every end
+  closes the upstream first: `upstream-closed`), upstream descriptors in `holds`/`Unheld`, the event
+  lookup among upstreams, `Ans` gaining PHP's reply for `InOrder`, the 60 s deadline in Deadline.antt,
+  the 64-upstream cap; and `tests/tlsweb_php.py`. The fcgi crate joins tlsweb's deps (BUILD, the dev and
+  verdict scripts, release.sh). Open decision O5.
+- 2026-12-22: P4, the pure parts (before the upstream). New modules, each function proved equal to its spec:
+  `http/src/preq.rt` (`php_req`: which requests may go to PHP, every method but TRACE and CONNECT; `php_len`:
+  413 over the cap, 411, 400, 501; `desc`: D11's 18 values; `php_fields`: O1's Host) with `php-host`, `len-cap`,
+  `uri-origin`, `desc-18`, `no-host`, `one-host`, `no-chunked`; `http/src/prep.rt` (`rframe`, `php_head`, `chunk`,
+  `last_chunk`, `own_reply` for 400 to 504) with `head-wf`, `te-once`, `te-only`, `close-ends`, `chunks-exact` (the
+  chunks decode to exactly PHP's bytes), `chunks-done`, `chunks-open` (without the last chunk the body has not
+  ended). O5 is one constant, `preq::HELD` (false: 411, as D14); the proofs cover both values. The refused lookups
+  (EXDEV, ENAMETOOLONG, ELOOP) are kind 6, their 404 unchanged. `fcgi::cgi::heads` merges fields in place instead of
+  copying the list for every field. The site parser leaves the PHP lines to `pconf`; tlsweb runs it at start and
+  keeps each site's options (`Site`'s fifth part), and `pready` refuses a config with a `php` line or several index
+  names until PHP is served (`ready-plain`: what starts is dispatched as before). `tests/fcgi_fpm.py` sends raw
+  HTTP/1.x requests through these functions to a real PHP-FPM and reads the replies with Python's `http.client`,
+  18 MiB in chunks included: 126 of 126 checks. Left for P4: the upstream in the trace model with its goals, the
+  lookups `dispatch` needs (the path, each index name, the front script), the `pready` gate's removal, the fcgi crate in
+  tlsweb's deps, `tests/tlsweb_php.py`. Open decisions O5, O6, O7.
+- 2026-12-22: O5 decided by the owner (D14 amended) and in the code: `preq::HELD` is gone, `php_len` gives a chunked
+  body the reader holds whole its decoded length, under the site's cap. `chunked-whole` (it goes to PHP only when read
+  to its end, `CONTENT_LENGTH` being the length of the decoded bytes) and `chunked-late` (411 otherwise) replace
+  `no-chunked`; `len-cap` covers it. `tests/fcgi_fpm.py` has the sizes against PHP-FPM through the probe;
+  `tests/tlsweb_php.py` gets the same cases with the upstream. Open decisions: O6, O7.
+- 2026-12-22: P4, the reply side as a pure engine, `fcgi/src/up.rt` (no I/O, not in tlsweb yet): `reply` takes one
+  record and says what the client gets (nothing, the header block, body bytes, whole, failed with 502 or 503, cut),
+  `frame` takes the framing chosen for that block. Proved: `head-exact` (the block and the bytes kept are STDOUT, cut
+  at its first empty line), `reply-exact` (the body given is STDOUT after the block; none for HEAD, 204, 304),
+  `reply-length` (a whole reply has exactly PHP's `Content-Length`), `whole-end` (whole only on END_REQUEST with
+  REQUEST_COMPLETE, in the body), `no-early-body`, `fail-status`, `held-small` (the block held is under 16384 bytes),
+  `reply-ok`. These are the pure halves of `reply-exact`, `reply-length`, `no-truncated-reply` and `php-bounded`; the
+  I/O halves come with the upstream. The search for the block's end resumes where it stopped, so a block in small
+  records is read once. `tests/fcgi_fpm.py` runs every HTTP reply through it (141 checks: a worker killed before and
+  after the head, `Content-Length` too short and too long, 300 small records, reads of 1 and 7 bytes).
+- 2026-12-22: main 4223153 merged (request costs, Expect as a list). P4, the sending side, pure, in `fcgi/src/up.rt`:
+  `opened` (the opening), `wrote`, `room` (no content while bytes wait, D15), `give` (one STDIN record), `finish` (the
+  empty record, once). Proved over any order of these and any partial writes: `stdin-exact` (once ended and all taken,
+  the socket got exactly `streamed` of the pieces given), `no-truncated-body` (until `finish` it got no more than the
+  opening and the pieces' records), `stdin-size`. The probe sends through it, at most 5000 bytes a write (141 checks).
+  tlsweb now depends on the fcgi crate and its scripts sync it; no code of it is called there yet.
+  Next, the I/O half in tlsweb, HTTP/1.1 only: a stage `php` of the slot (client keys and record numbers, the upstream
+  descriptor, `T`, `R`, the bytes read from FPM, the content decoder, what waits for the client); moves for the lookups,
+  `socket`, `connect`, `epoll_ctl` add, a write of `T`'s bytes, a read, a record taken by `reply`, a client record sealed,
+  and the close; a `php` stage is never `closable`, so every end goes through the upstream's close (`upstream-closed`).
+  D17: `continued` is held back when the head is for PHP, and sent by the `php` stage once the opening is written.
+  An event on an upstream steps its slot at once, found by a lookup among upstreams, never through the once-a-second
+  `wake`; the 60 s deadline (D27) stays in the slot's `until`, which `expire` checks on every round.
+- 2026-12-22: P4, HTTP/1.1 requests are served by PHP-FPM. `tlsweb/src/plan.rt` (where a request goes, pure),
+  `tlsweb/src/php.rt` (the state of a request at PHP, pure) and `tlsweb/src/upstream.rt` (its system calls). A request
+  to a site with PHP is parked, and the sweep of the same round makes its lookups, then sends the file, the server's
+  own reply, or a FastCGI request. Only a request that needs PHP waits for one of the 64 places; files and the
+  server's own replies go on. The start-up refusal (`pready`, error 61) is gone. In the model: moves for the lookups
+  and `connect` (`pfile`, `pserved`, `pown`, `pdown`, `pwait`, `pgo`), one move per call on the connection to FPM, and
+  its close; the reply is in `InOrder`; the static move asks that the request is not PHP's. Named theorems
+  (`tlsweb/proofs/Goals.antt`): `connect-configured`, `script-checked`, `upstream-closed`. The contract of
+  `upstream::aim` bounds every wait at 60 s. `tests/tlsweb_php.py`: 126 checks with PHP-FPM 8.3 and a stub responder
+  (100 MiB up, 32 MiB down to a slow reader, FPM killed before and after the head, 64 silent requests, 503 after 5 s,
+  504 after 60 s, no descriptor left). Two bugs it found: a 100 sent when FPM was down, and files refused with 503
+  while the places were taken. At most 64 slots have a request at PHP: main's loop invariants
+  carry it (`fpm_count`), from the contracts of `links`, `start`, `touch`, `admit` and `depart`. Left in P4: the image moved to PHP 8.4 as planned, the benchmark on the demos box. Open decisions: O6 to O12.
+- 2026-12-22: O5 (its detail), O6 and O7 decided by the owner; D8 and D32 amended. O7 needed more than the error's kind:
+  the path filter refused a segment over 255 bytes before dispatch, so such an address never reached the front
+  controller. Dispatch now has its own reading of the path (`path_map`). Open decisions: O8 to O12.
+- 2026-12-22: both PHP tests run on `php:8.4-fpm` (8.4.29), the digest the rig pins: `tests/tlsweb_php.py` 159 checks,
+  `tests/fcgi_fpm.py` 142. Left in P4: the benchmark on the demos box.
+- 2026-12-22: what many small FPM records cost (review of P4). `php::next` copies what is left of a 16 KiB read for every
+  record it takes. Measured in Docker on the development Mac (small runs, not a load test), CPU of tlsweb per reply:
+
+  | 100000 body bytes, in records of | 16000 | 1000 | 100 | 16 | 4 | 1 |
+  |---|---|---|---|---|---|---|
+  | CPU, ms | 2.7 | 2.9 | 5.8 | 22 | 79 | 292 |
+
+  So 2.9 us for a one-byte record. The same copying with nothing sent, 30000 one-byte STDERR records, costs at most
+  0.25 us a record, parsing included: the copying is at most 9 %, and the rest is mostly one TLS record sealed and
+  written for each. The code stays. A turn of 256 steps is 128 such records, about 0.4 ms. Another
+  connection's request beside that load took 0.8 ms at the median and 3.2 ms at worst, against 1.0 and 3.5 ms beside
+  16000-byte records. `tests/tlsweb_php.py` bounds both ratios (161 checks). Not done: records already read could share one
+  TLS record, which would cut most of this cost; it would also lift a limit, since a reply of more than 1048576 small
+  records is cut at the connection's record limit.

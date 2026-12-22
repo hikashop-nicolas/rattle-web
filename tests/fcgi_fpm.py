@@ -4,14 +4,18 @@
 Usage: python3 tests/fcgi_fpm.py PROBE [IMAGE]
 
 PROBE is the fcgiprobe binary (./fcgiprobe.sh builds it to out/fcgiprobe); IMAGE defaults to
-php:8.3-fpm. The driver runs on the host and needs Docker. It starts one throwaway PHP-FPM container
+php:8.4-fpm. The driver runs on the host and needs Docker. It starts one throwaway PHP-FPM container
 with no network, the test scripts and the probe mounted read-only, and FPM listening on a Unix socket
 inside the container. Each case runs the probe there (docker exec): the probe reads a job on stdin,
 makes the request through the proved library (params, request records, reply engine, CGI split and
-fields) and prints what it got. The request is streamed as tlsweb will send it (PHP-PLAN.md D15:
+fields) and prints what it got. The h1 cases give it a raw HTTP/1.x request instead: http::preq builds the
+description and the fields, http::prep the whole HTTP/1.1 reply, which Python's http.client reads back. The request is streamed as tlsweb will send it (PHP-PLAN.md D15:
 the opening, STDIN records of at most 16384 bytes, the empty STDIN record) unless a job says whole. Both directions use FastCGI name-value pairs. One PASS or FAIL line
 per check; exit 1 if any fails.
 """
+import hashlib
+import http.client
+import io
 import json
 import os
 import shutil
@@ -69,6 +73,13 @@ SCRIPTS = {
         " { header($h); } setcookie('a', '1'); setcookie('b', '2'); setcookie('c', '3'); echo 'ok';"
     ),
     "reason.php": "<?php header('HTTP/1.1 299 Custom Thing'); echo 'r';",
+    "clen_short.php": "<?php header('Content-Length: 10'); echo 'hello';",
+    "clen_long.php": "<?php header('Content-Length: 3'); echo 'hello';",
+    "clen_nc.php": "<?php http_response_code(204); header('Content-Length: 99');",
+    "clen_204.php": "<?php http_response_code(304); header('Content-Length: 99');",
+    "kill_early.php": "<?php posix_kill(getmypid(), 9);",
+    "kill_late.php": "<?php echo 'partial'; flush(); usleep(200000); posix_kill(getmypid(), 9);",
+    "drip.php": "<?php for ($i = 0; $i < 300; $i++) { echo $i, ','; flush(); }",
     "clen2.php": "<?php header('Content-Length: 5, 5'); echo 'hello';",
 }
 
@@ -132,6 +143,32 @@ def job(script, method="GET", query="", body=b"", ctype="", headers=(), https=Tr
     return b + nv("body", body)
 
 
+def h1job(req, script, info="", cap=2 ** 63 - 1, host="rattle-web.example.com", port=443, step=0):
+    def addr(a, prt):
+        return b"\x02\x00" + prt.to_bytes(2, "big") + bytes(int(x) for x in a.split(".")) + bytes(8)
+    b = nv("socket", SOCK) + nv("mode", "h1") + nv("N", "") + nv("N", "rattle-web.example.com") + nv("req", req)
+    b += nv("root", ROOT) + nv("info", info) + nv("host", host) + nv("port", str(port)) + nv("cap", str(cap))
+    b += nv("step", str(step)) + nv("peer", addr("192.0.2.7", 50123)) + nv("local", addr("198.51.100.9", 8443))
+    return b + b"".join(nv("script", x) for x in script.split("/"))
+
+
+class Wire(io.BytesIO):
+    """The reply bytes, as the socket http.client reads."""
+    def makefile(self, *a, **k):
+        return self
+
+    def close(self):
+        pass
+
+
+def read_reply(wire, method="GET"):
+    w = Wire(wire)
+    r = http.client.HTTPResponse(w, method=method)
+    r.begin()
+    body = r.read()
+    return r, body, len(wire) - w.tell()
+
+
 class Fpm:
     def __init__(self, probe, image):
         self.dir = tempfile.mkdtemp(prefix="fcgi-fpm-")
@@ -140,6 +177,8 @@ class Fpm:
         for name, text in SCRIPTS.items():
             with open(os.path.join(www, name), "w") as f:
                 f.write(text)
+        os.mkdir(os.path.join(www, "a b"))
+        shutil.copy(os.path.join(www, "env.php"), os.path.join(www, "a b", "env.php"))
         with open(os.path.join(self.dir, "zz-test.conf"), "w") as f:
             f.write(POOL)
         shutil.copy(probe, os.path.join(self.dir, "probe"))
@@ -198,7 +237,7 @@ def main():
         print(__doc__)
         return 2
     probe = sys.argv[1]
-    image = sys.argv[2] if len(sys.argv) > 2 else "php:8.3-fpm"
+    image = sys.argv[2] if len(sys.argv) > 2 else "php:8.4-fpm@sha256:cac1a98c3857bd820ae1d73d09a12e959dfa33fb4c6c1333cf8b2229a52ee25f"
     fpm = Fpm(probe, image)
     try:
         cases(fpm)
@@ -208,7 +247,142 @@ def main():
     return 1 if checks["fail"] else 0
 
 
+HEAD = "Host: rattle-web.example.com\r\n"
+
+
+def h1_cases(fpm):
+    def run(line, script, extra="", body=b"", method="GET", **kw):
+        r = fpm.run(h1job((line + "\r\n" + HEAD + extra + "\r\n").encode() + body, script, **kw))
+        if "wire" not in r:
+            return None, b"", r
+        rep, got, left = read_reply(r["wire"], method)
+        return rep, got, left
+
+    # The CGI values from a raw request (D11, O1).
+    rep, got, left = run("GET /a%20b/env.php/x%2Fy?q=1&r=%41?s HTTP/1.1", "a b/env.php", info="/x/y",
+                         extra="X-One: 1\r\nCookie: a=1\r\nCookie: b=2\r\n")
+    env = json.loads(got or b"{}")
+    want = {"REQUEST_METHOD": "GET", "SCRIPT_FILENAME": f"{ROOT}/a b/env.php", "SCRIPT_NAME": "/a b/env.php",
+            "DOCUMENT_URI": "/a b/env.php", "PATH_INFO": "/x/y", "QUERY_STRING": "q=1&r=%41?s",
+            "REQUEST_URI": "/a%20b/env.php/x%2Fy?q=1&r=%41?s", "DOCUMENT_ROOT": ROOT,
+            "SERVER_NAME": "rattle-web.example.com", "SERVER_PORT": "443", "SERVER_PROTOCOL": "HTTP/1.1",
+            "REMOTE_ADDR": "192.0.2.7", "REMOTE_PORT": "50123", "SERVER_ADDR": "198.51.100.9", "HTTPS": "on",
+            "REQUEST_SCHEME": "https", "REDIRECT_STATUS": "200", "HTTP_HOST": "rattle-web.example.com",
+            "HTTP_X_ONE": "1", "HTTP_COOKIE": "a=1; b=2"}
+    for k, v in want.items():
+        check(f"h1 env: {k}", env.get(k) == v, env.get(k))
+    check("h1 env: no CONTENT_TYPE, CONTENT_LENGTH", not {"CONTENT_TYPE", "CONTENT_LENGTH"} & set(env))
+    check("h1 reply: chunked, ended, nothing after", rep.getheader("Transfer-Encoding") == "chunked" and left == 0)
+    check("h1 reply: Date and HSTS once", len(rep.headers.get_all("Date")) == 1
+          and rep.headers.get_all("Strict-Transport-Security") == ["max-age=86400"], rep.getheaders())
+    check("h1 reply: kept open", rep.getheader("Connection") is None, rep.getheaders())
+    r = fpm.run(h1job(b"GET https://rattle-web.example.com?z=1 HTTP/1.1\r\nHost: evil.example\r\n\r\n", "env.php"))
+    env = json.loads(read_reply(r["wire"])[1])
+    check("h1 absolute form: checked authority as HTTP_HOST, '/' added (O1)",
+          (env.get("HTTP_HOST"), env.get("REQUEST_URI"), env.get("QUERY_STRING"))
+          == ("rattle-web.example.com", "/?z=1", "z=1"), (env.get("HTTP_HOST"), env.get("REQUEST_URI")))
+
+    # What may not go to PHP.
+    for line in ("TRACE /env.php HTTP/1.1", "CONNECT rattle-web.example.com:443 HTTP/1.1", "OPTIONS * HTTP/1.1"):
+        check(f"h1 refused: {line.split()[0]}", run(line, "env.php")[2].get("http") == b"refused")
+    r = fpm.run(h1job(b"GET /env.php HTTP/1.1\r\nHost: evil.example\r\n\r\n", "env.php"))
+    check("h1 refused: a host the connection does not serve (D12)", r.get("http") == b"refused", r)
+    for m in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS", "PROPFIND"):
+        rep, got, _ = run(f"{m} /env.php HTTP/1.1", "env.php", method=m)
+        check(f"h1 method {m} reaches PHP", rep is not None and json.loads(got).get("REQUEST_METHOD") == m)
+
+    # Lengths (D13, D14, D31, O5).
+    data = bytes((i * 5 + 1) % 256 for i in range(20000))
+    n = f"Content-Length: {len(data)}\r\nContent-Type: a/b\r\n"
+    rep, got, _ = run("POST /sha.php HTTP/1.1", "sha.php", extra=n, body=data)
+    check("h1 body of 20000 bytes whole", got.decode() == hashlib.sha256(data).hexdigest() + ":20000", got)
+    check("h1 body at the cap", run("POST /sha.php HTTP/1.1", "sha.php", extra=n, body=data, cap=20000)[0].status == 200)
+    check("h1 body over the cap: 413", run("POST /sha.php HTTP/1.1", "sha.php", extra=n, body=data, cap=19999)[0].status == 413)
+    big = "Content-Length: 99999999999999999999\r\n"
+    check("h1 length past 2^63: 413", run("POST /sha.php HTTP/1.1", "sha.php", extra=big)[0].status == 413)
+    # Chunked (D14, O5): at most 16384 bytes as sent, sizes and CRLFs included, go to PHP decoded.
+    te = "Transfer-Encoding: chunked\r\n"
+
+    def chunked(n, size=8192):
+        b = bytes((i * 3 + 7) % 256 for i in range(n))
+        return b, b"".join(b"%x\r\n%s\r\n" % (len(b[i:i + size]), b[i:i + size]) for i in range(0, n, size)) + b"0\r\n\r\n"
+
+    def post(wire, **kw):
+        # What the reader holds: it stops at 16384 bytes of a chunked body.
+        return run("POST /sha.php HTTP/1.1", "sha.php", extra=te, body=wire[:16384], **kw)
+
+    def whole(name, n, size, sent, **kw):
+        b, wire = chunked(n, size)
+        rep, got, _ = post(wire, **kw)
+        check(f"h1 chunked, {name}", len(wire) == sent and rep.status == 200
+              and got.decode() == hashlib.sha256(b).hexdigest() + f":{n}", (len(wire), rep.status, got))
+
+    whole("3 bytes", 3, 8192, 13)
+    whole("empty: CONTENT_LENGTH 0", 0, 8192, 5)
+    whole("16384 bytes as sent", 16371, 16371, 16384)
+    b, wire = chunked(16372, 16372)
+    rep, _, _ = post(wire)
+    check("h1 chunked, 16385 bytes as sent: 411", len(wire) == 16385 and rep.status == 411
+          and rep.reason == "Length Required", (len(wire), rep.status))
+    check("h1 chunked, 16384 bytes decoded (more as sent): 411", post(chunked(16384, 16384)[1])[0].status == 411)
+    whole("decoded length at body_max", 1000, 100, 1065, cap=1000)
+    check("h1 chunked, decoded length over body_max: 413", post(chunked(1001, 100)[1], cap=1000)[0].status == 413)
+    check("h1 chunked, malformed: 400", post(b"zz\r\n")[0].status == 400)
+    check("h1 bad Content-Length: 400",
+          run("POST /sha.php HTTP/1.1", "sha.php", extra="Content-Length: 1, 2\r\n")[0].status == 400)
+
+    # Reply framing (D22, D32), large replies included.
+    rep, got, left = run("GET /big.php HTTP/1.1", "big.php")
+    check("h1 1 MiB reply, chunked, exact", got == b"x" * 1048576 and left == 0, len(got))
+    t = time.time()
+    rep, got, left = run("GET /huge.php HTTP/1.1", "huge.php")
+    check("h1 18 MiB reply, chunked, exact", got == b"y" * (18 * 1048576) and left == 0, len(got))
+    print(f"     18 MiB in {time.time() - t:.1f} s")
+    rep, got, left = run("GET /big.php HTTP/1.0", "big.php")
+    check("h1 HTTP/1.0: to the close, no framing field", got == b"x" * 1048576
+          and rep.getheader("Transfer-Encoding") is None and rep.getheader("Content-Length") is None
+          and rep.getheader("Connection") == "close", rep.getheaders())
+    rep, got, left = run("HEAD /big.php HTTP/1.1", "big.php", method="HEAD")
+    check("h1 HEAD: the head only", got == b"" and left == 0 and rep.getheader("Transfer-Encoding") is None, left)
+    rep, got, left = run("GET /fields.php HTTP/1.1", "fields.php")
+    check("h1 PHP's Content-Length kept, not chunked", (rep.getheader("Content-Length"), got, left) == ("2", b"ok", 0)
+          and rep.getheader("Transfer-Encoding") is None, rep.getheaders())
+    check("h1 one Date, not PHP's", len(rep.headers.get_all("Date")) == 1 and "2001" not in rep.getheader("Date"))
+    check("h1 three Set-Cookie", len(rep.headers.get_all("Set-Cookie")) == 3, rep.getheaders())
+    for name, script, want in (("PHP's 404", "status.php", (404, "Not Found")), ("PHP's phrase", "reason.php", (299, "Custom Thing")),
+                               ("302", "redirect.php", (302, "Found")), ("two lengths", "clen2.php", (502, "Bad Gateway")),
+                               ("head over 16384", "bighead.php", (502, "Bad Gateway"))):
+        rep, _, left = run(f"GET /{script} HTTP/1.1", script)
+        check(f"h1 status: {name}", (rep.status, rep.reason) == want and left == 0, (rep.status, rep.reason, left))
+    many = "".join(f"a{i}: {i}\r\n" for i in range(700))
+
+    # The reply engine (D24, D32): a reply that failed is a 502 before its head, and never looks whole after it.
+    def wire(script, line="GET / HTTP/1.1", **kw):
+        return fpm.run(h1job((line + "\r\n" + HEAD + "\r\n").encode(), script, **kw)).get("wire", b"")
+
+    drip = "".join(f"{i}," for i in range(300)).encode()
+    check("h1 300 small records, exact", run("GET / HTTP/1.1", "drip.php")[1] == drip)
+    for n in (1, 7):
+        check(f"h1 read {n} bytes at a time, exact", run("GET / HTTP/1.1", "drip.php", step=n)[1] == drip
+              and run("GET / HTTP/1.1", "bighead.php", step=n)[0].status == 502)
+    check("h1 worker killed before the head: 502", b" 502 " in wire("kill_early.php")[:20])
+    w = wire("kill_late.php")
+    check("h1 worker killed after the head: no last chunk", b" 200 " in w[:20] and w.endswith(b"\r\n0007\r\npartial\r\n"), w[-60:])
+    w = wire("clen_short.php")
+    check("h1 fewer bytes than Content-Length: cut short", b"\r\nContent-Length: 10\r\n" in w and w.endswith(b"\r\n\r\nhello"), w[-60:])
+    w = wire("clen_long.php")
+    check("h1 more bytes than Content-Length: cut, none sent past it", b"\r\nContent-Length: 3\r\n" in w and w.endswith(b"\r\n\r\n"), w[-60:])
+    w = wire("clen_204.php")
+    check("h1 304: head only", b" 304 " in w[:20] and w.endswith(b"\r\n\r\n"), w[-60:])
+    w = wire("clen_nc.php")
+    check("h1 204: no Content-Length (O6)", b" 204 " in w[:20] and b"ontent-length" not in w.replace(b"L", b"l") and w.endswith(b"\r\n\r\n"), w[-60:])
+    rep, got, _ = run("GET /env.php HTTP/1.1", "env.php", extra=many)
+    env = json.loads(got or b"{}")
+    check("h1 700 fields all passed", all(env.get(f"HTTP_A{i}") == str(i) for i in range(700)))
+
+
 def cases(fpm):
+    h1_cases(fpm)
     # Hello world: a document, 200, ended by END_REQUEST, nothing after it.
     r = fpm.run(job("hello.php"))
     check("hello: END_REQUEST", s(r, "result") == "end", r)
@@ -232,7 +406,6 @@ def cases(fpm):
     check("put 256000 bytes: echoed whole", r.get("body", b"")[:len(big_body)] == big_body, len(r.get("body", b"")))
 
     # The streamed request (PHP-PLAN.md D15) around the STDIN record size, and the whole one.
-    import hashlib
     for n in (0, 1, 16383, 16384, 16385, 1048576):
         data = bytes((i * 7 + 3) % 256 for i in range(n))
         r = fpm.run(job("sha.php", "POST" if n else "GET", body=data, ctype="application/octet-stream" if n else ""))

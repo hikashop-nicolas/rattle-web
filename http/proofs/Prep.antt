@@ -1,0 +1,168 @@
+-- The reply of PHP over HTTP/1.1 (PHP-PLAN.md D19, D20, D22, D24): its status line, fields and chunks.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌<◌, ◌/◌, ◌%◌, ◌*◌, refl
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.http.specs use status_code, reason_chars, fields_wf, field_value, token, imf, stamp, count_named, ieq, w_sts, w_content_length,
+    w_transfer_encoding, dscan, cscan, cinit, hex_from, HEXDIG, hexval
+from Rattle.http.specs.Site use digc
+from Rattle.http.specs.Prep use no_len, passed, reason_txt, code3, php_reason, rframe, rkeep, own_fields, hex4, chunk, chunks, last_chunk
+from Rattle.http.crate.proofs.Render use imf-value
+from Rattle.http.crate.proofs.Chunked use Chunk, chunk_ok, chunks_ok, chunk_wire, chunks_wire, content, hexdigs, chunks-end, chunked-complete
+from Rattle.http.crate.proofs.Bodies use content-chunks
+
+-- ---- The status line and the fields ----
+
+pub code3-ok : (k : ℕ) → status_code (code3 k) ≡ true
+code3-ok k = grind
+
+pub reason-ok : (k : ℕ) → reason_chars (reason_txt k) ≡ true
+reason-ok k = grind
+
+-- D20: well-formed fields from PHP give a well-formed head: no response splitting.
+pub wf-append : (fs gs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → fields_wf gs ≡ true → fields_wf (fs ++ gs) ≡ true
+wf-append [] gs _ h = h
+wf-append (f ∷ fs) gs h1 h2 = grind (h1, wf-append fs gs (grind (h1)) h2)
+
+pub own-wf : (now : ℕ) (keep : Bool) (f : ℕ × ℕ) → fields_wf (own_fields now keep f) ≡ true
+own-wf now keep f = grind (imf-value (stamp now))
+
+pub count-append : (n : List ℕ) (fs gs : List (List ℕ × List ℕ)) → count_named (fs ++ gs) n ≡ count_named fs n + count_named gs n
+count-append n [] gs = grind
+count-append n (f ∷ fs) gs = grind (count-append n fs gs)
+
+-- O6: a 204 has no Content-Length, whatever PHP sent.
+no-len-step : (f : List ℕ × List ℕ) (fs : List (List ℕ × List ℕ)) (b : Bool) → ieq f.0 w_content_length ≡ b
+    → count_named (no_len fs) w_content_length ≡ 0 → count_named (no_len (f ∷ fs)) w_content_length ≡ 0
+no-len-step f fs true e h = grind (e, h)
+no-len-step f fs false e h = grind (e, h)
+
+no-len : (fs : List (List ℕ × List ℕ)) → count_named (no_len fs) w_content_length ≡ 0
+no-len [] = refl
+no-len (f ∷ fs) = no-len-step f fs (ieq f.0 w_content_length) refl (no-len fs)
+
+pub no-length-204 : (now : ℕ) (keep v11 hd : Bool) (c : ℕ × ℕ) (fs : List (List ℕ × List ℕ))
+    → count_named (passed 204 fs ++ own_fields now keep (rframe v11 hd 204 c)) w_content_length ≡ 0
+no-length-204 now keep v11 hd c fs =
+    grind (no-len fs, count-append w_content_length (no_len fs) (own_fields now keep (rframe v11 hd 204 c)))
+
+no-len-wf : (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → fields_wf (no_len fs) ≡ true
+no-len-wf [] h = refl
+no-len-wf (f ∷ fs) h = go (ieq f.0 w_content_length) refl (no-len-wf fs (grind (h)))
+  where
+    go : (b : Bool) → ieq f.0 w_content_length ≡ b → fields_wf (no_len fs) ≡ true → fields_wf (no_len (f ∷ fs)) ≡ true
+    go true e r = grind (e, r)
+    go false e r = grind (e, h, r)
+
+pub passed-wf : (k : ℕ) (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true → fields_wf (passed k fs) ≡ true
+passed-wf k fs h = grind (h, no-len-wf fs h)
+
+no-len-te : (fs : List (List ℕ × List ℕ)) → count_named fs w_transfer_encoding ≡ 0 → count_named (no_len fs) w_transfer_encoding ≡ 0
+no-len-te [] h = refl
+no-len-te (f ∷ fs) h = go (ieq f.0 w_content_length) refl (no-len-te fs (grind (h)))
+  where
+    go : (b : Bool) → ieq f.0 w_content_length ≡ b → count_named (no_len fs) w_transfer_encoding ≡ 0 → count_named (no_len (f ∷ fs)) w_transfer_encoding ≡ 0
+    go true e r = grind (e, r)
+    go false e r = grind (e, h, r)
+
+pub passed-te : (k : ℕ) (fs : List (List ℕ × List ℕ)) → count_named fs w_transfer_encoding ≡ 0 → count_named (passed k fs) w_transfer_encoding ≡ 0
+passed-te k fs h = grind (h, no-len-te fs h)
+
+pub head-wf : (now : ℕ) (keep : Bool) (f : ℕ × ℕ) (k : ℕ) (fs : List (List ℕ × List ℕ)) → fields_wf fs ≡ true
+    → fields_wf (passed k fs ++ own_fields now keep f) ≡ true
+head-wf now keep f k fs h = wf-append (passed k fs) (own_fields now keep f) (passed-wf k fs h) (own-wf now keep f)
+
+-- D22: Transfer-Encoding is sent once, and only when PHP gave no Content-Length and there is a body.
+pub te-once : (now : ℕ) (keep v11 hd : Bool) (k : ℕ) (c : ℕ × ℕ) (fs : List (List ℕ × List ℕ))
+    → count_named fs w_transfer_encoding ≡ 0
+    → count_named (passed k fs ++ own_fields now keep (rframe v11 hd k c)) w_transfer_encoding
+      ≡ cond (eqb (rframe v11 hd k c).0 2) 1 0
+te-once now keep v11 hd k c fs h =
+    grind (passed-te k fs h, count-append w_transfer_encoding (passed k fs) (own_fields now keep (rframe v11 hd k c)))
+
+pub te-only : (v11 hd : Bool) (k : ℕ) (c : ℕ × ℕ) → eqb (rframe v11 hd k c).0 2 ≡ true
+    → (v11 ≡ true) × (hd ≡ false) × (eqb k 204 ≡ false) × (eqb k 304 ≡ false) × (eqb c.0 1 ≡ false)
+te-only v11 hd k c h = grind (h)
+
+-- A body that ends at the close never keeps the connection.
+pub close-ends : (keep v11 hd : Bool) (k : ℕ) (c : ℕ × ℕ) → eqb (rframe v11 hd k c).0 3 ≡ true
+    → rkeep keep (rframe v11 hd k c) ≡ false
+close-ends keep v11 hd k c h = grind (h)
+
+-- ---- The chunks read back (RFC 9112 7.1) ----
+
+pub hex-digit : (d : ℕ) → d < 16 → HEXDIG (digc d) ≡ true
+hex-digit d h = grind (h)
+
+pub hex-val : (d : ℕ) → d < 16 → hexval (digc d) ≡ d
+hex-val d h = grind (h)
+
+pub mod16 : (n : ℕ) → n % 16 < 16
+mod16 n = omega
+
+pub hex4-digits : (n : ℕ) → hexdigs (hex4 n) ≡ true
+hex4-digits n = grind (hex-digit (n / 4096 % 16) (mod16 (n / 4096)), hex-digit (n / 256 % 16) (mod16 (n / 256)),
+    hex-digit (n / 16 % 16) (mod16 (n / 16)), hex-digit (n % 16) (mod16 n))
+
+digits4 : (n : ℕ) → n < 65536 → ((n / 4096 % 16 * 16 + n / 256 % 16) * 16 + n / 16 % 16) * 16 + n % 16 ≡ n
+digits4 n h = omega (h)
+
+from-digits : (a b c d : ℕ) → a < 16 → b < 16 → c < 16 → d < 16
+    → hex_from 0 [ digc a, digc b, digc c, digc d ] ≡ ((a * 16 + b) * 16 + c) * 16 + d
+from-digits a b c d ha hb hc hd =
+    grind (ha, hb, hc, hd, hex-val a ha, hex-val b hb, hex-val c hc, hex-val d hd)
+
+pub hex4-value : (n : ℕ) → n < 65536 → hex_from 0 (hex4 n) ≡ n
+hex4-value n h =
+    from-digits (n / 4096 % 16) (n / 256 % 16) (n / 16 % 16) (n % 16) (mod16 (n / 4096)) (mod16 (n / 256)) (mod16 (n / 16)) (mod16 n)
+      ∙ digits4 n h
+
+-- A chunk as RFC 9112 7.1 writes it, for 1 to 65535 bytes.
+abbrev pub as_chunk : List ℕ → Chunk
+as_chunk c = (hex4 (length c), [], c)
+
+abbrev pub as_chunks : List (List ℕ) → List Chunk
+as_chunks [] = []
+as_chunks (c ∷ cs) = as_chunk c ∷ as_chunks cs
+
+abbrev pub sizes_ok : List (List ℕ) → Bool
+sizes_ok [] = true
+sizes_ok (c ∷ cs) = leb 1 (length c) && leb (length c) 65535 && sizes_ok cs
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (c ∷ cs) = c ++ joined cs
+
+pub as-ok : (c : List ℕ) → leb 1 (length c) ≡ true → leb (length c) 65535 ≡ true → chunk_ok (as_chunk c) ≡ true
+as-ok c h1 h2 = grind (h1, hex4-digits (length c), hex4-value (length c) (grind (h2)))
+
+pub all-ok : (cs : List (List ℕ)) → sizes_ok cs ≡ true → chunks_ok (as_chunks cs) ≡ true
+all-ok [] h = refl
+all-ok (c ∷ cs) h = grind (as-ok c (grind (h)) (grind (h)), all-ok cs (grind (h)))
+
+pub as-wire : (cs : List (List ℕ)) → chunks cs ≡ chunks_wire (as_chunks cs)
+as-wire [] = refl
+as-wire (c ∷ cs) = ap (λ w. chunk c ++ w) (as-wire cs)
+
+pub as-content : (cs : List (List ℕ)) → content (as_chunks cs) ≡ joined cs
+as-content [] = refl
+as-content (c ∷ cs) = ap (λ w. c ++ w) (as-content cs)
+
+-- reply-exact, the framing: a client decodes the chunks and the last chunk to exactly the bytes PHP sent.
+pub chunks-exact : (cs : List (List ℕ)) → sizes_ok cs ≡ true → dscan cinit (chunks cs ++ last_chunk) ≡ joined cs
+chunks-exact cs h =
+    ap (λ w. dscan cinit (w ++ last_chunk)) (as-wire cs)
+      ∙ content-chunks (as_chunks cs) [ 48 ] [] [] (grind (all-ok cs h))
+      ∙ as-content cs
+
+-- And it sees the end there, not a byte before.
+pub chunks-done : (cs : List (List ℕ)) → sizes_ok cs ≡ true → (cscan cinit (chunks cs ++ last_chunk)).0 ≡ 5
+chunks-done cs h =
+    ap (λ w. (cscan cinit (w ++ last_chunk)).0) (as-wire cs)
+      ∙ ap (λ s. s.0) (chunked-complete (as_chunks cs) [ 48 ] [] [] (grind (all-ok cs h)))
+
+-- no-truncated-reply, the framing: without the last chunk the body has not ended, so a cut reply shows.
+pub chunks-open : (cs : List (List ℕ)) → sizes_ok cs ≡ true → cscan cinit (chunks cs) ≡ cinit
+chunks-open cs h = ap (cscan cinit) (as-wire cs) ∙ chunks-end (as_chunks cs) (all-ok cs h)

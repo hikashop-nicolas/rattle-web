@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./lock.sh
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - fcgi fcgiprobe | docker exec -i rw-dev bash -ec 'rm -rf /build/rattle/fcgi /build/rattle/fcgiprobe; tar -xf - -C /build/rattle'
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - fcgi http fcgiprobe | docker exec -i rw-dev bash -ec 'rm -rf /build/rattle/fcgi /build/rattle/http /build/rattle/fcgiprobe; tar -xf - -C /build/rattle'
 docker exec rw-dev bash -ec 'cd /build/rattle; bazel --output_user_root=/build/cache build --jobs=6 --define checked=off //fcgiprobe:fcgiprobe'
 mkdir -p out
 docker exec rw-dev cat /build/rattle/bazel-bin/fcgiprobe/fcgiprobe > out/fcgiprobe.tmp

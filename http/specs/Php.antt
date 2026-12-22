@@ -1,7 +1,7 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
-    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+    ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_or
 from Rattle.http.specs use eq_bytes, ieq, site_host, named_host, host_name, split_head, parse_head, after_on
 from Rattle.http.specs.Site use decs, seg_ok, all_ok, path_ok, pre_ok, words, w_index, w_index_html, Loc, segpre, psplit, site_req,
@@ -66,6 +66,47 @@ abbrev pub w_static : List ℕ
 w_static = [ 115, 116, 97, 116, 105, 99 ]
 abbrev pub w_host : List ℕ
 w_host = [ 104, 111, 115, 116 ]
+abbrev pub w_server_port : List ℕ
+w_server_port = [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116 ]
+abbrev pub w_body_max : List ℕ
+w_body_max = [ 98, 111, 100, 121, 95, 109, 97, 120 ]
+
+-- A decimal number read a digit at a time as (ok, value); a value past DCAP * 10 + 9 is refused.
+abbrev pub DCAP : ℕ
+DCAP = 922337203685477579
+
+abbrev pub dig : ℕ → Bool
+dig c = leb 48 c && leb c 57
+
+abbrev pub dstep : Bool × ℕ → ℕ → Bool × ℕ
+dstep s c = cond (s.0 && dig c && leb s.1 DCAP) (true, s.1 * 10 + (c - 48)) (false, 0)
+
+abbrev pub drun : Bool × ℕ → List ℕ → Bool × ℕ
+drun s [] = s
+drun s (c ∷ cs) = drun (dstep s c) cs
+
+-- D30: a port, 1 to 65535; 0 when the word is not one.
+abbrev pub port_of : List ℕ → ℕ
+port_of v = cond ((drun (true, 0) v).0 && ltb 0 (length v) && ltb 0 (drun (true, 0) v).1 && leb (drun (true, 0) v).1 65535)
+    (drun (true, 0) v).1 0
+
+-- D31: a size, digits with an optional k, m or g (powers of 1024), at least 1 and at most 2^63 - 1 bytes.
+abbrev pub lastb : List ℕ → ℕ
+lastb v = get_or v (length v - 1) 0
+
+abbrev pub smul : ℕ → ℕ
+smul c = cond (eqb c 107) 1024 (cond (eqb c 109) 1048576 (cond (eqb c 103) 1073741824 1))
+
+abbrev pub scap : ℕ → ℕ
+scap c = cond (eqb c 107) 9007199254740991 (cond (eqb c 109) 8796093022207 (cond (eqb c 103) 8589934591 9223372036854775807))
+
+abbrev pub sdigs : List ℕ → List ℕ
+sdigs v = cond (eqb (smul (lastb v)) 1) v (take (length v - 1) v)
+
+abbrev pub size_of : List ℕ → Bool × ℕ
+size_of v = cond ((drun (true, 0) (sdigs v)).0 && ltb 0 (length (sdigs v)) && ltb 0 (drun (true, 0) (sdigs v)).1
+    && leb (drun (true, 0) (sdigs v)).1 (scap (lastb v)))
+    (true, (drun (true, 0) (sdigs v)).1 * smul (lastb v)) (false, 0)
 
 -- PHP-FPM's socket: an absolute path of safe segments, at most 107 bytes (sun_path).
 abbrev pub sock_ok : List ℕ → Bool
@@ -96,22 +137,24 @@ has_sp (f ∷ fs) p = eq_bytes f.0 p || has_sp fs p
 abbrev pub max_fs : ℕ
 max_fs = 16
 
--- A site block's PHP options: (socket, php given, fronts, statics, index names, index given).
+-- A site block's PHP options: (socket, php given, fronts, statics, index names, index given,
+-- body_max in bytes, the line of body_max or 0).
 abbrev pub Pb : Type 0
-Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool
+Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool × ℕ × ℕ
 
 abbrev pub pb0 : Pb
-pb0 = ([], false, [], [], [], false)
+pb0 = ([], false, [], [], [], false, 0, 0)
 
 -- Each directive gives (error, block). Errors: 41 not one path, 42 php twice, 43 bad socket, 44 not two
 -- values, 45 bad front prefix, 46 bad front script, 47 front prefix twice, 48 17th front, 49 not one prefix,
 -- 50 bad static prefix, 51 static prefix twice, 52 17th static, 53 bad index names, 54 index twice,
--- 55 front or static without php.
+-- 55 front, static or body_max without php, 56 bad server_port, 57 server_port twice, 58 server_port
+-- after a host line, 59 bad body_max, 60 body_max twice.
 
 -- php SOCKET
 abbrev pub p_php : Pb → List (List ℕ) → ℕ × Pb
 p_php k w = cond (not (eqb (length w) 2)) (41, k) (cond k.1 (42, k)
-    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5))))
+    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5, k.6, k.7))))
 
 -- front PREFIX SCRIPT on line n
 abbrev pub p_front : Pb → ℕ → List (List ℕ) → ℕ × Pb
@@ -120,7 +163,7 @@ p_front k n w = cond (not (eqb (length w) 3)) (44, k)
       (cond (not (fscript_ok (get_or w 2 []))) (46, k)
         (cond (has_fp k.2 (get_or w 1 [])) (47, k)
           (cond (leb max_fs (length k.2)) (48, k)
-            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5))))))
+            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5, k.6, k.7))))))
 
 -- static PREFIX on line n
 abbrev pub p_static : Pb → ℕ → List (List ℕ) → ℕ × Pb
@@ -128,42 +171,55 @@ p_static k n w = cond (not (eqb (length w) 2)) (49, k)
     (cond (not (pre_ok (get_or w 1 []))) (50, k)
       (cond (has_sp k.3 (get_or w 1 [])) (51, k)
         (cond (leb max_fs (length k.3)) (52, k)
-          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5)))))
+          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5, k.6, k.7)))))
 
 -- index NAME... (one to four)
 abbrev pub p_index : Pb → List (List ℕ) → ℕ × Pb
 p_index k w = cond (ltb (length w) 2 || ltb 5 (length w)) (53, k) (cond k.5 (54, k)
-    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true))))
+    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true, k.6, k.7))))
 
--- (lines read, error, line of the error, blocks closed, current block). Block 0 is the default site,
--- block i the site of the i-th host line.
+-- body_max SIZE on line n
+abbrev pub p_bmax : Pb → ℕ → List (List ℕ) → ℕ × Pb
+p_bmax k n w = cond (not (eqb (length w) 2)) (59, k) (cond (ltb 0 k.7) (60, k)
+    (cond (not (size_of (get_or w 1 [])).0) (59, k) (0, (k.0, k.1, k.2, k.3, k.4, k.5, (size_of (get_or w 1 [])).1, n))))
+
+-- (lines read, error, line of the error, blocks closed, current block, server_port, its line or 0).
+-- Block 0 is the default site, block i the site of the i-th host line.
 abbrev pub Pc : Type 0
-Pc = ℕ × ℕ × ℕ × List Pb × Pb
+Pc = ℕ × ℕ × ℕ × List Pb × Pb × ℕ × ℕ
 
 abbrev pub pc0 : Pc
-pc0 = (0, 0, 0, [], pb0)
+pc0 = (0, 0, 0, [], pb0, 443, 0)
 
 abbrev pub pbump : Pc → Pc
-pbump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4)
+pbump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6)
 
 abbrev pub p_set : Pc → ℕ × Pb → Pc
-p_set s r = cond (eqb r.0 0) (s.0, s.1, s.2, s.3, r.1) (s.0, r.0, s.0, s.3, r.1)
+p_set s r = cond (eqb r.0 0) (s.0, s.1, s.2, s.3, r.1, s.5, s.6) (s.0, r.0, s.0, s.3, r.1, s.5, s.6)
 
--- A front or static line without php in its block.
+-- server_port PORT, once, before the first host line (D30).
+abbrev pub p_port : Pc → List (List ℕ) → Pc
+p_port s w = cond (not (eqb (length w) 2)) (s.0, 56, s.0, s.3, s.4, s.5, s.6)
+    (cond (ltb 0 s.6) (s.0, 57, s.0, s.3, s.4, s.5, s.6)
+      (cond (ltb 0 (length s.3)) (s.0, 58, s.0, s.3, s.4, s.5, s.6)
+        (cond (eqb (port_of (get_or w 1 [])) 0) (s.0, 56, s.0, s.3, s.4, s.5, s.6)
+          (s.0, s.1, s.2, s.3, s.4, port_of (get_or w 1 []), s.0))))
+
+-- A front, static or body_max line without php in its block.
 abbrev pub need_php : Pb → Bool
-need_php k = not k.1 && (ltb 0 (length k.2) || ltb 0 (length k.3))
+need_php k = not k.1 && (ltb 0 (length k.2) || ltb 0 (length k.3) || ltb 0 k.7)
 
--- The line of its first front line, else of its first static line.
+-- The line of its first front line, else of its first static line, else of body_max.
 abbrev pub first_line : Pb → ℕ
-first_line k = cond (ltb 0 (length k.2)) (get_or k.2 0 ([], [], 0)).2 (get_or k.3 0 ([], 0)).1
+first_line k = cond (ltb 0 (length k.2)) (get_or k.2 0 ([], [], 0)).2 (cond (ltb 0 (length k.3)) (get_or k.3 0 ([], 0)).1 k.7)
 
 -- D6: without index, "index.php index.html" in a PHP site, else "index.html".
 abbrev pub dix : Pb → Pb
-dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5)
+dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5, k.6, k.7)
 
 -- The current block, closed.
 abbrev pub p_close : Pc → Pc
-p_close s = cond (need_php s.4) (s.0, 55, first_line s.4, s.3, s.4) (s.0, s.1, s.2, s.3 ++ [ dix s.4 ], pb0)
+p_close s = cond (need_php s.4) (s.0, 55, first_line s.4, s.3, s.4, s.5, s.6) (s.0, s.1, s.2, s.3 ++ [ dix s.4 ], pb0, s.5, s.6)
 
 -- Other lines (root, location, comments, ...) are the site parser's (specs/Site.antt).
 abbrev pub p_dir : Pc → List (List ℕ) → Pc
@@ -171,7 +227,9 @@ p_dir s w = cond (eq_bytes (get_or w 0 []) w_host) (p_close s)
     (cond (eq_bytes (get_or w 0 []) w_php) (p_set s (p_php s.4 w))
       (cond (eq_bytes (get_or w 0 []) w_front) (p_set s (p_front s.4 s.0 w))
         (cond (eq_bytes (get_or w 0 []) w_static) (p_set s (p_static s.4 s.0 w))
-          (cond (eq_bytes (get_or w 0 []) w_index) (p_set s (p_index s.4 w)) s))))
+          (cond (eq_bytes (get_or w 0 []) w_index) (p_set s (p_index s.4 w))
+            (cond (eq_bytes (get_or w 0 []) w_body_max) (p_set s (p_bmax s.4 s.0 w))
+              (cond (eq_bytes (get_or w 0 []) w_server_port) (p_port s w) s))))))
 
 abbrev pub p_line : Pc → List ℕ → Pc
 p_line s l = cond (not (eqb s.1 0)) s (p_dir (pbump s) (words l))
@@ -203,7 +261,20 @@ p_reason e = cond (eqb e 41) [ 112, 104, 112, 58, 32, 101, 120, 112, 101, 99, 11
     (cond (eqb e 52) [ 115, 116, 97, 116, 105, 99, 58, 32, 97, 116, 32, 109, 111, 115, 116, 32, 49, 54, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
     (cond (eqb e 53) [ 105, 110, 100, 101, 120, 58, 32, 111, 110, 101, 32, 116, 111, 32, 102, 111, 117, 114, 32, 112, 108, 97, 105, 110, 32, 102, 105, 108, 101, 32, 110, 97, 109, 101, 115 ]
     (cond (eqb e 54) [ 105, 110, 100, 101, 120, 58, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
-    [ 102, 114, 111, 110, 116, 32, 97, 110, 100, 32, 115, 116, 97, 116, 105, 99, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))
+    (cond (eqb e 56) [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116, 58, 32, 111, 110, 101, 32, 112, 111, 114, 116, 44, 32, 49, 32, 116, 111, 32, 54, 53, 53, 51, 53 ]
+    (cond (eqb e 57) [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116, 58, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101 ]
+    (cond (eqb e 58) [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116, 58, 32, 98, 101, 102, 111, 114, 101, 32, 116, 104, 101, 32, 102, 105, 114, 115, 116, 32, 104, 111, 115, 116, 32, 108, 105, 110, 101 ]
+    (cond (eqb e 59) [ 98, 111, 100, 121, 95, 109, 97, 120, 58, 32, 111, 110, 101, 32, 115, 105, 122, 101, 32, 111, 102, 32, 97, 116, 32, 108, 101, 97, 115, 116, 32, 49, 32, 98, 121, 116, 101, 44, 32, 100, 105, 103, 105, 116, 115, 32, 119, 105, 116, 104, 32, 97, 110, 32, 111, 112, 116, 105, 111, 110, 97, 108, 32, 107, 44, 32, 109, 32, 111, 114, 32, 103 ]
+    (cond (eqb e 60) [ 98, 111, 100, 121, 95, 109, 97, 120, 58, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
+    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ]))))))))))))))))))
+
+-- A block served without PHP: no php line and one index name.
+abbrev pub plain : Pb → Bool
+plain k = not k.1 && eqb (length k.4) 1
+
+abbrev pub plains : List Pb → Bool
+plains [] = true
+plains (k ∷ ks) = plain k && plains ks
 
 -- rattle.conf:LINE: REASON and a newline.
 abbrev pub p_msg : ℕ → ℕ → List ℕ
@@ -223,23 +294,28 @@ statics_ok (f ∷ fs) = pre_ok f.0 && statics_ok fs
 abbrev pub cur_ok : Pb → Bool
 cur_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
     && leb (length k.3) max_fs && (not k.5 || (all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4))
+    && (eqb k.7 0 || ltb 0 k.6)
 
 -- A closed block: front and static lines only with php, one to four safe index names.
 abbrev pub block_ok : Pb → Bool
 block_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
     && leb (length k.3) max_fs && all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4
-    && (k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0))
+    && (k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0 && eqb k.7 0)) && (eqb k.7 0 || ltb 0 k.6)
 
 abbrev pub blocks_ok : List Pb → Bool
 blocks_ok [] = true
 blocks_ok (k ∷ ks) = block_ok k && blocks_ok ks
+
+-- D30: the port clients use.
+abbrev pub port_ok : ℕ → Bool
+port_ok n = ltb 0 n && leb n 65535
 
 abbrev pub pgood : Pc → Bool
 pgood s = blocks_ok s.3 && cur_ok s.4
 
 -- A block without php: no front, no static, and today's index.
 abbrev pub nophp_ok : Pb → Bool
-nophp_ok k = k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0 && (k.5 || eq_bytes (get_or k.4 0 []) w_index_html))
+nophp_ok k = k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0 && eqb k.7 0 && (k.5 || eq_bytes (get_or k.4 0 []) w_index_html))
 
 abbrev pub nophps_ok : List Pb → Bool
 nophps_ok [] = true
@@ -355,6 +431,59 @@ pick_ix (n ∷ ns) kix = cond (eqb (get_or kix 0 4) 4) (elim ns [ [] ↦ n | _ �
 -- What serves the path's segments s (sl: it ends with '/') in block k with locations locs.
 abbrev pub dispatch : Pb → List Loc → List (List ℕ) → Bool → ℕ → List ℕ → ℕ → Dv
 dispatch k locs s sl kp kix kf = cond k.1 (d_php k locs s sl kp kix kf) (0, [], cond sl (pick_ix k.4 kix) (get_or k.4 0 []), 0)
+
+-- ---- The lookups dispatch needs, one at a time ----
+
+-- The first index name not looked up yet, while every one before it was missing.
+abbrev pub next_name : List (List ℕ) → List ℕ → Option (List ℕ)
+next_name [] ks = None
+next_name (n ∷ ns) [] = Some n
+next_name (n ∷ ns) (x ∷ r) = cond (eqb x 4) (next_name ns r) None
+
+-- What to look up next, given the kinds ks found so far: (0, _) nothing more, (1, ss) the segments ss
+-- beneath the site's folder, (2, ss) the file to send, with the index name in ss when the path ends with '/'.
+abbrev pub Look : Type 0
+Look = ℕ × List (List ℕ)
+
+abbrev pub npath : List (List ℕ) → ℕ
+npath s = cond (eqb (length s) 0) 0 1
+
+-- The kind of the path: the site's folder itself without a lookup; a file asked for with a final '/' is missing.
+abbrev pub kpath : List (List ℕ) → Bool → List ℕ → ℕ
+kpath s sl ks = cond (eqb (length s) 0) 1 (cond (sl && eqb (get_or ks 0 4) 0) 4 (get_or ks 0 4))
+
+abbrev pub look_front : Pb → List (List ℕ) → List ℕ → Look
+look_front k s r = cond (ltb 0 (length r) || under (st_segs k.3) s) (0, [])
+    (elim (front_of k.2 s) [ None ↦ (0, []) | Some p ↦ (1, psplit p) ])
+
+abbrev pub look_ix : List (List ℕ) → List (List ℕ) → List ℕ → Look
+look_ix s ns r = elim (next_name ns r) [ None ↦ (0, []) | Some n ↦ (1, s ++ [ n ]) ]
+
+abbrev pub look_files : Pb → List (List ℕ) → Bool → List ℕ → Look
+look_files k s sl ks = cond (ltb (length ks) (npath s)) (1, s)
+    (cond (eqb (kpath s sl ks) 4) (look_front k s (drop (npath s) ks))
+      (cond (sl && eqb (kpath s sl ks) 1) (look_ix s k.4 (drop (npath s) ks)) (0, [])))
+
+abbrev pub look_php : Pb → List Loc → List (List ℕ) → Bool → List ℕ → Look
+look_php k locs s sl ks = cond (under (loc_segs locs) s)
+    (cond (any_like s || ltb 0 (length ks)) (0, []) (2, cond sl [ loc_ix k.4 ] []))
+    (elim (fphp s 0) [
+        Some i ↦ cond (eqb (length ks) 0) (1, take (i + 1) s) (0, [])
+      | None ↦ cond (any_like s) (0, []) (look_files k s sl ks) ])
+
+abbrev pub look : Pb → List Loc → List (List ℕ) → Bool → List ℕ → Look
+look k locs s sl ks = cond k.1 (look_php k locs s sl ks)
+    (cond sl (elim (next_name k.4 ks) [ None ↦ (0, []) | Some n ↦ (2, [ n ]) ])
+      (cond (eqb (length ks) 0) (2, []) (0, [])))
+
+abbrev pub in_php : Pb → List Loc → List (List ℕ) → Bool
+in_php k locs s = k.1 && not (under (loc_segs locs) s) && elim (fphp s 0) [ Some _ ↦ true | None ↦ false ]
+
+-- dispatch on the kinds of those lookups.
+abbrev pub verdict : Pb → List Loc → List (List ℕ) → Bool → List ℕ → Dv
+verdict k locs s sl ks = cond (in_php k locs s) (dispatch k locs s sl (get_or ks 0 4) [] 4)
+    (cond k.1 (dispatch k locs s sl (kpath s sl ks) (drop (npath s) ks) (get_or (drop (npath s) ks) 0 4))
+      (dispatch k locs s sl 4 ks 4))
 
 -- ---- HTTP_HOST (D12) ----
 

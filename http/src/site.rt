@@ -122,6 +122,14 @@ pub fn words(l: &[u8]) -> Vec<Vec<u8>>
     out
 }
 
+// The PHP lines, read by their own pass (php::pconf).
+#[total]
+fn php_word(n: &[u8]) -> bool
+    ensures { result ≡ S.php_word n.now }
+{
+    n == b"php" || n == b"front" || n == b"static" || n == b"body_max" || n == b"server_port"
+}
+
 #[total]
 fn reserved(n: &[u8]) -> bool
     ensures { result ≡ S.reserved n.now }
@@ -174,12 +182,12 @@ fn b_root(k: &mut Bk, w: &[Vec<u8>]) -> u8
     0
 }
 
-// index NAME
+// index NAME [NAME...]: the first of one to four names; pconf reads and checks them all.
 #[total]
 fn b_index(k: &mut Bk, w: &[Vec<u8>]) -> u8
     ensures { (result ≡ (S.b_index k.old w.now).0) × (k.new ≡ (S.b_index k.old w.now).1) }
 {
-    if w.len() != 2 { return 2; }
+    if w.len() < 2 || w.len() > 5 { return 5; }
     if k.3 { return 3; }
     if !seg_ok(word(w, 1)) { return 5; }
     k.2 = bytes(word(w, 1));
@@ -289,7 +297,7 @@ fn names_ok(ns: &[Vec<u8>]) -> bool
 }
 
 #[total]
-fn low(n: &[u8]) -> Vec<u8>
+pub fn low(n: &[u8]) -> Vec<u8>
     ensures { result ≡ S.low n.now }
 {
     let mut v: Vec<u8> = Vec::new();
@@ -420,6 +428,7 @@ fn conf_line(s: &mut Cf, l: &[u8])
     if n == b"root" || n == b"index" || n == b"location" { return d_blk(s, w.as_slice()); }
     if n == b"host" { return d_host(s, w.as_slice()); }
     if n == b"cert" { return d_cert(s, w.as_slice()); }
+    if php_word(n) { return; }
     if reserved(n) { return fail(s, 6); }
     fail(s, 1)
 }
@@ -487,7 +496,7 @@ fn conf_reason(e: u8) -> &'static [u8]
     else if e == 2 { b"expected one value" }
     else if e == 3 { b"directive given twice" }
     else if e == 4 { b"root: an absolute path of plain names" }
-    else if e == 5 { b"index: a plain file name" }
+    else if e == 5 { b"index: one to four plain file names" }
     else if e == 6 { b"not supported yet" }
     else if e == 7 { b"root is missing" }
     else if e == 8 { b"the file is over 64 KiB" }
@@ -574,13 +583,21 @@ fn hexv(c: u8) -> u8
     if c >= b'0' && c <= b'9' { c - b'0' } else if c >= b'a' && c <= b'f' { c - b'a' + 10 } else if c >= b'A' && c <= b'F' { c - b'A' + 10 } else { 0 }
 }
 
+// A segment the scan takes; w: also a safe one over 255 bytes, which no file can have (S.seg_in).
+#[total]
+fn seg_in(w: bool, s: &[u8]) -> bool
+    ensures { result ≡ S.seg_in w s.now }
+{
+    seg_ok(s) || (w && s.len() > 255 && at(s, 0) != b'.' && seg_bytes(s))
+}
+
 // The segments a path names, percent-decoded and each safe, and whether it ends with '/'.
 // None: the path is refused (404).
 #[total]
-pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
+pub fn path_map(w: bool, p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
     ensures {
-        elim result [ None ↦ S.map_path p.now ≡ None
-          | Some r ↦ S.map_path p.now ≡ Some r ]
+        elim result [ None ↦ S.path_map w p.now ≡ None
+          | Some r ↦ S.path_map w p.now ≡ Some r ]
     }
 {
     if p.len() == 0 { return Some((Vec::new(), true)); }
@@ -594,7 +611,7 @@ pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
         rest = tail;
         if st == 0 {
             if c == b'/' {
-                if !seg_ok(cur.as_slice()) || acc.len() >= 32 { return None; }
+                if !seg_in(w, cur.as_slice()) || acc.len() >= 32 { return None; }
                 acc.push(cur);
                 cur = Vec::new();
                 h = 0;
@@ -619,9 +636,17 @@ pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
     }
     if st != 0 { return None; }
     if cur.len() == 0 { return Some((acc, true)); }
-    if !seg_ok(cur.as_slice()) || acc.len() >= 32 { return None; }
+    if !seg_in(w, cur.as_slice()) || acc.len() >= 32 { return None; }
     acc.push(cur);
     Some((acc, false))
+}
+
+// The same, only segments that may be opened: what every file is sent by.
+#[total]
+pub fn map_path(p: &[u8]) -> Option<(Vec<Vec<u8>>, bool)>
+    ensures { result ≡ S.map_path p.now }
+{
+    path_map(false, p)
 }
 
 // The relative path openat2 is given: the segments joined with '/', then NUL.
@@ -921,7 +946,7 @@ pub fn fdecide(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: u64, t: &[u8], qt: &[
 // ---- The head of a reply (D6) ----
 
 #[total]
-fn field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, n: &[u8], v: &[u8])
+pub fn field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, n: &[u8], v: &[u8])
     ensures { fs.new ≡ fs.old ++ [ (n.now, v.now) ] }
 {
     fs.push((bytes(n), bytes(v)));
@@ -954,7 +979,7 @@ pub fn render(code: &[u8], reason: &[u8], fs: &[(Vec<u8>, Vec<u8>)], content: &[
 
 // Date, Cache-Control, and on TLS Strict-Transport-Security: what every reply starts with.
 #[total]
-fn front(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, tls: bool, d: &[u8], store: bool)
+pub fn front(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, tls: bool, d: &[u8], store: bool)
     ensures { fs.new ≡ fs.old ++ S.front tls d.now store }
 {
     field(fs, b"Date", d);
@@ -1029,7 +1054,7 @@ fn fh_status(k: u8) -> (&'static [u8], &'static [u8])
 
 // Connection: close when the connection ends after this reply.
 #[total]
-fn close_field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, close: bool)
+pub fn close_field(fs: &mut Vec<(Vec<u8>, Vec<u8>)>, close: bool)
     ensures { fs.new ≡ fs.old ++ S.close_field close }
 {
     if close { field(fs, b"Connection", b"close"); }
@@ -1346,6 +1371,16 @@ fn lopen(segs: &[Vec<u8>], sl: bool, index: &[u8]) -> Option<(Vec<u8>, Vec<u8>, 
     Some((p, last_seg(ss.as_slice()), sl))
 }
 
+// The segments ss beneath a folder, as a path openat2 takes; None: not safe, or too long.
+#[total]
+pub fn beneath(ss: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>, bool)>
+    ensures value { result ≡ S.beneath ss.now }
+    ensures string { is_string (S.tpath (S.beneath ss.now)) ≡ true }
+{
+    if !crate::php::segs_ok(ss) { return None; }
+    lopen(ss, false, b"index.html")
+}
+
 // A request q: the folder's descriptor (root, or the location with the longest prefix), what to open
 // beneath it, and whether q is a location's prefix itself without the final '/' (M3).
 #[total]
@@ -1455,7 +1490,7 @@ fn hfind(w: bool, hs: &[Ht], h: &[u8]) -> usize
 // The site of h (H2, H16, H17, H19): the host site with an exact name for it, else none (the default site) for
 // an empty or built-in name, else the host site with a wildcard for it.
 #[total]
-fn pick<'a>(hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
+pub fn pick<'a>(hs: &'a [Ht], h: &[u8]) -> Option<&'a Ht>
     ensures {
         elim result [ None ↦ S.pick hs.now h.now ≡ None
           | Some x ↦ S.pick hs.now h.now ≡ Some x.now ]
