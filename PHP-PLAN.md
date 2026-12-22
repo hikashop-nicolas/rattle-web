@@ -425,6 +425,16 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
 - **O4. `server_port` (D30) and `body_max` (D31)** are config lines but in no phase's list. Decided:
   P4 reads them with the wiring, in the same separate pass as the PHP lines.
 
+## Open decisions (raised by P4, for the owner)
+
+- **O5. A small chunked body the reader already holds.** D14 answers 411 to a body of unknown length.
+  Today's HTTP/1.1 reader reads a chunked body of at most 16384 bytes whole into the head before any
+  dispatch (BODIES-PLAN.md D1), so for those the decoded length is known when PHP is chosen.
+  Recommendation: send them to PHP with that length as `CONTENT_LENGTH` (`curl -T -` and some clients
+  chunk small uploads), and keep 411 only for a chunked body over 16384 bytes, whose length is not known
+  before streaming. The alternative is 411 for every chunked body, as D14 reads, which is simpler to state
+  and to test.
+
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
@@ -460,3 +470,19 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
   the i-th `host` line's). `host-core`, `host-known` and `host-known-h2` restated over the sites names:
   `site_req ns` / `site_route ns` imply `allows ns (host_name a)` (not `known ns`, which misses wildcard
   matches; an empty name is the server_name, `rhost`, so P4 builds `SERVER_NAME` from `hname`).
+- 2026-12-22: P4 started (branch php/p4-tlsweb, from main f7e6fab), in slices that each pass. Done:
+  `admit` calls `accept4` with an address buffer, then `getsockname` on the new connection, and the slot
+  keeps both addresses (cf397e8; `Accepted` in specs/Lib.antt is now accept4 then getsockname, one more
+  `Partway` state; 2 controls refused by proof). `pconf` reads `server_port` (D30) and `body_max` (D31) as
+  O4 decided (f95370c; errors 56 to 60; `conf-ok` also gives a body_max of at least one byte, new
+  `conf-port`; 7 controls refused by proof, one equivalent mutant found and its redundant check removed).
+  Left for P4, in this order: the site parser accepting the PHP lines together with tlsweb running `pconf`
+  and keeping each site's options; a `php_req` in the http crate (every method but TRACE and CONNECT,
+  raw target and query, framing, `req_host` for O1, `hname` for `SERVER_NAME`); ELOOP as its own lookup
+  kind; the description of D11 and the HTTP/1.1 reply head and chunks as pure functions; then the
+  upstream in the trace model: a PHP stage of the slot holding the upstream descriptor, new `Move`s for
+  socket, connect, epoll_ctl_add, its writes, reads and close, PHP stages not `closable` (so every end
+  closes the upstream first: `upstream-closed`), upstream descriptors in `holds`/`Unheld`, the event
+  lookup among upstreams, `Ans` gaining PHP's reply for `InOrder`, the 60 s deadline in Deadline.antt,
+  the 64-upstream cap; and `tests/tlsweb_php.py`. The fcgi crate joins tlsweb's deps (BUILD, the dev and
+  verdict scripts, release.sh). Open decision O5.
