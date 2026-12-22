@@ -442,13 +442,25 @@ length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (
 
 - **O6. `Content-Length` on a 204.** D32 passes PHP's `Content-Length` unchecked on HEAD, 204 and 304.
   RFC 9110 8.6 forbids a server to send it on a 204 (HEAD and 304 may carry it). Recommendation: drop it on
-  a 204 only. Until decided the code follows D32 as written (`rframe` sends no body in either case, so only
-  the field differs).
+  a 204 only. Built as recommended while the owner decides (`no-length-204`); undoing it is `prep::passed` returning
+  its fields unchanged.
 - **O7. A path over the kernel's name limit.** `openat2` answers ENAMETOOLONG for a segment over 255 bytes, ELOOP
   for a symbolic link and EXDEV for a way out of the root. D8 sends only a missing path (ENOENT, ENOTDIR) to the
   front controller, so these three are now kind 6 and stay a plain 404. nginx's `try_files` would pass a very
   long segment to the CMS, which also answers 404 or finds a long title's address. Recommendation: keep the
   404 (WordPress cuts slugs at 200 bytes); the alternative is ENAMETOOLONG as kind 4.
+- **O8. `Expect: 100-continue` with a small body.** The reader holds a body of at most 16384 bytes whole before it
+  looks at the site, so that 100 still goes out on the head, before FPM is tried; D17 holds above that size.
+  Recommendation: keep it (the client loses at most 16 KiB of upload when FPM is down).
+- **O9. A streamed body closes the connection.** After a body over 16384 bytes the reply says `Connection: close`,
+  so nothing is ever mistaken for a next request. Recommendation: keep it for HTTP/1.1; HTTP/2 has no such cost.
+- **O10. Waiting for a place at PHP goes by slot, not by arrival.** D28 says arrival order. The wait is at most 5 s
+  either way, and a queue would add state to prove. Recommendation: keep slot order.
+- **O11. PHP sites over HTTP/2 until P5.** Every request to a site with PHP gets 404 over HTTP/2, its static files
+  too, so no source can leak and no page comes without its files. Recommendation: do not configure `php` on a
+  live site before P5.
+- **O12. A client that half-closes its side** (FIN after the request) while PHP runs ends the request, as D25 of
+  FCGI-PLAN.md has it for a client that goes away. Browsers and curl do not half-close. Recommendation: keep it.
 
 ## Progress
 
@@ -544,3 +556,16 @@ length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (
   D17: `continued` is held back when the head is for PHP, and sent by the `php` stage once the opening is written.
   An event on an upstream steps its slot at once, found by a lookup among upstreams, never through the once-a-second
   `wake`; the 60 s deadline (D27) stays in the slot's `until`, which `expire` checks on every round.
+- 2026-12-22: P4, HTTP/1.1 requests are served by PHP-FPM. `tlsweb/src/plan.rt` (where a request goes, pure),
+  `tlsweb/src/php.rt` (the state of a request at PHP, pure) and `tlsweb/src/upstream.rt` (its system calls). A request
+  to a site with PHP is parked, and the sweep of the same round makes its lookups, then sends the file, the server's
+  own reply, or a FastCGI request. Only a request that needs PHP waits for one of the 64 places; files and the
+  server's own replies go on. The start-up refusal (`pready`, error 61) is gone. In the model: moves for the lookups
+  and `connect` (`pfile`, `pserved`, `pown`, `pdown`, `pwait`, `pgo`), one move per call on the connection to FPM, and
+  its close; the reply is in `InOrder`; the static move asks that the request is not PHP's. Named theorems
+  (`tlsweb/proofs/Goals.antt`): `connect-configured`, `script-checked`, `upstream-closed`. The contract of
+  `upstream::aim` bounds every wait at 60 s. `tests/tlsweb_php.py`: 126 checks with PHP-FPM 8.3 and a stub responder
+  (100 MiB up, 32 MiB down to a slow reader, FPM killed before and after the head, 64 silent requests, 503 after 5 s,
+  504 after 60 s, no descriptor left). Two bugs it found: a 100 sent when FPM was down, and files refused with 503
+  while the places were taken. Left in P4: the bound of 64 as a theorem over the slots (the code checks it, the test
+  sees it), the image moved to PHP 8.4 as planned, the benchmark on the demos box. Open decisions: O6 to O12.
