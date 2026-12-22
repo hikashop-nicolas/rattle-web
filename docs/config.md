@@ -60,8 +60,8 @@ is at most 255 bytes.
 
 ## PHP sites (PHP-PLAN.md)
 
-Not served yet: until PHP-PLAN.md phase P4 wires them into tlsweb, the server refuses `php`, `front` and
-`static` as unknown directives, and `index` with more than one name. The http crate already reads and
+Not served yet: until PHP-PLAN.md phase P4 wires them into tlsweb, the server refuses `php`, `front`,
+`static`, `body_max` and `server_port` as unknown directives, and `index` with more than one name. The http crate already reads and
 checks them (P2) and decides what serves each request (P3); this section is the format they will have.
 
 A site block is the default site (the lines before the first `host` line) or a `host` block. In each:
@@ -80,12 +80,16 @@ index index.php index.html
 | `front` | a URL prefix, then a script | The front controller, used when the path names nothing (nginx `try_files $uri $uri/ /index.php`). At most 16 per block, only with `php`. The prefix is `/` or a prefix as `location`'s; the script an absolute path of safe segments whose last, and only the last, ends in `.php`. The line with the longest whole-segment prefix of the path wins. |
 | `static` | a URL prefix | A folder where PHP never runs: a `.php` under it is 404, never run and never sent. At most 16 per block, only with `php`, a prefix as `location`'s. List every upload folder (`/wp-content/uploads`, Joomla's `/images`), and set `security.limit_extensions = .php` in FPM (its default). |
 | `index` | one to four file names | Tried in order for a folder. Default `index.php index.html` with `php`, else `index.html`. A name ending in `.php` sends the folder to PHP. |
+| `body_max` | a size in bytes | At most once per block, only with `php`. Digits with an optional `k`, `m` or `g` (powers of 1024), at least 1, at most 2^63 - 1 bytes. A request sent to PHP whose declared length is larger gets 413 before any byte goes to FPM. Without it, php.ini's `post_max_size` decides. Files keep their own limit. |
+
+One more line, before the first `host` line and at most once: `server_port PORT` (1 to 65535, default
+443), the port clients use, sent to PHP as `SERVER_PORT` (tlsweb listens on 8443 behind the public port).
 
 Refusals have their own reasons, still with exit code 27: `php: given twice in a site`, `php: the socket
 is an absolute path of plain names, at most 107 bytes`, `front: the script is an absolute path of plain
 names, only its last ending in .php`, `front: at most 16 in a site`, `static: prefix given twice in a
-site`, `index: one to four plain file names`, `front and static need a php line in the same site`, and
-the like.
+site`, `index: one to four plain file names`, `front, static and body_max need a php line in the same
+site`, `server_port: before the first host line`, `body_max: given twice in a site`, and the like.
 
 What serves a request in a PHP site, in this order:
 

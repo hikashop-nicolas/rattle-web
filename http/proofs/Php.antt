@@ -10,7 +10,7 @@ from Rattle.http.specs use Req, allows, site_host, host_name, named_host, split_
 from Rattle.http.specs.Site use Loc, psplit, site_req, site_k, site_route
 from Rattle.http.specs.Php use Dv, runs, php_go, kerr, d_front, d_ix, d_files, d_php, dispatch, loc_ix, pick_ix, like, any_like, fphp, one_php,
     ends_php, under, st_segs, loc_segs, slashed, pinfo, front_of, req_host,
-    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf,
+    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf, p_bmax, p_port, port_ok, size_of,
     pbump, dix, need_php, first_line, cur_ok, block_ok, blocks_ok, fronts_ok, statics_ok, nophp_ok, nophps_ok, sock_ok, fpre_ok, fscript_ok
 
 -- ---- Lists ----
@@ -56,9 +56,15 @@ p_static-ok k n w g = grind (g, statics_ok-snoc k.3 (get_or w 1 [], n), length-a
 pub p_index-ok : (k : Pb) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_index k w).1 ≡ true
 p_index-ok k w g = grind (g)
 
+pub size-pos : (v : List ℕ) → (size_of v).0 ≡ true → 0 < (size_of v).1
+size-pos v h = grind (h)
+
+pub p_bmax-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_bmax k n w).1 ≡ true
+p_bmax-ok k n w g = grind (g, size-pos (get_or w 1 []))
+
 -- What the parser keeps true: the closed blocks are good and a block without php has no PHP option.
 abbrev pub pinv : Pc → Bool
-pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4
+pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4 && port_ok s.5
 
 pub dix-ok : (k : Pb) → cur_ok k ≡ true → need_php k ≡ false → (block_ok (dix k) ≡ true) × (nophp_ok (dix k) ≡ true)
 dix-ok k g n = grind (g, n)
@@ -74,6 +80,9 @@ p_close-ok s g = p_close-go s g (need_php s.4) refl
 pub p_set-ok : (s : Pc) (r : ℕ × Pb) → pinv s ≡ true → cur_ok r.1 ≡ true → pinv (p_set s r) ≡ true
 p_set-ok s r g c = grind (g, c)
 
+pub p_port-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_port s w) ≡ true
+p_port-ok s w g = grind (g)
+
 pub p_dir-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_dir s w) ≡ true
 p_dir-ok s w g =
     let A = p_close-ok s g in
@@ -81,7 +90,9 @@ p_dir-ok s w g =
     let C = p_set-ok s (p_front s.4 s.0 w) g (p_front-ok s.4 s.0 w (grind (g))) in
     let D = p_set-ok s (p_static s.4 s.0 w) g (p_static-ok s.4 s.0 w (grind (g))) in
     let E = p_set-ok s (p_index s.4 w) g (p_index-ok s.4 w (grind (g))) in
-    grind only (g, A, B, C, D, E)
+    let F = p_set-ok s (p_bmax s.4 s.0 w) g (p_bmax-ok s.4 s.0 w (grind (g))) in
+    let G = p_port-ok s w g in
+    grind only (g, A, B, C, D, E, F, G)
 
 pub p_line-ok : (s : Pc) (l : List ℕ) → pinv s ≡ true → pinv (p_line s l) ≡ true
 p_line-ok s l g = grind (g, p_dir-ok (pbump s) (words l) (grind (g)))
@@ -94,7 +105,7 @@ p_scan-ok (c ∷ r) cur s g = grind (p_scan-ok r [] (p_line s cur) (p_line-ok s 
 -- of safe segments of at most 107 bytes; front and static lines come only with php, at most 16 each, with
 -- safe prefixes, front scripts ending in .php; one to four safe index names; and a block without php has no
 -- front, no static, and the index line's names or index.html as today.
-pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true)
+pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true) × (port_ok (pconf b).5 ≡ true)
 pconf-ok b = let G = p_scan-ok b [] pc0 refl in grind (G, p_close-ok (p_scan b [] pc0) G)
 
 -- Names the plan gives these (PHP-PLAN.md): the parser equals its spec by pconf's `value` (conf-code).
@@ -103,6 +114,10 @@ conf-ok b = (pconf-ok b).0
 
 pub conf-nophp : (b : List ℕ) → nophps_ok (pconf b).3 ≡ true
 conf-nophp b = (pconf-ok b).1
+
+-- D30, D31: an accepted config's server_port is 1 to 65535, and a body_max is at least one byte (block_ok).
+pub conf-port : (b : List ℕ) → port_ok (pconf b).5 ≡ true
+conf-port b = (pconf-ok b).2
 
 -- ---- PHP runs only what it may (only-php) ----
 
