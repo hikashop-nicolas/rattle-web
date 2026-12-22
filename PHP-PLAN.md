@@ -567,5 +567,5 @@ length as `CONTENT_LENGTH`; 411 stays only for a chunked body over 16384 bytes (
   `upstream::aim` bounds every wait at 60 s. `tests/tlsweb_php.py`: 126 checks with PHP-FPM 8.3 and a stub responder
   (100 MiB up, 32 MiB down to a slow reader, FPM killed before and after the head, 64 silent requests, 503 after 5 s,
   504 after 60 s, no descriptor left). Two bugs it found: a 100 sent when FPM was down, and files refused with 503
-  while the places were taken. Left in P4: the bound of 64 as a theorem over the slots (the code checks it, the test
-  sees it), the image moved to PHP 8.4 as planned, the benchmark on the demos box. Open decisions: O6 to O12.
+  while the places were taken. At most 64 slots have a request at PHP: main's loop invariants
+  carry it (`fpm_count`), from the contracts of `links`, `start`, `touch`, `admit` and `depart`. Left in P4: the image moved to PHP 8.4 as planned, the benchmark on the demos box. Open decisions: O6 to O12.
