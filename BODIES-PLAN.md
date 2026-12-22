@@ -36,8 +36,8 @@ What this branch adds is listed under the phases below.
   are byte-for-byte the same, that is the length. Anything else stays 400 and closes: differing values,
   an empty element, a sign, "05" next to "5" (same number, different bytes: strict side). HTTP/2 keeps
   one plain value (RFC 9113 8.1.1 has no list form): unchanged.
-- **D3. Expect (RFC 9110 10.1.1).** An HTTP/1.1 request whose Expect fields are not exactly one
-  `100-continue` gets 417 Expectation Failed, decided early (before content, closing; reply number 15).
+- **D3. Expect (RFC 9110 10.1.1).** An HTTP/1.1 request whose Expect list has a member other than
+  `100-continue` (G1: the fields read as one list, empty members dropped) gets 417 Expectation Failed, decided early (before content, closing; reply number 15).
   HTTP/1.0 requests ignore Expect entirely (the MUST for 100-continue, and the strict side would refuse
   a field 1.0 clients never send). 100 (Continue) is sent only when the content will be read: the
   request is not answered early and its framing announces content (Content-Length above 0, or chunked).
@@ -104,8 +104,8 @@ What this branch adds is listed under the phases below.
   keep-alive); `.github/workflows/garden.yml` builds Garden's nginx, Apache httpd, Go, hyper and
   gunicorn and runs the fixed corpus `conformance/garden-corpus.tsv` against them on `main` and on
   branches that touch `http/`. Every discrepancy is triaged in `conformance/garden-known.tsv`: no
-  parser bug; deliberate strictness and leniency with their RFC sections; reference quirks; two open
-  decisions, G1 and G2 below.
+  parser bug; deliberate strictness and leniency with their RFC sections; reference quirks; two
+  decisions, G1 and G2 below, which the owner took on 2026-12-22 (branch http/garden-g1g2).
 
 ## Status
 
@@ -126,7 +126,7 @@ What this branch adds is listed under the phases below.
   (`logs/controls-bodies`), every older anchor still matches once (one re-aimed: the Content-Length
   digit check moved into `cl_step`). Matrix: 8 rows Proved, 4 stay Excluded; counts recomputed.
 - **Still open:** none (B-1 and B-2 closed by the streaming plan below, B-3 by the Garden run in CI;
-  its open decisions G1 and G2 are at the end of this file).
+  its decisions G1 and G2 are at the end of this file).
 
 # Streaming bodies and backpressure · plan of 21 December 2026 (branch http/body-streaming)
 
@@ -182,7 +182,8 @@ is too slow is ended (B-2).
   built-in page; any configured site never has it). It takes at most 1 MiB per second of the loop's
   clock per connection (`SINK_RATE`; on HTTP/2 one sink stream a second takes that share), discards it,
   and answers 204 No Content once the content ended (End); a malformed body is 400, one past the cap
-  413. Over HTTP/1.1 its reply carries `Connection: close` and the connection then closes (D18); on
+  413. A coding list the server does not implement is not the sink's (G2): the built-in page answers
+  it 501 and closes. Over HTTP/1.1 its reply carries `Connection: close` and the connection then closes (D18); on
   Abort the HTTP/1.1 connection closes and the HTTP/2 stream is reset. Over HTTP/1.1 it holds at most
   48 KiB of opened bytes (`SINK_HELD`: the head's leftover plus one record). It exists so the socket
   tests can watch backpressure; once the URL-mapping config lands, it should move behind an explicit
@@ -260,13 +261,18 @@ is too slow is ended (B-2).
     (`logs/controls-merge2`: all refused, two older ones only by a renamed proof field) pass again.
 - **Still open:** none (B-3 closed by the Garden run, `docs/garden.md`).
 - **Decided by the owner (2026-12-21):** D15, D16 (204 for PUT included), D18, and `stream_max` fixed at 64 MiB.
+- **Decided by the owner (2026-12-22):** D19; G1 and G2 below, both option (b), done on branch
+  http/garden-g1g2.
 
 ## Open questions for the owner
 
-The owner accepted D19 on 2026-12-22. The Garden run (B-3, 2026-12-22) leaves two, neither a framing
-question: in both cases every server refuses or every server reads the same content.
+None. The Garden run (B-3, 2026-12-22) raised G1 and G2, neither a framing question (in both cases every
+server refuses or every server reads the same content); the owner took both recommendations.
 
-- **G1. Expect that is not exactly one 100-continue member** (`docs/garden.md` O1). We answer 417 to
+- **G1. Expect that is not exactly one 100-continue member: decided by the owner, 2026-12-22, option
+  (b), done.** `expect_bad` and `expects` read the Expect fields as one list (`ex_join`, `ex_step`,
+  `ex_scan`, the pattern of the Content-Length list): 417 only for a member other than 100-continue,
+  100 (Continue) when 100-continue is a member and nothing else is. Before, we answered 417 to
   two `Expect: 100-continue` lines and to an empty `Expect:`. RFC 9110 10.1.1 allows 417 only for a
   member other than 100-continue, and 5.6.1.2 drops empty list elements, so neither case has such a
   member. gunicorn, Go and hyper accept two lines (nginx 400, Apache 417 as we do). nginx, Apache, Go
@@ -275,7 +281,9 @@ question: in both cases every server refuses or every server reads the same cont
   mean 100-continue, anything else 417. (b) changes `expect_bad`, `expects`, their specs and the 417
   and 100 proofs (`expect_bad`, `cont`, `reads`). Recommendation: (b), since it is what the RFC grammar
   says, but it is not urgent.
-- **G2. The sink's code for a coding it refuses** (`docs/garden.md` O2). For `Transfer-Encoding: gzip,
+- **G2. The sink's code for a coding it refuses: decided by the owner, 2026-12-22, option (b),
+  done.** `sink_head` gives None for the framing (3, 6), so tlsweb answers 501 and closes, as for any
+  other target (D16 updated). Before, for `Transfer-Encoding: gzip,
   chunked` or `chunked, chunked` the whole-read path answers 501 (RFC 9112 6.1 SHOULD) and the sink
   answers 400: `sstart` turns every framing refusal except 413 into its malformed state. D16 lists the
   sink's replies as 204, 400 and 413. Options: (a) keep 400 on the sink; (b) `sink_head` gives None for
