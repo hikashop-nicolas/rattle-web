@@ -15,7 +15,7 @@ from Rattle.h2.specs.Serve use C, Rq, Pd, R, answer, malformed, cut, complete, r
     h2_answer, h2_fields, reply_h2, cl_ok, w_HEAD, block_of, size_update, henc, open_rq, on_block, on_trailers, on_refused,
     on_body, on_event, add_len, live_q, pump, flush, ids_at_most, step, stale, note, tail, enc_after_of, lower_to, cstart,
     HPACK_TABLE, big_list, decode, dec_c, expire, note, enc_after, live_p, idle, new_rq, finish_rq, once, sreset, ends,
-    push_q, to_once, take_q, sk_of, on_time, late, cancel, ev_bytes, qsum
+    push_q, to_once, take_q, sk_of, on_time, late, cancel, ev_bytes, qsum, park, with_fs, cnames
 from Rattle.http.specs use stream_max
 from Rattle.h2.specs use SETTINGS, ACK, flag, payload
 
@@ -97,7 +97,7 @@ h2-resp-tls now k hd = refl
 -- Without a site (c.9 None); with one, a request the site answers waits for the host instead (park).
 pub reply-is-http : (c : C) (s now : ℕ) (q : Rq) (r : Req) → (pick s c.1).0 ≡ Some q → q.1 ≡ false
     → q.4.3 ≡ 0 → req_h2 q.2 ≡ Some r → cl_ok r.3 q.3 ≡ true → c.9 ≡ None
-    → complete c s now ≡ answer (with_rqs c (pick s c.1).1) s (h2_resp now (reply_h2 true (year_now now) r q.3) (eq_bytes r.0 w_HEAD))
+    → complete c s now ≡ answer (with_rqs c (pick s c.1).1) s (h2_resp now (reply_h2 [] true (year_now now) r q.3) (eq_bytes r.0 w_HEAD))
 reply-is-http c s now q r hq hb hm hr hl hn = grind (hq, hb, hm, hr, hl, hn)
 
 -- A request over the list size gets 431, whatever its fields.
@@ -126,8 +126,19 @@ answer-one c s r =
 pub answer-keeps : (c : C) (s : ℕ) (r : Resp) → ((answer c s r).1.1 ≡ c.1) × ((answer c s r).1.7 ≡ c.7)
 answer-keeps c s r = (grind, grind)
 
+-- The part after the sink's test, for any answer o (the site's names make h2_answer too big to unfold here).
+abbrev pub rtail : C → ℕ → ℕ → Rq → Option (ℕ × Bool) → R
+rtail c s now q o = elim o [ None ↦ malformed c s | Some a ↦ elim (park c s q) [ None ↦ answer c s (h2_resp now a.0 a.1) | Some f ↦ ([], with_fs c f) ] ]
+
+pub reply-tail-keeps : (c : C) (s now : ℕ) (q : Rq) (o : Option (ℕ × Bool))
+    → ((rtail c s now q o).1.1 ≡ c.1) × ((rtail c s now q o).1.7 ≡ c.7)
+reply-tail-keeps c s now q None = (grind, grind)
+reply-tail-keeps c s now q (Some a) = (grind (answer-keeps), grind (answer-keeps))
+
 pub reply_q-keeps : (c : C) (s now : ℕ) (q : Rq) → ((reply_q c s now q).1.1 ≡ c.1) × ((reply_q c s now q).1.7 ≡ c.7)
-reply_q-keeps c s now q = (grind (answer-keeps), grind (answer-keeps))
+reply_q-keeps c s now q =
+    let T = reply-tail-keeps c s now q (h2_answer (cnames c) q.2 q.3 (year_now now)) in
+    (grind only (answer-keeps, T), grind only (answer-keeps, T))
 
 -- one-reply, the request side: completing s takes s's entry out (its reply or RST goes once).
 pub complete-takes : (c : C) (s now : ℕ) → ((complete c s now).1.1 ≡ (pick s c.1).1) × ((complete c s now).1.7 ≡ c.7)

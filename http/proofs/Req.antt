@@ -5,7 +5,7 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, true, not, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, refl, leb
 from Rattle.http.specs use
     Req, reply_req, final_req, after_req, misdirect, misdirected_req, routed, by_method, precond, ranged, range_pick,
-    keeps_code, eq_bytes, w_HEAD, w_CONNECT, w_GET, route_path, site_host, host_name, reply_on, h1_gate, req_of_h1,
+    keeps_code, eq_bytes, w_HEAD, w_CONNECT, w_GET, route_path, site_host, known, allows, host_name, reply_on, h1_gate, req_of_h1,
     named_host, page_reply, f_cc, w_no_cache, w_no_store, w_cache_control
 from Rattle.http.crate.proofs.Response use
     fits, kc, fits-cond, kc-cond, by_method-fits, precond-fits, ranged-fits, precond-kc, ranged-kc, precond-zero, z-cond
@@ -13,78 +13,78 @@ from Rattle.http.crate.proofs.Ranges use bm-zero-o
 
 -- Methods: after the route and 421, the reply suits the method (the page only to GET, 200
 -- without content only to HEAD, 204 never to CONNECT).
-pub after_req-fits : (tls : Bool) (r : Req) → fits (after_req tls r) (eq_bytes r.0 w_HEAD) (eq_bytes r.0 w_CONNECT) ≡ true
-after_req-fits tls r =
+pub after_req-fits : (ns : List (List ℕ)) (tls : Bool) (r : Req) → fits (after_req ns tls r) (eq_bytes r.0 w_HEAD) (eq_bytes r.0 w_CONNECT) ≡ true
+after_req-fits ns tls r =
     let k = by_method r.0 r.1 in
-    fits-cond (routed k && misdirected_req tls r) 11 k _ _ refl (by_method-fits r.0 r.1)
+    fits-cond (routed k && misdirected_req ns tls r) 11 k _ _ refl (by_method-fits r.0 r.1)
 
-pub final_req-fits : (tls : Bool) (cur : ℕ) (r : Req) → fits (final_req tls cur r) (eq_bytes r.0 w_HEAD) (eq_bytes r.0 w_CONNECT) ≡ true
-final_req-fits tls cur r =
-    let a = after_req tls r in
-    let af = after_req-fits tls r in
+pub final_req-fits : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → fits (final_req ns tls cur r) (eq_bytes r.0 w_HEAD) (eq_bytes r.0 w_CONNECT) ≡ true
+final_req-fits ns tls cur r =
+    let a = after_req ns tls r in
+    let af = after_req-fits ns tls r in
     fits-cond (eqb a 0 || eqb a 1) (precond cur r.3 a) a _ _ (precond-fits cur r.3 a _ _ af) af
 
 -- Theorem: every reply the decision gives suits the request's method (the Req form of reply_on-fits).
-pub req-fits : (tls : Bool) (cur : ℕ) (r : Req) → fits (reply_req tls cur r) (eq_bytes r.0 w_HEAD) (eq_bytes r.0 w_CONNECT) ≡ true
-req-fits tls cur r = ranged-fits cur r.3 (final_req tls cur r) _ _ (final_req-fits tls cur r)
+pub req-fits : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → fits (reply_req ns tls cur r) (eq_bytes r.0 w_HEAD) (eq_bytes r.0 w_CONNECT) ≡ true
+req-fits ns tls cur r = ranged-fits cur r.3 (final_req ns tls cur r) _ _ (final_req-fits ns tls cur r)
 
 -- Theorem: a reply after which the connection may stay open stays one after the preconditions
 -- and the range (the Req form of reply-kc).
-pub req-kc : (cur : ℕ) (r : Req) → keeps_code (after_req true r) ≡ true → kc (reply_req true cur r) ≡ true
-req-kc cur r h =
-    let a = after_req true r in
+pub req-kc : (ns : List (List ℕ)) (cur : ℕ) (r : Req) → keeps_code (after_req ns true r) ≡ true → kc (reply_req ns true cur r) ≡ true
+req-kc ns cur r h =
+    let a = after_req ns true r in
     let ka : kc a ≡ true = grind (h) in
-    ranged-kc cur r.3 (final_req true cur r) (kc-cond (eqb a 0 || eqb a 1) (precond cur r.3 a) a (precond-kc cur r.3 a ka) ka)
+    ranged-kc cur r.3 (final_req ns true cur r) (kc-cond (eqb a 0 || eqb a 1) (precond cur r.3 a) a (precond-kc cur r.3 a ka) ka)
 
 -- Host and 421: a routed reply to a misdirected request is 421, whatever else the request says.
-pub req-421 : (tls : Bool) (cur : ℕ) (r : Req) → routed (by_method r.0 r.1) ≡ true → misdirected_req tls r ≡ true
-    → reply_req tls cur r ≡ 11
-req-421 tls cur r h m = grind (h, m)
+pub req-421 : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → routed (by_method r.0 r.1) ≡ true → misdirected_req ns tls r ≡ true
+    → reply_req ns tls cur r ≡ 11
+req-421 ns tls cur r h m = grind (h, m)
 
--- Over TLS, an authority whose host the certificate does not name is misdirected (9110 7.4); no
+-- Over TLS, an authority whose host is neither built in nor configured is misdirected (9110 7.4); no
 -- authority means the default name, served.
-pub req-421-host : (r : Req) (a : List ℕ) → r.2 ≡ Some a → site_host (host_name a) ≡ false → misdirected_req true r ≡ true
-req-421-host r a e h = grind (e, h)
+pub req-421-host : (ns : List (List ℕ)) (r : Req) (a : List ℕ) → r.2 ≡ Some a → allows ns (host_name a) ≡ false → misdirected_req ns true r ≡ true
+req-421-host ns r a e h = grind (e, h)
 
-pub req-no-authority : (r : Req) → r.2 ≡ None → misdirected_req true r ≡ false
-req-no-authority r e = grind (e)
+pub req-no-authority : (ns : List (List ℕ)) (r : Req) → r.2 ≡ None → misdirected_req ns true r ≡ false
+req-no-authority ns r e = grind (e)
 
 -- Errors the route did not choose (400, 304, 412...) are never turned into 421.
-pub misdirect-unrouted : (tls : Bool) (r : Req) (k : ℕ) → routed k ≡ false → misdirect tls r k ≡ k
-misdirect-unrouted tls r k h = grind (h)
+pub misdirect-unrouted : (ns : List (List ℕ)) (tls : Bool) (r : Req) (k : ℕ) → routed k ≡ false → misdirect ns tls r k ≡ k
+misdirect-unrouted ns tls r k h = grind (h)
 
 -- Conditionals: only a GET or HEAD of the page evaluates preconditions (13.2.1), in the order of
 -- 13.2.2 (precond, proofs/Conditional.antt), on the Req's fields.
-pub req-only-page : (tls : Bool) (cur : ℕ) (r : Req) → (eqb (after_req tls r) 0 || eqb (after_req tls r) 1) ≡ false
-    → final_req tls cur r ≡ after_req tls r
-req-only-page tls cur r h = grind (h)
+pub req-only-page : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → (eqb (after_req ns tls r) 0 || eqb (after_req ns tls r) 1) ≡ false
+    → final_req ns tls cur r ≡ after_req ns tls r
+req-only-page ns tls cur r h = grind (h)
 
-pub req-precond : (tls : Bool) (cur : ℕ) (r : Req) → (eqb (after_req tls r) 0 || eqb (after_req tls r) 1) ≡ true
-    → final_req tls cur r ≡ precond cur r.3 (after_req tls r)
-req-precond tls cur r h = grind (h)
+pub req-precond : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → (eqb (after_req ns tls r) 0 || eqb (after_req ns tls r) 1) ≡ true
+    → final_req ns tls cur r ≡ precond cur r.3 (after_req ns tls r)
+req-precond ns tls cur r h = grind (h)
 
 -- Ranges and If-Range: after the preconditions (13.2.2 step 5), by ranged on the Req's fields, so
 -- range_pick's theorems (proofs/Ranges.antt) hold as they are.
-pub req-ranged : (tls : Bool) (cur : ℕ) (r : Req) → reply_req tls cur r ≡ ranged cur r.3 (final_req tls cur r)
-req-ranged tls cur r = refl
+pub req-ranged : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → reply_req ns tls cur r ≡ ranged cur r.3 (final_req ns tls cur r)
+req-ranged ns tls cur r = refl
 
-pub after_req-zero : (tls : Bool) (r : Req) → eqb (after_req tls r) 0 ≡ true → eqb (by_method r.0 r.1) 0 ≡ true
-after_req-zero tls r h = grind (h)
+pub after_req-zero : (ns : List (List ℕ)) (tls : Bool) (r : Req) → eqb (after_req ns tls r) 0 ≡ true → eqb (by_method r.0 r.1) 0 ≡ true
+after_req-zero ns tls r h = grind (h)
 
 -- Theorem: a Range changes the reply only for a GET of the page (14.2), after the preconditions.
-pub req-range-get : (tls : Bool) (cur : ℕ) (r : Req) → eqb (final_req tls cur r) 0 ≡ true → eq_bytes r.0 w_GET ≡ true
-req-range-get tls cur r h =
-    let a = after_req tls r in
+pub req-range-get : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req) → eqb (final_req ns tls cur r) 0 ≡ true → eq_bytes r.0 w_GET ≡ true
+req-range-get ns tls cur r h =
+    let a = after_req ns tls r in
     let z = z-cond (eqb a 0 || eqb a 1) (precond cur r.3 a) a a (precond-zero cur r.3 a) (λ e. e) h in
-    bm-zero-o r.0 r.1 (route_path r.1) refl (after_req-zero tls r z)
+    bm-zero-o r.0 r.1 (route_path r.1) refl (after_req-zero ns tls r z)
 
 -- Caching: Cache-Control depends on the reply number only (Caching.antt), so it holds for reply_req:
 -- the page and its 304 and 206 are no-cache, the rest no-store.
-pub req-cc : (tls : Bool) (cur : ℕ) (r : Req)
-    → f_cc (reply_req tls cur r) ≡ (w_cache_control, cond (page_reply (reply_req tls cur r)) w_no_cache w_no_store)
-req-cc tls cur r = refl
+pub req-cc : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (r : Req)
+    → f_cc (reply_req ns tls cur r) ≡ (w_cache_control, cond (page_reply (reply_req ns tls cur r)) w_no_cache w_no_store)
+req-cc ns tls cur r = refl
 
 -- HTTP/1.1 is one way to build a Req: once its own rules pass, its reply is reply_req's.
-pub h1-req : (tls : Bool) (cur : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) → h1_gate rl fs b ≡ None
-    → reply_on tls cur rl fs b ≡ reply_req tls cur (req_of_h1 rl fs)
-h1-req tls cur rl fs b g = grind (g)
+pub h1-req : (ns : List (List ℕ)) (tls : Bool) (cur : ℕ) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (b : List ℕ) → h1_gate rl fs b ≡ None
+    → reply_on ns tls cur rl fs b ≡ reply_req ns tls cur (req_of_h1 rl fs)
+h1-req ns tls cur rl fs b g = grind (g)

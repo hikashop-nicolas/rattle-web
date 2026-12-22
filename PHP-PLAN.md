@@ -161,7 +161,8 @@ Every decision was settled with the owner on 2026-12-21.
 
 - **D12. `HTTP_HOST` is always a name the config knows.** A request reaches dispatch only past the 421
   check, so `HTTP_HOST` (what both CMSs build their links from, password-reset mails included) is a
-  configured or built-in name, with an optional port. Proved (`host-known`).
+  configured or built-in name, with an optional port. Proved (`host-known`: `allows ns` holds for its
+  name, the 421 check with the connection's names, so wildcard matches included).
 
 ### Request bodies
 
@@ -454,3 +455,8 @@ Raised by P2 and P3; each decided by the owner, 2026-12-22, as proposed. The cod
   showed a redundant static check in dispatch, removed). For P4: kind 4 is ENOENT/ENOTDIR only; give ELOOP its own kind (dispatch answers
   any other kind 404 without the front controller).
 - 2026-12-22: the owner accepted O1 to O4 as proposed; no open decision left.
+- 2026-12-22: merged main b2ac181 (name-based sites, keep-alive) into php/config-dispatch; only
+  controls.txt conflicted (both sides kept). `pconf`'s blocks still match the site parser's (block i is
+  the i-th `host` line's). `host-core`, `host-known` and `host-known-h2` restated over the sites names:
+  `site_req ns` / `site_route ns` imply `allows ns (host_name a)` (not `known ns`, which misses wildcard
+  matches; an empty name is the server_name, `rhost`, so P4 builds `SERVER_NAME` from `hname`).

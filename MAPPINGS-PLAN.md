@@ -10,13 +10,13 @@ representation below leaves room for them.
 
 Taken on 2026-12-21 by this branch; the owner accepted the five open ones the same day.
 
-- **M1. Syntax.** `location PREFIX FOLDER`, one per line, any order, at most 64.
+- **M1. Syntax.** `location PREFIX FOLDER`, one per line, any order, at most 64 (no cap since HOSTS-PLAN.md H18, 22 December 2026).
   - `PREFIX`: an absolute path of safe segments (the rule of STATIC-PLAN.md D3, as for `root`), at
     most 1024 bytes, no final `/`, and no `%`: a prefix is matched byte for byte against the
     decoded request, so a `%` in it would be ambiguous. `/` alone is not a prefix: `root` is the catch-all.
   - `FOLDER`: an absolute path of safe segments, as `root`.
   - Refused at start with `rattle.conf:LINE: REASON` and exit code 27: not exactly two values, a bad
-    prefix, a bad folder, a prefix given twice (byte for byte), a 65th location, and a folder that
+    prefix, a bad folder, a prefix given twice (byte for byte), a 65th location (until H18), and a folder that
     does not open (checked after the whole file is read, still with the location's line).
   - `root` stays required.
 - **M2. Matching on decoded segments.** The request path goes through the D3 filter first (percent
@@ -41,7 +41,7 @@ Taken on 2026-12-21 by this branch; the owner accepted the five open ones the sa
   index stays global for now.
 - **M6. HTTP/2 needs no change in the h2 crate.** A parked request carries its path; tlsweb routes it
   with the same `route` for the head and for every piece.
-- **M7. Cost.** Routing is linear in the locations (at most 64) and the segments (at most 32), per
+- **M7. Cost.** Routing is linear in the locations (at most 64; since H18, as many as the file has) and the segments (at most 32), per
   request and per piece (pieces reopen, D5). No benchmark asked for; if wanted, one round per build on
   the benchmark box.
 

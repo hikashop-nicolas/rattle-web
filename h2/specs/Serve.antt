@@ -9,7 +9,7 @@ from Rattle.h2.specs use
 from Rattle.h2.specs.Engine use
     St, Ev, start, recv, look, f_goaway, f_rst, f_wu, cwun, with_ph, drop_strm, grant, grant_n, finish, sendable, smaller, shutdown, recent
 from Rattle.h2.specs.Hpack use hdecode, hencode, tsize, esize
-from Rattle.http.specs.Site use site_route
+from Rattle.http.specs.Site use site_route, hname
 from Rattle.http.specs use
     Req, Resp, reply_req, sent, dated, cached, out_resp, imf, stamp, tchar, eq_bytes, count_named, first_named, host_value,
     digits, dec_from, body_max, lower, year_now, stream_max, dec_big
@@ -194,15 +194,15 @@ cl_ok rs blen = eqb (count_named rs w_content_length) 0 || (eqb (count_named rs 
 abbrev pub auth_ok : Req → Bool
 auth_ok r = leb (count_named r.3 w_host) 1 && elim r.2 [ None ↦ true | Some a ↦ host_value a ]
 
-abbrev pub reply_h2 : Bool → ℕ → Req → ℕ → ℕ
-reply_h2 tls cur r blen = cond (not (auth_ok r)) 3 (cond (ltb body_max blen) 10 (reply_req tls cur r))
+abbrev pub reply_h2 : List (List ℕ) → Bool → ℕ → Req → ℕ → ℕ
+reply_h2 ns tls cur r blen = cond (not (auth_ok r)) 3 (cond (ltb body_max blen) 10 (reply_req ns tls cur r))
 
 -- The reply to a complete request (fields fs, blen bytes of DATA): (reply number, HEAD), or None when
--- it is malformed. Always over TLS (D1).
-abbrev pub h2_answer : List Fld → ℕ → ℕ → Option (ℕ × Bool)
-h2_answer fs blen cur = elim (req_h2 fs) [
+-- it is malformed. Always over TLS (D1); ns: the names a site's config gives (HOSTS-PLAN.md H3).
+abbrev pub h2_answer : List (List ℕ) → List Fld → ℕ → ℕ → Option (ℕ × Bool)
+h2_answer ns fs blen cur = elim (req_h2 fs) [
     None ↦ None
-  | Some r ↦ cond (cl_ok r.3 blen) (Some (reply_h2 true cur r blen, eq_bytes r.0 w_HEAD)) None ]
+  | Some r ↦ cond (cl_ok r.3 blen) (Some (reply_h2 ns true cur r blen, eq_bytes r.0 w_HEAD)) None ]
 
 -- The fields' size as §6.5.2 counts it; past MAX_LIST (8192, what we advertise) the reply is 431.
 -- The fields' size as §6.5.2 counts it (name, value, 32 each), past MAX_LIST (8192, what we advertise):
@@ -253,19 +253,20 @@ abbrev pub Pd : Type 0
 Pd = ℕ × List ℕ
 
 -- A site's files (STATIC-PLAN.md D7), 9 below: None without a site. With one, the requests the host
--- answers after its lookup (stream, path, HEAD, fields), and the file replies being sent (stream, and
--- the host's source: path, next offset, bytes left, size, seconds, nanoseconds).
+-- answers after its lookup (stream, path, HEAD, fields, host name), the file replies being sent (stream,
+-- and the host's source: path, next offset, bytes left, size, seconds, nanoseconds, host name), and the
+-- names the site's config gives (HOSTS-PLAN.md H6).
 abbrev pub Wq : Type 0
-Wq = ℕ × List ℕ × Bool × List Fld
+Wq = ℕ × List ℕ × Bool × List Fld × List ℕ
 
 abbrev pub Fsrc : Type 0
-Fsrc = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+Fsrc = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ
 
 abbrev pub Fp : Type 0
 Fp = ℕ × Fsrc
 
 abbrev pub Fs : Type 0
-Fs = Option (List Wq × List Fp)
+Fs = Option (List Wq × List Fp × List (List ℕ))
 
 abbrev pub C : Type 0
 C = St × List Rq × List Pd × ℕ × Bool × List ℕ × ℕ × ℕ × Hp × Fs
@@ -276,9 +277,13 @@ HPACK_TABLE = 4096
 abbrev pub cstart : C
 cstart = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE), None)
 
--- The first state of a connection to a site.
-abbrev pub cstart_site : C
-cstart_site = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE), Some ([], []))
+-- The first state of a connection to a site whose config gives the names ns.
+abbrev pub cstart_site : List (List ℕ) → C
+cstart_site ns = (start, [], [], HPACK_TABLE, false, [], 0, 0, ([], 0, HPACK_TABLE), Some ([], [], ns))
+
+-- The names of a connection's site, none without one.
+abbrev pub cnames : C → List (List ℕ)
+cnames c = elim c.9 [ None ↦ [] | Some f ↦ f.2 ]
 
 abbrev pub with_eng : C → St → C
 with_eng c st = (st, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, c.9)
@@ -317,18 +322,18 @@ answer c s r = cond (leb (length (block_of c (h2_fields r))) MAX_FRAME)
 abbrev pub with_fs : C → Fs → C
 with_fs c f = (c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, f)
 
--- D7: what a site answers itself (a GET or HEAD the built-in page would route): (path, HEAD).
-abbrev pub h2_want : List Fld → ℕ → Option (List ℕ × Bool)
-h2_want fs blen = elim (req_h2 fs) [
+-- D7: what a site answers itself (a GET or HEAD the built-in page would route): (path, HEAD, host name).
+abbrev pub h2_want : List (List ℕ) → List Fld → ℕ → Option (List ℕ × Bool × List ℕ)
+h2_want ns fs blen = elim (req_h2 fs) [
     None ↦ None
   | Some r ↦ cond (cl_ok r.3 blen && auth_ok r && not (ltb body_max blen))
-      (elim (site_route r) [ None ↦ None | Some p ↦ Some (p, eq_bytes r.0 w_HEAD) ]) None ]
+      (elim (site_route ns r) [ None ↦ None | Some p ↦ Some (p, eq_bytes r.0 w_HEAD, hname ns r.2) ]) None ]
 
 -- With a site, such a request waits for the host's lookup instead of a reply.
 abbrev pub park : C → ℕ → Rq → Option Fs
 park c s q = elim c.9 [
     None ↦ None
-  | Some f ↦ elim (h2_want q.2 q.3) [ None ↦ None | Some w ↦ Some (Some (f.0 ++ ((s, w.0, w.1, q.2) ∷ []), f.1)) ] ]
+  | Some f ↦ elim (h2_want f.2 q.2 q.3) [ None ↦ None | Some w ↦ Some (Some (f.0 ++ ((s, w.0, w.1, q.2, w.2) ∷ []), f.1, f.2)) ] ]
 
 -- ---- The test sink (BODIES-PLAN.md D16) ----
 
@@ -370,7 +375,7 @@ pick s (q ∷ qs) = cond (eqb q.0 s) (Some q, qs) ((pick s qs).0, q ∷ (pick s 
 abbrev pub reply_q : C → ℕ → ℕ → Rq → R
 reply_q c s now q = cond q.1 (answer c s (h2_resp now 9 false))
     (cond (ltb 0 q.4.3) (cond (sink_done q.2 q.4.2) (answer c s (h2_resp now 2 false)) (malformed c s))
-    (elim (h2_answer q.2 q.3 (year_now now)) [
+    (elim (h2_answer (cnames c) q.2 q.3 (year_now now)) [
         None ↦ malformed c s
       | Some a ↦ elim (park c s q) [ None ↦ answer c s (h2_resp now a.0 a.1) | Some f ↦ ([], with_fs c f) ] ]))
 
@@ -560,13 +565,13 @@ pump c = (dead_wu c.0 c.1 ++ (flush c.0 (live_p c.0 c.2)).0,
 abbrev pub wants : C → Bool
 wants c = elim c.9 [ None ↦ false | Some f ↦ ltb 0 (length f.0) ]
 
-abbrev pub pop_w : List Wq → List Fp → Option Wq × Fs
-pop_w [] ps = (None, Some ([], ps))
-pop_w (w ∷ ws) ps = (Some w, Some (ws, ps))
+abbrev pub pop_w : List Wq → List Fp → List (List ℕ) → Option Wq × Fs
+pop_w [] ps ns = (None, Some ([], ps, ns))
+pop_w (w ∷ ws) ps ns = (Some w, Some (ws, ps, ns))
 
 -- The first request waiting, taken out.
 abbrev pub next_want : C → Option Wq × C
-next_want c = elim c.9 [ None ↦ (None, c) | Some f ↦ ((pop_w f.0 f.1).0, with_fs c (pop_w f.0 f.1).1) ]
+next_want c = elim c.9 [ None ↦ (None, c) | Some f ↦ ((pop_w f.0 f.1 f.2).0, with_fs c (pop_w f.0 f.1 f.2).1) ]
 
 abbrev pub live_f : St → List Fp → List Fp
 live_f st [] = []
@@ -574,7 +579,7 @@ live_f st (p ∷ ps) = cond (sendable (look p.0 st.9).0) (p ∷ []) [] ++ live_f
 
 abbrev pub add_fp : St → Fs → Fp → Fs
 add_fp st None p = None
-add_fp st (Some f) p = Some (f.0, live_f st (f.1 ++ (p ∷ [])))
+add_fp st (Some f) p = Some (f.0, live_f st (f.1 ++ (p ∷ [])), f.2)
 
 -- The host's reply r on stream s, src.2 bytes of the file to follow: as answer when there are none,
 -- else HEADERS alone and the file waits for the windows.
@@ -590,7 +595,7 @@ fanswer c s r src = cond (eqb src.2 0) (answer c s r)
 abbrev pub want_in : St → List Fp → Option (ℕ × Fsrc)
 want_in st [] = None
 want_in st (p ∷ ps) = cond (ltb 0 (grant st p.0 (smaller p.1.2 16384)).0)
-    (Some (p.0, (p.1.0, p.1.1, (grant st p.0 (smaller p.1.2 16384)).0, p.1.3, p.1.4, p.1.5))) (want_in st ps)
+    (Some (p.0, (p.1.0, p.1.1, (grant st p.0 (smaller p.1.2 16384)).0, p.1.3, p.1.4, p.1.5, p.1.6))) (want_in st ps)
 
 abbrev pub want : C → Option (ℕ × Fsrc)
 want c = elim c.9 [ None ↦ None | Some f ↦ want_in c.0 f.1 ]
@@ -606,11 +611,11 @@ drop_fp s (p ∷ ps) = cond (eqb p.0 s) [] (p ∷ []) ++ drop_fp s ps
 abbrev pub adv_fp : ℕ → ℕ → List Fp → List Fp
 adv_fp s n [] = []
 adv_fp s n (p ∷ ps) = cond (eqb p.0 s)
-    (p.0, (p.1.0, cond (leb p.1.1 9223372036854775807) (p.1.1 + n) p.1.1, p.1.2 - n, p.1.3, p.1.4, p.1.5)) p ∷ adv_fp s n ps
+    (p.0, (p.1.0, cond (leb p.1.1 9223372036854775807) (p.1.1 + n) p.1.1, p.1.2 - n, p.1.3, p.1.4, p.1.5, p.1.6)) p ∷ adv_fp s n ps
 
 abbrev pub fs_drop : ℕ → Fs → Fs
 fs_drop s None = None
-fs_drop s (Some f) = Some (f.0, drop_fp s f.1)
+fs_drop s (Some f) = Some (f.0, drop_fp s f.1, f.2)
 
 -- A piece that cannot be read: RST_STREAM INTERNAL_ERROR, the stream and its file reply dropped.
 abbrev pub freset : C → ℕ → R
@@ -620,13 +625,13 @@ abbrev pub gave_ok : St → ℕ → List ℕ → Fsrc → Bool
 gave_ok st s b src = ltb 0 (length b) && leb (length b) 16384 && leb (length b) src.2 && leb src.1 9223372036854775807
     && eqb (grant st s (length b)).0 (length b)
 
-abbrev pub give_f : C → ℕ → List ℕ → List Wq × List Fp → R
+abbrev pub give_f : C → ℕ → List ℕ → List Wq × List Fp × List (List ℕ) → R
 give_f c s b f = elim (fp_of s f.1) [
     None ↦ ([], c)
   | Some src ↦ cond (gave_ok c.0 s b src)
       (cond (eqb (length b) src.2)
-        ((DATA, END_STREAM, s, b) ∷ [], (finish (grant c.0 s (length b)).1 s, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, drop_fp s f.1)))
-        ((DATA, 0, s, b) ∷ [], ((grant c.0 s (length b)).1, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, adv_fp s (length b) f.1))))
+        ((DATA, END_STREAM, s, b) ∷ [], (finish (grant c.0 s (length b)).1 s, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, drop_fp s f.1, f.2)))
+        ((DATA, 0, s, b) ∷ [], ((grant c.0 s (length b)).1, c.1, c.2, c.3, c.4, c.5, c.6, c.7, c.8, Some (f.0, adv_fp s (length b) f.1, f.2))))
       (freset c s) ]
 
 -- The bytes b of stream s's file, read for want: one DATA frame (END_STREAM with the last bytes).

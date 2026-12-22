@@ -3,7 +3,7 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
     ◌%◌, max, min, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_or
-from Rattle.http.specs use year_now, split_head, parse_head, after_on, after_req, Req, route_path, target_of, head_m, keep_with, eq_bytes, ieq, rfind, find, Resp, render, field_lines, TState, tbad, ows_char, etagc, has, date_field,
+from Rattle.http.specs use year_now, split_head, named_host, host_name, known, site_host, in_names, trim_dot, wild, nmatch, rhost, ALPHA, DIGIT, lower, parse_head, after_on, after_req, Req, route_path, target_of, head_m, keep_with, eq_bytes, ieq, rfind, find, Resp, render, field_lines, TState, tbad, ows_char, etagc, has, date_field,
     count_named, first_named, range_set, int_range, suffix_range, token, imf, stamp, w_hsts, w_sts
 
 -- A site of static files (STATIC-PLAN.md): the config file (D2) and the request path filter (D3).
@@ -72,28 +72,49 @@ reserved n = eq_bytes n [ 114, 101, 100, 105, 114, 101, 99, 116 ]
 abbrev pub Lc : Type 0
 Lc = List ℕ × List ℕ × ℕ
 
--- (lines read, root, root given, index, index given, error, line of the error, locations). Errors: 1 unknown
--- directive, 2 not one value, 3 given twice, 4 bad root, 5 bad index, 6 not supported yet, 7 no root,
--- 8 file over 64 KiB, 9 bad prefix, 10 bad folder, 11 prefix given twice, 12 too many locations,
--- 13 not two values, 14 a location's folder does not open (tlsweb).
+-- A site block (HOSTS-PLAN.md H5): root, root given, index, index given, locations.
+abbrev pub Bk : Type 0
+Bk = List ℕ × Bool × List ℕ × Bool × List Lc
+
+-- A host site as the file gives it: its names (lower case), the line of its host line, its block.
+abbrev pub Hs : Type 0
+Hs = List (List ℕ) × ℕ × Bk × List ℕ × ℕ
+
+-- (lines read, error, line of the error, the default block, the host sites closed so far, the current
+-- host site, whether the lines go to it, locations in the file). Errors: 1 unknown directive, 2 not one
+-- value, 3 given twice, 4 bad root, 5 bad index, 6 not supported yet, 7 no root, 8 file over 64 KiB,
+-- 9 bad prefix, 10 bad folder, 11 prefix given twice, 12 (no longer given: there is no cap, H18), 13 not
+-- two values, 14 a location's folder does not open (tlsweb), 15 no name, 16 bad name, 17 name given twice,
+-- 18 (no longer given), 19 a host site without root, 20 a host site's root does not open (tlsweb),
+-- 21 cert outside a host site, 22 bad cert folder, 23 cert files not read (tlsweb), 24 bad key or chain
+-- (tlsweb).
 abbrev pub Cf : Type 0
-Cf = ℕ × List ℕ × Bool × List ℕ × Bool × ℕ × ℕ × List Lc
+Cf = ℕ × ℕ × ℕ × Bk × List Hs × Hs × Bool × ℕ
+
+abbrev pub failat : Cf → ℕ → ℕ → Cf
+failat s e n = (s.0, e, n, s.3, s.4, s.5, s.6, s.7)
 
 abbrev pub fail : Cf → ℕ → Cf
-fail s e = (s.0, s.1, s.2, s.3, s.4, e, s.0, s.7)
+fail s e = failat s e s.0
 
 abbrev pub bump : Cf → Cf
 bump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7)
 
--- root PATH
-abbrev pub d_root : Cf → List (List ℕ) → Cf
-d_root s w = cond (not (eqb (length w) 2)) (fail s 2) (cond s.2 (fail s 3)
-    (cond (not (path_ok (get_or w 1 []))) (fail s 4) (s.0, get_or w 1 [], true, s.3, s.4, s.5, s.6, s.7)))
+abbrev pub b0 : Bk
+b0 = ([], false, [], false, [])
+
+abbrev pub hs0 : Hs
+hs0 = ([], 0, b0, [], 0)
+
+-- root PATH, in block k: (error, block).
+abbrev pub b_root : Bk → List (List ℕ) → ℕ × Bk
+b_root k w = cond (not (eqb (length w) 2)) (2, k) (cond k.1 (3, k)
+    (cond (not (path_ok (get_or w 1 []))) (4, k) (0, (get_or w 1 [], true, k.2, k.3, k.4))))
 
 -- index NAME
-abbrev pub d_index : Cf → List (List ℕ) → Cf
-d_index s w = cond (not (eqb (length w) 2)) (fail s 2) (cond s.4 (fail s 3)
-    (cond (not (seg_ok (get_or w 1 []))) (fail s 5) (s.0, s.1, s.2, get_or w 1 [], true, s.5, s.6, s.7)))
+abbrev pub b_index : Bk → List (List ℕ) → ℕ × Bk
+b_index k w = cond (not (eqb (length w) 2)) (2, k) (cond k.3 (3, k)
+    (cond (not (seg_ok (get_or w 1 []))) (5, k) (0, (k.0, k.1, get_or w 1 [], true, k.4))))
 
 -- A prefix is matched byte for byte against decoded segments, so it holds no '%'.
 abbrev pub no_pct : List ℕ → Bool
@@ -108,48 +129,143 @@ abbrev pub has_pre : List Lc → List ℕ → Bool
 has_pre [] p = false
 has_pre (l ∷ ls) p = eq_bytes l.0 p || has_pre ls p
 
-abbrev pub max_locs : ℕ
-max_locs = 64
+-- location PREFIX FOLDER on line n, with nl locations in the file so far.
+abbrev pub b_loc : Bk → ℕ → ℕ → List (List ℕ) → ℕ × Bk
+b_loc k n nl w = cond (not (eqb (length w) 3)) (13, k)
+    (cond (not (pre_ok (get_or w 1 []))) (9, k)
+      (cond (not (path_ok (get_or w 2 []))) (10, k)
+        (cond (has_pre k.4 (get_or w 1 [])) (11, k)
+          (0, (k.0, k.1, k.2, k.3, k.4 ++ [ (get_or w 1 [], get_or w 2 [], n) ])))))
 
--- location PREFIX FOLDER
-abbrev pub d_loc : Cf → List (List ℕ) → Cf
-d_loc s w = cond (not (eqb (length w) 3)) (fail s 13)
-    (cond (not (pre_ok (get_or w 1 []))) (fail s 9)
-      (cond (not (path_ok (get_or w 2 []))) (fail s 10)
-        (cond (has_pre s.7 (get_or w 1 [])) (fail s 11)
-          (cond (leb max_locs (length s.7)) (fail s 12)
-            (s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7 ++ [ (get_or w 1 [], get_or w 2 [], s.0) ])))))
+-- The block the lines go to: the current host site's, else the default one.
+abbrev pub blk : Cf → Bk
+blk s = cond s.6 s.5.2 s.3
+
+-- A block directive's result r put back, i more locations (counted up to a million, no longer a cap: H18).
+abbrev pub put_blk : Cf → ℕ × Bk → ℕ → Cf
+put_blk s r i = cond (not (eqb r.0 0)) (fail s r.0)
+    (cond s.6 (s.0, s.1, s.2, s.3, s.4, (s.5.0, s.5.1, r.1, s.5.3, s.5.4), s.6, cond (ltb s.7 1000000) (s.7 + i) s.7)
+      (s.0, s.1, s.2, r.1, s.4, s.5, s.6, cond (ltb s.7 1000000) (s.7 + i) s.7))
+
+-- root, index or location on line n, with nl locations in the file so far.
+abbrev pub b_dir : Bk → ℕ → ℕ → List (List ℕ) → ℕ × Bk
+b_dir k n nl w = cond (eq_bytes (get_or w 0 []) w_root) (b_root k w)
+    (cond (eq_bytes (get_or w 0 []) w_index) (b_index k w) (b_loc k n nl w))
+
+abbrev pub blk_word : List ℕ → Bool
+blk_word n = eq_bytes n w_root || eq_bytes n w_index || eq_bytes n w_location
+
+abbrev pub d_blk : Cf → List (List ℕ) → Cf
+d_blk s w = put_blk s (b_dir (blk s) s.0 s.7 w) (cond (eq_bytes (get_or w 0 []) w_root || eq_bytes (get_or w 0 []) w_index) 0 1)
+
+-- ---- host NAME [NAME...] (HOSTS-PLAN.md H1) ----
+
+abbrev pub w_host_d : List ℕ
+w_host_d = [ 104, 111, 115, 116 ]
+
+-- A letter, digit or '-'.
+abbrev pub ldh : ℕ → Bool
+ldh c = ALPHA c || DIGIT c || eqb c 45
+
+-- The rest of a name, k bytes into the current label, d: the last byte was '-'.
+abbrev pub lscan : List ℕ → ℕ → Bool → Bool
+lscan [] k d = ltb 0 k && not d
+lscan (c ∷ r) k d = cond (eqb c 46) (ltb 0 k && not d && lscan r 0 false)
+    (cond (ldh c) (not (eqb k 0 && eqb c 45) && ltb k 63 && lscan r (k + 1) (eqb c 45)) false)
+
+-- A DNS name: 1 to 253 bytes, labels of 1 to 63 letters, digits and '-', neither first nor last '-'.
+abbrev pub name_ok : List ℕ → Bool
+name_ok n = ltb 0 (length n) && leb (length n) 253 && lscan n 0 false
+
+-- A host line's name: a DNS name, or "*." and a DNS name (a wildcard, H16).
+abbrev pub hname_ok : List ℕ → Bool
+hname_ok n = name_ok n || (wild n && leb 2 (length n) && name_ok (drop 2 n))
+
+abbrev pub names_ok : List (List ℕ) → Bool
+names_ok [] = true
+names_ok (n ∷ ns) = hname_ok n && names_ok ns
+
+abbrev pub low : List ℕ → List ℕ
+low [] = []
+low (c ∷ r) = lower c ∷ low r
+
+abbrev pub lows : List (List ℕ) → List (List ℕ)
+lows [] = []
+lows (n ∷ ns) = low n ∷ lows ns
+
+-- Every name of the host sites.
+abbrev pub all_names : List Hs → List (List ℕ)
+all_names [] = []
+all_names (h ∷ hs) = h.0 ++ all_names hs
+
+-- No name among seen (lower case) or twice; a built-in name may be given (H19).
+abbrev pub fresh : List (List ℕ) → List (List ℕ) → Bool
+fresh seen [] = true
+fresh seen (n ∷ ns) = not (in_names seen n) && fresh (seen ++ [ low n ]) ns
+
+-- The index file of a block without one.
+abbrev pub dflt_ix : Bk → Bk
+dflt_ix k = cond k.3 k (k.0, k.1, w_index_html, k.3, k.4)
+
+-- The current host site, if any, closed: it needs a root (error 19 on its host line).
+abbrev pub close : Cf → Cf
+close s = cond s.6 (cond s.5.2.1 (s.0, s.1, s.2, s.3, s.4 ++ [ (s.5.0, s.5.1, dflt_ix s.5.2, s.5.3, s.5.4) ], hs0, false, s.7) (failat s 19 s.5.1)) s
+
+abbrev pub d_host2 : Cf → List (List ℕ) → Cf
+d_host2 s w = cond (ltb (length w) 2) (fail s 15)
+    (cond (not (names_ok (drop 1 w))) (fail s 16)
+      (cond (not (fresh (all_names s.4) (drop 1 w))) (fail s 17)
+        (s.0, s.1, s.2, s.3, s.4, (lows (drop 1 w), s.0, b0, [], 0), true, s.7)))
+
+-- ---- cert FOLDER (HOSTS-PLAN.md H9): the host site's FOLDER/fullchain.pem and FOLDER/privkey.pem ----
+
+abbrev pub w_cert : List ℕ
+w_cert = [ 99, 101, 114, 116 ]
+
+-- (cert folder, its line) of a host site: none is an empty folder.
+abbrev pub d_cert : Cf → List (List ℕ) → Cf
+d_cert s w = cond (not s.6) (fail s 21) (cond (not (eqb (length w) 2)) (fail s 2)
+    (cond (ltb 0 (length s.5.3)) (fail s 3) (cond (not (path_ok (get_or w 1 []))) (fail s 22)
+      (s.0, s.1, s.2, s.3, s.4, (s.5.0, s.5.1, s.5.2, get_or w 1 [], s.0), s.6, s.7))))
+
+abbrev pub d_host : Cf → List (List ℕ) → Cf
+d_host s w = cond (eqb (close s).1 0) (d_host2 (close s) w) (close s)
 
 -- A line's words: none (blank), a comment, or a directive.
 abbrev pub d_words : Cf → List (List ℕ) → Cf
 d_words s w = cond (eqb (length w) 0) s
     (cond (ltb 0 (length (get_or w 0 [])) && eqb (get_or (get_or w 0 []) 0 0) 35) s
-      (cond (eq_bytes (get_or w 0 []) w_root) (d_root s w)
-        (cond (eq_bytes (get_or w 0 []) w_index) (d_index s w)
-          (cond (eq_bytes (get_or w 0 []) w_location) (d_loc s w)
+      (cond (blk_word (get_or w 0 [])) (d_blk s w)
+        (cond (eq_bytes (get_or w 0 []) w_host_d) (d_host s w)
+          (cond (eq_bytes (get_or w 0 []) w_cert) (d_cert s w)
             (cond (reserved (get_or w 0 [])) (fail s 6) (fail s 1))))))
 
 -- One line: counted, then read, unless an error came first.
 abbrev pub conf_line : Cf → List ℕ → Cf
-conf_line s l = cond (not (eqb s.5 0)) s (d_words (bump s) (words l))
+conf_line s l = cond (not (eqb s.1 0)) s (d_words (bump s) (words l))
 
 -- Lines end at LF; the last one may not.
 abbrev pub cscan : List ℕ → List ℕ → Cf → Cf
 cscan [] cur s = conf_line s cur
 cscan (c ∷ r) cur s = cond (eqb c 10) (cscan r [] (conf_line s cur)) (cscan r (cur ++ [ c ]) s)
 
--- A file without root is refused; without index, index.html.
+-- At the end: the last host site closed, then the default site needs a root (line 0) and gets
+-- index.html without index.
+abbrev pub end_host : Cf → Cf
+end_host s = cond (eqb s.1 0) (close s) s
+
 abbrev pub need_root : Cf → Cf
-need_root s = cond (eqb s.5 0 && not s.2) (s.0, s.1, s.2, s.3, s.4, 7, 0, s.7) s
+need_root s = cond (eqb s.1 0 && not s.3.1) (failat s 7 0) s
 
 abbrev pub dflt_index : Cf → Cf
-dflt_index s = cond (eqb s.5 0 && not s.4) (s.0, s.1, s.2, w_index_html, s.4, s.5, s.6, s.7) s
+dflt_index s = cond (eqb s.1 0) (s.0, s.1, s.2, dflt_ix s.3, s.4, s.5, s.6, s.7) s
 
 abbrev pub c0 : Cf
-c0 = (0, [], false, [], false, 0, 0, [])
+c0 = (0, 0, 0, b0, [], hs0, false, 0)
 
 abbrev pub conf : List ℕ → Cf
-conf b = cond (ltb 65536 (length b)) (0, [], false, [], false, 8, 0, []) (dflt_index (need_root (cscan b [] c0)))
+conf b = cond (ltb 65536 (length b)) (0, 8, 0, b0, [], hs0, false, 0) (dflt_index (need_root (end_host (cscan b [] c0))))
+
 
 -- ---- The request path (D3) ----
 
@@ -202,18 +318,52 @@ abbrev pub locs_ok : List Lc → Bool
 locs_ok [] = true
 locs_ok (l ∷ ls) = pre_ok l.0 && path_ok l.1 && locs_ok ls
 
--- What a config keeps true: a root given is a safe absolute path, an index given a safe name, the
--- locations safe, at most 64, no prefix twice.
+-- What a block keeps true: a root given is a safe absolute path, an index given a safe name, the
+-- locations safe, no prefix twice.
+abbrev pub bk_ok : Bk → Bool
+bk_ok k = (not k.1 || path_ok k.0) && (not k.3 || seg_ok k.2) && locs_ok k.4 && nodup_from [] k.4
+
+-- A closed block: it has a root and a safe index (index.html when none was given).
+abbrev pub bk_done : Bk → Bool
+bk_done k = k.1 && seg_ok k.2 && bk_ok k
+
+-- No cert folder, or a safe one.
+abbrev pub cert_ok : List ℕ → Bool
+cert_ok c = eqb (length c) 0 || path_ok c
+
+-- Every host site closed: good names (lower case), at least one, a closed block, no cert folder or a safe one.
+abbrev pub hs_ok : List Hs → Bool
+hs_ok [] = true
+hs_ok (h ∷ hs) = ltb 0 (length h.0) && names_ok h.0 && bk_done h.2 && cert_ok h.3 && hs_ok hs
+
+-- Locations of the host sites.
+abbrev pub nlocs : List Hs → ℕ
+nlocs [] = 0
+nlocs (h ∷ hs) = length h.2.4 + nlocs hs
+
+-- No name twice: none among those before it (compared as the requests are, H2).
+abbrev pub nd_names : List (List ℕ) → List (List ℕ) → Bool
+nd_names seen [] = true
+nd_names seen (n ∷ ns) = not (in_names seen n) && nd_names (seen ++ [ n ]) ns
+
+-- What a config keeps true: every block good, the names good and never twice.
 abbrev pub good : Cf → Bool
-good s = (not s.2 || path_ok s.1) && (not s.4 || seg_ok s.3) && locs_ok s.7 && leb (length s.7) max_locs && nodup_from [] s.7
+good s = bk_ok s.3 && hs_ok s.4 && (not s.6 || (bk_ok s.5.2 && ltb 0 (length s.5.0) && names_ok s.5.0
+      && cert_ok s.5.3))
+    && nd_names [] (all_names s.4 ++ cond s.6 s.5.0 [])
 
--- No line of a file starts with the word "location" (for conf-plain).
-abbrev pub loc_line : List ℕ → Bool
-loc_line l = eq_bytes (get_or (words l) 0 []) w_location
+-- What an accepted config guarantees (conf-ok).
+abbrev pub conf_good : Cf → Bool
+conf_good s = bk_done s.3 && hs_ok s.4 && nd_names [] (all_names s.4)
 
-abbrev pub noloc : List ℕ → List ℕ → Bool
-noloc [] cur = not (loc_line cur)
-noloc (c ∷ r) cur = cond (eqb c 10) (not (loc_line cur) && noloc r []) (noloc r (cur ++ [ c ]))
+-- No line of a file starts with the word "host" (for conf-nohost).
+abbrev pub host_line : List ℕ → Bool
+host_line l = eq_bytes (get_or (words l) 0 []) w_host_d
+
+abbrev pub nohost : List ℕ → List ℕ → Bool
+nohost [] cur = not (host_line cur)
+nohost (c ∷ r) cur = cond (eqb c 10) (not (host_line cur) && nohost r []) (nohost r (cur ++ [ c ]))
+
 
 -- ---- Numbers in replies ----
 
@@ -549,9 +699,19 @@ conf_reason e = cond (eqb e 1) [ 117, 110, 107, 110, 111, 119, 110, 32, 100, 105
     (cond (eqb e 9) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 112, 114, 101, 102, 105, 120, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115, 44, 32, 119, 105, 116, 104, 111, 117, 116, 32, 37 ]
     (cond (eqb e 10) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 102, 111, 108, 100, 101, 114, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115 ]
     (cond (eqb e 11) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 112, 114, 101, 102, 105, 120, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101 ]
-    (cond (eqb e 12) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 97, 116, 32, 109, 111, 115, 116, 32, 54, 52 ]
+    (cond (eqb e 12) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 111, 111, 32, 109, 97, 110, 121 ]
     (cond (eqb e 13) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 112, 114, 101, 102, 105, 120, 32, 97, 110, 100, 32, 97, 32, 102, 111, 108, 100, 101, 114 ]
-    [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 102, 111, 108, 100, 101, 114, 32, 99, 97, 110, 110, 111, 116, 32, 98, 101, 32, 111, 112, 101, 110, 101, 100 ]))))))))))))
+    (cond (eqb e 14) [ 108, 111, 99, 97, 116, 105, 111, 110, 58, 32, 116, 104, 101, 32, 102, 111, 108, 100, 101, 114, 32, 99, 97, 110, 110, 111, 116, 32, 98, 101, 32, 111, 112, 101, 110, 101, 100 ]
+    (cond (eqb e 15) [ 104, 111, 115, 116, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 97, 32, 110, 97, 109, 101 ]
+    (cond (eqb e 16) [ 104, 111, 115, 116, 58, 32, 97, 32, 110, 97, 109, 101, 32, 105, 115, 32, 108, 101, 116, 116, 101, 114, 115, 44, 32, 100, 105, 103, 105, 116, 115, 44, 32, 39, 45, 39, 32, 97, 110, 100, 32, 39, 46, 39 ]
+    (cond (eqb e 17) [ 104, 111, 115, 116, 58, 32, 110, 97, 109, 101, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101 ]
+    (cond (eqb e 18) [ 104, 111, 115, 116, 58, 32, 116, 111, 111, 32, 109, 97, 110, 121 ]
+    (cond (eqb e 19) [ 104, 111, 115, 116, 58, 32, 116, 104, 101, 32, 115, 105, 116, 101, 32, 104, 97, 115, 32, 110, 111, 32, 114, 111, 111, 116 ]
+    (cond (eqb e 20) [ 104, 111, 115, 116, 58, 32, 116, 104, 101, 32, 115, 105, 116, 101, 39, 115, 32, 114, 111, 111, 116, 32, 99, 97, 110, 110, 111, 116, 32, 98, 101, 32, 111, 112, 101, 110, 101, 100 ]
+    (cond (eqb e 21) [ 99, 101, 114, 116, 58, 32, 111, 110, 108, 121, 32, 105, 110, 32, 97, 32, 104, 111, 115, 116, 32, 115, 105, 116, 101, 59, 32, 116, 104, 101, 32, 100, 101, 102, 97, 117, 108, 116, 32, 115, 105, 116, 101, 39, 115, 32, 105, 115, 32, 47, 99, 101, 114, 116, 115 ]
+    (cond (eqb e 22) [ 99, 101, 114, 116, 58, 32, 116, 104, 101, 32, 102, 111, 108, 100, 101, 114, 32, 105, 115, 32, 97, 110, 32, 97, 98, 115, 111, 108, 117, 116, 101, 32, 112, 97, 116, 104, 32, 111, 102, 32, 112, 108, 97, 105, 110, 32, 110, 97, 109, 101, 115 ]
+    (cond (eqb e 23) [ 99, 101, 114, 116, 58, 32, 116, 104, 101, 32, 102, 105, 108, 101, 115, 32, 99, 97, 110, 110, 111, 116, 32, 98, 101, 32, 114, 101, 97, 100 ]
+    [ 99, 101, 114, 116, 58, 32, 101, 120, 112, 101, 99, 116, 101, 100, 32, 111, 110, 101, 32, 80, 45, 50, 53, 54, 32, 107, 101, 121, 32, 97, 110, 100, 32, 97, 32, 99, 104, 97, 105, 110 ]))))))))))))))))))))))
 
 abbrev pub conf_msg : ℕ → ℕ → List ℕ
 conf_msg e line = [ 114, 97, 116, 116, 108, 101, 46, 99, 111, 110, 102, 58 ] ++ (decs line ++ ([ 58, 32 ] ++ (conf_reason e ++ [ 10 ])))
@@ -562,13 +722,20 @@ conf_msg e line = [ 114, 97, 116, 116, 108, 101, 46, 99, 111, 110, 102, 58 ] ++ 
 abbrev pub site_k : ℕ → Bool
 site_k k = eqb k 0 || eqb k 1 || eqb k 4
 
-abbrev pub site_req : List ℕ → Option (List ℕ × Bool × Bool × List (List ℕ × List ℕ))
-site_req xs = elim (split_head xs) [
+-- The host name a request names (HOSTS-PLAN.md H2): its authority without the port; empty without one.
+-- The request's host name; none or an empty one is the connection's server_name (rhost, H20).
+abbrev pub hname : List (List ℕ) → Option (List ℕ) → List ℕ
+hname ns a = rhost ns (elim a [ None ↦ [] | Some x ↦ host_name x ])
+
+-- With the configured names ns: (path, HEAD, keep, fields, host name).
+abbrev pub site_req : List (List ℕ) → List ℕ → Option (List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ)
+site_req ns xs = elim (split_head xs) [
     None ↦ None
   | Some hb ↦ elim (parse_head hb.0) [
         None ↦ None
-      | Some p ↦ cond (site_k (after_on true p.0 p.1 hb.1))
-          (elim (route_path (target_of p.0)) [ None ↦ None | Some q ↦ Some (q, head_m p.0, keep_with p.0 p.1 hb.1, p.1) ])
+      | Some p ↦ cond (site_k (after_on ns true p.0 p.1 hb.1))
+          (elim (route_path (target_of p.0)) [ None ↦ None
+            | Some q ↦ Some (q, head_m p.0, keep_with ns p.0 p.1 hb.1, p.1, hname ns (named_host p.0 p.1)) ])
           None ] ]
 
 -- ---- A site's reply (D4, D6) ----
@@ -603,8 +770,8 @@ site_head now keep hd fs q sl name inf =
 -- ---- HTTP/2 (D7): the same replies as a Resp, the connection kept ----
 
 -- The path of a request a site answers, as site_req decides it for HTTP/1.1.
-abbrev pub site_route : Req → Option (List ℕ)
-site_route r = cond (site_k (after_req true r)) (route_path r.1) None
+abbrev pub site_route : List (List ℕ) → Req → Option (List ℕ)
+site_route ns r = cond (site_k (after_req ns true r)) (route_path r.1) None
 
 abbrev pub fh_resp : ℕ → Bool → List ℕ → ℕ → ℕ × ℕ × ℕ → List ℕ → ℕ → Resp × ℕ × ℕ
 fh_resp st hd name n r qt lm =
@@ -686,6 +853,75 @@ route root locs q index = cond (not (seg_ok index)) (root, None, false) (elim (m
 -- A location's prefix as tlsweb holds it: its segments.
 abbrev pub psplit : List ℕ → List (List ℕ)
 psplit p = elim (map_path p) [ None ↦ [] | Some m ↦ m.0 ]
+
+-- ---- Host sites (HOSTS-PLAN.md H2, H5) ----
+
+-- A host site as tlsweb holds it: its names (lower case), its root's descriptor, index, locations, cert
+-- folder (empty: the default pair) and the line of its cert line (H9).
+abbrev pub Ht : Type 0
+Ht = List (List ℕ) × ℕ × List ℕ × List Loc × List ℕ × ℕ
+
+-- Some name of ns holds h (as nmatch w: exactly, or as a wildcard).
+abbrev pub nfind : Bool → List (List ℕ) → List ℕ → Bool
+nfind w [] h = false
+nfind w (n ∷ ns) h = nmatch w n h || nfind w ns h
+
+-- The first host site with a name that holds h, and its position from k.
+abbrev pub hpick : Bool → List Ht → List ℕ → Option Ht
+hpick w [] h = None
+hpick w (x ∷ xs) h = cond (nfind w x.0 h) (Some x) (hpick w xs h)
+
+abbrev pub hfind : Bool → List Ht → List ℕ → ℕ → ℕ
+hfind w [] h k = 0
+hfind w (x ∷ xs) h k = cond (nfind w x.0 h) k (hfind w xs h (suc k))
+
+-- The site of h (H2, H16, H17, H19), without its final dot: the host site with an exact name for it, else
+-- the default site for an empty or built-in name, else the host site with a wildcard for it, else the
+-- default site (an unknown name: the 421 check has refused it already).
+abbrev pub pick : List Ht → List ℕ → Option Ht
+pick hs h = elim (hpick false hs (trim_dot h)) [
+    Some x ↦ Some x
+  | None ↦ cond (site_host (trim_dot h)) None (hpick true hs (trim_dot h)) ]
+
+-- The same as a position: None unknown, Some 0 the default site, Some k the k-th host site.
+abbrev pub hlook : List Ht → List ℕ → Option ℕ
+hlook hs h = cond (ltb 0 (hfind false hs (trim_dot h) 1)) (Some (hfind false hs (trim_dot h) 1))
+    (cond (site_host (trim_dot h)) (Some 0)
+      (cond (ltb 0 (hfind true hs (trim_dot h) 1)) (Some (hfind true hs (trim_dot h) 1)) None))
+
+-- route in the site of h: the default site is (root, index, locs).
+abbrev pub hroute : ℕ → List ℕ → List Loc → List Ht → List ℕ → List ℕ → ℕ × Option (List ℕ × List ℕ × Bool) × Bool
+hroute root index locs hs h q = elim (pick hs h) [ None ↦ route root locs q index | Some x ↦ route x.1 x.3 q x.2 ]
+
+-- The names configured for the host sites, which the 421 check takes (H3).
+-- FOLDER/privkey.pem (key) or FOLDER/fullchain.pem as a C string (H10).
+abbrev pub w_privkey : List ℕ
+w_privkey = [ 47, 112, 114, 105, 118, 107, 101, 121, 46, 112, 101, 109 ]
+
+abbrev pub w_fullchain : List ℕ
+w_fullchain = [ 47, 102, 117, 108, 108, 99, 104, 97, 105, 110, 46, 112, 101, 109 ]
+
+abbrev pub cert_file : List ℕ → Bool → List ℕ
+cert_file c key = (c ++ cond key w_privkey w_fullchain) ++ [ 0 ]
+
+abbrev pub ht_names : List Ht → List (List ℕ)
+ht_names [] = []
+ht_names (x ∷ xs) = x.0 ++ ht_names xs
+
+-- The site of a server_name h (HOSTS-PLAN.md H11): its position as hlook gives it, 0 (the default site) for
+-- an unknown name. Its certificate is entry site_ix of tlsweb's lists.
+abbrev pub site_ix : List Ht → List ℕ → ℕ
+site_ix hs h = elim (hlook hs h) [ None ↦ 0 | Some i ↦ i ]
+
+-- The host sites' names as one list, each site closed by an empty name (as allows reads them).
+abbrev pub ht_flat : List Ht → List (List ℕ)
+ht_flat [] = []
+ht_flat (x ∷ xs) = x.0 ++ ([] ∷ ht_flat xs)
+
+-- The hosts a connection may ask for, by its server_name (H12), as allows takes them: a tag, empty without
+-- a server_name, else the server_name; then the host sites' names.
+abbrev pub sview : List Ht → Option (List ℕ) → List (List ℕ)
+sview hs s = elim s [ None ↦ [] | Some n ↦ n ] ∷ ht_flat hs
 
 -- What the lookup found, a folder when q is a location's prefix itself.
 abbrev pub sinf : Bool → Info → Info

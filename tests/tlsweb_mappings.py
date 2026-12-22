@@ -122,13 +122,13 @@ try:
 finally:
     srv.kill(); srv.wait()
 
-# 64 locations start; a 65th is refused with its line.
-for i in range(65): os.makedirs("/srv/m/%d" % i, exist_ok=True)
-conf("root /srv/site\n" + "".join("location /m%d /srv/m/%d\n" % (i, i) for i in range(64)))
+# No cap on locations (HOSTS-PLAN.md H18): 200 locations start and the last one answers.
+for i in range(200): os.makedirs("/srv/m/%d" % i, exist_ok=True)
+conf("root /srv/site\n" + "".join("location /m%d /srv/m/%d\n" % (i, i) for i in range(200)))
 srv = subprocess.Popen([BIN])
 try:
-    r = ask(get(b"/m63/"))
-    check("64 locations start", code(r) in (b"404",) and srv.poll() is None, head_of(r))
+    r = ask(get(b"/m199/"))
+    check("200 locations start", code(r) in (b"404",) and srv.poll() is None, head_of(r))
 finally:
     srv.kill(); srv.wait()
 
@@ -138,7 +138,6 @@ def refused(name, text, line, reason):
     want = ("rattle.conf:%d: %s" % (line, reason)).encode()
     check("refused config: " + name, p.returncode == 27 and want in p.stderr, p.stderr)
 
-refused("65 locations", "root /srv/site\n" + "".join("location /m%d /srv/m/%d\n" % (i, i) for i in range(65)), 66, "location: at most 64")
 refused("prefix twice", "root /srv/site\nlocation /docs /srv/docs\nlocation /docs /srv/api\n", 3, "location: prefix given twice")
 refused("folder does not open", "root /srv/site\nlocation /docs /srv/docs\n\nlocation /m /srv/missing\n", 4, "location: the folder cannot be opened")
 refused("folder is a file", "root /srv/site\nlocation /m /srv/outside.txt\n", 2, "location: the folder cannot be opened")
