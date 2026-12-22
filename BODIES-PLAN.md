@@ -186,7 +186,7 @@ is too slow is ended (B-2).
   instead of keeping it: the trace model (`Ans`, `InOrder`) then has one streamed request per
   connection at most, at its end, so the order proofs stay those of the buffered path. Keep-alive after
   a streamed body is left for the FastCGI handler, which will need it.
-- **D19. Between events, a paused slot may hold a whole record (owner).** `Calm` (the slot invariant
+- **D19. Between events, a paused slot may hold a whole record (decided by the owner, 2026-12-22).** `Calm` (the slot invariant
   between events) no longer says the inbox holds no whole record: a paused sink keeps one there, which
   is what stops the socket. Every path that reads (`more`, `again`, `hangup`) still requires no whole
   record waiting, so the inbox stays one record and one read past it. `serve` takes a waiting record
@@ -253,9 +253,9 @@ is too slow is ended (B-2).
     now also says it never ends waiting in the HTTP/2 state (result 3, tag 8), which `stage` needs for T-038;
     the trials, the three verdicts, `./check.sh` (301) and the 39 controls whose anchors the merge moved
     (`logs/controls-merge2`: all refused, two older ones only by a renamed proof field) pass again.
-- **Still open:** B-3; D19 below.
+- **Still open:** B-3.
 - **Decided by the owner (2026-12-21):** D15, D16 (204 for PUT included), D18, and `stream_max` fixed at 64 MiB.
 
 ## Open questions for the owner
 
-- D19: `Calm` without the no-whole-record conjunct (the price of stopping the socket).
+None. The owner accepted D19 on 2026-12-22.
