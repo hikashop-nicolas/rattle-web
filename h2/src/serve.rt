@@ -1236,11 +1236,10 @@ fn r_fields(st: &[u8], fs: &[Fld]) -> Vec<Fld>
     lfields(out, fs)
 }
 
-// The host's reply r on stream s, src.2 bytes of the file to follow (HEADERS alone, the file waits for
-// the windows); with none, as answer.
+// The host's reply r on stream s, with no file to follow: as answer.
 #[total]
-pub fn fanswer(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>), src: Fsrc) -> (Vec<u8>, Conn)
-    ensures { result ≡ S.rb (S.fanswer c s r src) }
+fn say(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>)) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.answer c s r) }
 {
     let fs = r_fields(r.0.as_slice(), r.2.as_slice());
     let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
@@ -1250,13 +1249,34 @@ pub fn fanswer(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>), src:
     if b.len() > MAX_FRAME {
         return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
     }
+    if r.3.len() == 0 {
+        return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp, fz));
+    }
+    let mut p2 = p;
+    p2.push((s, r.3));
+    (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz))
+}
+
+// The host's reply r on stream s, src.2 bytes of the file to follow (HEADERS alone, the file waits for
+// the windows); with none, as answer, and its content goes at once: the client may send nothing more.
+#[total]
+pub fn fanswer(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>), src: Fsrc) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.fanswer c s r src) }
+{
     if src.2 == 0 {
-        if r.3.len() == 0 {
-            return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp, fz));
-        }
-        let mut p2 = p;
-        p2.push((s, r.3));
-        return (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz));
+        let (o, c2) = say(c, s, r);
+        let mut out = o;
+        let (o2, c3) = pump(c2);
+        out.extend_from_copies(o2.as_slice());
+        return (out, c3);
+    }
+    let fs = r_fields(r.0.as_slice(), r.2.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    if b.len() > MAX_FRAME {
+        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
     }
     let f2 = add_fp(&e, fz, (s, src));
     (headers_frame(s, false, b.as_slice()), (e, q, p, enc, false, seen, t0, top, hp, f2))

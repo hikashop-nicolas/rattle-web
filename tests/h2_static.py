@@ -4,7 +4,7 @@ and nghttp, several files on one connection, a large file through small windows,
 Writes /config/rattle.conf and a site under /srv, so run it only in a throwaway container, as release.sh does:
   docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-h2tools:local python3 /t/tests/h2_static.py /t/out/tlsweb
 """
-import hashlib, os, re, shutil, subprocess, sys, time, socket
+import hashlib, os, re, shutil, ssl, struct, subprocess, sys, time, socket
 
 BIN = sys.argv[1]
 ROOT = "/srv/site"
@@ -45,6 +45,39 @@ def curl(path, *args):
     body = open("/tmp/body", "rb").read() if os.path.exists("/tmp/body") else b""
     if os.path.exists("/tmp/body"): os.remove("/tmp/body")
     return (m.group(1) if m else "none:" + lines[0]), hd, body
+
+def frame(ty, fl, s, p=b""): return len(p).to_bytes(3, "big") + bytes([ty, fl]) + s.to_bytes(4, "big") + p
+
+class Alone:
+    """An HTTP/2 connection that sends nothing but what a test asks for (curl and nghttp always send more)."""
+    def __init__(self, window=65535):
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE; c.set_alpn_protocols(["h2"])
+        self.t = c.wrap_socket(socket.create_connection(("127.0.0.1", 8443), timeout=5)); self.buf = b""
+        self.t.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, struct.pack(">HI", 4, window)) + frame(4, 1, 0))
+        self.read(lambda f: f[0] == 4 and f[1] & 1)
+    def get(self, s, path, *extra):
+        lit = lambda b: bytes([len(b)]) + b
+        b = b"\x82\x87\x04" + lit(path) + b"\x01" + lit(b"localhost")
+        for n, v in extra: b += b"\x00" + lit(n) + lit(v)
+        self.t.sendall(frame(1, 5, s, b))
+    def read(self, last, wait=3):
+        """Frames (type, flags, stream, payload) up to one that last takes, or what came in wait seconds."""
+        out, end = [], time.time() + wait
+        while time.time() < end:
+            while len(self.buf) >= 9 and len(self.buf) >= 9 + int.from_bytes(self.buf[:3], "big"):
+                n = int.from_bytes(self.buf[:3], "big"); h = self.buf
+                out.append((h[3], h[4], int.from_bytes(h[5:9], "big"), h[9:9 + n])); self.buf = h[9 + n:]
+                if last(out[-1]): return out
+            self.t.settimeout(max(.01, end - time.time()))
+            try: d = self.t.recv(65536)
+            except (TimeoutError, socket.timeout): break
+            if not d: break
+            self.buf += d
+        return out
+    def reply(self, s, wait=3):
+        """(headers seen, body, ended) of stream s, with no frame sent meanwhile."""
+        fs = [f for f in self.read(lambda f: f[2] == s and f[1] & 1, wait) if f[2] == s]
+        return sum(f[0] == 1 for f in fs), b"".join(f[3] for f in fs if f[0] == 0), bool(fs) and bool(fs[-1][1] & 1)
 
 srv = subprocess.Popen([BIN])
 try:
@@ -87,6 +120,20 @@ try:
     for a in ["/../outside.txt", "/%2e%2e/outside.txt", "/docs/%2e%2e/index.html", "/.env", "/out.txt", "/docs%2findex.html", "//index.html"]:
         st, hd, b = curl(a, "--path-as-is")
         check("refused " + a, st in ("400", "404") and b"outside" not in b and b"SECRET" not in b, st)
+    # The site's own replies end without another frame from the client.
+    a = Alone()
+    for s, name, path, extra in [(1, "404", b"/missing", ()), (3, "403", b"/fifo", ()), (5, "416", b"/big.bin", ((b"range", b"bytes=300000-"),))]:
+        a.get(s, path, *extra)
+        h, b, end = a.reply(s)
+        check(name + " whole with no further frame", h == 1 and len(b) > 0 and end, (h, b, end))
+    a = Alone(window=5)
+    a.get(1, b"/missing")
+    fs = a.read(lambda f: f[0] == 0)
+    first = b"".join(f[3] for f in fs if f[0] == 0)
+    check("404 through a 5-byte window: 5 bytes first", len(first) == 5 and not fs[-1][1] & 1, fs)
+    a.t.sendall(frame(8, 0, 1, struct.pack(">I", 1000)))
+    h, b, end = a.reply(1)
+    check("then the rest", end and first + b == curl("/missing")[2], (first, b, end))
     # Several files on one connection, at once.
     p = subprocess.run(["nghttp", "-n", "-s", URL + "/big.bin", URL + "/style.css", URL + "/app.js", URL + "/docs/", URL + "/missing"],
                        capture_output=True, timeout=60)
