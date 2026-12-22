@@ -695,7 +695,7 @@ All as recommended (O13 during P5):
     20 s of PHP are given back once. The build before fails the first, the second and the last of these. The part takes 80 s beside
     `places`, which takes as long. Eleven new controls, each refused by a proof.
 - 2026-12-22: P6, controls, matrix rows and release evidence.
-  - Controls: 115 new, 1262 in all. Until now most mutated the code, which shows only that the code is its spec; `prefix@NAME`
+  - Controls: 114 new, 1261 in all. Until now most mutated the code, which shows only that the code is its spec; `prefix@NAME`
     mutates a spec and is refused only when the proof of NAME, a theorem of the goals or a lemma that carries it, is
     what fails. One control had survived on main (what epoll watches when a slot starts to write): `on_event` now says it
     (`Watched`), with no change of code.
