@@ -111,7 +111,7 @@ before G1 and G2), all triaged. RFC sections are from RFC 9110 (semantics) and R
 | L7 | Content-Length in a trailer | `chunk-trailer-cl` | gunicorn 400 | 9110 6.5.1: framing fields are not used from trailers. We ignore it. The content is the 5 chunked bytes, as nginx, Go and hyper read it |
 | L8 | Empty Host | `host-empty` | nginx and Apache 400; Go drops the field | 9112 3.2: an empty Host when the target has no authority. Known from the first run |
 | L9 | Host with an empty port, `a:` | `host-empty-port` | Apache 400 (nginx drops the colon, R2) | 9110 7.2 `uri-host [ ":" port ]` with RFC 3986 3.2.3 `port = *DIGIT`: an empty port is valid |
-| L10 | Expect read as a list (G1): 100-continue on two lines, or an empty `Expect:` | `expect-100-dup`, `expect-empty` | two lines: nginx 400, Apache 417. Empty: gunicorn 417. Go and hyper accept both | 9110 10.1.1: 417 is for a member other than 100-continue; 5.3: field lines combine into one list; 5.6.1.2: empty members are ignored |
+| L10 | Expect read as a list (G1): 100-continue on two lines, or an empty `Expect:` | `expect-100-dup`, `expect-empty` | two lines: nginx 400 (Apache sends nothing, R4). Empty: gunicorn 417. Go and hyper accept both, Apache an empty one | 9110 10.1.1: 417 is for a member other than 100-continue; 5.3: field lines combine into one list; 5.6.1.2: empty members are ignored |
 
 ### Reference quirks
 
@@ -120,7 +120,7 @@ before G1 and G2), all triaged. RFC sections are from RFC 9110 (semantics) and R
 | R1 | A reference accepts bytes outside the grammar that we and the others refuse: nginx with a trailer line without a colon, gunicorn with an LF inside a chunk extension | `chunk-trailer-bad`, `chunk-ext-lf` |
 | R2 | A reference rewrites what it passes on, so the echoed request differs though the framing agrees. nginx lower-cases Host, cuts `:` and a final dot, keeps trailing whitespace in values, drops names with `_`, and passes an absolute-form target's authority as Host. Apache also drops names with `_` and takes Host from the target. nginx and gunicorn pass only the path of an absolute-form target, gunicorn drops names with `_`, and Go drops an empty Host | `host-upper`, `host-empty-port`, `host-trailing-dot`, `ws-value-trailing`, `name-underscore`, `line-absolute-form`, `line-absolute-other-host` |
 | R3 | CONNECT: nginx 405, gunicorn and Go rewrite the target, hyper sends nothing. We echo `a:443` (authority-form, 9112 3.2.3) | `line-connect` |
-| R4 | Apache sends nothing within the timeout for `OPTIONS *` and for `HTTP/1.2` (its PHP backend has no script for `*`; 1.2 goes unanswered) | `line-asterisk`, `line-version-12` |
+| R4 | Apache sends nothing within the timeout for `OPTIONS *`, for `HTTP/1.2` and for 100-continue on two Expect lines (its PHP backend has no script for `*`; the others go unanswered). Garden counts silence against a refusal as agreement, so the third showed only once we accepted it (G1) | `line-asterisk`, `line-version-12`, `expect-100-dup` |
 
 ### Decided by the owner (BODIES-PLAN.md G1 and G2, 2026-12-22)
 

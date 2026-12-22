@@ -275,8 +275,9 @@ server refuses or every server reads the same content); the owner took both reco
   100 (Continue) when 100-continue is a member and nothing else is. Before, we answered 417 to
   two `Expect: 100-continue` lines and to an empty `Expect:`. RFC 9110 10.1.1 allows 417 only for a
   member other than 100-continue, and 5.6.1.2 drops empty list elements, so neither case has such a
-  member. gunicorn, Go and hyper accept two lines (nginx 400, Apache 417 as we do). nginx, Apache, Go
-  and hyper accept an empty one (gunicorn 417, as we do). Options: (a) keep 417, simple and safe, and
+  member. gunicorn, Go and hyper accept two lines (nginx 400; Apache sends nothing, which Garden
+  counted as agreeing with our 417). nginx, Apache, Go and hyper accept an empty one (gunicorn 417, as
+  we do). Options: (a) keep 417, simple and safe, and
   document it; (b) read Expect as a list: no members means no expectation, only `100-continue` members
   mean 100-continue, anything else 417. (b) changes `expect_bad`, `expects`, their specs and the 417
   and 100 proofs (`expect_bad`, `cont`, `reads`). Recommendation: (b), since it is what the RFC grammar
