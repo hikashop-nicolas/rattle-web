@@ -415,6 +415,14 @@ def dispatch(web):
     e = json.loads(text("/env.php", method="POST", body=b"abc", extra="Content-Type: text/x\r\n"))
     check("CONTENT_TYPE and CONTENT_LENGTH with content", (e.get("CONTENT_TYPE"), e.get("CONTENT_LENGTH")) == ("text/x", "3"), (e.get("CONTENT_TYPE"), e.get("CONTENT_LENGTH")))
 
+    # Requests one after the other on one connection: a small write that waits for the client's ACK takes 40 ms.
+    for path in ("/hello.php", "/style.css"):
+        took = []
+        with dial() as t:
+            for _ in range(30):
+                at = time.time(); t.sendall(req(path)); r = Reply(t); took.append(time.time() - at)
+        check(f"30 small replies of {path} without a wait", r.code == 200 and sorted(took)[15] < .02, f"median {sorted(took)[15] * 1000:.1f} ms")
+
 
 def bodies(web):
     for n in (0, 1, 16383, 16384, 16385, 1 << 20, 8 << 20):

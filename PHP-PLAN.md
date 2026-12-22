@@ -503,6 +503,26 @@ All as recommended (O13 during P5):
   again, over HTTP/1.1 and HTTP/2, as now; (b) a theorem that `dispatch` of the script's segments followed by PATH_INFO's gives the same split.
   Recommended: (a), and (b) if the owner wants the row proved.
 
+## Open decisions from P7 (2026-12-22)
+
+- **O20. Raw `[ ] | \ ^ ` { }` in a query.** The target's grammar is RFC 3986's (`target_char`, http/specs/Lib.antt), where these are only
+  allowed percent-encoded, so `?filter[category_id]=2` is a 400 on every site, over both protocols, before dispatch. Browsers send
+  them raw in a query (WHATWG URL, query percent-encode set), and pages of both applications have such links: WordPress's media
+  list (`&media[]=15`, Detach), the counters of Joomla's category list, Joomla's API (`?page[limit]=2`). nginx passes them on.
+  Recommended: accept these eight in the query only, for every site, and pass them to PHP as received; the path stays strict, and
+  so do space, controls, `"`, `<`, `>` and `#` anywhere. It is a stated step away from RFC 3986 (RFC 9112 3.2 says a server
+  SHOULD answer an invalid request-line with 400), and changes what the live site answers for such a query.
+- **O21. More content types.** `woff`, `ttf`, `eot`, `avif`, `mp4`, `webm`, `mp3`, `xml`, `zip` and the like are
+  `application/octet-stream` with `nosniff`. Recommended: add the common media, font and archive types to `ctype_of`.
+- **O22. `SERVER_SOFTWARE`.** WordPress offers clean addresses among its ready-made permalink choices only for servers it knows
+  by name (nginx, Apache, Caddy, IIS). Recommended: keep `rattle-web` (D11) rather than claim to be another server; the
+  README of the rig says what to do (a custom structure, or the filter `got_url_rewrite`).
+- **O23. Many small flushed pieces.** Since TCP_NODELAY each piece PHP flushes leaves in its own packet over HTTP/1.1: a script
+  that flushes 2,000 pieces of 100 bytes went from 51 to 53 replies a second to 34 to 35 (4 connections, demos box), at 37 ms of
+  CPU a reply instead of 24; over HTTP/2 nothing changed. Pages that flush a few times do not notice. Idea for later: put
+  the pieces already waiting on the FastCGI socket into one record and one write, never waiting for more. The head and the
+  body of a small reply in one write is the same kind of gain.
+
 ## Progress
 
 - 2026-12-21: plan drafted (branch plan/php-fastcgi), against `site/hosts` (plan drafted, no code yet)
@@ -710,3 +730,15 @@ All as recommended (O13 during P5):
   - `release.sh` now builds `fcgiprobe` and requires `tests/fcgi_fpm.py` (FCGI-PLAN.md O-4), and requires the HTTP/2 file, mapping and
     host suites and the SNI suite, which ran only if present. The PHP suites call from an address that is not the server's.
   - Contracts: `on_event` stronger, none weaker. No assumption added.
+- 2026-12-22: P7, WordPress 7.2 and Joomla 6.2.2 behind tlsweb on the rig (branch php/p7-rig).
+  - `rigs/php/slot/php.conf` has both sites, and `./rig.sh up` puts tlsweb in the slot. `./rig.sh accept` (158 requests over each protocol against
+    nginx) passes: 121 replies are the same, 37 differ only as `rigs/php/known.py` lists, each rule with its decision; any other difference, or a
+    rule no case needs, fails. tlsweb over HTTP/1.1 against itself over HTTP/2: 0. The broken nginx is still caught (89 cases), and so is
+    tlsweb without its `front` lines (88).
+  - `./rig.sh browser slot`: Chromium logs in, publishes, uploads and reads on both sites over both protocols. Two steps fail, both for O20.
+  - Found with the rig, fixed on main: the last small write of an HTTP/1.1 reply waited for the client's delayed ACK (`HTTP-PLAN.md`, TCP_NODELAY).
+    A one-line script with 8 connections went from about 180 req/s to about 7500. Two checks in `tests/tlsweb_php.py` that the build before fails.
+  - Benchmark (rigs/php/README.md): a one-line script 8012 req/s over HTTP/1.1 and 9712 over HTTP/2, nginx 8774 and 9889; WordPress's home page 26.7
+    and 26.6, nginx 27.5 and 26.7. Static files over HTTP/2 against 21a9025, before O14, three alternating runs each: 1 KB 14922 req/s against
+    15132, 59 KB 541 against 557, 1 % and 3 % less, runs of one build being up to 4 % apart.
+  - What the applications need and tlsweb lacks is listed in the rig's README. Open: O20 to O23.
