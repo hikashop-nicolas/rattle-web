@@ -233,3 +233,15 @@ O1 to O10, each decided as recommended: (a) in all ten.
     is the oldest replaces it.
   - Tested, not proved: that a PING does not make an HTTP/2 connection younger, and that the server makes room before it accepts.
   - `tests/tlsweb_share.py`, 20 checks. `tests/tlsweb_cost.py` now connects from eight addresses. 19 negative controls.
+- 2026-12-23: phase 2 done: the three lines are read (`http/specs/Access.antt`, `http/specs/Extra.antt`), and the code equals its specification.
+  - They have no effect yet, so tlsweb still refuses them at start as "not supported yet". `allow` and `deny` open with phase 3, `header` with phase 4, each with its part of `docs/config.md`:
+    a `deny` that is taken and does nothing would be worse than none.
+  - `rules-conf-ok` (`http/proofs/Lines.antt`): in every site of an accepted file the paths are safe, no range has a bit after its prefix, no path has two keys, every field is a token
+    that is not the server's, with a printable value, given once for one place, and all fit in 8192 bytes. Worked examples beside it.
+  - Decided while writing:
+    - the final `/` of a path says nothing here: `deny /x` also refuses `/x/`, and the two are the same key. For redirects they differ, but a rule that `/x/` walks around would be a trap;
+    - an octet with a zero before it (`010.0.0.1`) is refused: some programs read it as octal;
+    - `header NAME` and `header /* NAME` are the same place;
+    - an extension is letters and digits, and `*.svg` and `*.SVG` are the same;
+    - each field counts 8 bytes more than its name and value towards H6's 8192, which is what it costs at most on the wire, so that many tiny fields cannot outgrow a frame.
+  - `tests/access_lines.py`: 202 good and bad lines, run on a build that takes them; it joins the suites with phase 3. 28 negative controls.
