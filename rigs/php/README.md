@@ -238,7 +238,7 @@ The state on 2026-12-23, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites
 and HTTP/2, for visitors and in the admin.** Links with a raw `[` or `]` in their query, which both admins have,
 work since O20 (PHP-PLAN.md).
 
-`./rig.sh accept`: 158 requests over each protocol; 121 replies are the same as nginx's, 37 differ only
+`./rig.sh accept`: 158 requests over each protocol; 122 replies are the same as nginx's, 36 differ only
 as `known.py` allows, `slot@h1 vs slot@h2` is 0.
 
 | Rule | Cases | What differs, and why |
@@ -264,9 +264,9 @@ and its thumbnails, the published post, the REST API with an application passwor
 article (TinyMCE), the media manager and the Web Services API at both addresses. Any reply of 400 or more, failed
 request or script error that a step does not expect is a failure.
 
-On 2026-12-22 every step passes on `nginx-a` over both protocols. On the slot, two fail, both for O20: WordPress's
-Detach link in the media list (`upload.php?...&media[]=15`) and the counters of Joomla's category list
-(`?option=com_content&filter[category_id]=2`).
+On 2026-12-22 every step passed on `nginx-a`, and on 2026-12-23 every step passes on the slot, over both protocols. Before O20
+two failed there: WordPress's Detach link in the media list (`upload.php?...&media[]=15`) and the counters of Joomla's
+category list (`?option=com_content&filter[category_id]=2`).
 
 ### Needed by the applications
 

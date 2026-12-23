@@ -757,4 +757,5 @@ O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
   - O20 and O21 are in the code; both change what a site without PHP answers. Theorems and types: see the decisions above.
   - `target_chars` accepts more than before, which is O20 itself. No other contract changed and no assumption added.
   - Row M-015 of `conformance/requirements.md` (400 for an invalid request-line, a SHOULD) goes from Proved to Excluded, for O20.
-  - `rigs/php/known.py` has no rule for O20 any more.
+  - `rigs/php/known.py` has no rule for O20 any more: `./rig.sh accept` passes, 122 replies the same as nginx's and 36 with only listed
+    differences, and `./rig.sh browser slot` has no failed step over either protocol. `./release.sh` passes.
