@@ -144,7 +144,9 @@ without a default `root`.
   an index (no listings).
 - Missing: 404. Not a regular file (a FIFO, a device): 403. Unreadable: 403.
 - Content-Type by extension (html, htm, css, js, mjs, json, svg, png, jpg, jpeg, gif, webp, ico, txt,
-  pdf, woff2, wasm; anything else application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
+  pdf, woff2, wasm; images avif, bmp, heic; fonts woff, ttf, otf, eot; video mp4, m4v, webm, ogv, mov, mpg, mpeg; audio mp3,
+  m4a, aac, ogg, oga, opus, wav, flac; archives zip, gz, tar, 7z, rar; documents doc, xls, ppt, docx, xlsx, pptx, odt, ods, odp;
+  xml, csv, vtt, map, webmanifest; anything else, xhtml and xsl included, application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
   size and modification time, so 304, 206 and 416 work per file; HSTS on every reply.
 - Locations: the request's path is decoded and split into segments first (the rules above), then the
   location whose prefix is made of the path's first whole segments, with the most segments, serves the

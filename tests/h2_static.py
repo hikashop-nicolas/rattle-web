@@ -26,6 +26,22 @@ os.symlink("/srv/outside.txt", ROOT + "/out.txt")
 big = os.urandom(300_000)
 write(ROOT + "/big.bin", big)
 os.mkfifo(ROOT + "/fifo")
+# Extensions and their types (PHP-PLAN.md O21); the last ones stay downloads: a browser would run them.
+TYPES = [
+    ("avif", "image/avif"), ("bmp", "image/bmp"), ("heic", "image/heic"), ("woff", "font/woff"),
+    ("ttf", "font/ttf"), ("otf", "font/otf"), ("eot", "application/vnd.ms-fontobject"), ("mp4", "video/mp4"),
+    ("m4v", "video/mp4"), ("webm", "video/webm"), ("ogv", "video/ogg"), ("mov", "video/quicktime"),
+    ("mpg", "video/mpeg"), ("mpeg", "video/mpeg"), ("mp3", "audio/mpeg"), ("m4a", "audio/mp4"),
+    ("aac", "audio/aac"), ("ogg", "audio/ogg"), ("oga", "audio/ogg"), ("opus", "audio/ogg"),
+    ("wav", "audio/wav"), ("flac", "audio/flac"), ("zip", "application/zip"), ("gz", "application/gzip"),
+    ("tar", "application/x-tar"), ("7z", "application/x-7z-compressed"), ("rar", "application/vnd.rar"), ("xml", "text/xml"),
+    ("csv", "text/csv; charset=utf-8"), ("vtt", "text/vtt; charset=utf-8"), ("map", "application/json"), ("webmanifest", "application/manifest+json"),
+    ("doc", "application/msword"), ("xls", "application/vnd.ms-excel"), ("ppt", "application/vnd.ms-powerpoint"), ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("odt", "application/vnd.oasis.opendocument.text"), ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+    ("svg", "image/svg+xml"), ("woff2", "font/woff2"), ("WOFF", "font/woff"),
+    ("xhtml", "application/octet-stream"), ("xht", "application/octet-stream"), ("xsl", "application/octet-stream"), ("shtml", "application/octet-stream"), ("swf", "application/octet-stream")]
+for x, _ in TYPES: write(ROOT + "/types/t." + x, b"x\n")
 write("/config/rattle.conf", b"root /srv/site\nindex index.html\n")
 
 fail = 0
@@ -92,6 +108,9 @@ try:
     check("validators", et is not None and lm is not None, hd)
     st, hd, b = curl("/style.css")
     check("type text/css", st == "200" and hd.get("content-type") == "text/css; charset=utf-8" and b == b"body{}\n", (st, hd))
+    for x, ct in TYPES:
+        st, hd, b = curl("/types/t." + x)
+        check("type of ." + x, (st, hd.get("content-type"), hd.get("x-content-type-options")) == ("200", ct, "nosniff"), (st, hd))
     st, hd, b = curl("/docs/")
     check("index of a folder", st == "200" and b == b"<p>docs</p>\n", st)
     st, hd, b = curl("/docs")
