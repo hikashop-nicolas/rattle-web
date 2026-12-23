@@ -45,6 +45,18 @@ fn own(g: G, s: usize, t: u64, hd: bool, n: usize) -> (Vec<u8>, G)
     (out, g2)
 }
 
+// The redirect m on stream s, at clock reading t (REDIRECTS-PLAN.md R13).
+#[total]
+fn told(g: G, s: usize, t: u64, hd: bool, m: &(usize, Vec<u8>)) -> (Vec<u8>, G)
+    ensures { result ≡ specs.owned2 g s (specs.moved_resp t hd m.now.0 m.now.1) specs.no_src }
+{
+    let (o, g1) = h2::serve::pdrop(g, s);
+    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::moved_resp(t, hd, m.0, m.1.as_slice()), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let mut out = o;
+    out.extend_from_copies(o2.as_slice());
+    (out, g2)
+}
+
 // It failed: the server's own reply n before PHP's head, RST_STREAM after it (D24).
 #[never_panics]
 fn broke(g: G, h: Hup, n: usize) -> (Vec<u8>, G, Hup, bool)
@@ -329,13 +341,27 @@ type Want = (usize, Vec<u8>, bool, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
 #[total]
 pub fn brief_of(site: &Site, w: &Want) -> Option<http::plan::Brief>
     ensures {
-        elim result [ None ↦ (b : specs.Brief) → specs.Mine2 site.now w.now b → ⊥ | Some b ↦ specs.Mine2 site.now w.now b ]
+        elim result [ None ↦ (b : specs.Brief) → specs.Briefed2 site.now w.now b → ⊥ | Some b ↦ specs.Briefed2 site.now w.now b ]
     }
 {
     if site.0 == 0 { return None; }
     if http::php::plains(site.4.0.as_slice()) { return None; }
     let b = http::plan::h2_brief(site.3.as_slice(), w.3.as_slice(), w.4.as_slice());
     if http::plan::mine(site.4.0.as_slice(), &b) { b } else { None }
+}
+
+// The redirect its site has for it (REDIRECTS-PLAN.md R7).
+#[total]
+fn moved_of(site: &Site, w: &Want) -> Option<(usize, Vec<u8>)>
+    ensures {
+        elim result [ None ↦ specs.Stays2 site.now w.now | Some m ↦ (b : specs.Brief) × specs.Briefed2 site.now w.now b × (specs.moves site.now b ≡ Some m) ]
+    }
+{
+    if !http::plan::moving(site.4.0.as_slice()) { return None; }
+    match brief_of(site, w) {
+        None => None,
+        Some(b) => crate::plan::moves(&site.4.0, &b),
+    }
 }
 
 // Its lookups, and where it goes (D7, D8).
@@ -379,10 +405,24 @@ fn plain(g: G, s: usize, t: u64, options: bool) -> (Vec<u8>, G)
 
 type Put = (Vec<u8>, G, Option<Hup>, Option<Hold>);
 
+// A redirect needs neither a lookup nor a place, nor its content (REDIRECTS-PLAN.md R7, R10).
+#[never_panics]
+fn moved(site: &Site, g: G, h: Hold, m: &(usize, Vec<u8>), room: bool) -> Put
+    requires { (g.0.0 ≢ 3) × (b : specs.Brief) × specs.Briefed2 site.now h.0 b × (specs.moves site.now b ≡ Some m.now) }
+    always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
+    ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
+    ensures { (result.2 ≡ None) × (result.3 ≡ None) }
+{
+    let (w, l) = h;
+    let t = crate::tick();
+    let (o, g2) = told(g, w.0, t, w.2, m);
+    (o, g2, None, None)
+}
+
 // The server's own reply for one that could not go on (503 when it waited too long, D28; 500).
 #[never_panics]
 fn turned_down(site: &Site, g: G, h: Hold, k: usize, room: bool) -> Put
-    requires { (g.0.0 ≢ 3) × ((k ≡ 503) ⊎ ((k ≡ 500) × ((b : specs.Brief) → specs.Mine2 site.now h.0 b → ⊥)) ⊎ ((k ≡ 411) × (specs.too_big g h.0 ≡ true))) }
+    requires { (g.0.0 ≢ 3) × ((k ≡ 503) ⊎ ((k ≡ 500) × ((b : specs.Brief) → specs.Briefed2 site.now h.0 b → ⊥)) ⊎ ((k ≡ 411) × (specs.too_big g h.0 ≡ true))) × specs.Stays2 site.now h.0 }
     always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
     ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
     ensures { (result.2 ≡ None) × (result.3 ≡ None) }
@@ -396,7 +436,7 @@ fn turned_down(site: &Site, g: G, h: Hold, k: usize, room: bool) -> Put
 // One that waits, looked at: it goes where its lookups say, or waits on (D28); late: it waited too long.
 #[never_panics]
 fn place(site: &Site, peer: &[u8], local: &[u8], g: G, h: Hold, now: u64, room: bool) -> Put
-    requires { (g.0.0 ≢ 3) × (specs.known g h.0 ≡ true) }
+    requires { (g.0.0 ≢ 3) × (specs.known g h.0 ≡ true) × specs.Stays2 site.now h.0 }
     always io { specs.Own (specs.PlacedPart site.now io.old g h room) io.log }
     ensures io { specs.Placed site.now io.old g h room io.new result.0 result.1 result.2 result.3 }
     ensures { elim result.2 [ None ↦ ⊤ | Some u ↦ (room ≡ true) × (P.okay u.1.2 ≡ true) ] }
@@ -487,12 +527,16 @@ fn seat(site: &Site, peer: &[u8], local: &[u8], g: G, h: Hold, now: u64, room: b
     ensures bound { elim result.2 [ None ↦ ⊤ | Some u ↦ (now < 2 ^ 63) → u.4.0 ≤ now + 60 ] }
 {
     let (w, l) = h;
+    if !h2::serve::can_send(&g, w.0) {
+        let (o, g2) = h2::serve::pdrop(g, w.0);
+        return (o, g2, None, None);
+    }
+    match moved_of(site, &w) {
+        None => {}
+        Some(m) => return moved(site, g, (w, l), &m, room),
+    }
     let big = too_big(&g, &w);
     if big || coming(&g, &w) {
-        if !h2::serve::can_send(&g, w.0) {
-            let (o, g2) = h2::serve::pdrop(g, w.0);
-            return (o, g2, None, None);
-        }
         if !big { return (Vec::new(), g, None, Some((w, l))); }
         return turned_down(site, g, (w, l), 411, room);
     }
@@ -545,7 +589,7 @@ fn still(g: &G, w: &Want) -> bool
 
 // Whether a pass over those that wait can do anything: one was not looked up yet or waited too long, or has a place.
 #[total]
-pub fn due_now(k: &crate::Conn, now: u64, room: bool) -> bool
+pub fn due_now(k: &crate::Conn, site: &Site, now: u64, room: bool) -> bool
 {
     if k.tag != 4 || k.h2.0.0 == 3 || k.ph.1.len() == 0 { return false; }
     let room = room && k.ph.0.len() < 4;
@@ -553,7 +597,7 @@ pub fn due_now(k: &crate::Conn, now: u64, room: bool) -> bool
     while let Some((h, tail)) = rest.split_first() {
         if h.1.1 {
             if room || h.1.0 < now { return true; }
-        } else if !still(&k.h2, &h.0) {
+        } else if !still(&k.h2, &h.0) || moved_of(site, &h.0).is_some() {
             return true;
         }
         rest = tail;
