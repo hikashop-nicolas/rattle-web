@@ -386,14 +386,15 @@ later work, O8 (a).
   - (b) Any small file with an allowed name, as nginx. Easier to try out; what is in the folder is public.
   - *Recommended: (a).*
 
-## Open decision
+## Settled after the plan
 
 - **O9. tlsweb reads P-256 keys only, and says nothing when it gets another kind** (exit code 25, no text). Found with certbot 5.12, whose own choice is now P-384: whoever follows certbot's
   manual gets a certificate tlsweb does not start with. `docs/config.md` names the option to give (`--elliptic-curve secp256r1`).
   - (a) Only that, as now.
   - (b) tlsweb also writes a line that says what is wrong, for the default certificate as for those of `cert` lines. Small, in tlsweb's start-up.
   - (c) tlsweb signs with P-384 as well. Large: a second proved curve.
-  - *Recommended: (b)*, as its own small change after this plan.
+  - *Recommended: (b)*, as its own small change after this plan. *Settled 2026-12-23: (b), built.* One constant line for the default pair (exit codes 22 to 25), so
+    nothing of the key can be in it: `/certs: expected one P-256 key in privkey.pem and a chain in fullchain.pem (certbot: --elliptic-curve secp256r1)`.
 
 ## Progress
 

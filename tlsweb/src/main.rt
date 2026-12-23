@@ -473,6 +473,8 @@ struct Conn {
     bs: http::Bs,
     sunk: u64,
     quota: (u64, u64),
+    // Whether the client may still be sending content when the reply is out (lingers).
+    rest: bool,
     // The client's address (accept4) and ours (getsockname), as the kernel gave them (PHP-PLAN.md D11).
     peer: Vec<u8>,
     local: Vec<u8>,
@@ -492,7 +494,7 @@ fn vacant() -> Conn
         fd: 0, tag: 0, x: false, rr: Vec::new(), rec: Vec::new(), t4: Vec::new(), c: Vec::new(), s: Vec::new(), kc: tls::no_keys(), ks: tls::no_keys(),
         cs: 0, ss: 0, head: Vec::new(), state: http::reader(), pend: Vec::new(), inbox: Vec::new(), until: 0, born: 0, done: false, park: false, wait: false, alpn: 0,
         h2: h2::serve::start(), wb: Vec::new(), src: (Vec::new(), 0, 0, 0, 0, 0, Vec::new()),
-        bs: (0, 0, (0, Vec::new(), 0), 0), sunk: 0, quota: (0, 0), peer: Vec::new(), local: Vec::new(),
+        bs: (0, 0, (0, Vec::new(), 0), 0), sunk: 0, quota: (0, 0), rest: false, peer: Vec::new(), local: Vec::new(),
         up: (0, false, php::idle()),
         ph: (Vec::new(), Vec::new()),
         most: 0,
@@ -1310,6 +1312,48 @@ fn tick() -> u64
     http::secs_of(&clock)
 }
 
+#[total]
+fn owing(head: &Vec<u8>) -> bool
+{
+    http::unread(head.as_slice())
+}
+
+// close_notify is out, and what the client still sends is dropped: closing at once would reset the connection,
+// and the client might lose the reply (REDIRECTS-PLAN.md O11).
+#[total]
+fn lingers(k: &Conn) -> bool
+    ensures { result ≡ (eqb k.now.tag 6 && eqb (length k.now.wb) 0) }
+{
+    k.tag == 6 && k.wb.len() == 0
+}
+
+// Whether the slot waits to write.
+#[total]
+fn writing(k: &Conn) -> bool
+    ensures { result ≡ ltb 4 (specs.side k.now.tag k.now.wb) }
+{
+    k.tag >= 5 && !lingers(k)
+}
+
+// One read of such bytes. 3: more may come; 0: the client closed, or it sent 64 MiB.
+#[never_panics]
+fn dump(fd: u32, n: &mut u64) -> u8
+    always io { specs.Own (specs.Dumped fd io.old) io.log }
+    ensures io { specs.Dumped fd io.old io.new }
+    ensures { (result ≡ 0) ⊎ (result ≡ 3) }
+{
+    if *n >= 67108864 { return 0; }
+    let mut buf = [0u8; 4096];
+    match io::read(fd, &mut buf) {
+        Err(e) => if e.0 == 11 { 3 } else { 0 },
+        Ok(m) => {
+            if m == 0 { return 0; }
+            *n = *n + m as u64;
+            3
+        }
+    }
+}
+
 // The rest of a response (tag 5: in head, keep in x) in records of at most 2^14 bytes, then close_notify
 // (tag 6) or the next request (tag 3). Stops when the socket takes nothing (3).
 #[never_panics]
@@ -1355,6 +1399,10 @@ fn respond(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
             k.tag = 6;
             let r = drain(k.fd, &mut k.wb);
             if r == 3 {
+                return 3;
+            }
+            if r == 1 && k.rest {
+                k.sunk = 0;
                 return 3;
             }
             return 0;
@@ -1420,6 +1468,7 @@ fn answer(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site)
             }
         }
     }
+    k.rest = owing(&k.head);
     let ns = conn_names(site, k.rec.as_slice());
     // A request to a site with PHP: the sweep takes it (PHP-PLAN.md D7, D28).
     if for_php(&k.head, site, &ns) {
@@ -1602,6 +1651,7 @@ fn resume(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site,
         × ((result ≡ 1) → (k.new.tag ≡ 4) → specs.whole k.new.h2.0.0 k.new.pend ≡ false)
     }
 {
+    if lingers(k) { return dump(k.fd, &mut k.sunk); }
     let r = drain(k.fd, &mut k.wb);
     if r != 1 {
         if r == 0 { if k.tag == 8 { hang_all(&k.ph.0); } }
@@ -1704,7 +1754,7 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     ensures { specs.Calm k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.inbox k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0 × specs.Ups k.new.ph.0 k.new.most) (specs.okay k.new.up.2) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head) }
     ensures { (9 ≤ k.new.tag) → 9 ≤ k.old.tag }
     ensures waits { (k.old.tag ≡ 3) → (k.old.park ≡ true) → (k.old.wait ≡ true) → (k.new.tag ≡ 3) → (k.new.park ≡ true) → k.new.until ≡ k.old.until }
-    ensures watch { (k.old.tag ≤ 8) → (k.new.tag ≢ 0) → specs.Watched result k.old.tag k.new.tag }
+    ensures watch { (k.old.tag ≤ 8) → (k.new.tag ≢ 0) → specs.Watched result (specs.side k.old.tag k.old.wb) (specs.side k.new.tag k.new.wb) }
     ensures limit { (up ≡ false) → (k.old.tag ≢ 0) → (k.old.tag ≤ 8) → ((k.new.tag ≡ 1) ⊎ (k.new.tag ≡ 2)) → (k.new.born < 2 ^ 63) → k.new.until ≤ k.new.born + 30 }
     ensures share { k.new.most ≤ k.old.most }
 {
@@ -1718,7 +1768,8 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         // Its client's socket comes first.
         return 0;
     }
-    let was = k.tag >= 5;
+    let quiet = lingers(k);
+    let was = writing(k);
     let greeting = k.tag <= 2;
     // What a request that already waits for its turn may still wait.
     let kept = if k.park && k.wait { Some(k.until) } else { None };
@@ -1736,6 +1787,9 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         // The handshake too: 30 s from its first event.
         k.born = began(k.born, now);
         k.until = cap(k.until, k.born);
+    } else if lingers(k) {
+        if !quiet { k.born = now; }
+        k.until = cap(upstream::soon(now, 5), k.born);
     } else if k.tag != 3 || k.done || greeting || (k.head.len() == 0 && k.inbox.len() == 0) {
         k.born = now;
         k.done = false;
@@ -1749,7 +1803,8 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     }
     // A paused sink with a record waiting (D13): epoll stops watching it until the sweep wakes it.
     let paused = k.tag == 3 && k.bs.0 != 0 && has_record(k.inbox.as_slice());
-    let w = if paused { 3 } else if k.tag == 0 || (k.tag >= 5) == was { 0 } else if k.tag >= 5 { 1 } else { 2 };
+    let writes = writing(k);
+    let w = if paused { 3 } else if k.tag == 0 || writes == was { 0 } else if writes { 1 } else { 2 };
     if r == 5 { w + 4 } else { w }
 }
 
@@ -2279,6 +2334,19 @@ fn send_waiting(conns: &mut Vec<Conn>, i: usize, n: usize, ep: u32, now: u64, ch
     rewatch(ep, fd, &conns[i], w);
 }
 
+// How long epoll may wait: not at all when a parked request has not had its turn yet.
+#[total]
+fn nap(conns: &Vec<Conn>) -> u32
+    ensures { (result ≡ 1000) ⊎ (result ≡ 0) }
+{
+    let mut rest = conns.as_slice();
+    while let Some((k, tail)) = rest.split_first() {
+        if k.park && !k.wait { return 0; }
+        rest = tail;
+    }
+    1000
+}
+
 // Every parked request that is new, that waited too long, or that finds a place at PHP: at most 64 there.
 #[never_panics]
 fn depart(conns: &mut Vec<Conn>, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, server: u32)
@@ -2326,6 +2394,15 @@ fn address() -> [u8; 16]
     [2,0,32,251,0,0,0,0,0,0,0,0,0,0,0,0]
 }
 
+// Why the server does not start: a constant, so nothing of the key can be in it.
+#[never_panics]
+fn bad_pair()
+    always io { specs.Own (specs.Writes 2 specs.pair_msg io.old) io.log }
+    ensures io { specs.Writes 2 specs.pair_msg io.old io.new }
+{
+    let _ = io::write(2, b"/certs: expected one P-256 key in privkey.pem and a chain in fullchain.pem (certbot: --elliptic-curve secp256r1)\n");
+}
+
 #[never_panics]
 fn main() -> u8
     always io { specs.Own specs.Legal io.log }
@@ -2340,18 +2417,28 @@ fn main() -> u8
         Some(b) => b,
     };
     let keys = match tls::pem_der(key_pem.as_slice()) {
-        None => return 22,
+        None => {
+            bad_pair();
+            return 22;
+        }
         Some(k) => k,
     };
     let chain = match tls::pem_der(chain_pem.as_slice()) {
-        None => return 23,
+        None => {
+            bad_pair();
+            return 23;
+        }
         Some(c) => c,
     };
     if keys.len() != 1 || chain.len() == 0 {
+        bad_pair();
         return 24;
     }
     let dk = match tls::p256_key(keys[0].as_slice()) {
-        None => return 25,
+        None => {
+            bad_pair();
+            return 25;
+        }
         Some(d) => d,
     };
     // The P-256 key, then the ticket secrets (session tickets stay valid when the certificate key changes).
@@ -2416,7 +2503,9 @@ fn main() -> u8
     let mut clock = [0u8; 16];
     let mut last: u64 = 0;
     loop {
-        let n = linux::epoll_wait(ep, &mut events, 64, 1000);
+        // A request read behind one just answered does not wait for the next event (REDIRECTS-PLAN.md O12).
+        let rest = nap(&conns);
+        let n = linux::epoll_wait(ep, &mut events, 64, rest);
         let now = if linux::clock_gettime(1, &mut clock) == 0 { seconds(&clock) } else { 0 };
         let tock = now != last;
         last = now;

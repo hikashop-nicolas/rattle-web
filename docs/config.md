@@ -200,7 +200,8 @@ Then the first certificate, and after it tlsweb:
 certbot certonly --webroot -w /srv/acme --cert-name example.com -d example.com -d www.example.com --key-type ecdsa --elliptic-curve secp256r1
 ```
 
-`--elliptic-curve secp256r1` matters: tlsweb reads P-256 keys only, and certbot 5.12 makes P-384 ones unless told. certbot remembers all of this for `certbot renew`,
+`--elliptic-curve secp256r1` matters: tlsweb reads P-256 keys only, and certbot 5.12 makes P-384 ones unless told. With another kind in `/certs`, tlsweb stops at start and
+says `/certs: expected one P-256 key in privkey.pem and a chain in fullchain.pem (certbot: --elliptic-curve secp256r1)`. certbot remembers all of this for `certbot renew`,
 which its package runs on a timer; `certbot renew --dry-run` tries it. To add a site later, run certbot for its name first (challenges are answered for any name), then
 add its `host` block and restart both programs. Wildcard certificates need another kind of challenge, DNS-01.
 

@@ -110,7 +110,7 @@ The coordinator or the owner can overturn any of them. Those marked with an O nu
     comes before the wait for content without a length (O13 there). No RST_STREAM NO_ERROR follows, as after today's own 413
     and 411: RFC 9113 8.1 says MAY, and the stream's window is not renewed, so a client can send at most 65535 bytes in vain.
   - Known limit, the same as for today's 413: tlsweb closes without reading the rest, so a client that sends a
-    large upload over HTTP/1.1 without looking at the reply may see a reset instead of the redirect. Tested: "Large uploads" below, and O11.
+    large upload over HTTP/1.1 without looking at the reply may see a reset instead of the redirect, before O11 was built. Tested: "Large uploads" below.
 
 ### The reply
 
@@ -323,7 +323,7 @@ O1 to O10, each decided as recommended: (a) in all ten.
 
 Found while building. Nothing waits on them; each has a recommendation.
 
-- **O11. A large upload over HTTP/1.1 that gets an early reply** (a redirect, but also today's 413 and 411).
+- **O11. A large upload over HTTP/1.1 that gets an early reply** (a redirect, but also today's 413 and 411). *Settled 2026-12-23: (b), built; see Progress.*
   - (a) Leave it: the client may see a reset instead of the reply ("Large uploads" below).
   - (b) A lingering close, as nginx has: send the reply and close_notify, shut down our writing side, then read and drop what still comes, up to a
     limit (say 5 s without a byte, 30 s and 64 MiB in all), and close. Nothing dropped is kept or decrypted, so it costs a descriptor and a buffer.
@@ -335,7 +335,7 @@ Found while building. Nothing waits on them; each has a recommendation.
   a site without any of those answers them at once. Browsers do not pipeline.
   - (a) Leave it.
   - (b) After a reply, go round again at once when a whole request is already there.
-  - *Recommended: (b)*, small, its own commit: a site gets slower for such clients by adding one `redirect` line.
+  - *Recommended: (b)*, small, its own commit: a site gets slower for such clients by adding one `redirect` line. *Settled 2026-12-23: (b), built.*
 
 ## Large uploads
 
@@ -351,6 +351,9 @@ What a client sees when it uploads 1 MiB or 20 MiB to a redirected address, and 
 | HTTP/2, curl | always the reply, after at most 65535 bytes sent | the same |
 
 So a redirect behaves as the 413 does. Browsers speak HTTP/2 to tlsweb, so this concerns other clients first. O11 has the remedy.
+
+The table is from before O11 was built. Since then, of 16 clients that write 6 MiB before they read (8 redirected, 8 answered 413), all get the reply; the build
+before lost all 16 (`tests/tlsweb_redirects.py`).
 
 ## Cost
 
@@ -383,3 +386,7 @@ cost each request of that site 10 to 40 µs of CPU, and nothing to the other sit
   neighbours, over both protocols, and Chromium follows them on both servers, a POST at 303 and 308 and a 7 MB upload included. Cost measured, see above.
 - 2026-12-23: phases 1 to 5 finished: the three verdicts and `./release.sh` pass, every new control is refused, the rig's 177 requests differ from nginx only as `known.py`
   allows, and Chromium passes every step over both protocols. Left: O11, O12 and port 80 (phase 6), each its own work.
+- 2026-12-23: O11 and O12 built. O11: after close_notify a slot whose request may have content left stays in `writing bye []` and only reads; what it reads is dropped
+  unopened (`deafened` in `specs/Lib.antt`, the one new move). It ends when the client closes, after 5 s without a byte, 30 s or 64 MiB, and counts among the 256
+  slots. Our side is not shut down first, as planned: close_notify already says that nothing follows. O12: the loop does not wait for events while a parked
+  request has not had its turn (`nap`); 6 requests at once took 5 s, now well under one.

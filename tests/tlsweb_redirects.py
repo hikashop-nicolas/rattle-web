@@ -5,7 +5,7 @@ tests/h2_redirects.py has the HTTP/2 side; the cases both share are in tests/red
 Writes /config/rattle.conf and folders under /srv, so run it only in a throwaway container, as release.sh does:
   docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-web-check:3237c14 python3 /t/tests/tlsweb_redirects.py /t/out/tlsweb
 """
-import os, re, socket, ssl, subprocess, sys, time
+import os, re, socket, ssl, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import redirect_cases as C
 
@@ -73,6 +73,53 @@ class Server:
     def __enter__(self): self.p = subprocess.Popen([BIN]); return self
     def __exit__(self, *a): self.p.kill(); self.p.wait()
 
+def lost(target, code, size, tries=8):
+    """How many clients that send size bytes before they read do not get the reply."""
+    n, part = 0, b"u" * 65536
+    for _ in range(tries):
+        with dial() as t:
+            try:
+                t.sendall(req(C.D, target, "POST", "Content-Length: %d\r\n" % size))
+                for _ in range(size // len(part)): t.sendall(part)
+                n += Reply(t).code != code
+            except (ssl.SSLError, OSError): n += 1
+    return n
+
+def refused_upload(out, name, gap, chunk):
+    """Seconds until the server closes a connection whose upload it refused; chunk every gap seconds, or nothing. And the bytes sent."""
+    t = dial(); t.sendall(req(C.D, "/old-page", "POST", "Content-Length: 1073741824\r\n"))
+    r, t0, sent = Reply(t), time.time(), 0
+    t.settimeout(10)
+    while r.code == 301 and time.time() - t0 < 60:
+        if chunk:
+            try: t.sendall(chunk); sent += len(chunk)
+            except (ssl.SSLError, OSError): break
+            if gap: time.sleep(gap)
+        else:
+            fd = t.fileno(); t.setblocking(False)
+            while time.time() - t0 < 60:
+                try: d = os.read(fd, 4096)
+                except BlockingIOError: time.sleep(.1); continue
+                except OSError: break
+                if not d: break
+            break
+    out[name] = (time.time() - t0, sent)
+    t.close()
+
+def uploads():
+    # A reply before the content was read reaches the client all the same (O11): what still comes is dropped, for a while.
+    for name, target, code in [("a redirect", "/old-page", 301), ("a 413", "/kept.txt", 413)]:
+        n = lost(target, code, 6 << 20)
+        check("%s for 6 MiB, sent before reading: every client gets it" % name, n == 0, "%d of 8 lost it" % n)
+    out = {}
+    ts = [threading.Thread(target=refused_upload, args=(out,) + a) for a in [("silent", 0, b""), ("slow", 1, b"x"), ("endless", 0, b"y" * 65536)]]
+    [t.start() for t in ts]; time.sleep(1)
+    t0 = time.time(); r = ask(C.D, "/kept.txt"); check("another client is served meanwhile", r.code == 200 and time.time() - t0 < 2, r.head)
+    [t.join() for t in ts]
+    check("a silent client is cut after 5 s", 4 <= out["silent"][0] <= 9, out)
+    check("a slow one after 30 s", 28 <= out["slow"][0] <= 36, out)
+    check("an endless one after 64 MiB or 30 s", (64 << 20) <= out["endless"][1] <= (80 << 20) or 28 <= out["endless"][0] <= 36, out)
+
 C.setup()
 with Server() as srv:
     cases("case")
@@ -116,11 +163,15 @@ with Server() as srv:
         with dial(sni) as t:
             t.sendall(req(host, "/old-page")); r = Reply(t)
             check("server_name %s, Host %s: %d" % (sni, host, code), r.code == code and (r.get("location") is not None) == (code == 301), r.head)
-    with dial() as t:  # pipelined: replies in order (each waits up to 1 s on this road, REDIRECTS-PLAN.md O12)
+    with dial() as t:  # pipelined: replies in order, none waits for the next second (REDIRECTS-PLAN.md O12)
+        t0 = time.time()
         t.sendall(b"".join(req(C.D, "/blog/%d" % i) + req(C.D, "/kept.txt") for i in range(3)))
         got, rest = [], b""
         for i in range(6): r = Reply(t, rest=rest); rest = r.rest; got.append(r.get("location") or r.body.decode())
+        took = time.time() - t0
         check("6 pipelined requests in order", got == [x for i in range(3) for x in ("/news/%d" % i, "kept\n")], got)
+        check("and without a pause", took < 1, took)
+    uploads()
     check("still running", srv.p.poll() is None)
 
 C.conf(C.shuffled())

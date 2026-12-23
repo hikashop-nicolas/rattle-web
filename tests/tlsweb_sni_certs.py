@@ -29,8 +29,8 @@ def check(name, ok, info=""):
 def make_pair(folder, cn, names, kind="ec"):
     os.makedirs(folder, exist_ok=True)
     key = os.path.join(folder, "privkey.pem")
-    if kind == "ec":
-        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key], check=True,
+    if kind in ("ec", "p384"):
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-" + ("256" if kind == "ec" else "384"), "-out", key], check=True,
                        capture_output=True)
     else:
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key], check=True,
@@ -254,4 +254,15 @@ refused("two keys", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/two
 refused("first site's pair bad, second good", "root /srv/site\nhost b.example.org\nroot /srv/b\ncert /srv/certs/rsa\nhost a.example.com\nroot /srv/a\ncert /srv/certs/a\n",
         4, "cert: expected one P-256 key and a chain")
 os.remove("/config/rattle.conf")
+
+# The default pair (PORT80-PLAN.md O9): one line that says what is expected, and nothing of the key.
+make_pair("/srv/certs/p384", "localhost", ["localhost"], kind="p384")
+WANT = b"/certs: expected one P-256 key in privkey.pem and a chain in fullchain.pem (certbot: --elliptic-curve secp256r1)\n"
+good = {n: open("/certs/" + n, "rb").read() for n in ("privkey.pem", "fullchain.pem")}
+for name, src, n, code in [("P-384 key", "p384", "privkey.pem", 25), ("RSA key", "rsa", "privkey.pem", 25), ("two keys", "twokeys", "privkey.pem", 24),
+                           ("key not PEM", None, "privkey.pem", 24), ("chain not PEM", None, "fullchain.pem", 24)]:
+    write("/certs/" + n, open("/srv/certs/%s/%s" % (src, n), "rb").read() if src else b"-----BEGIN nothing\n")
+    p = subprocess.run([BIN], capture_output=True, timeout=20)
+    check("refused default pair: " + name, p.returncode == code and p.stderr == WANT and p.stdout == b"", (p.returncode, p.stderr))
+    write("/certs/" + n, good[n])
 sys.exit(fail)
