@@ -1771,6 +1771,9 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     let quiet = lingers(k);
     let was = writing(k);
     let greeting = k.tag <= 2;
+    // Idle over HTTP/2, and the last stream it had.
+    let still = k.tag == 4 && resting(k);
+    let last = k.h2.0.4;
     // What a request that already waits for its turn may still wait.
     let kept = if k.park && k.wait { Some(k.until) } else { None };
     let r = advance(k, chain, d, site, now, up);
@@ -1790,6 +1793,9 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     } else if lingers(k) {
         if !quiet { k.born = now; }
         k.until = cap(upstream::soon(now, 5), k.born);
+    } else if still && k.tag == 4 && k.h2.0.4 == last && resting(k) {
+        // No request came: a PING does not make it a younger one (ACCESS-PLAN.md C2).
+        k.done = false;
     } else if k.tag != 3 || k.done || greeting || (k.head.len() == 0 && k.inbox.len() == 0) {
         k.born = now;
         k.done = false;
@@ -2114,7 +2120,7 @@ fn crowd(conns: &[Conn], who: &[u8]) -> usize
 
 #[total]
 fn vacancy(conns: &[Conn]) -> Option<usize>
-    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) i specs.free ≡ specs.free) | None ↦ specs.Taken (specs.map (λ k. k.tag) conns.now) ] }
 {
     let mut i = 0;
     while i < conns.len() {
@@ -2129,7 +2135,7 @@ fn vacancy(conns: &[Conn]) -> Option<usize>
 // The slot for a new client: a free one, when the client's address has fewer than the limit (0: none).
 #[total]
 fn place(conns: &[Conn], who: &[u8], limit: usize) -> Option<usize>
-    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) i specs.free ≡ specs.free) × ((limit ≡ 0) ⊎ (specs.crowd who.now (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) (specs.map (λ k. k.peer) conns.now) < limit)) | None ↦ ⊤ ] }
+    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) i specs.free ≡ specs.free) × ((limit ≡ 0) ⊎ (specs.crowd who.now (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) (specs.map (λ k. k.peer) conns.now) < limit)) | None ↦ (limit ≤ specs.crowd who.now (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) (specs.map (λ k. k.peer) conns.now)) ⊎ specs.Taken (specs.map (λ k. k.tag) conns.now) ] }
 {
     if limit != 0 && crowd(conns, who) >= limit { return None; }
     vacancy(conns)
@@ -2272,6 +2278,72 @@ fn rewatch(ep: u32, fd: u32, k: &Conn, w: u8)
     }
 }
 
+// An idle connection, which may end to make room (specs.resting).
+#[total]
+fn resting(k: &Conn) -> bool
+    ensures { result ≡ specs.resting k.now.tag k.now.bs.0 k.now.park (length k.now.inbox + length k.now.pend + length k.now.head) (length k.now.h2.0.9 + length k.now.h2.1 + length k.now.h2.2 + length k.now.ph.0 + length k.now.ph.1) }
+{
+    k.inbox.len() == 0 && k.pend.len() == 0 && k.head.len() == 0
+        && ((k.tag == 3 && k.bs.0 == 0 && !k.park)
+            || (k.tag == 4 && k.h2.0.9.len() == 0 && k.h2.1.len() == 0 && k.h2.2.len() == 0 && k.ph.0.len() == 0 && k.ph.1.len() == 0))
+}
+
+// The connection that has been idle longest.
+#[total]
+fn oldest(conns: &[Conn]) -> Option<usize>
+    ensures { elim result [ Some i ↦ (i < length conns.now) × specs.Oldest (specs.map (λ k. (specs.resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born)) conns.now) i | None ↦ specs.Busy (specs.map (λ k. (specs.resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born)) conns.now) ] }
+{
+    let mut best: Option<(usize, u64)> = None;
+    let mut i = 0;
+    while i < conns.len() {
+        let one = &conns[i];
+        if resting(one) {
+            best = match best {
+                None => Some((i, one.born)),
+                Some(b) => if b.1 <= one.born { Some(b) } else { Some((i, one.born)) },
+            };
+        }
+        i += 1;
+    }
+    match best {
+        None => None,
+        Some(b) => Some(b.0),
+    }
+}
+
+// Ends a connection as if its deadline had passed.
+#[never_panics]
+fn evict(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, now: u64)
+    requires { specs.Calm k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.head k.old.inbox k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0 × specs.Ups k.old.ph.0 k.old.most) (specs.okay k.old.up.2) × ((k.old.tag ≡ 3) → k.old.state ≡ specs.rstate k.old.head) }
+    always io { specs.Own (specs.TurnPart chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph k.old.inbox k.old.wb) io.old) io.log }
+    ensures io { specs.Turn chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (specs.model k.old.tag k.old.fd k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph k.old.inbox k.old.wb) io.old (specs.model k.new.tag k.new.fd k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src k.new.bs k.new.up k.new.ph k.new.inbox k.new.wb) io.new }
+    ensures { specs.Calm k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.inbox k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0 × specs.Ups k.new.ph.0 k.new.most) (specs.okay k.new.up.2) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head) }
+    ensures { now ≢ 0 → k.new.tag ≡ 0 }
+    ensures { (9 ≤ k.new.tag) → 9 ≤ k.old.tag }
+    ensures share { (k.new.most ≤ k.old.most) × (k.new.peer ≡ k.old.peer) }
+{
+    k.until = 0;
+    expire(k, chain, d, site, now);
+}
+
+// With every slot taken, the connection idle longest ends as at its deadline (ACCESS-PLAN.md C2). Before accept4, so
+// that an address at its limit does not get the slot and cannot make this happen again and again.
+#[never_panics]
+fn spare(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site)
+    requires { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.old }
+    always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) (specs.map (λ k. k.peer) conns.old) io.old) io.log }
+    ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) (specs.map (λ k. k.peer) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) (specs.map (λ k. k.peer) conns.new) io.new }
+    ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
+    ensures { (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
+    ensures room { (now ≡ 0) ⊎ (specs.Vacant (specs.map (λ k. k.tag) conns.new) ⊎ specs.Busy (specs.map (λ k. (specs.resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born)) conns.old)) }
+    ensures least { (conns.new ≡ conns.old) ⊎ (specs.Taken (specs.map (λ k. k.tag) conns.old) × ((i : ℕ) × specs.Oldest (specs.map (λ k. (specs.resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born)) conns.old) i × specs.Others conns.new conns.old i)) }
+{
+    if vacancy(conns.as_slice()).is_some() { return; }
+    if let Some(i) = oldest(conns.as_slice()) {
+        evict(&mut conns[i], chain, d, site, now);
+    }
+}
+
 // A new connection on the listening socket: a slot, epoll, then start.
 #[never_panics]
 fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site)
@@ -2317,6 +2389,19 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec
         }
         Some(k) => conns[i] = k,
     }
+}
+
+// A new connection, after room is made for it.
+#[never_panics]
+fn welcome(conns: &mut Vec<Conn>, server: u32, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site)
+    requires { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.old }
+    always io { specs.Own (specs.Within chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) (specs.map (λ k. k.peer) conns.old) io.old) io.log }
+    ensures io { specs.Run chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now server ep (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.old) (specs.map (λ k. k.peer) conns.old) io.old (specs.map (λ k. specs.model k.tag k.fd k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.new) (specs.map (λ k. k.peer) conns.new) io.new }
+    ensures { specs.Every (λ k. specs.Calm k.tag (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.head k.inbox k.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.kc.0) k.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.s) (specs.vals (λ y. y.field-0) k.ks.0) k.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × specs.Ups k.ph.0 k.most) (specs.okay k.up.2) × ((k.tag ≡ 3) → k.state ≡ specs.rstate k.head)) conns.new × (length conns.new ≡ length conns.old) }
+    ensures { (specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.old) ≤ 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.new) ≤ 64 }
+{
+    spare(conns, server, ep, now, chain, d, site);
+    admit(conns, server, ep, now, chain, d, site);
 }
 
 // An event on descriptor fd, of slot i: its turn, then what epoll should watch.
@@ -2557,7 +2642,7 @@ fn main() -> u8
             j += 1;
         }
         // Last: its descriptor may be one that an event of this batch closed.
-        if fresh { admit(&mut conns, server, ep, now, chains.as_slice(), keys.as_slice(), &site); }
+        if fresh { welcome(&mut conns, server, ep, now, chains.as_slice(), keys.as_slice(), &site); }
         depart(&mut conns, ep, now, chains.as_slice(), keys.as_slice(), &site, server);
         let mut i: usize = 0;
         while i < conns.len() {
