@@ -77,7 +77,7 @@ static /uploads
 
 PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 177 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** access rules and extra headers, `.htaccess` files, compression, reverse proxying and automatic certificates.
+**Not supported today:** access rules and extra headers, `.htaccess` files, compression, reverse proxying, IPv6 and automatic certificates.
 
 ## Read a proof
 
@@ -128,7 +128,7 @@ flowchart TD
 
 The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
-**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work, and [plain HTTP](PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). Access rules and extra headers come next. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work, and [plain HTTP](PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules and extra headers](ACCESS-PLAN.md) come next. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 
