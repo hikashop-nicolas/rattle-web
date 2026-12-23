@@ -21,7 +21,10 @@ from Rattle.http.crate.proofs.Site use wide-none
 from Rattle.http.specs.Site use map_path, path_map, Ht, w_index
 from Rattle.http.specs.Preq use php_ok, php_req, pmeth
 from Rattle.http.specs.Plan use brief
-from std.Path use sym
+from Rattle.http.specs.Php use p_acc, p_hdr, p_rule, rules_ok
+from Rattle.http.specs.Access use Ac, ac_of, ac_err, ac_ok, acs_ok, one_key, has_key, ip_of, wh_ip, who_of, who_err, whos, whos_err, rg_ok, rgs_ok
+from Rattle.http.specs.Extra use Hd, hd_of, hd_err, hd_bad, hd_ok, hds_ok, hd_nodup, has_hd, room, fits, left, hd_max, where_of
+from std.Path use sym, ◌∙◌
 from text.TextBytes use bytes
 
 -- ---- Lists ----
@@ -37,6 +40,10 @@ take-all-b zero (x ∷ r) h = absurd (grind (h))
 take-all-b (suc n) (x ∷ r) h = grind (take-all-b n r (grind (h)))
 
 -- ---- An accepted config's PHP options are safe (conf-ok) and a block without php has none (conf-nophp) ----
+
+no-rules : rules_ok [] [] ≡ true
+unfolding rules_ok
+no-rules = refl
 
 pub fronts_ok-snoc : (xs : List Fr) (x : Fr) → fronts_ok xs ≡ true → fpre_ok x.0 ≡ true → fscript_ok x.1 ≡ true
     → fronts_ok (xs ++ [ x ]) ≡ true
@@ -111,7 +118,7 @@ dix-ok k g n = grind (g, n)
 p_close-go : (s : Pc) → pinv s ≡ true → (z : Bool) → need_php s.4 ≡ z → pinv (p_close s) ≡ true
 p_close-go s g true e = grind (g, e)
 p_close-go s g false e = let D = dix-ok s.4 (grind (g)) e in
-    grind (g, e, D, blocks_ok-snoc s.3 (dix s.4) (grind (g)) D.0, nophps_ok-snoc s.3 (dix s.4) (grind (g)) D.1)
+    grind (no-rules, g, e, D, blocks_ok-snoc s.3 (dix s.4) (grind (g)) D.0, nophps_ok-snoc s.3 (dix s.4) (grind (g)) D.1)
 
 pub p_close-ok : (s : Pc) → pinv s ≡ true → pinv (p_close s) ≡ true
 p_close-ok s g = p_close-go s g (need_php s.4) refl
@@ -151,6 +158,98 @@ p_per-ok s w g = xset-ok s (xerr s w 81 s.7.7 (cond (ltb 4096 (per_of (get_or w 
 pub p_x-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_x s w) ≡ true
 p_x-ok s w g = grind only (g, p_hport-ok s w g, p_acme-ok s w g, p_conns-ok s w g, p_per-ok s w g)
 
+-- ---- allow, deny and header lines (ACCESS-PLAN.md A1, A2, A8, H1, H2, H5, H6) ----
+
+acs_ok-snoc : (xs : List Ac) (x : Ac) → acs_ok xs ≡ true → ac_ok x ≡ true → acs_ok (xs ++ [ x ]) ≡ true
+acs_ok-snoc [] x a b = grind (b)
+acs_ok-snoc (y ∷ ys) x a b = grind (a, acs_ok-snoc ys x (grind (a)) b)
+
+one_key-snoc : (seen xs : List Ac) (x : Ac) → one_key seen xs ≡ true → (x.2 || not (has_key (seen ++ xs) x)) ≡ true → one_key seen (xs ++ [ x ]) ≡ true
+one_key-snoc seen [] x a b = grind (b, append-nil seen)
+one_key-snoc seen (y ∷ ys) x a b = grind (a, append_assoc seen [ y ] ys, one_key-snoc (seen ++ [ y ]) ys x (grind (a)), b)
+
+hds_ok-snoc : (xs : List Hd) (x : Hd) → hds_ok xs ≡ true → hd_ok x ≡ true → hds_ok (xs ++ [ x ]) ≡ true
+hds_ok-snoc [] x a b = grind (b)
+hds_ok-snoc (y ∷ ys) x a b = grind (a, hds_ok-snoc ys x (grind (a)) b)
+
+hd_nodup-snoc : (seen xs : List Hd) (x : Hd) → hd_nodup seen xs ≡ true → has_hd (seen ++ xs) x ≡ false → hd_nodup seen (xs ++ [ x ]) ≡ true
+hd_nodup-snoc seen [] x a b = grind (b, append-nil seen)
+hd_nodup-snoc seen (y ∷ ys) x a b = grind (a, append_assoc seen [ y ] ys, hd_nodup-snoc (seen ++ [ y ]) ys x (grind (a)), b)
+
+room-snoc : (n : ℕ) (xs : List Hd) (x : Hd) → room n xs ≡ true → fits (left n xs) x ≡ true → room n (xs ++ [ x ]) ≡ true
+room-snoc n [] x a b = grind (b)
+room-snoc n (y ∷ ys) x a b = grind (a, b, room-snoc (n - 8 - length y.3 - length y.4) ys x (grind (a)))
+
+-- Whoever is let through is a range: at most 32 bits, and none set after them.
+ip_of-fits : (w : List ℕ) → leb (ip_of w).1 4294967295 ≡ true
+ip_of-fits w = grind
+
+who_err-ok : (w : List ℕ) → who_err w ≡ 0 → rg_ok (who_of w) ≡ true
+who_err-ok w e = grind (e, ip_of-fits (wh_ip w))
+
+whos_err-ok : (ws : List (List ℕ)) → whos_err ws ≡ 0 → rgs_ok (whos ws) ≡ true
+whos_err-ok [] e = refl
+whos_err-ok (w ∷ ws) e = grind (e, who_err-ok w, whos_err-ok ws)
+
+whos-length : (ws : List (List ℕ)) → length (whos ws) ≡ length ws
+whos-length [] = refl
+whos-length (w ∷ ws) = grind (whos-length ws)
+
+has_key-line : (ls : List Ac) (d : Bool) (w : List (List ℕ)) (n m : ℕ) → has_key ls (ac_of d w n) ≡ has_key ls (ac_of d w m)
+has_key-line [] d w n m = refl
+has_key-line (l ∷ ls) d w n m = grind (has_key-line ls d w n m)
+
+pub ac_err-ok : (ls : List Ac) (d : Bool) (w : List (List ℕ)) (n : ℕ) → ac_err ls d w ≡ 0
+    → (ac_ok (ac_of d w n) ≡ true) × (((ac_of d w n).2 || not (has_key ls (ac_of d w n))) ≡ true)
+ac_err-ok ls d w n e = (grind (e, segs_of-safe (stem (get_or w 1 [])), whos_err-ok (drop 2 w), whos-length (drop 2 w)), grind (e, has_key-line ls d w n 0))
+
+rules-acc : (ls : List Ac) (hs : List Hd) (x : Ac) → rules_ok ls hs ≡ true → ac_ok x ≡ true → (x.2 || not (has_key ls x)) ≡ true
+    → rules_ok (ls ++ [ x ]) hs ≡ true
+unfolding rules_ok
+rules-acc ls hs x g a b = grind only (g, acs_ok-snoc ls x (grind (g)) a, one_key-snoc [] ls x (grind (g)) b)
+
+rules-hdr : (ls : List Ac) (hs : List Hd) (x : Hd) → rules_ok ls hs ≡ true → hd_ok x ≡ true → has_hd hs x ≡ false
+    → fits (left hd_max hs) x ≡ true → rules_ok ls (hs ++ [ x ]) ≡ true
+unfolding rules_ok
+rules-hdr ls hs x g a b c = grind only (g, hds_ok-snoc hs x (grind (g)) a, hd_nodup-snoc [] hs x (grind (g)) b, room-snoc hd_max hs x (grind (g)) c)
+
+pub p_acc-ok : (k : Pb) (d : Bool) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_acc k d n w).1 ≡ true
+p_acc-ok k d n w g = go (ac_err k.9 d w) refl
+  where
+    go : (e : ℕ) → ac_err k.9 d w ≡ e → cur_ok (p_acc k d n w).1 ≡ true
+    go zero e = let R = ac_err-ok k.9 d w n e in grind only (g, e, rules-acc k.9 k.10 (ac_of d w n) (grind (g)) R.0 R.1)
+    go (suc z) e = grind only (g, e)
+
+-- The segments of a WHERE are safe, and a kind is 0, 1 or 2.
+where-safe : (w : List ℕ) → (all_ok (where_of w).1 ≡ true) × (leb (where_of w).0 2 ≡ true)
+where-safe w = (grind (segs_of-safe (stem w)), grind)
+
+hd_bad-ok : (hs : List Hd) (h : Hd) → hd_bad hs h ≡ 0 → all_ok h.1 ≡ true → leb h.0 2 ≡ true
+    → (hd_ok h ≡ true) × (has_hd hs h ≡ false) × (fits (left hd_max hs) h ≡ true)
+hd_bad-ok hs h e a b = (grind (e, a, b), grind (e), grind (e))
+
+hd_bad-line : (hs : List Hd) (w : List (List ℕ)) (l : List ℕ) (n m : ℕ) → hd_bad hs (hd_of w l n) ≡ hd_bad hs (hd_of w l m)
+hd_bad-line hs w l n m = grind (has_hd-line hs)
+  where
+    has_hd-line : (xs : List Hd) → has_hd xs (hd_of w l n) ≡ has_hd xs (hd_of w l m)
+    has_hd-line [] = refl
+    has_hd-line (x ∷ xs) = grind (has_hd-line xs)
+
+hd_of-safe : (w : List (List ℕ)) (l : List ℕ) (n : ℕ) → (all_ok (hd_of w l n).1 ≡ true) × (leb (hd_of w l n).0 2 ≡ true)
+hd_of-safe w l n = (grind (where-safe (get_or w 1 [])), grind (where-safe (get_or w 1 [])))
+
+pub hd_err-ok : (hs : List Hd) (w : List (List ℕ)) (l : List ℕ) (n : ℕ) → hd_err hs w l ≡ 0
+    → (hd_ok (hd_of w l n) ≡ true) × (has_hd hs (hd_of w l n) ≡ false) × (fits (left hd_max hs) (hd_of w l n) ≡ true)
+hd_err-ok hs w l n e = let S = hd_of-safe w l n in
+    hd_bad-ok hs (hd_of w l n) (hd_bad-line hs w l n 0 ∙ grind only (e)) S.0 S.1
+
+pub p_hdr-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) (l : List ℕ) → cur_ok k ≡ true → cur_ok (p_hdr k n w l).1 ≡ true
+p_hdr-ok k n w l g = go (hd_err k.10 w l) refl
+  where
+    go : (e : ℕ) → hd_err k.10 w l ≡ e → cur_ok (p_hdr k n w l).1 ≡ true
+    go zero e = let R = hd_err-ok k.10 w l n e in grind only (g, e, rules-hdr k.9 k.10 (hd_of w l n) (grind (g)) R.0 R.1 R.2)
+    go (suc z) e = grind only (g, e)
+
 pub p_dir-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_dir s w) ≡ true
 p_dir-ok s w g =
     let A = p_close-ok s g in
@@ -172,12 +271,25 @@ p_dir-ok s w g =
           (cond (eq_bytes d w_index) (p_set s (p_index s.4 w)) Q)))) = refl in
     rw (E1) (grind only (A, B, C, D, E, U))
 
+pub p_rule-ok : (s : Pc) (w : List (List ℕ)) (l : List ℕ) → pinv s ≡ true → pinv (p_rule s w l) ≡ true
+p_rule-ok s w l g =
+    let A = p_set-ok s (p_acc s.4 false s.0 w) g (p_acc-ok s.4 false s.0 w (grind (g))) in
+    let B = p_set-ok s (p_acc s.4 true s.0 w) g (p_acc-ok s.4 true s.0 w (grind (g))) in
+    let C = p_set-ok s (p_hdr s.4 s.0 w l) g (p_hdr-ok s.4 s.0 w l (grind (g))) in
+    let D = p_dir-ok s w g in
+    grind only (A, B, C, D)
+
 pub p_line-ok : (s : Pc) (l : List ℕ) → pinv s ≡ true → pinv (p_line s l) ≡ true
-p_line-ok s l g = grind (g, p_dir-ok (pbump s) (words l) (grind (g)))
+p_line-ok s l g = grind (g, p_rule-ok (pbump s) (words l) l (grind (g)))
 
 pub p_scan-ok : (b cur : List ℕ) (s : Pc) → pinv s ≡ true → pinv (p_scan b cur s) ≡ true
 p_scan-ok [] cur s g = p_line-ok s cur g
-p_scan-ok (c ∷ r) cur s g = grind (p_scan-ok r [] (p_line s cur) (p_line-ok s cur g), p_scan-ok r (cur ++ [ c ]) s g)
+p_scan-ok (c ∷ r) cur s g = go (eqb c 10) (p_scan r [] (p_line s cur)) (p_scan r (cur ++ [ c ]) s)
+    (p_scan-ok r [] (p_line s cur) (p_line-ok s cur g)) (p_scan-ok r (cur ++ [ c ]) s g)
+  where
+    go : (z : Bool) (x y : Pc) → pinv x ≡ true → pinv y ≡ true → pinv (cond z x y) ≡ true
+    go true x y a b = a
+    go false x y a b = b
 
 -- conf-ok and conf-nophp: in every block of a config the PHP lines accepted, a php line gives a socket path
 -- of safe segments of at most 107 bytes; front and static lines come only with php, at most 16 each, with
@@ -185,7 +297,7 @@ p_scan-ok (c ∷ r) cur s g = grind (p_scan-ok r [] (p_line s cur) (p_line-ok s 
 -- front, no static, and the index line's names or index.html as today.
 pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true) × (port_ok (pconf b).5 ≡ true)
     × (px_ok (pconf b).7 ≡ true)
-pconf-ok b = let G = p_scan-ok b [] pc0 refl in grind (G, p_close-ok (p_scan b [] pc0) G)
+pconf-ok b = let G = p_scan-ok b [] pc0 (grind (no-rules)) in grind (G, p_close-ok (p_scan b [] pc0) G)
 
 -- Names the plan gives these (PHP-PLAN.md): the parser equals its spec by pconf's `value` (conf-code).
 pub conf-ok : (b : List ℕ) → blocks_ok (pconf b).3 ≡ true
@@ -218,8 +330,11 @@ p_x-none s w h = grind (h)
 p_dir-px : (s : Pc) (w : List (List ℕ)) → x_word (get_or w 0 []) ≡ false → (p_dir s w).7 ≡ s.7
 p_dir-px s w h = grind (p_x-none s w h)
 
+p_rule-px : (s : Pc) (w : List (List ℕ)) (l : List ℕ) → x_word (get_or w 0 []) ≡ false → (p_rule s w l).7 ≡ s.7
+p_rule-px s w l h = grind (p_dir-px s w h)
+
 p_line-px : (s : Pc) (l : List ℕ) → x_word (get_or (words l) 0 []) ≡ false → (p_line s l).7 ≡ s.7
-p_line-px s l h = grind (p_dir-px (pbump s) (words l) h)
+p_line-px s l h = grind (p_rule-px (pbump s) (words l) l h)
 
 p_scan-px : (b cur : List ℕ) (s : Pc) → no_x b cur ≡ true → (p_scan b cur s).7 ≡ s.7
 p_scan-px [] cur s h = p_line-px s cur (grind (h))

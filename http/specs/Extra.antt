@@ -1,0 +1,169 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from Rattle.http.specs use eq_bytes, ieq, prefix, token
+from Rattle.http.specs.Site use all_ok, segpre, low, ws
+from Rattle.http.specs.Redir use starred, stem, segs_of, from_ok
+from text.TextBytes use bytes
+
+-- header [WHERE] NAME VALUE (ACCESS-PLAN.md H1, H2, H3, H5, H6): one line read. Pure.
+
+-- A field of a site: where (0 a folder, 1 an address, 2 an extension), the segments, the extension in lower case, the
+-- name as written, the value, the line, the name in lower case. A line without WHERE is for the folder "/*".
+abbrev pub Hd : Type 0
+Hd = ℕ × List (List ℕ) × List ℕ × List ℕ × List ℕ × ℕ × List ℕ
+
+-- ---- The rest of the line ----
+
+-- l from its first byte that separates words, or that does not.
+abbrev pub to_ws : List ℕ → List ℕ
+to_ws [] = []
+to_ws (c ∷ r) = cond (ws c) (c ∷ r) (to_ws r)
+
+abbrev pub past_ws : List ℕ → List ℕ
+past_ws [] = []
+past_ws (c ∷ r) = cond (ws c) (past_ws r) (c ∷ r)
+
+-- What follows the first word.
+abbrev pub after1 : List ℕ → List ℕ
+after1 l = past_ws (to_ws (past_ws l))
+
+-- The first n bytes without the spaces, tabs and CRs at their end.
+abbrev pub cut : ℕ → List ℕ → List ℕ
+cut zero l = []
+cut (suc n) l = cond (ws (get_or l n 0)) (cut n l) (take (suc n) l)
+
+-- The value: all that follows the name, its inner spaces kept. p: the line has a WHERE.
+abbrev pub val_of : Bool → List ℕ → List ℕ
+val_of p l = cut (length (after1 (after1 (cond p (after1 l) l)))) (after1 (after1 (cond p (after1 l) l)))
+
+-- ---- WHERE ----
+
+-- A name of a field starts with neither.
+abbrev pub is_where : List ℕ → Bool
+is_where w = eqb (get_or w 0 0) 47 || eqb (get_or w 0 0) 42
+
+abbrev pub alnum : ℕ → Bool
+alnum c = (leb 48 c && leb c 57) || (leb 65 c && leb c 90) || (leb 97 c && leb c 122)
+
+abbrev pub alnums : List ℕ → Bool
+alnums [] = true
+alnums (c ∷ r) = alnum c && alnums r
+
+-- "*.EXT", letters and digits.
+abbrev pub ext_ok : List ℕ → Bool
+ext_ok w = leb 3 (length w) && prefix w [ 42, 46 ] && alnums (drop 2 w)
+
+abbrev pub where_ok : List ℕ → Bool
+where_ok w = cond (eqb (get_or w 0 0) 42) (ext_ok w) (from_ok w)
+
+abbrev pub Wh : Type 0
+Wh = ℕ × List (List ℕ) × List ℕ
+
+abbrev pub where_of : List ℕ → Wh
+where_of w = cond (eqb (get_or w 0 0) 42) (2, [], low (drop 2 w)) (cond (starred w) 0 1, (segs_of (stem w)).0, [])
+
+abbrev pub Wh0 : Wh
+Wh0 = (0, [], [])
+
+-- ---- NAME (H5) ----
+
+abbrev pub among : List ℕ → List (List ℕ) → Bool
+among n [] = false
+among n (x ∷ xs) = eq_bytes n x || among n xs
+
+-- Names, in lower case, that describe the message itself or are the server's to send.
+abbrev pub ours : List (List ℕ)
+ours = [ bytes "connection", bytes "keep-alive", bytes "proxy-connection", bytes "transfer-encoding", bytes "te", bytes "trailer",
+    bytes "upgrade", bytes "content-length", bytes "content-type", bytes "content-encoding", bytes "content-range", bytes "accept-ranges",
+    bytes "vary", bytes "etag", bytes "last-modified", bytes "date", bytes "location", bytes "allow", bytes "status", bytes "set-cookie",
+    bytes "www-authenticate" ]
+
+abbrev pub name_free : List ℕ → Bool
+name_free n = not (among n ours) && not (prefix n (bytes "x-accel-"))
+
+-- ---- VALUE (H3, H6) ----
+
+abbrev pub val_ok : List ℕ → Bool
+val_ok [] = true
+val_ok (c ∷ r) = ((leb 32 c && leb c 126) || eqb c 9) && val_ok r
+
+abbrev pub undig : List ℕ → List ℕ
+undig [] = []
+undig (c ∷ r) = cond (leb 48 c && leb c 57) (undig r) (c ∷ r)
+
+-- "max-age=N", N of one to ten digits, then "; includeSubDomains", then "; preload", each optional.
+abbrev pub sts_ok : List ℕ → Bool
+sts_ok v = prefix v (bytes "max-age=") && ltb (length (undig (drop 8 v))) (length (drop 8 v))
+    && leb (length (drop 8 v)) (length (undig (drop 8 v)) + 10)
+    && (eqb (length (undig (drop 8 v))) 0 || eq_bytes (undig (drop 8 v)) (bytes "; includeSubDomains")
+      || eq_bytes (undig (drop 8 v)) (bytes "; preload") || eq_bytes (undig (drop 8 v)) (bytes "; includeSubDomains; preload"))
+
+abbrev pub is_sts : List ℕ → Bool
+is_sts n = eq_bytes n (bytes "strict-transport-security")
+
+abbrev pub is_cto : List ℕ → Bool
+is_cto n = eq_bytes n (bytes "x-content-type-options")
+
+-- Two fields with a rule of their own: one for the whole site only, one with a single value.
+abbrev pub sts_fits : Hd → Bool
+sts_fits h = not (is_sts h.6) || (eqb h.0 0 && eqb (length h.1) 0 && sts_ok h.4)
+
+abbrev pub cto_fits : Hd → Bool
+cto_fits h = not (is_cto h.6) || eq_bytes h.4 (bytes "nosniff")
+
+-- ---- The line ----
+
+abbrev pub same_hd : Hd → Hd → Bool
+same_hd a b = eqb a.0 b.0 && segpre a.1 b.1 && segpre b.1 a.1 && eq_bytes a.2 b.2 && eq_bytes a.6 b.6
+
+abbrev pub has_hd : List Hd → Hd → Bool
+has_hd [] x = false
+has_hd (h ∷ hs) x = same_hd h x || has_hd hs x
+
+-- The fields of a site take at most 8192 bytes, each its name, its value and 8 more: what a field costs at most
+-- over either protocol. left: what remains of n after hs.
+abbrev pub fits : ℕ → Hd → Bool
+fits n h = leb 8 n && leb (length h.3) (n - 8) && leb (length h.4) (n - 8 - length h.3)
+
+abbrev pub left : ℕ → List Hd → ℕ
+left n [] = n
+left n (h ∷ hs) = cond (fits n h) (left (n - 8 - length h.3 - length h.4) hs) 0
+
+abbrev pub hd_max : ℕ
+hd_max = 8192
+
+abbrev pub hd_of : List (List ℕ) → List ℕ → ℕ → Hd
+hd_of w l n = cond (is_where (get_or w 1 []))
+    ((where_of (get_or w 1 [])).0, (where_of (get_or w 1 [])).1, (where_of (get_or w 1 [])).2, get_or w 2 [], val_of true l, n, low (get_or w 2 []))
+    (0, [], [], get_or w 1 [], val_of false l, n, low (get_or w 1 []))
+
+-- What is wrong with a field beside its WHERE: 93 no value, 95 a bad name, 96 a name that is ours, 97 a byte of the value,
+-- 98 Strict-Transport-Security, 99 X-Content-Type-Options, 100 given twice, 101 too much (hs: the site's fields so far).
+abbrev pub hd_bad : List Hd → Hd → ℕ
+hd_bad hs h = cond (eqb (length h.4) 0) 93 (cond (not (token h.3)) 95 (cond (not (name_free h.6)) 96 (cond (not (val_ok h.4)) 97
+    (cond (not (sts_fits h)) 98 (cond (not (cto_fits h)) 99 (cond (has_hd hs h) 100 (cond (fits (left hd_max hs) h) 0 101)))))))
+
+-- Why a line is refused, 0 when it is not: 93 too few words, 94 a bad WHERE.
+abbrev pub hd_err : List Hd → List (List ℕ) → List ℕ → ℕ
+hd_err hs w l = cond (ltb (length w) (cond (is_where (get_or w 1 [])) 4 3)) 93
+    (cond (is_where (get_or w 1 []) && not (where_ok (get_or w 1 []))) 94 (hd_bad hs (hd_of w l 0)))
+
+-- ---- What holds of the fields of an accepted file ----
+
+abbrev pub hd_ok : Hd → Bool
+hd_ok h = leb h.0 2 && all_ok h.1 && token h.3 && name_free h.6 && val_ok h.4 && ltb 0 (length h.4) && sts_fits h && cto_fits h
+
+abbrev pub hds_ok : List Hd → Bool
+hds_ok [] = true
+hds_ok (h ∷ hs) = hd_ok h && hds_ok hs
+
+abbrev pub hd_nodup : List Hd → List Hd → Bool
+hd_nodup seen [] = true
+hd_nodup seen (h ∷ hs) = not (has_hd seen h) && hd_nodup (seen ++ [ h ]) hs
+
+abbrev pub room : ℕ → List Hd → Bool
+room n [] = true
+room n (h ∷ hs) = fits n h && room (n - 8 - length h.3 - length h.4) hs

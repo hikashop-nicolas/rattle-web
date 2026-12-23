@@ -1,0 +1,209 @@
+// allow and deny lines (ACCESS-PLAN.md): one line read. Pure; each function is proved equal to its spec in
+// specs/Access.antt (A below).
+
+use crate::find_byte;
+use crate::site::segpre;
+use crate::redir::{word, starred, stem, segs_of, from_ok};
+
+ghost { use Rattle.http.specs.Access as A };
+ghost { from native.List use get_or };
+
+// A range of IPv4 addresses: (an address as a number, how many of its first bits count).
+pub type Rg = (usize, usize);
+// (PATH's segments, folder, block, who, line).
+pub type Ac = (Vec<Vec<u8>>, bool, bool, Vec<Rg>, usize);
+
+#[total]
+fn dig4(c: u8) -> bool
+    ensures { result ≡ A.dig4 c }
+{
+    c >= 48 && c <= 57
+}
+
+#[total]
+fn ipstep(s: (bool, usize, usize, usize, usize), c: u8) -> (bool, usize, usize, usize, usize)
+    ensures { result ≡ A.ipstep s c }
+{
+    if s.0 && dig4(c) && s.2 < 3 && !(s.2 > 0 && s.3 == 0) && s.3 <= 25 && s.3 * 10 + (c as usize - 48) <= 255 {
+        (true, s.1, s.2 + 1, s.3 * 10 + (c as usize - 48), s.4)
+    } else if s.0 && c == b'.' && s.2 > 0 && s.1 < 3 && s.3 <= 255 && s.4 <= 65535 {
+        (true, s.1 + 1, 0, 0, s.4 * 256 + s.3)
+    } else {
+        (false, 0, 0, 0, 0)
+    }
+}
+
+// a.b.c.d as a number, (false, 0) when it is not one.
+#[total]
+fn ip_of(w: &[u8]) -> (bool, usize)
+    ensures { result ≡ A.ip_of w.now }
+{
+    let mut s: (bool, usize, usize, usize, usize) = (true, 0, 0, 0, 0);
+    for &c in w {
+        s = ipstep(s, c);
+    }
+    if s.0 && s.1 == 3 && s.2 > 0 && s.3 <= 255 && s.4 <= 16777215 { (true, s.4 * 256 + s.3) } else { (false, 0) }
+}
+
+#[total]
+fn pfx_of(v: &[u8]) -> usize
+    ensures { result ≡ A.pfx_of v.now }
+{
+    if v.len() == 1 && dig4(v[0]) { return v[0] as usize - 48; }
+    if v.len() == 2 && v[0] >= 49 && v[0] <= 57 && dig4(v[1]) {
+        let n = (v[0] as usize - 48) * 10 + (v[1] as usize - 48);
+        if n <= 32 { return n; }
+    }
+    33
+}
+
+// The last k bits of a are zero.
+#[total]
+fn aligned(a: usize, k: usize) -> bool
+    ensures { result ≡ A.aligned a k }
+{
+    let mut x = a;
+    let mut i = k;
+    while i > 0 {
+        if x % 2 != 0 { return false; }
+        x = x / 2;
+        i -= 1;
+    }
+    true
+}
+
+#[total]
+fn is_all(w: &[u8]) -> bool
+    ensures { result ≡ A.is_all w.now }
+{
+    w == b"all"
+}
+
+#[total]
+fn wh_ip(w: &[u8]) -> &[u8]
+    ensures { result.now ≡ A.wh_ip w.now }
+{
+    match find_byte(w, b'/') { None => w, Some(i) => w.split_at(i).0 }
+}
+
+#[total]
+fn wh_n(w: &[u8]) -> usize
+    ensures { result ≡ A.wh_n w.now }
+{
+    match find_byte(w, b'/') { None => 32, Some(i) => pfx_of(w.split_at(i + 1).1) }
+}
+
+#[total]
+fn who_of(w: &[u8]) -> Rg
+    ensures { result ≡ A.who_of w.now }
+{
+    if is_all(w) { (0, 0) } else { (ip_of(wh_ip(w)).1, wh_n(w)) }
+}
+
+#[total]
+fn who_err(w: &[u8]) -> u8
+    ensures { result ≡ A.who_err w.now }
+{
+    if is_all(w) { return 0; }
+    if find_byte(w, b':').is_some() { return 88; }
+    let a = ip_of(wh_ip(w));
+    let n = wh_n(w);
+    if !(a.0 && n <= 32) { return 87; }
+    if aligned(a.1, 32 - n) { 0 } else { 89 }
+}
+
+#[total]
+fn whos(ws: &[Vec<u8>]) -> Vec<Rg>
+    ensures { result ≡ A.whos ws.now }
+{
+    let mut out: Vec<Rg> = Vec::new();
+    let mut rest = ws;
+    while let Some((w, tail)) = rest.split_first() {
+        out.push(who_of(w.as_slice()));
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn whos_err(ws: &[Vec<u8>]) -> u8
+    ensures { result ≡ A.whos_err ws.now }
+{
+    let mut rest = ws;
+    while let Some((w, tail)) = rest.split_first() {
+        let e = who_err(w.as_slice());
+        if e != 0 { return e; }
+        rest = tail;
+    }
+    0
+}
+
+#[total]
+fn has_all(ws: &[Vec<u8>]) -> bool
+    ensures { result ≡ A.has_all ws.now }
+{
+    let mut rest = ws;
+    while let Some((w, tail)) = rest.split_first() {
+        if is_all(w.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn same_path(a: &Ac, b: &Ac) -> bool
+    ensures { result ≡ A.same_path a.now b.now }
+{
+    segpre(a.0.as_slice(), b.0.as_slice()) && segpre(b.0.as_slice(), a.0.as_slice()) && (if a.1 { b.1 } else { !b.1 })
+}
+
+#[total]
+fn has_key(l: &[Ac], x: &Ac) -> bool
+    ensures { result ≡ A.has_key l.now x.now }
+{
+    let mut rest = l;
+    while let Some((a, tail)) = rest.split_first() {
+        if !a.2 && same_path(a, x) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// The words after the first two.
+#[total]
+fn who_words(w: &[Vec<u8>]) -> &[Vec<u8>]
+    requires { 2 ≤ length w.now }
+    ensures { result.now ≡ drop 2 w.now }
+{
+    w.split_at(2).1
+}
+
+// The line n, whose words are w; d: it says deny.
+#[total]
+pub fn ac_of(d: bool, w: &[Vec<u8>], n: usize) -> Ac
+    requires { 2 ≤ length w.now }
+    ensures { result ≡ A.ac_of d w.now n }
+{
+    let p = word(w, 1);
+    (segs_of(stem(p)).0, starred(p), d && w.len() > 2, whos(who_words(w)), n)
+}
+
+// Why a line is refused, 0 when it is not (A8).
+#[total]
+pub fn ac_err(l: &[Ac], d: bool, w: &[Vec<u8>]) -> u8
+    ensures value { result ≡ A.ac_err l.now d w.now }
+    ensures fits { result ≡ 0 → 2 ≤ length w.now }
+{
+    if !d && w.len() < 3 { return 84; }
+    if w.len() < 2 { return 85; }
+    if !from_ok(word(w, 1)) { return 86; }
+    let ws = who_words(w);
+    if has_all(ws) {
+        if d { return 91; }
+        if w.len() != 3 { return 90; }
+    }
+    let e = whos_err(ws);
+    if e != 0 { return e; }
+    let a = ac_of(d, w, 0);
+    if !a.2 && has_key(l, &a) { 92 } else { 0 }
+}

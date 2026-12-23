@@ -3,6 +3,8 @@
 
 use crate::{ieq, put};
 use crate::redir::{Rd, rd_of, rd_err};
+use crate::access::{Ac, ac_of, ac_err};
+use crate::extra::{Hd, hd_of, hd_err};
 use crate::site::{seg_ok, path_ok, pre_ok, words, segpre, psplit};
 
 ghost { use Rattle.http.specs.Php as P };
@@ -12,8 +14,9 @@ ghost { from native.List use get_or };
 // A front line (prefix, script, line), a static line (prefix, line).
 pub type Fr = (Vec<u8>, Vec<u8>, usize);
 pub type Sp = (Vec<u8>, usize);
-// A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects).
-pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>);
+// A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects,
+// allow and deny lines, header lines).
+pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>, Vec<Ac>, Vec<Hd>);
 // What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line),
 // then connections_per_address and its line, which is tlsweb's (ACCESS-PLAN.md C1).
 pub type Px = (usize, usize, Vec<u8>, usize, usize, usize, usize, usize);
@@ -323,6 +326,30 @@ fn p_redir(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
     0
 }
 
+// allow or deny (d) on line n
+#[total]
+fn p_acc(k: &mut Pb, d: bool, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_acc k.old d n w.now).0) × (k.new ≡ (P.p_acc k.old d n w.now).1) }
+{
+    let e = ac_err(k.9.as_slice(), d, w);
+    if e != 0 { return e; }
+    let a = ac_of(d, w, n);
+    k.9.push(a);
+    0
+}
+
+// header on line n, whose bytes are l
+#[total]
+fn p_hdr(k: &mut Pb, n: usize, w: &[Vec<u8>], l: &[u8]) -> u8
+    ensures { (result ≡ (P.p_hdr k.old n w.now l.now).0) × (k.new ≡ (P.p_hdr k.old n w.now l.now).1) }
+{
+    let e = hd_err(k.10.as_slice(), w, l);
+    if e != 0 { return e; }
+    let h = hd_of(w, l, n);
+    k.10.push(h);
+    0
+}
+
 // server_port PORT
 #[total]
 fn p_port(s: &mut Pc, w: &[Vec<u8>])
@@ -472,7 +499,7 @@ fn p_close(s: &mut Pc)
         s.2 = first_line(&s.4);
         return;
     }
-    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()));
+    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new()));
     dix(&mut k);
     s.3.push(k);
 }
@@ -499,20 +526,36 @@ fn p_dir(s: &mut Pc, w: &[Vec<u8>])
 }
 
 #[total]
+fn p_rule(s: &mut Pc, w: &[Vec<u8>], l: &[u8])
+    ensures { s.new ≡ P.p_rule s.old w.now l.now }
+{
+    let d = word(w, 0);
+    let line = s.0;
+    let e = if d == b"allow" { p_acc(&mut s.4, false, line, w) }
+        else if d == b"deny" { p_acc(&mut s.4, true, line, w) }
+        else if d == b"header" { p_hdr(&mut s.4, line, w, l) }
+        else { return p_dir(s, w); };
+    if e != 0 {
+        s.1 = e;
+        s.2 = s.0;
+    }
+}
+
+#[total]
 fn p_line(s: &mut Pc, l: &[u8])
     ensures { s.new ≡ P.p_line s.old l.now }
 {
     if s.1 != 0 { return; }
     s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
     let w = words(l);
-    p_dir(s, w.as_slice());
+    p_rule(s, w.as_slice(), l);
 }
 
 #[total]
 fn pconf_all(b: &[u8]) -> Pc
     ensures { result ≡ P.pconf b.now }
 {
-    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()), 443, 0,
+    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new()), 443, 0,
         (8080, 0, Vec::new(), 0, 512, 0, 64, 0));
     let mut cur: Vec<u8> = Vec::new();
     let mut rest = b;
@@ -623,6 +666,24 @@ fn p_reason(e: u8) -> &'static [u8]
     else if e == 81 { b"connections_per_address: one number, 0 (no limit) to 4096" }
     else if e == 82 { b"connections_per_address: given twice" }
     else if e == 83 { b"connections_per_address: before the first host line" }
+    else if e == 84 { b"allow: expected an address and who may ask for it" }
+    else if e == 85 { b"deny: expected an address, then nobody or who may not ask for it" }
+    else if e == 86 { b"allow and deny: the address is an absolute path without a query, /* only at its end" }
+    else if e == 87 { b"allow and deny: who is all, an IPv4 address or a range like 203.0.113.0/24" }
+    else if e == 88 { b"allow and deny: tlsweb listens on IPv4 only, so an IPv6 address never comes" }
+    else if e == 89 { b"allow and deny: the range has bits set after its prefix" }
+    else if e == 90 { b"allow: all stands alone" }
+    else if e == 91 { b"deny: to refuse everybody, give the address alone" }
+    else if e == 92 { b"allow and deny: address given twice in a site" }
+    else if e == 93 { b"header: expected a name and a value, after an optional address or *.EXT" }
+    else if e == 94 { b"header: the address is an absolute path without a query, /* only at its end, or *.EXT" }
+    else if e == 95 { b"header: the name has a character no field name has" }
+    else if e == 96 { b"header: this field is the server's to send" }
+    else if e == 97 { b"header: the value has a character other than printable ASCII, space and tab" }
+    else if e == 98 { b"header: Strict-Transport-Security is for the whole site: max-age=N, then ; includeSubDomains and ; preload if wanted" }
+    else if e == 99 { b"header: X-Content-Type-Options is nosniff or absent" }
+    else if e == 100 { b"header: field given twice for the same address in a site" }
+    else if e == 101 { b"header: the fields of a site take more than 8192 bytes" }
     else { b"front, static and body_max need a php line in the same site" }
 }
 
