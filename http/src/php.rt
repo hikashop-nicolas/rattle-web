@@ -2,6 +2,7 @@
 // function is proved equal to its spec in specs/Php.antt (P below).
 
 use crate::{ieq, put};
+use crate::redir::{Rd, rd_of, rd_err};
 use crate::site::{seg_ok, path_ok, pre_ok, words, segpre, psplit};
 
 ghost { use Rattle.http.specs.Php as P };
@@ -11,8 +12,8 @@ ghost { from native.List use get_or };
 // A front line (prefix, script, line), a static line (prefix, line).
 pub type Fr = (Vec<u8>, Vec<u8>, usize);
 pub type Sp = (Vec<u8>, usize);
-// A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line).
-pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize);
+// A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects).
+pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>);
 // (lines read, error, line of the error, blocks closed, current block, server_port, its line).
 pub type Pc = (usize, u8, usize, Vec<Pb>, Pb, usize, usize);
 // What serves a request: (how, segments, PATH_INFO or index name, step).
@@ -307,6 +308,18 @@ fn p_bmax(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
     0
 }
 
+// redirect FROM CODE TO on line n
+#[total]
+fn p_redir(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_redir k.old n w.now).0) × (k.new ≡ (P.p_redir k.old n w.now).1) }
+{
+    let e = rd_err(k.8.as_slice(), w);
+    if e != 0 { return e; }
+    let r = rd_of(w, n);
+    k.8.push(r);
+    0
+}
+
 // server_port PORT
 #[total]
 fn p_port(s: &mut Pc, w: &[Vec<u8>])
@@ -361,7 +374,7 @@ fn p_close(s: &mut Pc)
         s.2 = first_line(&s.4);
         return;
     }
-    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0));
+    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()));
     dix(&mut k);
     s.3.push(k);
 }
@@ -379,6 +392,7 @@ fn p_dir(s: &mut Pc, w: &[Vec<u8>])
         else if d == b"index" { p_index(&mut s.4, w) }
         else if d == b"body_max" { p_bmax(&mut s.4, line, w) }
         else if d == b"server_port" { return p_port(s, w); }
+        else if d == b"redirect" { p_redir(&mut s.4, line, w) }
         else { 0 };
     if e != 0 {
         s.1 = e;
@@ -400,7 +414,7 @@ fn p_line(s: &mut Pc, l: &[u8])
 fn pconf_all(b: &[u8]) -> Pc
     ensures { result ≡ P.pconf b.now }
 {
-    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0), 443, 0);
+    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()), 443, 0);
     let mut cur: Vec<u8> = Vec::new();
     let mut rest = b;
     while let Some((&c, tail)) = rest.split_first() {
@@ -427,12 +441,12 @@ pub fn pconf(b: &[u8]) -> Pc
     pconf_all(b)
 }
 
-// A site without PHP and with one index name: nothing here changes what serves it.
+// A site without PHP, with one index name and no redirect: nothing here changes what serves it.
 #[total]
 pub fn plain(k: &Pb) -> bool
     ensures { result ≡ P.plain k.now }
 {
-    !k.1 && k.4.len() == 1
+    !k.1 && k.4.len() == 1 && k.8.len() == 0
 }
 
 // Every block without php and with one index name.
@@ -487,6 +501,15 @@ fn p_reason(e: u8) -> &'static [u8]
     else if e == 58 { b"server_port: before the first host line" }
     else if e == 59 { b"body_max: one size of at least 1 byte, digits with an optional k, m or g" }
     else if e == 60 { b"body_max: given twice in a site" }
+    else if e == 61 { b"redirect: expected an address, a code and a new address" }
+    else if e == 62 { b"redirect: the address is an absolute path without a query, /* only at its end" }
+    else if e == 63 { b"redirect: the code is 301, 302, 303, 307 or 308" }
+    else if e == 64 { b"redirect: the new address is /path or http(s)://NAME[:PORT][/path], with an optional ?query" }
+    else if e == 65 { b"redirect: the new address has a character outside ASCII: percent-encode it" }
+    else if e == 66 { b"redirect: /* in the new address needs /* in the old one" }
+    else if e == 67 { b"redirect: address given twice in a site" }
+    else if e == 68 { b"redirect: more than 10 redirects in a row, a loop" }
+    else if e == 69 { b"host: the site has no root, nor a redirect for /*" }
     else { b"front, static and body_max need a php line in the same site" }
 }
 

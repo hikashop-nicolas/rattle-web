@@ -63,10 +63,9 @@ w_index_html = [ 105, 110, 100, 101, 120, 46, 104, 116, 109, 108 ]
 abbrev pub w_location : List ℕ
 w_location = [ 108, 111, 99, 97, 116, 105, 111, 110 ]
 
--- Directives of later steps (redirects, access rules, extra headers).
+-- Directives of later steps (access rules, extra headers).
 abbrev pub reserved : List ℕ → Bool
-reserved n = eq_bytes n [ 114, 101, 100, 105, 114, 101, 99, 116 ]
-    || eq_bytes n [ 97, 108, 108, 111, 119 ] || eq_bytes n [ 100, 101, 110, 121 ] || eq_bytes n [ 104, 101, 97, 100, 101, 114 ]
+reserved n = eq_bytes n [ 97, 108, 108, 111, 119 ] || eq_bytes n [ 100, 101, 110, 121 ] || eq_bytes n [ 104, 101, 97, 100, 101, 114 ]
 
 -- A location as the file gives it (MAPPINGS-PLAN.md M1): prefix, folder, line.
 abbrev pub Lc : Type 0
@@ -85,7 +84,7 @@ Hs = List (List ℕ) × ℕ × Bk × List ℕ × ℕ
 -- value, 3 given twice, 4 bad root, 5 bad index, 6 not supported yet, 7 no root, 8 file over 64 KiB,
 -- 9 bad prefix, 10 bad folder, 11 prefix given twice, 12 (no longer given: there is no cap, H18), 13 not
 -- two values, 14 a location's folder does not open (tlsweb), 15 no name, 16 bad name, 17 name given twice,
--- 18 (no longer given), 19 a host site without root, 20 a host site's root does not open (tlsweb),
+-- 18 (no longer given), 19 (no longer given: 69 in specs/Php.antt), 20 a host site's root does not open (tlsweb),
 -- 21 cert outside a host site, 22 bad cert folder, 23 cert files not read (tlsweb), 24 bad key or chain
 -- (tlsweb).
 abbrev pub Cf : Type 0
@@ -207,9 +206,10 @@ fresh seen (n ∷ ns) = not (in_names seen n) && fresh (seen ++ [ low n ]) ns
 abbrev pub dflt_ix : Bk → Bk
 dflt_ix k = cond k.3 k (k.0, k.1, w_index_html, k.3, k.4)
 
--- The current host site, if any, closed: it needs a root (error 19 on its host line).
+-- The current host site, if any, closed. One without a root needs a redirect for the whole site, which the
+-- second pass reads: specs/Loops.antt checks it (error 69 on its host line).
 abbrev pub close : Cf → Cf
-close s = cond s.6 (cond s.5.2.1 (s.0, s.1, s.2, s.3, s.4 ++ [ (s.5.0, s.5.1, dflt_ix s.5.2, s.5.3, s.5.4) ], hs0, false, s.7) (failat s 19 s.5.1)) s
+close s = cond s.6 (s.0, s.1, s.2, s.3, s.4 ++ [ (s.5.0, s.5.1, dflt_ix s.5.2, s.5.3, s.5.4) ], hs0, false, s.7) s
 
 abbrev pub d_host2 : Cf → List (List ℕ) → Cf
 d_host2 s w = cond (ltb (length w) 2) (fail s 15)
@@ -231,10 +231,11 @@ d_cert s w = cond (not s.6) (fail s 21) (cond (not (eqb (length w) 2)) (fail s 2
 abbrev pub d_host : Cf → List (List ℕ) → Cf
 d_host s w = cond (eqb (close s).1 0) (d_host2 (close s) w) (close s)
 
--- The PHP lines, read by their own pass (specs/Php.antt, pconf): php, front, static, body_max, server_port.
+-- The PHP lines, read by their own pass (specs/Php.antt, pconf): php, front, static, body_max, server_port, redirect.
 abbrev pub php_word : List ℕ → Bool
 php_word n = eq_bytes n [ 112, 104, 112 ] || eq_bytes n [ 102, 114, 111, 110, 116 ] || eq_bytes n [ 115, 116, 97, 116, 105, 99 ]
     || eq_bytes n [ 98, 111, 100, 121, 95, 109, 97, 120 ] || eq_bytes n [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116 ]
+    || eq_bytes n [ 114, 101, 100, 105, 114, 101, 99, 116 ]
 
 -- A line's words: none (blank), a comment, or a directive.
 abbrev pub d_words : Cf → List (List ℕ) → Cf
@@ -332,14 +333,18 @@ abbrev pub locs_ok : List Lc → Bool
 locs_ok [] = true
 locs_ok (l ∷ ls) = pre_ok l.0 && path_ok l.1 && locs_ok ls
 
--- What a block keeps true: a root given is a safe absolute path, an index given a safe name, the
+-- What a block keeps true: a root given is a safe absolute path, else it is empty, an index given a safe name, the
 -- locations safe, no prefix twice.
 abbrev pub bk_ok : Bk → Bool
-bk_ok k = (not k.1 || path_ok k.0) && (not k.3 || seg_ok k.2) && locs_ok k.4 && nodup_from [] k.4
+bk_ok k = cond k.1 (path_ok k.0) (eqb (length k.0) 0) && (not k.3 || seg_ok k.2) && locs_ok k.4 && nodup_from [] k.4
 
 -- A closed block: it has a root and a safe index (index.html when none was given).
 abbrev pub bk_done : Bk → Bool
 bk_done k = k.1 && seg_ok k.2 && bk_ok k
+
+-- A closed host site's block: the same, or no root (REDIRECTS-PLAN.md R6; specs/Loops.antt says when).
+abbrev pub bk_end : Bk → Bool
+bk_end k = seg_ok k.2 && bk_ok k
 
 -- No cert folder, or a safe one.
 abbrev pub cert_ok : List ℕ → Bool
@@ -348,7 +353,7 @@ cert_ok c = eqb (length c) 0 || path_ok c
 -- Every host site closed: good names (lower case), at least one, a closed block, no cert folder or a safe one.
 abbrev pub hs_ok : List Hs → Bool
 hs_ok [] = true
-hs_ok (h ∷ hs) = ltb 0 (length h.0) && names_ok h.0 && bk_done h.2 && cert_ok h.3 && hs_ok hs
+hs_ok (h ∷ hs) = ltb 0 (length h.0) && names_ok h.0 && bk_end h.2 && cert_ok h.3 && hs_ok hs
 
 -- Locations of the host sites.
 abbrev pub nlocs : List Hs → ℕ

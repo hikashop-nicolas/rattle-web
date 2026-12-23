@@ -12,10 +12,12 @@ from Rattle.http.specs.Php use Dv, runs, php_go, kerr, d_front, d_ix, d_files, d
     ends_php, under, st_segs, loc_segs, slashed, pinfo, front_of, req_host,
     Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf, p_bmax, p_port, port_ok, size_of,
     pbump, dix, need_php, first_line, cur_ok, block_ok, blocks_ok, fronts_ok, statics_ok, nophp_ok, nophps_ok, sock_ok, fpre_ok, fscript_ok,
-    plain, plains
+    plain, plains, p_redir, w_redirect, w_body_max, w_server_port, w_host, w_php, w_front, w_static
+from Rattle.http.specs.Redir use Rd, rd_of, rd_err, rd_ok, rds_ok, rd_nodup, has_rd, segs_of, stem
+from Rattle.http.crate.proofs.Site use map-safe
 from Rattle.http.specs use by_method, decide, eq_bytes, w_GET, w_HEAD, w_TRACE, w_CONNECT, framing, routed, misdirected, after_body, early, cscan, body_max, version_of, host_ok, expect_bad, method_of, target_of, route_path
 from Rattle.http.crate.proofs.Site use wide-none
-from Rattle.http.specs.Site use map_path, path_map, Ht
+from Rattle.http.specs.Site use map_path, path_map, Ht, w_index
 from Rattle.http.specs.Preq use php_ok, php_req, pmeth
 from Rattle.http.specs.Plan use brief
 from std.Path use sym
@@ -66,6 +68,34 @@ p_index-ok k w g = grind (g)
 pub size-pos : (v : List ℕ) → (size_of v).0 ≡ true → 0 < (size_of v).1
 size-pos v h = grind (h)
 
+pub rds_ok-snoc : (xs : List Rd) (x : Rd) → rds_ok xs ≡ true → rd_ok x ≡ true → rds_ok (xs ++ [ x ]) ≡ true
+rds_ok-snoc [] x a b = grind (b)
+rds_ok-snoc (y ∷ ys) x a b = grind (a, rds_ok-snoc ys x (grind (a)) b)
+
+pub rd_nodup-snoc : (seen xs : List Rd) (x : Rd) → rd_nodup seen xs ≡ true → has_rd (seen ++ xs) x ≡ false → rd_nodup seen (xs ++ [ x ]) ≡ true
+rd_nodup-snoc seen [] x a b = grind (b, append-nil seen)
+rd_nodup-snoc seen (y ∷ ys) x a b = grind (a, append_assoc seen [ y ] ys, rd_nodup-snoc (seen ++ [ y ]) ys x (grind (a)), b)
+
+-- A line rd_err lets through gives a good redirect whose FROM is new; the line number does not matter.
+pub has_rd-line : (rs : List Rd) (w : List (List ℕ)) (n m : ℕ) → has_rd rs (rd_of w n) ≡ has_rd rs (rd_of w m)
+has_rd-line [] w n m = refl
+has_rd-line (r ∷ rs) w n m = grind (has_rd-line rs w n m)
+
+segs_of-safe : (p : List ℕ) → all_ok (segs_of p).0 ≡ true
+segs_of-safe p = grind (map-safe p)
+
+pub rd_err-ok : (rs : List Rd) (w : List (List ℕ)) (n : ℕ) → rd_err rs w ≡ 0
+    → (rd_ok (rd_of w n) ≡ true) × (has_rd rs (rd_of w n) ≡ false)
+rd_err-ok rs w n e = (grind (e, segs_of-safe (stem (get_or w 1 []))), grind (e, has_rd-line rs w n 0))
+
+pub p_redir-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_redir k n w).1 ≡ true
+p_redir-ok k n w g = go (rd_err k.8 w) refl
+  where
+    go : (e : ℕ) → rd_err k.8 w ≡ e → cur_ok (p_redir k n w).1 ≡ true
+    go zero e = let R = rd_err-ok k.8 w n e in
+        grind (g, e, rds_ok-snoc k.8 (rd_of w n) (grind (g)) R.0, rd_nodup-snoc [] k.8 (rd_of w n) (grind (g)) R.1)
+    go (suc z) e = grind (g, e)
+
 pub p_bmax-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) → cur_ok k ≡ true → cur_ok (p_bmax k n w).1 ≡ true
 p_bmax-ok k n w g = grind (g, size-pos (get_or w 1 []))
 
@@ -99,7 +129,16 @@ p_dir-ok s w g =
     let E = p_set-ok s (p_index s.4 w) g (p_index-ok s.4 w (grind (g))) in
     let F = p_set-ok s (p_bmax s.4 s.0 w) g (p_bmax-ok s.4 s.0 w (grind (g))) in
     let G = p_port-ok s w g in
-    grind only (g, A, B, C, D, E, F, G)
+    let H = p_set-ok s (p_redir s.4 s.0 w) g (p_redir-ok s.4 s.0 w (grind (g))) in
+    let d = get_or w 0 [] in
+    let R = cond (eq_bytes d w_redirect) (p_set s (p_redir s.4 s.0 w)) s in
+    let T : pinv R ≡ true = grind only (g, H) in
+    let Q = cond (eq_bytes d w_body_max) (p_set s (p_bmax s.4 s.0 w)) (cond (eq_bytes d w_server_port) (p_port s w) R) in
+    let U : pinv Q ≡ true = grind only (F, G, T) in
+    let E1 : p_dir s w ≡ cond (eq_bytes d w_host) (p_close s) (cond (eq_bytes d w_php) (p_set s (p_php s.4 w))
+        (cond (eq_bytes d w_front) (p_set s (p_front s.4 s.0 w)) (cond (eq_bytes d w_static) (p_set s (p_static s.4 s.0 w))
+          (cond (eq_bytes d w_index) (p_set s (p_index s.4 w)) Q)))) = refl in
+    rw (E1) (grind only (A, B, C, D, E, U))
 
 pub p_line-ok : (s : Pc) (l : List ℕ) → pinv s ≡ true → pinv (p_line s l) ≡ true
 p_line-ok s l g = grind (g, p_dir-ok (pbump s) (words l) (grind (g)))

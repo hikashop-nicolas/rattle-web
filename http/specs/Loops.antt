@@ -1,0 +1,124 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, leb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from Rattle.http.specs use find
+from Rattle.http.specs.Site use path_map, segpre, hlook, Ht, Hs, Cf
+from Rattle.http.specs.Redir use Rt, Rd, sch_len, port_in, whole
+from Rattle.http.specs.Php use Pb, Pc, pb0
+
+-- Which redirect answers a request (REDIRECTS-PLAN.md R8), where it leads (R11, R12), and the checks of the
+-- whole file: sites without root (R6) and loops (R14). Pure.
+
+-- ---- The redirect of a request (R8) ----
+
+-- r is for the path of segments s and final '/' sl: that address, or anything in its folder, the folder included.
+abbrev pub hit : Rd → List (List ℕ) → Bool → Bool
+hit r s sl = segpre r.0 s && (r.2 || (eqb (length r.0) (length s) && cond r.1 sl (not sl)))
+
+-- More segments win; an address wins over a folder of as many.
+abbrev pub rank : Rd → ℕ
+rank r = length r.0 * 2 + cond r.2 0 1
+
+abbrev pub over : Option Rd → Rd → Bool
+over None r = true
+over (Some c) r = ltb (rank c) (rank r)
+
+abbrev pub rscan : List Rd → List (List ℕ) → Bool → Option Rd → Option Rd
+rscan [] s sl cur = cur
+rscan (r ∷ rs) s sl cur = rscan rs s sl (cond (hit r s sl && over cur r) (Some r) cur)
+
+abbrev pub rpick : List Rd → List (List ℕ) → Bool → Option Rd
+rpick rs s sl = rscan rs s sl None
+
+-- ---- Location (R11, R12) ----
+
+-- From the first '/' on.
+abbrev pub to_slash : List ℕ → List ℕ
+to_slash [] = []
+to_slash (c ∷ r) = cond (eqb c 47) (c ∷ r) (to_slash r)
+
+-- What follows the first n segments of a raw path, its '/' first.
+abbrev pub after : ℕ → List ℕ → List ℕ
+after zero p = p
+after (suc n) p = after n (to_slash (drop 1 p))
+
+abbrev pub or_slash : List ℕ → List ℕ
+or_slash p = cond (eqb (length p) 0) [ 47 ] p
+
+-- The new path for a request's raw path p.
+abbrev pub new_path : Rd → List ℕ → List ℕ
+new_path r p = or_slash (r.4.1 ++ cond r.4.2 (after (length r.0) p) [])
+
+-- The query: the new address's own, then the request's (q, already percent-encoded); none after a lone '?'.
+abbrev pub new_query : Rt → List ℕ → List ℕ
+new_query t q = cond (eqb t.3 2) [] (cond (eqb t.3 1) (63 ∷ (t.4 ++ cond (eqb (length q) 0) [] (38 ∷ q)))
+    (cond (eqb (length q) 0) [] (63 ∷ q)))
+
+abbrev pub locate : Rd → List ℕ → List ℕ → List ℕ
+locate r p q = r.4.0 ++ (new_path r p ++ new_query r.4 q)
+
+-- ---- Every redirect followed at start (R14) ----
+
+-- The port of "SCHEME://NAME[:PORT]": without one, https's is 443 and http's this server's (port).
+abbrev pub orig_name : List ℕ → List ℕ
+orig_name a = elim (find 58 a) [ None ↦ a | Some i ↦ take i a ]
+
+abbrev pub orig_port : ℕ → List ℕ → List ℕ → ℕ
+orig_port port o a = elim (find 58 a) [ None ↦ cond (eqb (sch_len o) 8) 443 port | Some i ↦ port_in (drop (suc i) a) ]
+
+-- The site of this file an origin o names, from site ix; None: another server.
+abbrev pub land : ℕ → List Ht → ℕ → List ℕ → Option ℕ
+land port hs ix o = cond (eqb (length o) 0) (Some ix)
+    (cond (eqb (orig_port port o (drop (sch_len o) o)) port) (hlook hs (orig_name (drop (sch_len o) o))) None)
+
+abbrev pub rds_at : List Pb → ℕ → List Rd
+rds_at ks i = (get_or ks i pb0).8
+
+-- Where the raw path p of site ix is redirected in this file: (site, raw path); None: nowhere, or off this server.
+abbrev pub next_at : List Pb → List Ht → ℕ → ℕ → List ℕ → Option (ℕ × List ℕ)
+next_at ks hs port ix p = elim (path_map true p) [
+    None ↦ None
+  | Some m ↦ elim (rpick (rds_at ks ix) m.0 m.1) [
+        None ↦ None
+      | Some r ↦ elim (land port hs ix r.4.0) [ None ↦ None | Some j ↦ Some (j, new_path r p) ] ] ]
+
+-- At most n redirects lead from there to an address with none, or off this server.
+abbrev pub settles : List Pb → List Ht → ℕ → ℕ → ℕ → List ℕ → Bool
+settles ks hs port zero ix p = elim (next_at ks hs port ix p) [ None ↦ true | Some _ ↦ false ]
+settles ks hs port (suc n) ix p = elim (next_at ks hs port ix p) [ None ↦ true | Some s ↦ settles ks hs port n s.0 s.1 ]
+
+abbrev pub max_hops : ℕ
+max_hops = 10
+
+-- The address of a redirect of site ix; for a folder, without and with a final '/'.
+abbrev pub rd_settles : List Pb → List Ht → ℕ → ℕ → Rd → Bool
+rd_settles ks hs port ix r = settles ks hs port max_hops ix (or_slash r.6)
+    && (not r.2 || settles ks hs port max_hops ix (r.6 ++ [ 47 ]))
+
+-- The first redirect that does not settle, by its line; 0: none.
+abbrev pub loop_in : List Pb → List Ht → ℕ → ℕ → List Rd → ℕ × Bool
+loop_in ks hs port ix [] = (0, true)
+loop_in ks hs port ix (r ∷ rs) = cond (rd_settles ks hs port ix r) (loop_in ks hs port ix rs) (r.5, false)
+
+abbrev pub loops : List Pb → List Ht → ℕ → ℕ → List Pb → ℕ × Bool
+loops ks hs port ix [] = (0, true)
+loops ks hs port ix (b ∷ bs) = cond (loop_in ks hs port ix b.8).1 (loops ks hs port (suc ix) bs) (loop_in ks hs port ix b.8)
+
+-- ---- Sites without root (R6) ----
+
+-- The first host site with neither a root nor a redirect of the whole site, by the line of its host line.
+abbrev pub rootless : List Hs → List Pb → ℕ × Bool
+rootless [] ks = (0, true)
+rootless (h ∷ hs) ks = cond (h.2.1 || whole (get_or ks 0 pb0).8) (rootless hs (drop 1 ks)) (h.1, false)
+
+-- The host sites with their names alone, as hlook reads them.
+abbrev pub named : List Hs → List Ht
+named [] = []
+named (h ∷ hs) = (h.0, 0, [], [], [], 0) ∷ named hs
+
+-- The checks of the whole file, once both passes accepted it: (error, line), (0, 0) when it is good.
+abbrev pub rcheck : Cf → Pc → ℕ × ℕ
+rcheck c p = cond (not (rootless c.4 (drop 1 p.3)).1) (69, (rootless c.4 (drop 1 p.3)).0)
+    (cond (not (loops p.3 (named c.4) p.5 0 p.3).1) (68, (loops p.3 (named c.4) p.5 0 p.3).0) (0, 0))
