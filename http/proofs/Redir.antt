@@ -1,0 +1,356 @@
+-- Redirects (REDIRECTS-PLAN.md): which line answers a request, and what the checks of the whole file give.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.Path use sym, subst
+from Rattle.http.specs use eq_bytes
+from Rattle.http.specs.Site use segpre, Ht, Hs, Cf, path_map
+from Rattle.http.specs.Redir use Rd, same_from, has_rd, rd_nodup, whole
+from Rattle.http.specs.Php use Pb, Pc, pb0
+from Rattle.http.specs.Loops use hit, rank, over, rscan, rpick, rds_at, next_at, settles, rd_settles, loop_in, loops, rootless, rcheck, max_hops, or_slash, named
+
+abbrev pub Mem : Rd → List Rd → Type 0
+Mem x [] = (true ≡ false)
+Mem x (y ∷ ys) = (x ≡ y) ⊎ Mem x ys
+
+-- ---- The line chosen (R8) ----
+
+scan-src-go : (y : Rd) (ys : List Rd) (s : List (List ℕ)) (sl : Bool) (cur : Option Rd) (r : Rd) → rscan (y ∷ ys) s sl cur ≡ Some r
+    → ((c : Option Rd) → rscan ys s sl c ≡ Some r → (c ≡ Some r) ⊎ (Mem r ys × (hit r s sl ≡ true)))
+    → (z : Bool) → (hit y s sl && over cur y) ≡ z → (cur ≡ Some r) ⊎ (Mem r (y ∷ ys) × (hit r s sl ≡ true))
+scan-src-go y ys s sl cur r e ih true h = elim (ih (Some y) (grind (h, e))) [
+    inl a ↦ inr (inl (grind (a)), grind (a, h))
+  | inr b ↦ inr (inr b.0, b.1)
+  ]
+scan-src-go y ys s sl cur r e ih false h = elim (ih cur (grind (h, e))) [
+    inl a ↦ inl a
+  | inr b ↦ inr (inr b.0, b.1)
+  ]
+
+pub rscan-src : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (cur : Option Rd) (r : Rd) → rscan rs s sl cur ≡ Some r
+    → (cur ≡ Some r) ⊎ (Mem r rs × (hit r s sl ≡ true))
+rscan-src [] s sl cur r e = inl e
+rscan-src (y ∷ ys) s sl cur r e = scan-src-go y ys s sl cur r e (λ c. rscan-src ys s sl c r) (hit y s sl && over cur y) refl
+
+-- c counts at least as much as x.
+abbrev pub covers : Option Rd → Rd → Bool
+covers None x = false
+covers (Some c) x = leb (rank x) (rank c)
+
+covers-step : (cur : Option Rd) (y x : Rd) (h : Bool) → covers cur x ≡ true → covers (cond (h && over cur y) (Some y) cur) x ≡ true
+covers-step None y x h c = absurd (grind (c))
+covers-step (Some z) y x h c = go (h && over (Some z) y) refl
+  where
+    go : (b : Bool) → (h && over (Some z) y) ≡ b → covers (cond (h && over (Some z) y) (Some y) (Some z)) x ≡ true
+    go true e = grind (c, e)
+    go false e = grind (c, e)
+
+pub rscan-keep : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (cur : Option Rd) (x : Rd) → covers cur x ≡ true
+    → covers (rscan rs s sl cur) x ≡ true
+rscan-keep [] s sl cur x c = c
+rscan-keep (y ∷ ys) s sl cur x c = rscan-keep ys s sl (cond (hit y s sl && over cur y) (Some y) cur) x (covers-step cur y x (hit y s sl) c)
+
+covers-here : (cur : Option Rd) (y : Rd) → covers (cond (true && over cur y) (Some y) cur) y ≡ true
+covers-here None y = grind
+covers-here (Some z) y = go (over (Some z) y) refl
+  where
+    go : (b : Bool) → over (Some z) y ≡ b → covers (cond (true && over (Some z) y) (Some y) (Some z)) y ≡ true
+    go true e = grind (e)
+    go false e = grind (e)
+
+pub rscan-top : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (cur : Option Rd) (x : Rd) → Mem x rs → hit x s sl ≡ true
+    → covers (rscan rs s sl cur) x ≡ true
+rscan-top [] s sl cur x m h = absurd (grind (m))
+rscan-top (y ∷ ys) s sl cur x m h = elim m [
+    inl e ↦ rscan-keep ys s sl (cond (hit y s sl && over cur y) (Some y) cur) x (grind (e, h, covers-here cur x))
+  | inr t ↦ rscan-top ys s sl (cond (hit y s sl && over cur y) (Some y) cur) x t h
+  ]
+
+-- Headline 1. redir-only: the redirect chosen is one of the site's, and it is for this address;
+pub redir-only : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (r : Rd) → rpick rs s sl ≡ Some r → Mem r rs × (hit r s sl ≡ true)
+redir-only rs s sl r e = elim (rscan-src rs s sl None r e) [ inl a ↦ absurd (grind (a)) | inr b ↦ b ]
+
+-- and none is chosen only when none is for it.
+pub redir-none-for : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (x : Rd) → rpick rs s sl ≡ None → Mem x rs → hit x s sl ≡ false
+redir-none-for rs s sl x e m = go (hit x s sl) refl
+  where
+    go : (z : Bool) → hit x s sl ≡ z → hit x s sl ≡ false
+    go true h = absurd (grind (e, rscan-top rs s sl None x m h))
+    go false h = h
+
+pub redir-top : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (r x : Rd) → rpick rs s sl ≡ Some r → Mem x rs → hit x s sl ≡ true
+    → rank x ≤ rank r
+redir-top rs s sl r x e m h = grind (e, rscan-top rs s sl None x m h)
+
+pub segpre-len : (p s : List (List ℕ)) → segpre p s ≡ true → length p ≤ length s
+segpre-len [] s h = grind
+segpre-len (x ∷ p) [] h = absurd (grind (h))
+segpre-len (x ∷ p) (y ∷ s) h = grind (h, segpre-len p s (grind (h)))
+
+-- redir-exact: a line for this very address wins over every folder.
+pub redir-exact : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (r x : Rd) → rpick rs s sl ≡ Some r → Mem x rs → hit x s sl ≡ true
+    → x.2 ≡ false → r.2 ≡ false
+redir-exact rs s sl r x e m h f =
+    let T = redir-top rs s sl r x e m h in
+    let O = redir-only rs s sl r e in
+    let L = segpre-len r.0 s (grind (O.1)) in
+    go r.2 refl T L
+  where
+    go : (z : Bool) → r.2 ≡ z → rank x ≤ rank r → length r.0 ≤ length s → r.2 ≡ false
+    go false g t l = g
+    go true g t l = absurd (grind (g, t, l, h, f))
+
+-- redir-longest: among folders, none that holds this address has more segments.
+pub redir-longest : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) (r x : Rd) → rpick rs s sl ≡ Some r → Mem x rs → hit x s sl ≡ true
+    → length x.0 ≤ length r.0
+redir-longest rs s sl r x e m h = grind (redir-top rs s sl r x e m h)
+
+-- ---- The order of the lines does not count (redir-order) ----
+
+pub eqb-refl-b : (a : List ℕ) → eq_bytes a a ≡ true
+eqb-refl-b [] = refl
+eqb-refl-b (c ∷ r) = grind (eqb-refl-b r)
+
+eqb-sym-b : (a b : List ℕ) → eq_bytes a b ≡ eq_bytes b a
+eqb-sym-b [] [] = refl
+eqb-sym-b [] (y ∷ b) = refl
+eqb-sym-b (x ∷ a) [] = refl
+eqb-sym-b (x ∷ a) (y ∷ b) = grind (eqb-sym-b a b)
+
+eqb-tr : (a b c : List ℕ) → eq_bytes a c ≡ true → eq_bytes b c ≡ true → eq_bytes a b ≡ true
+eqb-tr [] [] c g h = refl
+eqb-tr [] (y ∷ b) [] g h = absurd (grind (h))
+eqb-tr [] (y ∷ b) (z ∷ c) g h = absurd (grind (g))
+eqb-tr (x ∷ a) b [] g h = absurd (grind (g))
+eqb-tr (x ∷ a) [] (z ∷ c) g h = absurd (grind (h))
+eqb-tr (x ∷ a) (y ∷ b) (z ∷ c) g h = grind (g, h, eqb-tr a b c)
+
+-- Two prefixes of one path with as many segments are the same.
+segpre-same : (p q s : List (List ℕ)) → segpre p s ≡ true → segpre q s ≡ true → length p ≡ length q → segpre p q ≡ true
+segpre-same [] q s a b l = refl
+segpre-same (x ∷ p) [] s a b l = absurd (grind (l))
+segpre-same (x ∷ p) (y ∷ q) [] a b l = absurd (grind (a))
+segpre-same (x ∷ p) (y ∷ q) (z ∷ s) a b l = grind (a, b, eqb-tr x y z, segpre-same p q s (grind (a)) (grind (b)) (grind (l)))
+
+rank-half : (a b : ℕ) (f g : Bool) → a * 2 + cond f 0 1 ≡ b * 2 + cond g 0 1 → (a ≡ b) × (f ≡ g)
+rank-half a b true true e = (grind (e), refl)
+rank-half a b false false e = (grind (e), refl)
+rank-half a b true false e = absurd (grind (e))
+rank-half a b false true e = absurd (grind (e))
+
+same-go : (f g : Bool) (a b l : Bool) → f ≡ g → (f || cond a l (not l)) ≡ true → (g || cond b l (not l)) ≡ true
+    → cond f g (not g && cond a b (not b)) ≡ true
+same-go true true a b l e h k = refl
+same-go true false a b l e h k = absurd (grind (e))
+same-go false true a b l e h k = absurd (grind (e))
+same-go false false true true l e h k = refl
+same-go false false false false l e h k = refl
+same-go false false true false true e h k = absurd (grind (k))
+same-go false false true false false e h k = absurd (grind (h))
+same-go false false false true true e h k = absurd (grind (h))
+same-go false false false true false e h k = absurd (grind (k))
+
+-- Two lines for one address that count as much have the same FROM.
+pub hits-same : (r x : Rd) (s : List (List ℕ)) (sl : Bool) → hit r s sl ≡ true → hit x s sl ≡ true → rank r ≡ rank x → same_from r x ≡ true
+hits-same r x s sl h k e =
+    let H = rank-half (length r.0) (length x.0) r.2 x.2 e in
+    let A = segpre-same r.0 x.0 s (grind (h)) (grind (k)) H.0 in
+    let B = segpre-same x.0 r.0 s (grind (k)) (grind (h)) (sym H.0) in
+    let C = same-go r.2 x.2 r.1 x.1 sl H.1 (grind (h)) (grind (k)) in
+    grind only (A, B, C)
+
+has-mem : (seen : List Rd) (x y : Rd) → Mem x seen → same_from x y ≡ true → has_rd seen y ≡ true
+has-mem [] x y m e = absurd (grind (m))
+has-mem (z ∷ zs) x y m e = elim m [ inl a ↦ grind (a, e) | inr t ↦ grind (has-mem zs x y t e) ]
+
+nodup-seen : (rs seen : List Rd) (x y : Rd) → rd_nodup seen rs ≡ true → Mem x seen → Mem y rs → same_from x y ≡ false
+nodup-seen [] seen x y n m k = absurd (grind (k))
+nodup-seen (r ∷ rs) seen x y n m k = elim k [
+    inl e ↦ go (same_from x y) refl e
+  | inr t ↦ nodup-seen rs (seen ++ [ r ]) x y (grind (n)) (mem-left seen [ r ] x m) t
+  ]
+  where
+    go : (z : Bool) → same_from x y ≡ z → y ≡ r → same_from x y ≡ false
+    go false g e = g
+    go true g e = absurd (grind (n, e, has-mem seen x y m g))
+    mem-left : (a b : List Rd) (x : Rd) → Mem x a → Mem x (a ++ b)
+    mem-left [] b x m = absurd (grind (m))
+    mem-left (z ∷ a) b x m = elim m [ inl e ↦ inl e | inr t ↦ inr (mem-left a b x t) ]
+
+mem-last : (a : List Rd) (x : Rd) → Mem x (a ++ [ x ])
+mem-last [] x = inl refl
+mem-last (y ∷ a) x = inr (mem-last a x)
+
+same-sym : (x y : Rd) → same_from x y ≡ true → same_from y x ≡ true
+same-sym x y e = go x.2 y.2 x.1 y.1 refl refl refl refl
+  where
+    go : (a b c d : Bool) → x.2 ≡ a → y.2 ≡ b → x.1 ≡ c → y.1 ≡ d → same_from y x ≡ true
+    go true true c d p q u v = grind (e, p, q)
+    go true false c d p q u v = absurd (grind (e, p, q))
+    go false true c d p q u v = absurd (grind (e, p, q))
+    go false false true true p q u v = grind (e, p, q, u, v)
+    go false false false false p q u v = grind (e, p, q, u, v)
+    go false false true false p q u v = absurd (grind (e, p, q, u, v))
+    go false false false true p q u v = absurd (grind (e, p, q, u, v))
+
+-- In an accepted site, the lines with one FROM are one line.
+pub nodup-one : (rs seen : List Rd) (x y : Rd) → rd_nodup seen rs ≡ true → Mem x rs → Mem y rs → same_from x y ≡ true → x ≡ y
+nodup-one [] seen x y n m k e = absurd (grind (m))
+nodup-one (r ∷ rs) seen x y n m k e = elim m [
+    inl a ↦ elim k [
+        inl b ↦ grind (a, b)
+      | inr t ↦ absurd (grind (e, nodup-seen rs (seen ++ [ r ]) x y (grind (n)) (subst (λ q. Mem x (seen ++ [ q ])) a (mem-last seen x)) t))
+      ]
+  | inr u ↦ elim k [
+        inl b ↦ absurd (grind (same-sym x y e, nodup-seen rs (seen ++ [ r ]) y x (grind (n)) (subst (λ q. Mem y (seen ++ [ q ])) b (mem-last seen y)) u))
+      | inr t ↦ nodup-one rs (seen ++ [ r ]) x y (grind (n)) u t e
+      ]
+  ]
+
+le-both : (a b : ℕ) → a ≤ b → b ≤ a → a ≡ b
+le-both a b h k = grind (h, k)
+
+-- redir-order: two files whose sites have the same lines, in any order, redirect every address alike.
+pub redir-order : (rs ts : List Rd) (s : List (List ℕ)) (sl : Bool) → rd_nodup [] rs ≡ true
+    → ((x : Rd) → Mem x rs → Mem x ts) → ((x : Rd) → Mem x ts → Mem x rs) → rpick rs s sl ≡ rpick ts s sl
+redir-order rs ts s sl n f g = go (rpick rs s sl) (rpick ts s sl) refl refl
+  where
+    go : (a b : Option Rd) → rpick rs s sl ≡ a → rpick ts s sl ≡ b → rpick rs s sl ≡ rpick ts s sl
+    go None None p q = grind (p, q)
+    go (Some r) None p q = let O = redir-only rs s sl r p in absurd (grind (O.1, redir-none-for ts s sl r q (f r O.0)))
+    go None (Some x) p q = let O = redir-only ts s sl x q in absurd (grind (O.1, redir-none-for rs s sl x p (g x O.0)))
+    go (Some r) (Some x) p q =
+        let O = redir-only rs s sl r p in
+        let U = redir-only ts s sl x q in
+        let E = le-both (rank r) (rank x) (redir-top ts s sl x r q (f r O.0) O.1) (redir-top rs s sl r x p (g x U.0) U.1) in
+        grind (p, q, nodup-one rs [] r x n O.0 (g x U.0) (hits-same r x s sl O.1 U.1 E))
+
+-- ---- A site that redirects everything (R6) ----
+
+whole-mem : (rs : List Rd) → whole rs ≡ true → (r : Rd) × Mem r rs × (r.2 ≡ true) × (r.0 ≡ [])
+whole-mem [] h = absurd (grind (h))
+whole-mem (r ∷ rs) h = go (r.2 && eqb (length r.0) 0) refl (λ w. whole-mem rs w)
+  where
+    nil : (l : List (List ℕ)) → eqb (length l) 0 ≡ true → l ≡ []
+    nil [] e = refl
+    nil (x ∷ l) e = absurd (grind (e))
+    go : (z : Bool) → (r.2 && eqb (length r.0) 0) ≡ z → (whole rs ≡ true → (r' : Rd) × Mem r' rs × (r'.2 ≡ true) × (r'.0 ≡ []))
+        → (r' : Rd) × Mem r' (r ∷ rs) × (r'.2 ≡ true) × (r'.0 ≡ [])
+    go true e ih = (r, inl refl, grind (e), nil r.0 (grind (e)))
+    go false e ih = let I = ih (grind (h, e)) in (I.0, inr I.1, I.2, I.3)
+
+pub whole-all : (rs : List Rd) (s : List (List ℕ)) (sl : Bool) → whole rs ≡ true → (rpick rs s sl ≡ None → true ≡ false)
+whole-all rs s sl w e = let W = whole-mem rs w in
+    let H : hit W.0 s sl ≡ true = grind (W.2, W.3) in
+    absurd (grind (H, redir-none-for rs s sl W.0 e W.1))
+
+-- ---- Loops (R14) ----
+
+-- Where k redirects lead from (site, raw path), stopping where there is none.
+abbrev pub walk : List Pb → List Ht → ℕ → ℕ → ℕ × List ℕ → ℕ × List ℕ
+walk ks hs port zero a = a
+walk ks hs port (suc k) a = elim (next_at ks hs port a.0 a.1) [ None ↦ a | Some b ↦ walk ks hs port k b ]
+
+pub settles-walk : (ks : List Pb) (hs : List Ht) (port n ix : ℕ) (p : List ℕ) → settles ks hs port n ix p ≡ true
+    → next_at ks hs port (walk ks hs port n (ix, p)).0 (walk ks hs port n (ix, p)).1 ≡ None
+settles-walk ks hs port zero ix p e = go (next_at ks hs port ix p) refl
+  where
+    go : (o : Option (ℕ × List ℕ)) → next_at ks hs port ix p ≡ o → next_at ks hs port ix p ≡ None
+    go None h = h
+    go (Some b) h = absurd (grind (h, e))
+settles-walk ks hs port (suc n) ix p e = go (next_at ks hs port ix p) refl (λ b. settles-walk ks hs port n b.0 b.1)
+  where
+    go : (o : Option (ℕ × List ℕ)) → next_at ks hs port ix p ≡ o
+        → ((b : ℕ × List ℕ) → settles ks hs port n b.0 b.1 ≡ true → next_at ks hs port (walk ks hs port n b).0 (walk ks hs port n b).1 ≡ None)
+        → next_at ks hs port (walk ks hs port (suc n) (ix, p)).0 (walk ks hs port (suc n) (ix, p)).1 ≡ None
+    go None h ih = grind (h)
+    go (Some b) h ih = grind (h, ih b (grind (h, e)))
+
+loop_in-all : (ks : List Pb) (hs : List Ht) (port ix : ℕ) (rs : List Rd) (r : Rd) → (loop_in ks hs port ix rs).1 ≡ true → Mem r rs
+    → rd_settles ks hs port ix r ≡ true
+loop_in-all ks hs port ix [] r e m = absurd (grind (m))
+loop_in-all ks hs port ix (x ∷ xs) r e m = elim m [
+    inl a ↦ rw (a) (go (rd_settles ks hs port ix x) refl)
+  | inr t ↦ loop_in-all ks hs port ix xs r (rest (rd_settles ks hs port ix x) refl) t
+  ]
+  where
+    go : (z : Bool) → rd_settles ks hs port ix x ≡ z → rd_settles ks hs port ix x ≡ true
+    go true h = h
+    go false h = absurd (let E : (loop_in ks hs port ix (x ∷ xs)).1 ≡ false = rw (h) refl in grind only (E, e))
+    rest : (z : Bool) → rd_settles ks hs port ix x ≡ z → (loop_in ks hs port ix xs).1 ≡ true
+    rest true h = let E : loop_in ks hs port ix (x ∷ xs) ≡ loop_in ks hs port ix xs = rw (h) refl in rw (E) at e
+    rest false h = absurd (let E : (loop_in ks hs port ix (x ∷ xs)).1 ≡ false = rw (h) refl in grind only (E, e))
+
+loops-all : (ks : List Pb) (hs : List Ht) (port ix : ℕ) (bs : List Pb) (i : ℕ) (r : Rd) → (loops ks hs port ix bs).1 ≡ true
+    → Mem r (get_or bs i pb0).8 → rd_settles ks hs port (ix + i) r ≡ true
+loops-all ks hs port ix [] i r e m = absurd (grind (m))
+loops-all ks hs port ix (b ∷ bs) i r e m = go i (loop_in ks hs port ix b.8).1 refl m (λ j. loops-all ks hs port (suc ix) bs j r)
+  where
+    go : (j : ℕ) (z : Bool) → (loop_in ks hs port ix b.8).1 ≡ z → Mem r (get_or (b ∷ bs) j pb0).8
+        → ((j : ℕ) → (loops ks hs port (suc ix) bs).1 ≡ true → Mem r (get_or bs j pb0).8 → rd_settles ks hs port (suc ix + j) r ≡ true)
+        → rd_settles ks hs port (ix + j) r ≡ true
+    go j false h m ih = absurd (let E : (loops ks hs port ix (b ∷ bs)).1 ≡ (loop_in ks hs port ix b.8).1 = rw (h) refl in grind only (E, h, e))
+    go zero true h m ih = let A : ix + 0 ≡ ix = grind in rw (A) (loop_in-all ks hs port ix b.8 r h m)
+    go (suc j) true h m ih = let A : ix + suc j ≡ suc ix + j = grind in
+        let E : loops ks hs port ix (b ∷ bs) ≡ loops ks hs port (suc ix) bs = rw (h) refl in
+        rw (A) (ih j (rw (E) at e) m)
+
+rcheck-both : (c : Cf) (p : Pc) → rcheck c p ≡ (0, 0)
+    → ((rootless c.4 (drop 1 p.3)).1 ≡ true) × ((loops p.3 (named c.4) p.5 0 p.3).1 ≡ true)
+rcheck-both c p e = go (rootless c.4 (drop 1 p.3)).1 (loops p.3 (named c.4) p.5 0 p.3).1 refl refl
+  where
+    go : (a b : Bool) → (rootless c.4 (drop 1 p.3)).1 ≡ a → (loops p.3 (named c.4) p.5 0 p.3).1 ≡ b
+        → ((rootless c.4 (drop 1 p.3)).1 ≡ true) × ((loops p.3 (named c.4) p.5 0 p.3).1 ≡ true)
+    go true true h k = (h, k)
+    go false b h k = absurd (grind only (e, h))
+    go true false h k = absurd (grind only (e, h, k))
+
+zero-plus : (i : ℕ) → 0 + i ≡ i
+zero-plus i = grind
+
+and-l : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-l true b e = refl
+and-l false b e = e
+
+and-imp : (a f b : Bool) → (a && (not f || b)) ≡ true → f ≡ true → b ≡ true
+and-imp true true b e h = e
+and-imp true false b e h = absurd (grind (h))
+and-imp false f b e h = absurd (grind (e))
+
+-- redir-settles: in an accepted file, the address of every redirect (for a folder, without and with a final '/')
+-- leads, after at most 10 redirects, to one with none in this file.
+pub redir-settles : (c : Cf) (p : Pc) (i : ℕ) (r : Rd) → rcheck c p ≡ (0, 0) → Mem r (rds_at p.3 i)
+    → (next_at p.3 (named c.4) p.5 (walk p.3 (named c.4) p.5 10 (i, or_slash r.6)).0 (walk p.3 (named c.4) p.5 10 (i, or_slash r.6)).1 ≡ None)
+      × (r.2 ≡ true → next_at p.3 (named c.4) p.5 (walk p.3 (named c.4) p.5 10 (i, r.6 ++ [ 47 ])).0 (walk p.3 (named c.4) p.5 10 (i, r.6 ++ [ 47 ])).1 ≡ None)
+redir-settles c p i r e m =
+    let S = subst (λ j. rd_settles p.3 (named c.4) p.5 j r ≡ true) (zero-plus i) (loops-all p.3 (named c.4) p.5 0 p.3 i r (rcheck-both c p e).1 m) in
+    (settles-walk p.3 (named c.4) p.5 10 i (or_slash r.6) (and-l (settles p.3 (named c.4) p.5 10 i (or_slash r.6)) (not r.2 || settles p.3 (named c.4) p.5 10 i (r.6 ++ [ 47 ])) S), λ f. settles-walk p.3 (named c.4) p.5 10 i (r.6 ++ [ 47 ])
+      (and-imp (settles p.3 (named c.4) p.5 10 i (or_slash r.6)) r.2 (settles p.3 (named c.4) p.5 10 i (r.6 ++ [ 47 ])) S f))
+
+rootless-all : (hs : List Hs) (ks : List Pb) (i : ℕ) (d : Hs) → (rootless hs ks).1 ≡ true → i < length hs
+    → ((get_or hs i d).2.1 || whole (rds_at ks i)) ≡ true
+rootless-all [] ks i d e l = absurd (grind (l))
+rootless-all (h ∷ hs) ks zero d e l = go (h.2.1 || whole (rds_at ks 0)) refl
+  where
+    go : (z : Bool) → (h.2.1 || whole (rds_at ks 0)) ≡ z → (h.2.1 || whole (rds_at ks 0)) ≡ true
+    go true g = g
+    go false g = absurd (grind (g, e))
+rootless-all (h ∷ hs) ks (suc i) d e l = go (h.2.1 || whole (rds_at ks 0)) refl ks refl (rootless-all hs (drop 1 ks) i d)
+  where
+    go : (z : Bool) → (h.2.1 || whole (rds_at ks 0)) ≡ z → (q : List Pb) → ks ≡ q
+        → ((rootless hs (drop 1 ks)).1 ≡ true → i < length hs → ((get_or hs i d).2.1 || whole (rds_at (drop 1 ks) i)) ≡ true)
+        → ((get_or (h ∷ hs) (suc i) d).2.1 || whole (rds_at ks (suc i))) ≡ true
+    go false g q u ih = absurd (grind (g, e))
+    go true g [] u ih = grind (g, e, u, l, ih)
+    go true g (k ∷ q) u ih = grind (g, e, u, l, ih)
+
+-- conf-root: in an accepted file, a host site without root has a redirect for the whole site; block 0 is the default site.
+pub conf-root : (c : Cf) (p : Pc) (i : ℕ) (d : Hs) → rcheck c p ≡ (0, 0) → i < length c.4 → (get_or c.4 i d).2.1 ≡ false
+    → whole (rds_at p.3 (suc i)) ≡ true
+conf-root c p i d e l f = let R = rootless-all c.4 (drop 1 p.3) i d (rcheck-both c p e).0 l in go p.3 refl R
+  where
+    go : (q : List Pb) → p.3 ≡ q → ((get_or c.4 i d).2.1 || whole (rds_at (drop 1 p.3) i)) ≡ true → whole (rds_at p.3 (suc i)) ≡ true
+    go [] u r = grind (u, r, f)
+    go (k ∷ q) u r = grind (u, r, f)

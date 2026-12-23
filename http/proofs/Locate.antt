@@ -1,0 +1,345 @@
+-- The Location of a redirect (REDIRECTS-PLAN.md R11, R12): a URI RFC 3986 allows, at the place the file names, with
+-- the rest of the request's path and its query.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append
+from std.List use append-nil, append_assoc
+from std.Path use sym
+from Rattle.http.specs use uri_chars, target_char, HEXDIG, prefix, find, auth_end
+from Rattle.http.specs.Site use pscan, path_map, seg_in, seg_ok, all_ok, hexdig, hexv, ldh, lscan, name_ok, query_sent, segpre
+from Rattle.http.specs.Redir use Rt, Rd, no_marks, path_in, sch_len, pnum, port_in, auth_ok, orig_ok, tpath_ok, rt_ok, rd_ok, w_https_ss, w_http_ss
+from Rattle.http.specs.Loops use hit, to_slash, after, or_slash, new_path, new_query, locate
+from Rattle.http.crate.proofs.Site use pscan-wide
+from Rattle.http.crate.proofs.Redir use segpre-len
+
+-- ---- Every Location is RFC 3986's (loc-uri) ----
+
+pub uri-app : (a b : List ℕ) (h : ℕ) → uri_chars a h ≡ true → uri_chars b 0 ≡ true → uri_chars (a ++ b) h ≡ true
+uri-app [] b zero e f = f
+uri-app [] b (suc h) e f = absurd (grind (e))
+uri-app (c ∷ a) b zero e f = grind (e, uri-app a b 0, uri-app a b 2, f)
+uri-app (c ∷ a) b (suc h) e f = grind (e, uri-app a b h, f)
+
+-- The end of a path from a '/' on is whole: no escape is cut.
+pub to_slash-uri : (p : List ℕ) (h : ℕ) → uri_chars p h ≡ true → uri_chars (to_slash p) 0 ≡ true
+to_slash-uri [] h e = refl
+to_slash-uri (c ∷ p) zero e = grind (e, to_slash-uri p 0, to_slash-uri p 2)
+to_slash-uri (c ∷ p) (suc h) e = grind (e, to_slash-uri p h)
+
+drop1-uri : (p : List ℕ) → uri_chars p 0 ≡ true → uri_chars (to_slash (drop 1 p)) 0 ≡ true
+drop1-uri [] e = refl
+drop1-uri (c ∷ p) e = grind (e, to_slash-uri p 0, to_slash-uri p 2)
+
+pub after-uri : (n : ℕ) (p : List ℕ) → uri_chars p 0 ≡ true → uri_chars (after n p) 0 ≡ true
+after-uri zero p e = e
+after-uri (suc n) p e = after-uri n (to_slash (drop 1 p)) (drop1-uri p e)
+
+lscan-uri : (n : List ℕ) (k : ℕ) (d : Bool) → lscan n k d ≡ true → uri_chars n 0 ≡ true
+lscan-uri [] k d e = refl
+lscan-uri (c ∷ r) k d e = grind (e, lscan-uri r 0 false, lscan-uri r (k + 1) (eqb c 45))
+
+pnum-uri : (v : List ℕ) (n : ℕ) → ltb 0 (pnum n v) ≡ true → uri_chars v 0 ≡ true
+pnum-uri [] n e = refl
+pnum-uri (c ∷ r) n e = grind (e, pnum-uri r (n * 10 + (c - 48)))
+
+find-parts : (a : List ℕ) (c i : ℕ) → find c a ≡ Some i → a ≡ take i a ++ (c ∷ drop (suc i) a)
+find-parts [] c i e = absurd (grind (e))
+find-parts (x ∷ a) c i e = go (eqb x c) refl i e (find c a) refl (λ j. find-parts a c j)
+  where
+    go : (z : Bool) → eqb x c ≡ z → (i : ℕ) → find c (x ∷ a) ≡ Some i → (o : Option ℕ) → find c a ≡ o
+        → ((j : ℕ) → find c a ≡ Some j → a ≡ take j a ++ (c ∷ drop (suc j) a)) → (x ∷ a) ≡ take i (x ∷ a) ++ (c ∷ drop (suc i) (x ∷ a))
+    go true h i e o f ih = grind (h, e)
+    go false h i e None f ih = absurd (grind (h, e, f))
+    go false h zero e (Some j) f ih = absurd (grind (h, e, f))
+    go false h (suc i) e (Some j) f ih = grind (h, e, f, ih j)
+
+pub auth-uri : (a : List ℕ) → auth_ok a ≡ true → uri_chars a 0 ≡ true
+auth-uri a e = go (find 58 a) refl
+  where
+    go : (o : Option ℕ) → find 58 a ≡ o → uri_chars a 0 ≡ true
+    go None f = grind (f, e, lscan-uri a 0 false)
+    go (Some i) f =
+        let P = pnum-uri (drop (suc i) a) 0 in
+        let N = lscan-uri (take i a) 0 false in
+        let U : uri_chars (take i a ++ (58 ∷ drop (suc i) a)) 0 ≡ true = uri-app (take i a) (58 ∷ drop (suc i) a) 0 (grind (f, e, N)) (grind (f, e, P)) in
+        rw (find-parts a 58 i f) (U)
+
+take-drop-b : (n : ℕ) (l : List ℕ) → take n l ++ drop n l ≡ l
+take-drop-b n [] = grind
+take-drop-b zero (x ∷ r) = grind
+take-drop-b (suc n) (x ∷ r) = grind (take-drop-b n r)
+
+pub prefix-is : (w t : List ℕ) → prefix w t ≡ true → w ≡ t ++ drop (length t) w
+prefix-is w [] e = grind
+prefix-is [] (y ∷ t) e = absurd (grind (e))
+prefix-is (x ∷ w) (y ∷ t) e = grind (e, prefix-is w t (grind (e)))
+
+pub orig-uri : (o : List ℕ) → orig_ok o ≡ true → uri_chars o 0 ≡ true
+orig-uri o e = go (eqb (length o) 0) (prefix o w_https_ss) (prefix o w_http_ss) refl refl refl
+  where
+    nil : (l : List ℕ) → eqb (length l) 0 ≡ true → uri_chars l 0 ≡ true
+    nil [] h = refl
+    nil (x ∷ l) h = absurd (grind (h))
+    go : (a b c : Bool) → eqb (length o) 0 ≡ a → prefix o w_https_ss ≡ b → prefix o w_http_ss ≡ c → uri_chars o 0 ≡ true
+    go true b c h k l = nil o h
+    go false true c h k l = rw (prefix-is o w_https_ss k) (uri-app w_https_ss (drop 8 o) 0 refl (auth-uri (drop 8 o) (grind (e, h, k))))
+    go false false true h k l = rw (prefix-is o w_http_ss l) (uri-app w_http_ss (drop 7 o) 0 refl (auth-uri (drop 7 o) (grind (e, h, k, l))))
+    go false false false h k l = absurd (grind (e, h, k, l))
+
+pub query-uri : (t : Rt) (q : List ℕ) → uri_chars t.4 0 ≡ true → uri_chars q 0 ≡ true → uri_chars (new_query t q) 0 ≡ true
+query-uri t q a b = grind (a, b, uri-app t.4 [] 0 a refl, uri-app t.4 (38 ∷ q) 0 a, append-nil t.4)
+
+pub new_path-uri : (r : Rd) (p : List ℕ) → rd_ok r ≡ true → uri_chars p 0 ≡ true → uri_chars (new_path r p) 0 ≡ true
+new_path-uri r p g u =
+    let A : uri_chars r.4.1 0 ≡ true = grind (g) in
+    let B = after-uri (length r.0) p u in
+    let C : uri_chars (cond r.4.2 (after (length r.0) p) []) 0 ≡ true = grind (B) in
+    let D = uri-app r.4.1 (cond r.4.2 (after (length r.0) p) []) 0 A C in
+    grind only (D)
+
+-- Headline 2 (loc-uri): whatever the request, a Location has RFC 3986's characters only, every '%' with its two
+-- digits: no space, CR, LF or other control byte, no backslash, nothing from 0x80 on.
+pub loc-uri : (r : Rd) (p q : List ℕ) → rd_ok r ≡ true → uri_chars p 0 ≡ true → uri_chars q 0 ≡ true → uri_chars (locate r p q) 0 ≡ true
+loc-uri r p q g u v =
+    uri-app r.4.0 (new_path r p ++ new_query r.4 q) 0 (orig-uri r.4.0 (grind (g)))
+      (uri-app (new_path r p) (new_query r.4 q) 0 (new_path-uri r p g u) (query-uri r.4 q (grind (g)) v))
+
+-- ---- The segments of the new path (loc-kept) ----
+
+-- The request path filter's scan without its cap of 32 segments, which the two halves may pass together.
+abbrev pub kscan : List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → Option (List (List ℕ) × Bool)
+kscan [] acc cur st h = cond (not (eqb st 0)) None (cond (eqb (length cur) 0) (Some (acc, true))
+    (cond (seg_in true cur) (Some (acc ++ [ cur ], false)) None))
+kscan (c ∷ r) acc cur st h = cond (eqb st 0)
+    (cond (eqb c 47) (cond (seg_in true cur) (kscan r (acc ++ [ cur ]) [] 0 0) None)
+      (cond (eqb c 37) (kscan r acc cur 1 0) (kscan r acc (cur ++ [ c ]) 0 0)))
+    (cond (not (hexdig c)) None
+      (cond (eqb st 1) (kscan r acc cur 2 (hexv c)) (kscan r acc (cur ++ [ h * 16 + hexv c ]) 0 0)))
+
+abbrev pub kmap : List ℕ → Option (List (List ℕ) × Bool)
+kmap p = cond (eqb (length p) 0) (Some ([], true)) (cond (not (eqb (get_or p 0 0) 47)) None (kscan (drop 1 p) [] [] 0 0))
+
+pub pscan-k : (xs : List ℕ) (acc : List (List ℕ)) (cur : List ℕ) (st h : ℕ) (m : List (List ℕ) × Bool)
+    → pscan true xs acc cur st h ≡ Some m → kscan xs acc cur st h ≡ Some m
+pscan-k [] acc cur st h m e = grind (e)
+pscan-k (c ∷ r) acc cur st h m e =
+    grind (e, pscan-k r acc cur 1 0 m, pscan-k r acc (cur ++ [ c ]) 0 0 m, pscan-k r acc cur 2 (hexv c) m,
+      pscan-k r acc (cur ++ [ h * 16 + hexv c ]) 0 0 m, pscan-k r (acc ++ [ cur ]) [] 0 0 m)
+
+abbrev pub pfx : List (List ℕ) → Option (List (List ℕ) × Bool) → Option (List (List ℕ) × Bool)
+pfx a None = None
+pfx a (Some m) = Some (a ++ m.0, m.1)
+
+pub kscan-acc : (xs : List ℕ) (a acc : List (List ℕ)) (cur : List ℕ) (st h : ℕ) → kscan xs (a ++ acc) cur st h ≡ pfx a (kscan xs acc cur st h)
+kscan-acc [] a acc cur st h = grind (append_assoc a acc [ cur ])
+kscan-acc (c ∷ r) a acc cur st h =
+    grind (append_assoc a acc [ cur ], kscan-acc r a (acc ++ [ cur ]) [] 0 0, kscan-acc r a acc cur 1 0, kscan-acc r a acc (cur ++ [ c ]) 0 0,
+      kscan-acc r a acc cur 2 (hexv c), kscan-acc r a acc (cur ++ [ h * 16 + hexv c ]) 0 0)
+
+-- A path that does not end with '/', then another: the scan goes on after it.
+pub kscan-join : (xs ys : List ℕ) (acc : List (List ℕ)) (cur : List ℕ) (st h : ℕ) (m : List (List ℕ) × Bool) → kscan xs acc cur st h ≡ Some m
+    → m.1 ≡ false → kscan (xs ++ (47 ∷ ys)) acc cur st h ≡ kscan ys m.0 [] 0 0
+kscan-join [] ys acc cur st h m e f = grind (e, f)
+kscan-join (c ∷ r) ys acc cur st h m e f =
+    grind (e, f, kscan-join r ys (acc ++ [ cur ]) [] 0 0 m, kscan-join r ys acc cur 1 0 m, kscan-join r ys acc (cur ++ [ c ]) 0 0 m,
+      kscan-join r ys acc cur 2 (hexv c) m, kscan-join r ys acc (cur ++ [ h * 16 + hexv c ]) 0 0 m)
+
+-- One segment read: the path is over, or goes on at a '/'.
+abbrev pub Step : List ℕ → List (List ℕ) → List (List ℕ) × Bool → Type 0
+Step xs acc m = ((s : List ℕ) × (to_slash xs ≡ []) × (m ≡ (acc ++ [ s ], false)))
+    ⊎ ((s ys : List ℕ) × (to_slash xs ≡ 47 ∷ ys) × (kscan ys (acc ++ [ s ]) [] 0 0 ≡ Some m))
+    ⊎ (m ≡ (acc, true))
+
+step-on : (c : ℕ) (r : List ℕ) (acc : List (List ℕ)) (m : List (List ℕ) × Bool) → eqb c 47 ≡ false → Step r acc m → Step (c ∷ r) acc m
+step-on c r acc m e s = elim s [
+    inl a ↦ inl (a.0, grind (e, a.1), a.2)
+  | inr b ↦ elim b [
+        inl d ↦ inr (inl (d.0, d.1, grind (e, d.2), d.3))
+      | inr f ↦ inr (inr f)
+      ]
+  ]
+
+dec : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+dec true = inl refl
+dec false = inr refl
+
+pub kstep : (xs : List ℕ) (acc : List (List ℕ)) (cur : List ℕ) (st h : ℕ) (m : List (List ℕ) × Bool) → kscan xs acc cur st h ≡ Some m
+    → Step xs acc m
+kstep [] acc cur st h m e = go (eqb (length cur) 0) refl
+  where
+    go : (z : Bool) → eqb (length cur) 0 ≡ z → Step [] acc m
+    go true z = inr (inr (grind (e, z)))
+    go false z = inl (cur, refl, grind (e, z))
+kstep (c ∷ r) acc cur st h m e =
+    go (eqb st 0) (eqb c 47) refl refl (kstep r acc cur 1 0 m) (kstep r acc (cur ++ [ c ]) 0 0 m) (kstep r acc cur 2 (hexv c) m)
+      (kstep r acc (cur ++ [ h * 16 + hexv c ]) 0 0 m)
+  where
+    go : (a b : Bool) → eqb st 0 ≡ a → eqb c 47 ≡ b → (kscan r acc cur 1 0 ≡ Some m → Step r acc m)
+        → (kscan r acc (cur ++ [ c ]) 0 0 ≡ Some m → Step r acc m) → (kscan r acc cur 2 (hexv c) ≡ Some m → Step r acc m)
+        → (kscan r acc (cur ++ [ h * 16 + hexv c ]) 0 0 ≡ Some m → Step r acc m) → Step (c ∷ r) acc m
+    go true true x y i1 i2 i3 i4 = inr (inl (cur, r, grind (y), grind (e, x, y)))
+    go true false x y i1 i2 i3 i4 = step-on c r acc m y (elim (dec (eqb c 37)) [ inl t ↦ i1 (grind (e, x, y, t)) | inr f ↦ i2 (grind (e, x, y, f)) ])
+    go false true x y i1 i2 i3 i4 = absurd (grind (e, x, y))
+    go false false x y i1 i2 i3 i4 = step-on c r acc m y (elim (dec (eqb st 1)) [ inl t ↦ i3 (grind (e, x, y, t)) | inr f ↦ i4 (grind (e, x, y, f)) ])
+
+-- What after leaves of a path that scans to m: nothing when n segments are all, else a path of the others.
+abbrev pub Rest : ℕ → List ℕ → List (List ℕ) × Bool → Type 0
+Rest n p m = ((after n p ≡ []) × (drop n m.0 ≡ []) × (m.1 ≡ false))
+    ⊎ ((ys : List ℕ) × (after n p ≡ 47 ∷ ys) × (kscan ys [] [] 0 0 ≡ Some (drop n m.0, m.1)))
+
+rest-acc : (ys s : List ℕ) (m : List (List ℕ) × Bool) → kscan ys [ s ] [] 0 0 ≡ Some m
+    → (k : List (List ℕ) × Bool) × (kscan ys [] [] 0 0 ≡ Some k) × (m ≡ (s ∷ k.0, k.1))
+rest-acc ys s m e = go (kscan ys [] [] 0 0) refl (kscan-acc ys [ s ] [] [] 0 0)
+  where
+    go : (o : Option (List (List ℕ) × Bool)) → kscan ys [] [] 0 0 ≡ o → kscan ys [ s ] [] 0 0 ≡ pfx [ s ] (kscan ys [] [] 0 0)
+        → (k : List (List ℕ) × Bool) × (kscan ys [] [] 0 0 ≡ Some k) × (m ≡ (s ∷ k.0, k.1))
+    go None f g = absurd (grind (e, f, g))
+    go (Some k) f g = (k, f, grind (e, f, g))
+
+after-nil : (n : ℕ) → after n [] ≡ []
+after-nil zero = refl
+after-nil (suc n) = after-nil n
+
+pub after-rest : (n : ℕ) (xs : List ℕ) (m : List (List ℕ) × Bool) → kscan xs [] [] 0 0 ≡ Some m → n ≤ length m.0 → Rest n (47 ∷ xs) m
+after-rest zero xs m e l = inr (xs, refl, grind (e))
+after-rest (suc n) xs m e l = elim (kstep xs [] [] 0 0 m e) [
+    inl a ↦ inl (grind (a.1, after-nil n), grind (a.2, l), grind (a.2))
+  | inr b ↦ elim b [
+        inl d ↦
+          let K = rest-acc d.1 d.0 m d.3 in
+          elim (after-rest n d.1 K.0 K.1 (grind (K.2, l))) [
+              inl f ↦ inl (grind (d.2, f.0), grind (K.2, f.1), grind (K.2, f.2))
+            | inr g ↦ inr (g.0, grind (d.2, g.1), grind (K.2, g.2))
+            ]
+      | inr f ↦ absurd (grind (f, l))
+      ]
+  ]
+
+-- No segment: the path ends with its '/'.
+empty-sl : (ys : List ℕ) (m : List (List ℕ) × Bool) → kscan ys [] [] 0 0 ≡ Some m → eqb (length m.0) 0 ≡ true → m.1 ≡ true
+empty-sl ys m e z = elim (kstep ys [] [] 0 0 m e) [
+    inl a ↦ absurd (grind (a.2, z))
+  | inr b ↦ elim b [
+        inl d ↦ let K = rest-acc d.1 d.0 m d.3 in absurd (grind (K.2, z))
+      | inr f ↦ grind (f)
+      ]
+  ]
+
+path-k : (p : List ℕ) (w : Bool) (m : List (List ℕ) × Bool) → path_map w p ≡ Some m → kmap p ≡ Some m
+path-k p true m e = grind (e, pscan-k (drop 1 p) [] [] 0 0 m)
+path-k p false m e = grind (e, pscan-k (drop 1 p) [] [] 0 0 m, pscan-wide (drop 1 p) [] [] 0 0 m)
+
+-- loc-kept: for a folder rule ("/*" in both addresses), the new path's segments are the new address's, then the
+-- request's after FROM; the final '/' is the request's (there is always one when no segment is left).
+pub loc-kept : (r : Rd) (xs : List ℕ) (t m : List (List ℕ) × Bool) → rd_ok r ≡ true → r.4.2 ≡ true → path_map false r.4.1 ≡ Some t
+    → path_map true (47 ∷ xs) ≡ Some m → hit r m.0 m.1 ≡ true
+    → kmap (new_path r (47 ∷ xs)) ≡ Some (t.0 ++ drop (length r.0) m.0, m.1 || eqb (length (t.0 ++ drop (length r.0) m.0)) 0)
+loc-kept r xs t m g s a b h =
+    let L = segpre-len r.0 m.0 (grind (h)) in
+    let K : kscan xs [] [] 0 0 ≡ Some m = grind (path-k (47 ∷ xs) true m b) in
+    let T = path-k r.4.1 false t a in
+    base r.4.1 refl (after-rest (length r.0) xs m K L) T
+  where
+    base : (o : List ℕ) → r.4.1 ≡ o → Rest (length r.0) (47 ∷ xs) m → kmap r.4.1 ≡ Some t
+        → kmap (new_path r (47 ∷ xs)) ≡ Some (t.0 ++ drop (length r.0) m.0, m.1 || eqb (length (t.0 ++ drop (length r.0) m.0)) 0)
+    base [] u R T = elim R [
+        inl f ↦ grind (u, s, f.0, f.1, f.2, T)
+      | inr y ↦ grind (u, s, y.1, y.2, T, empty-sl y.0 (drop (length r.0) m.0, m.1) y.2)
+      ]
+    base (c ∷ o) u R T =
+        let S1 : t.1 ≡ false = grind (g, s, u, a) in
+        let C : c ≡ 47 = grind (T, u) in
+        let K2 : kscan o [] [] 0 0 ≡ Some t = grind (T, u) in
+        elim R [
+          inl f ↦ grind (u, s, f.0, f.1, f.2, T, S1, append-nil t.0, append-nil o, K2, empty-sl o t K2)
+        | inr y ↦
+            let J = kscan-join o y.0 [] [] 0 0 t K2 S1 in
+            let A = kscan-acc y.0 t.0 [] [] 0 0 in
+            grind (u, s, C, y.1, y.2, J, A, append-nil t.0, empty-sl y.0 (drop (length r.0) m.0, m.1) y.2)
+        ]
+
+-- ---- Never another server than the file's (loc-host) ----
+
+-- One '/' and not two: such a path stays on the server it is sent from (RFC 3986 4.2: "//name" would not).
+abbrev pub lone : List ℕ → Bool
+lone [] = false
+lone (c ∷ r) = eqb c 47 && not (eqb (get_or r 0 0) 47)
+
+kscan-first : (r : List ℕ) (m : List (List ℕ) × Bool) → kscan r [] [] 0 0 ≡ Some m → eqb (get_or r 0 0) 47 ≡ false
+kscan-first [] m e = refl
+kscan-first (c ∷ r) m e = go (eqb c 47) refl
+  where
+    go : (z : Bool) → eqb c 47 ≡ z → eqb (get_or (c ∷ r) 0 0) 47 ≡ false
+    go false z = grind (z)
+    go true z = absurd (grind (e, z))
+
+kmap-lone : (p : List ℕ) (m : List (List ℕ) × Bool) → kmap p ≡ Some m → eqb (length p) 0 ≡ false → lone p ≡ true
+kmap-lone [] m e n = absurd (grind (n))
+kmap-lone (c ∷ r) m e n = grind (e, kscan-first r m)
+
+pub new_path-lone : (r : Rd) (xs : List ℕ) (m : List (List ℕ) × Bool) → rd_ok r ≡ true
+    → path_map true (47 ∷ xs) ≡ Some m → hit r m.0 m.1 ≡ true → lone (new_path r (47 ∷ xs)) ≡ true
+new_path-lone r xs m g b h = go (path_map false r.4.1) refl r.4.2 refl (loc-kept r xs)
+  where
+    full : (p : List ℕ) (k : List (List ℕ) × Bool) → kmap (or_slash p) ≡ Some k → lone (or_slash p) ≡ true
+    full [] k e = refl
+    full (c ∷ p) k e = grind (e, kmap-lone (c ∷ p) k)
+    go : (o : Option (List (List ℕ) × Bool)) → path_map false r.4.1 ≡ o → (z : Bool) → r.4.2 ≡ z
+        → ((t m' : List (List ℕ) × Bool) → rd_ok r ≡ true → r.4.2 ≡ true → path_map false r.4.1 ≡ Some t → path_map true (47 ∷ xs) ≡ Some m'
+          → hit r m'.0 m'.1 ≡ true → kmap (new_path r (47 ∷ xs)) ≡ Some (t.0 ++ drop (length r.0) m'.0, m'.1 || eqb (length (t.0 ++ drop (length r.0) m'.0)) 0))
+        → lone (new_path r (47 ∷ xs)) ≡ true
+    go None a z s k = absurd (grind (g, a))
+    go (Some t) a true s k =
+        full (r.4.1 ++ cond r.4.2 (after (length r.0) (47 ∷ xs)) []) (t.0 ++ drop (length r.0) m.0, m.1 || eqb (length (t.0 ++ drop (length r.0) m.0)) 0) (k t m g s a b h)
+    go (Some t) a false s k = plain r.4.1 refl
+      where
+        plain : (o : List ℕ) → r.4.1 ≡ o → lone (new_path r (47 ∷ xs)) ≡ true
+        plain [] u = grind (u, s)
+        plain (c ∷ o) u = grind (u, s, append-nil o, kmap-lone (c ∷ o) t (path-k (c ∷ o) false t (grind (a, u))))
+
+lone-query : (p : List ℕ) (t : Rt) (q : List ℕ) → lone p ≡ true → lone (p ++ new_query t q) ≡ true
+lone-query [] t q l = absurd (grind (l))
+lone-query (c ∷ []) t q l = grind (l)
+lone-query (c ∷ d ∷ p) t q l = grind (l)
+
+-- Headline 3 (loc-host), no open redirect: whatever the request, its Location is the file's "SCHEME://NAME[:PORT]"
+-- (a scheme and an authority without userinfo, or nothing for the same site), then a path that starts with one '/'.
+pub loc-host : (r : Rd) (xs q : List ℕ) (m : List (List ℕ) × Bool) → rd_ok r ≡ true
+    → path_map true (47 ∷ xs) ≡ Some m → hit r m.0 m.1 ≡ true
+    → (x : List ℕ) × (locate r (47 ∷ xs) q ≡ r.4.0 ++ x) × (lone x ≡ true) × (orig_ok r.4.0 ≡ true)
+loc-host r xs q m g b h =
+    (new_path r (47 ∷ xs) ++ new_query r.4 q, refl, lone-query (new_path r (47 ∷ xs)) r.4 q (new_path-lone r xs m g b h), grind (g))
+
+-- ---- Its length (loc-len) ----
+
+to_slash-len : (p : List ℕ) → length (to_slash p) ≤ length p
+to_slash-len [] = grind
+to_slash-len (c ∷ r) = grind (to_slash-len r)
+
+drop1-len : (p : List ℕ) → length (to_slash (drop 1 p)) ≤ length p
+drop1-len [] = grind
+drop1-len (c ∷ r) = grind (to_slash-len r)
+
+after-len : (n : ℕ) (p : List ℕ) → length (after n p) ≤ length p
+after-len zero p = grind
+after-len (suc n) p = grind (after-len n (to_slash (drop 1 p)), drop1-len p)
+
+or_slash-len : (p : List ℕ) → length (or_slash p) ≤ length p + 1
+or_slash-len [] = grind
+or_slash-len (c ∷ p) = grind
+
+new_path-len : (r : Rd) (p : List ℕ) → length (new_path r p) ≤ length r.4.1 + length p + 1
+new_path-len r p =
+    let B = cond r.4.2 (after (length r.0) p) [] in
+    let H : length B ≤ length p = grind (after-len (length r.0) p) in
+    grind only (or_slash-len (r.4.1 ++ B), length-append r.4.1 B, H)
+
+new_query-len : (t : Rt) (q : List ℕ) → length (new_query t q) ≤ length t.4 + length q + 2
+new_query-len t q = grind (length-append t.4 (38 ∷ q), length-append t.4 [])
+
+-- loc-len: a Location is at most the new address of the file (its parts), the request's path and its query, and 3 bytes.
+pub loc-len : (r : Rd) (p q : List ℕ) → length (locate r p q) ≤ length r.4.0 + length r.4.1 + length r.4.4 + length p + length q + 3
+loc-len r p q = grind only (new_path-len r p, new_query-len r.4 q, length-append r.4.0 (new_path r p ++ new_query r.4 q),
+    length-append (new_path r p) (new_query r.4 q))
