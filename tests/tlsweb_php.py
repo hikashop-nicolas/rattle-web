@@ -410,6 +410,11 @@ def dispatch(web):
     check("no HTTP_PROXY", "HTTP_PROXY" not in e)
     again = json.loads(text(quote(e["SCRIPT_NAME"] + e["PATH_INFO"]) + "?" + e["QUERY_STRING"]))  # RFC 3875 3.3: the Script-URI
     check("the Script-URI gives the same script and path info", all(again.get(k) == e.get(k) for k in ("SCRIPT_NAME", "PATH_INFO", "QUERY_STRING", "SCRIPT_FILENAME")), again)
+    # Raw in a query (PHP-PLAN.md O20): PHP gets these as they came, and none of them in a path.
+    raw = "a[]=1&b[x]=2|3&c=\\^`{}"
+    q = json.loads(text("/env.php/p?" + raw))
+    check("raw characters reach PHP unchanged", (q.get("QUERY_STRING"), q.get("REQUEST_URI")) == (raw, "/env.php/p?" + raw), (q.get("QUERY_STRING"), q.get("REQUEST_URI")))
+    r = ask("/page/[1]?" + raw); check("raw brackets in a path stay refused", r.code == 400, r.head)
     check("two fields of one name", e.get("HTTP_X_TWO") in ("1, 2", "1,2"), e.get("HTTP_X_TWO"))
     check("no CONTENT_TYPE without content", e.get("CONTENT_TYPE", "") == "" and "HTTP_CONTENT_TYPE" not in e, e.get("CONTENT_TYPE"))
     e = json.loads(text("/env.php", method="POST", body=b"abc", extra="Content-Type: text/x\r\n"))
