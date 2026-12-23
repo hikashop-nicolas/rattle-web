@@ -1,0 +1,601 @@
+-- Plain HTTP (PORT80-PLAN.md): where a redirect leads, what it carries, and what a challenge's reply holds.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append
+from std.List use append-nil, append_assoc
+from std.Path use sym, ap, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.http.specs use framing, uri_chars, before_query, find, prefix, nmatch, wild, site_host, w_site, w_localhost, ieq, lower, named_host, host_name, trim_dot, target_of,
+    method_of, route_path, eq_bytes, w_TRACE, w_CONNECT, split_head, parse_head, allows, out, render, imf, stamp, fields_wf, status_code, reason_chars,
+    count_named, field_value, head_like, head_m, status_bytes, field_lines
+from Rattle.http.specs.Site use low, decs, dgl, p10, digc, qenc, names_ok, hname_ok, name_ok, nfind, hlook, hfind, ht_names, Ht, sview, all_names, close_field, content,
+    w_text_plain, w_octet, w_loc
+from Rattle.http.specs.Site use conf, hs_ok, Hs
+from Rattle.http.specs.Php use Pc
+from Rattle.http.specs use Resp, out_resp, get_m
+from Rattle.http.specs.Prep use code3, reason_txt, own_text
+from Rattle.http.specs.Redir use w_https_ss
+from Rattle.http.specs.Plain use Pn, pn_of, Pick, gname, b64, all64, label, label_ok, wname, wpick, builtin, uname, port_txt, q_tail, or_root, up_loc, hpath, gate, w_chal, tok_ok,
+    chal_pick, name_pick, path_pick, no_path, route_pick, req_pick, pick, print_of, chal_ok, key_auth, pl_fields, pl_reply, f_nostore, f_gethead, up_reply,
+    chal_err, key_reply, chal_reply, plain_reply
+from Rattle.http.crate.proofs.Location use qenc-uri, qenc-len
+from Rattle.http.crate.proofs.Locate use uri-app, lscan-uri
+from Rattle.http.crate.proofs.Moved use target-parts, q_after, target-cut, Cut, no63, uri-field, app4
+from Rattle.http.crate.proofs.Hsts use w_sts_l, sts-count
+from Rattle.http.crate.proofs.Syntax use out-gram
+from Rattle.http.crate.proofs.Site use sni-none, nfind-app, names_ok-app, conf-ok
+from Rattle.http.crate.proofs.Prep use code3-ok, reason-ok
+from Rattle.http.crate.proofs.Render use imf-value
+
+abbrev pub In : List ℕ → List (List ℕ) → Type 0
+In x [] = (true ≡ false)
+In x (y ∷ ys) = (x ≡ y) ⊎ In x ys
+
+-- ---- The name ----
+
+pub gname-in : (w : Bool) (ns : List (List ℕ)) (h n : List ℕ) → gname w ns h ≡ Some n → In n ns × (nmatch w n h ≡ true)
+gname-in w [] h n e = absurd (grind (e))
+gname-in w (x ∷ ns) h n e = go (nmatch w x h) refl (gname-in w ns h n)
+  where
+    go : (b : Bool) → nmatch w x h ≡ b → (gname w ns h ≡ Some n → In n ns × (nmatch w n h ≡ true)) → In n (x ∷ ns) × (nmatch w n h ≡ true)
+    go true m r = (inl (grind (e, m)), grind (e, m))
+    go false m r = let R = r (grind (e, m)) in (inr R.0, R.1)
+
+pub gname-find : (w : Bool) (ns : List (List ℕ)) (h : List ℕ) → nfind w ns h ≡ elim (gname w ns h) [ None ↦ false | Some n ↦ true ]
+gname-find w [] h = refl
+gname-find w (x ∷ ns) h = go (nmatch w x h) refl (gname-find w ns h)
+  where
+    go : (b : Bool) → nmatch w x h ≡ b → nfind w ns h ≡ elim (gname w ns h) [ None ↦ false | Some n ↦ true ]
+        → nfind w (x ∷ ns) h ≡ elim (gname w (x ∷ ns) h) [ None ↦ false | Some n ↦ true ]
+    go true m r = grind (m)
+    go false m r = grind (m, r)
+
+-- Where a name comes from: the file, the two built in, or a wildcard of the file and one label.
+abbrev pub From : List (List ℕ) → List ℕ → Type 0
+From ns n = In n ns ⊎ ((n ≡ w_site) ⊎ (n ≡ w_localhost))
+    ⊎ ((w l : List ℕ) × In w ns × (wild w ≡ true) × (label_ok l ≡ true) × (n ≡ low l ++ drop 1 w))
+
+pub uname-from : (ns : List (List ℕ)) (h n : List ℕ) → uname ns h ≡ Some n → From ns n
+uname-from ns h n e = go (gname false ns h) (site_host h) refl refl
+  where
+    wc : (o : Option (List ℕ)) → gname true ns h ≡ o → wpick ns h ≡ Some n → From ns n
+    wc None f u = absurd (grind (f, u))
+    wc (Some w) f u =
+        let G = gname-in true ns h w f in
+        at (label_ok (label h)) refl G
+      where
+        at : (b : Bool) → label_ok (label h) ≡ b → In w ns × (nmatch true w h ≡ true) → From ns n
+        at true l G = inr (inr (w, label h, G.0, grind (G.1), l, grind (u, f, l)))
+        at false l G = absurd (grind (u, f, l))
+    go : (o : Option (List ℕ)) (b : Bool) → gname false ns h ≡ o → site_host h ≡ b → From ns n
+    go (Some x) b f s = inl (let G = gname-in false ns h x f in let E : x ≡ n = grind (e, f) in rw (sym E) G.0)
+    go None true f s = inr (inl (at (ieq h w_localhost) refl))
+      where
+        at : (b : Bool) → ieq h w_localhost ≡ b → (n ≡ w_site) ⊎ (n ≡ w_localhost)
+        at true l = inr (grind (e, f, s, l))
+        at false l = inl (grind (e, f, s, l))
+    go None false f s = wc (gname true ns h) refl (grind (e, f, s))
+
+-- ---- Names are URI characters ----
+
+low-64 : (l : List ℕ) → all64 l ≡ true → uri_chars (low l) 0 ≡ true
+low-64 [] e = refl
+low-64 (c ∷ l) e = grind (e, low-64 l)
+
+name-uri : (n : List ℕ) → name_ok n ≡ true → uri_chars n 0 ≡ true
+name-uri n e = lscan-uri n 0 false (grind (e))
+
+hname-uri : (n : List ℕ) → hname_ok n ≡ true → uri_chars n 0 ≡ true
+hname-uri n e = go (name_ok n) refl
+  where
+    star : (m : List ℕ) → (wild m && leb 2 (length m) && name_ok (drop 2 m)) ≡ true → uri_chars m 0 ≡ true
+    star [] f = absurd (grind (f))
+    star (a ∷ []) f = absurd (grind (f))
+    star (a ∷ (b ∷ m)) f = grind (f, name-uri m)
+    go : (b : Bool) → name_ok n ≡ b → uri_chars n 0 ≡ true
+    go true f = name-uri n f
+    go false f = star n (grind (e, f))
+
+in-ok : (ns : List (List ℕ)) (n : List ℕ) → names_ok ns ≡ true → In n ns → hname_ok n ≡ true
+in-ok [] n g m = absurd (grind (m))
+in-ok (x ∷ ns) n g m = elim m [ inl e ↦ grind (g, e) | inr t ↦ in-ok ns n (grind (g)) t ]
+
+drop1-star : (w : List ℕ) → wild w ≡ true → uri_chars w 0 ≡ true → uri_chars (drop 1 w) 0 ≡ true
+drop1-star [] a b = refl
+drop1-star (c ∷ w) a b = grind (a, b)
+
+pub from-uri : (ns : List (List ℕ)) (n : List ℕ) → names_ok ns ≡ true → From ns n → uri_chars n 0 ≡ true
+from-uri ns n g f = elim f [
+    inl m ↦ hname-uri n (in-ok ns n g m)
+  | inr r ↦ elim r [
+        inl b ↦ elim b [ inl e ↦ rw (e) refl | inr e ↦ rw (e) refl ]
+      | inr w ↦
+          let U = hname-uri w.0 (in-ok ns w.0 g w.2) in
+          rw (w.5) (uri-app (low w.1) (drop 1 w.0) 0 (low-64 w.1 (grind (w.4))) (drop1-star w.0 w.3 U))
+      ]
+  ]
+
+-- ---- The port ----
+
+dig-uri : (d : ℕ) (r : List ℕ) → d < 10 → uri_chars (digc d ∷ r) 0 ≡ uri_chars r 0
+dig-uri d r h = grind (h)
+
+mod10 : (n : ℕ) → n % 10 < 10
+mod10 n = omega
+
+dgl-uri : (ps : List ℕ) (n : ℕ) (st : Bool) → uri_chars (dgl ps 10 n st) 0 ≡ true
+dgl-uri [] n st = grind (dig-uri (n % 10) [] (mod10 n))
+dgl-uri (p ∷ ps) n st =
+    grind (dig-uri (n / p % 10) (dgl ps 10 n true) (mod10 (n / p)), dig-uri 0 (dgl ps 10 n true), dgl-uri ps n true, dgl-uri ps n st)
+
+dgl-len : (ps : List ℕ) (b n : ℕ) (st : Bool) → length (dgl ps b n st) ≤ length ps + 1
+dgl-len [] b n st = grind
+dgl-len (p ∷ ps) b n st = grind (dgl-len ps b n true, dgl-len ps b n st)
+
+pub port-uri : (p : ℕ) → uri_chars (port_txt p) 0 ≡ true
+port-uri p = grind (dgl-uri p10 p false)
+
+pub port-len : (p : ℕ) → length (port_txt p) ≤ 21
+port-len p = grind (dgl-len p10 10 p false)
+
+-- ---- Location ----
+
+pub hpath-route : (t p : List ℕ) → hpath t ≡ Some p → route_path t ≡ Some p
+hpath-route t p e = grind (e)
+
+tail-uri : (t : List ℕ) → uri_chars (qenc (q_after t)) 0 ≡ true → uri_chars (q_tail t) 0 ≡ true
+tail-uri t e = go (find 63 t) refl
+  where
+    go : (o : Option ℕ) → find 63 t ≡ o → uri_chars (q_tail t) 0 ≡ true
+    go None f = grind (f)
+    go (Some i) f = grind (f, e)
+
+-- up-uri: a Location is RFC 3986's, whatever the request: no CR, LF, space, control byte or byte from 0x80 on.
+pub loc-uri80 : (ns : List (List ℕ)) (port : ℕ) (n p t : List ℕ) → names_ok ns ≡ true → From ns n → hpath t ≡ Some p
+    → uri_chars (up_loc port n p t) 0 ≡ true
+loc-uri80 ns port n p t g f h =
+    let T = target-parts t p (hpath-route t p h) in
+    let R : uri_chars (or_root p) 0 ≡ true = grind (T.0) in
+    uri-app w_https_ss (n ++ (port_txt port ++ (or_root p ++ q_tail t))) 0 refl
+      (uri-app n (port_txt port ++ (or_root p ++ q_tail t)) 0 (from-uri ns n g f)
+        (uri-app (port_txt port) (or_root p ++ q_tail t) 0 (port-uri port)
+          (uri-app (or_root p) (q_tail t) 0 R (tail-uri t (qenc-uri (q_after t) 0 T.1)))))
+
+-- ---- From the choice ----
+
+abbrev pub Sent : Pn → List ℕ → List (List ℕ × List ℕ) → List ℕ → Type 0
+Sent c rl fs l = (a n p : List ℕ) × (named_host rl fs ≡ Some a) × (eqb (length (trim_dot (host_name a))) 0 ≡ false)
+    × (uname c.0 (trim_dot (host_name a)) ≡ Some n) × (hpath (target_of rl) ≡ Some p) × (l ≡ up_loc c.1 n p (target_of rl))
+
+name-sent : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (p : List ℕ) → hpath (target_of rl) ≡ Some p
+    → eqb (name_pick c rl fs p).0 1 ≡ true → Sent c rl fs (name_pick c rl fs p).2
+name-sent c rl fs p h e = go (named_host rl fs) refl
+  where
+    go : (o : Option (List ℕ)) → named_host rl fs ≡ o → Sent c rl fs (name_pick c rl fs p).2
+    go None f = absurd (grind (e, f))
+    go (Some a) f = at (eqb (length (trim_dot (host_name a))) 0) (uname c.0 (trim_dot (host_name a))) refl refl
+      where
+        at : (z : Bool) (u : Option (List ℕ)) → eqb (length (trim_dot (host_name a))) 0 ≡ z → uname c.0 (trim_dot (host_name a)) ≡ u
+            → Sent c rl fs (name_pick c rl fs p).2
+        at true u z g = absurd (grind only (e, f, z))
+        at false None z g = absurd (grind only (e, f, z, g))
+        at false (Some n) z g = (a, n, p, f, z, g, h, grind only (f, z, g))
+
+chal-kind : (rl p : List ℕ) → eqb (chal_pick rl p).0 1 ≡ false
+chal-kind rl p = go (get_m rl) (tok_ok (drop 28 p)) refl refl
+  where
+    go : (m t : Bool) → get_m rl ≡ m → tok_ok (drop 28 p) ≡ t → eqb (chal_pick rl p).0 1 ≡ false
+    go false t a b = grind only (a)
+    go true true a b = grind only (a, b)
+    go true false a b = grind only (a, b)
+
+-- Every 308 comes from a well formed request, not TRACE nor CONNECT, whose name the file has.
+pub req-sent : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (req_pick c rl fs).0 1 ≡ true
+    → Sent c rl fs (req_pick c rl fs).2 × (gate rl fs ≡ 0) × (eq_bytes (method_of rl) w_TRACE ≡ false) × (eq_bytes (method_of rl) w_CONNECT ≡ false)
+      × ((p : List ℕ) → hpath (target_of rl) ≡ Some p → (c.2 && prefix p w_chal) ≡ false)
+req-sent c rl fs e = go (eqb (gate rl fs) 0) (eq_bytes (method_of rl) w_CONNECT) (hpath (target_of rl)) refl refl refl
+  where
+    G : Type 0
+    G = Sent c rl fs (req_pick c rl fs).2 × (gate rl fs ≡ 0) × (eq_bytes (method_of rl) w_TRACE ≡ false) × (eq_bytes (method_of rl) w_CONNECT ≡ false)
+      × ((p : List ℕ) → hpath (target_of rl) ≡ Some p → (c.2 && prefix p w_chal) ≡ false)
+    zero-is : (n : ℕ) → eqb n 0 ≡ true → n ≡ 0
+    zero-is n h = grind (h)
+    go : (g k : Bool) (o : Option (List ℕ)) → eqb (gate rl fs) 0 ≡ g → eq_bytes (method_of rl) w_CONNECT ≡ k → hpath (target_of rl) ≡ o → G
+    go false k o a b h = absurd (grind only (e, a))
+    go true true o a b h = absurd (grind only (e, a, b))
+    go true false None a b h = absurd (grind only (e, a, b, h))
+    go true false (Some p) a b h =
+        let P : req_pick c rl fs ≡ path_pick c rl fs p = grind only (a, b, h) in
+        at P (c.2 && prefix p w_chal) (eq_bytes (method_of rl) w_TRACE) refl refl
+      where
+        at : req_pick c rl fs ≡ path_pick c rl fs p → (x y : Bool) → (c.2 && prefix p w_chal) ≡ x → eq_bytes (method_of rl) w_TRACE ≡ y → G
+        at P true y u v =
+            let Q : req_pick c rl fs ≡ chal_pick rl p = grind only (P, u) in
+            absurd (grind only (e, Q, chal-kind rl p))
+        at P false true u v = absurd (grind only (e, P, u, v))
+        at P false false u v =
+            let Q : req_pick c rl fs ≡ name_pick c rl fs p = grind only (P, u, v) in
+            (rw (Q) (name-sent c rl fs p h (rw (sym Q) e)), zero-is (gate rl fs) a, v, b, λ q k. (let E : q ≡ p = grind only (h, k) in rw (E) u))
+
+-- ---- The names of an accepted file ----
+
+all-ok : (hs : List Hs) → hs_ok hs ≡ true → names_ok (all_names hs) ≡ true
+all-ok [] g = refl
+all-ok (h ∷ hs) g = grind (g, all-ok hs, names_ok-app h.0 (all_names hs))
+
+pub pn-names : (b : List ℕ) (p : Pc) → eqb (conf b).1 0 ≡ true → names_ok (pn_of (conf b) p).0 ≡ true
+pn-names b p e = all-ok (conf b).4 (grind (conf-ok b e))
+
+-- ---- The headlines on a redirect ----
+
+slash-first : (r : List ℕ) → (eqb (length r) 0 || eqb (get_or r 0 0) 47 || eqb (get_or r 0 0) 63) ≡ true
+    → (x : List ℕ) × (or_root (before_query r) ≡ 47 ∷ x)
+slash-first [] e = ([], refl)
+slash-first (c ∷ r) e = go (eqb c 47) (find 63 r) refl refl
+  where
+    go : (b : Bool) (o : Option ℕ) → eqb c 47 ≡ b → find 63 r ≡ o → (x : List ℕ) × (or_root (before_query (c ∷ r)) ≡ 47 ∷ x)
+    go true None h f = (r, grind (h, f))
+    go true (Some i) h f = (take i r, grind (h, f))
+    go false o h f = ([], grind (e, h))
+
+-- up-host, no open redirect: a Location is https://, a name of the file, server_port unless 443, then a '/'.
+abbrev pub Up : Pn → List ℕ → Type 0
+Up c l = (n x : List ℕ) × From c.0 n × (l ≡ w_https_ss ++ (n ++ (port_txt c.1 ++ (47 ∷ x)))) × (uri_chars l 0 ≡ true)
+
+pub up-host : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (l : List ℕ) → names_ok c.0 ≡ true → Sent c rl fs l → Up c l
+up-host c rl fs l g s =
+    let F = uname-from c.0 (trim_dot (host_name s.0)) s.1 s.5 in
+    let C = target-cut (target_of rl) s.2 (hpath-route (target_of rl) s.2 s.6) in
+    let S = slash-first C.1 C.5 in
+    let O : or_root s.2 ≡ 47 ∷ S.0 = rw (sym C.4) S.1 in
+    (s.1, S.0 ++ q_tail (target_of rl), F, s.7 ∙ ap (λ z. w_https_ss ++ (s.1 ++ (port_txt c.1 ++ (z ++ q_tail (target_of rl))))) O,
+      rw (s.7) (loc-uri80 c.0 c.1 s.1 s.2 (target_of rl) g F s.6))
+
+-- The path is the request's byte for byte, and so is its query but for the eight bytes redirects R12 encodes (qenc-same).
+pub up-kept : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (l : List ℕ) → Sent c rl fs l
+    → (o p : List ℕ) × (hpath (target_of rl) ≡ Some p) × (l ≡ o ++ (or_root p ++ q_tail (target_of rl)))
+up-kept c rl fs l s =
+    (w_https_ss ++ (s.1 ++ port_txt c.1), s.2, s.6,
+      s.7 ∙ sym (append_assoc w_https_ss (s.1 ++ port_txt c.1) (or_root s.2 ++ q_tail (target_of rl))
+        ∙ ap (λ z. w_https_ss ++ z) (append_assoc s.1 (port_txt c.1) (or_root s.2 ++ q_tail (target_of rl)))))
+
+-- ---- What tlsweb accepts (up-known) ----
+
+hfind-nfind : (w : Bool) (hs : List Ht) (h : List ℕ) (k : ℕ) → ltb 0 (hfind w hs h (suc k)) ≡ nfind w (ht_names hs) h
+hfind-nfind w [] h k = refl
+hfind-nfind w (x ∷ hs) h k = go (nfind w x.0 h) refl (hfind-nfind w hs h (suc k)) (nfind-app w x.0 (ht_names hs) h)
+  where
+    go : (b : Bool) → nfind w x.0 h ≡ b → ltb 0 (hfind w hs h (suc (suc k))) ≡ nfind w (ht_names hs) h
+        → nfind w (x.0 ++ ht_names hs) h ≡ (nfind w x.0 h || nfind w (ht_names hs) h) → ltb 0 (hfind w (x ∷ hs) h (suc k)) ≡ nfind w (ht_names (x ∷ hs)) h
+    go true e r a = grind (e, a)
+    go false e r a = grind (e, r, a)
+
+known-as : (hs : List Ht) (h : List ℕ) → names_ok (ht_names hs) ≡ true → eqb (length h) 0 ≡ false
+    → allows (sview hs None) h ≡ (nfind false (ht_names hs) (trim_dot h) || site_host (trim_dot h) || nfind true (ht_names hs) (trim_dot h))
+known-as hs h g n = go (nfind false (ht_names hs) (trim_dot h)) (site_host (trim_dot h)) (nfind true (ht_names hs) (trim_dot h)) refl refl refl
+  where
+    go : (a b c : Bool) → nfind false (ht_names hs) (trim_dot h) ≡ a → site_host (trim_dot h) ≡ b → nfind true (ht_names hs) (trim_dot h) ≡ c
+        → allows (sview hs None) h ≡ (nfind false (ht_names hs) (trim_dot h) || site_host (trim_dot h) || nfind true (ht_names hs) (trim_dot h))
+    go true b c x y z = (sni-none hs h g) ∙ grind (n, (hfind-nfind false hs (trim_dot h) 0), x)
+    go false true c x y z = (sni-none hs h g) ∙ grind (n, (hfind-nfind false hs (trim_dot h) 0), x, y)
+    go false false true x y z = (sni-none hs h g) ∙ grind (n, (hfind-nfind false hs (trim_dot h) 0), (hfind-nfind true hs (trim_dot h) 0), x, y, z)
+    go false false false x y z = (sni-none hs h g) ∙ grind (n, (hfind-nfind false hs (trim_dot h) 0), (hfind-nfind true hs (trim_dot h) 0), x, y, z)
+
+-- A name is redirected only if tlsweb, on a connection without a server_name, accepts it;
+pub up-known : (hs : List Ht) (h n : List ℕ) → names_ok (ht_names hs) ≡ true → eqb (length h) 0 ≡ false → uname (ht_names hs) (trim_dot h) ≡ Some n
+    → allows (sview hs None) h ≡ true
+up-known hs h n g z e = known-as hs h g z ∙ go (gname false (ht_names hs) (trim_dot h)) (site_host (trim_dot h)) (gname true (ht_names hs) (trim_dot h)) refl refl refl
+  where
+    go : (a : Option (List ℕ)) (b : Bool) (c : Option (List ℕ)) → gname false (ht_names hs) (trim_dot h) ≡ a → site_host (trim_dot h) ≡ b
+        → gname true (ht_names hs) (trim_dot h) ≡ c
+        → (nfind false (ht_names hs) (trim_dot h) || site_host (trim_dot h) || nfind true (ht_names hs) (trim_dot h)) ≡ true
+    go (Some x) b c u v w = grind ((gname-find false (ht_names hs) (trim_dot h)), u)
+    go None true c u v w = grind ((gname-find false (ht_names hs) (trim_dot h)), u, v)
+    go None false (Some x) u v w = grind ((gname-find false (ht_names hs) (trim_dot h)), (gname-find true (ht_names hs) (trim_dot h)), u, v, w)
+    go None false None u v w = absurd (grind (e, u, v, w))
+
+-- and always then, except for a wildcard's label that R1 refuses.
+pub up-known-all : (hs : List Ht) (h : List ℕ) → names_ok (ht_names hs) ≡ true → eqb (length h) 0 ≡ false → allows (sview hs None) h ≡ true
+    → uname (ht_names hs) (trim_dot h) ≡ None → label_ok (label (trim_dot h)) ≡ false
+up-known-all hs h g z a e = go (gname false (ht_names hs) (trim_dot h)) (site_host (trim_dot h)) (gname true (ht_names hs) (trim_dot h)) refl refl refl
+  where
+    go : (o : Option (List ℕ)) (b : Bool) (c : Option (List ℕ)) → gname false (ht_names hs) (trim_dot h) ≡ o → site_host (trim_dot h) ≡ b
+        → gname true (ht_names hs) (trim_dot h) ≡ c → label_ok (label (trim_dot h)) ≡ false
+    go (Some x) b c u v w = absurd (grind (e, u))
+    go None true c u v w = absurd (grind (e, u, v))
+    go None false None u v w = absurd (grind ((sym (known-as hs h g z) ∙ a), (gname-find false (ht_names hs) (trim_dot h)), (gname-find true (ht_names hs) (trim_dot h)), u, v, w))
+    go None false (Some x) u v w = at (label_ok (label (trim_dot h))) refl
+      where
+        at : (q : Bool) → label_ok (label (trim_dot h)) ≡ q → label_ok (label (trim_dot h)) ≡ false
+        at true q = absurd (grind (e, u, v, w, q))
+        at false q = q
+
+-- "OPTIONS *" names no path, so it is never redirected.
+pub up-star : hpath [ 42 ] ≡ None
+up-star = refl
+
+-- ---- The length (up-len) ----
+
+skip-find : (a r : List ℕ) → no63 a ≡ true → find 63 (a ++ r) ≡ elim (find 63 r) [ None ↦ None | Some i ↦ Some (length a + i) ]
+skip-find [] r e = grind
+skip-find (c ∷ a) r e = grind (e, skip-find a r (grind (e)))
+
+drop-len : (n : ℕ) (l : List ℕ) → length (drop n l) ≡ length l - n
+drop-len n [] = grind
+drop-len zero (x ∷ l) = grind
+drop-len (suc n) (x ∷ l) = grind (drop-len n l)
+
+take-len : (n : ℕ) (l : List ℕ) → length (take n l) ≤ n
+take-len n [] = grind
+take-len zero (x ∷ l) = grind
+take-len (suc n) (x ∷ l) = grind (take-len n l)
+
+find-lt : (c : ℕ) (l : List ℕ) (i : ℕ) → find c l ≡ Some i → i < length l
+find-lt c [] i e = absurd (grind (e))
+find-lt c (x ∷ l) i e = go (eqb x c) (find c l) refl refl (find-lt c l)
+  where
+    go : (b : Bool) (o : Option ℕ) → eqb x c ≡ b → find c l ≡ o → ((j : ℕ) → find c l ≡ Some j → j < length l) → i < length (x ∷ l)
+    go true o h f r = grind (e, h)
+    go false None h f r = absurd (grind (e, h, f))
+    go false (Some j) h f r = grind (e, h, f, r j f)
+
+cut-len : (a r : List ℕ) → no63 a ≡ true → length (or_root (before_query r)) + length (q_tail (a ++ r)) ≤ 3 * length r + 1
+cut-len a r n = go (find 63 r) refl
+  where
+    go : (o : Option ℕ) → find 63 r ≡ o → length (or_root (before_query r)) + length (q_tail (a ++ r)) ≤ 3 * length r + 1
+    go None f = grind (f, skip-find a r n)
+    go (Some i) f =
+        let Q = drop (suc (length a + i)) (a ++ r) in
+        let L : length Q ≡ length r - (i + 1) = grind (drop-len (suc (length a + i)) (a ++ r), length-append a r) in
+        let T : q_tail (a ++ r) ≡ 63 ∷ qenc Q = grind (f, skip-find a r n) in
+        let P : before_query r ≡ take i r = grind (f) in
+        let X : length (or_root (take i r)) ≤ i + 1 = grind (take-len i r) in
+        let Y = qenc-len Q in
+        let Z = find-lt 63 r i f in
+        rw (T, P) (grind only (X, Y, Z, L))
+
+pub up-len : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (l : List ℕ) → (s : Sent c rl fs l) → length l ≤ length s.1 + 3 * length (target_of rl) + 30
+up-len c rl fs l s =
+    let C = target-cut (target_of rl) s.2 (hpath-route (target_of rl) s.2 s.6) in
+    let K : length (or_root s.2) + length (q_tail (target_of rl)) ≤ 3 * length C.1 + 1 = rw (sym C.4, C.2) (cut-len C.0 C.1 C.3) in
+    let T : length C.1 ≤ length (target_of rl) = grind (ap length C.2, length-append C.0 C.1) in
+    let W : length w_https_ss ≡ 8 = refl in
+    rw (s.7) (grind only (K, T, port-len c.1, length-append w_https_ss (s.1 ++ (port_txt c.1 ++ (or_root s.2 ++ q_tail (target_of rl)))),
+      length-append s.1 (port_txt c.1 ++ (or_root s.2 ++ q_tail (target_of rl))), length-append (port_txt c.1) (or_root s.2 ++ q_tail (target_of rl)),
+      length-append (or_root s.2) (q_tail (target_of rl)), W))
+
+-- ---- Challenges ----
+
+-- chal-name: a file is looked up only for GET or HEAD of a path under the prefix, with acme_webroot, and a name R10 accepts.
+abbrev pub Asked : Pn → List ℕ → List ℕ → Type 0
+Asked c rl t = (p : List ℕ) × (hpath (target_of rl) ≡ Some p) × (c.2 ≡ true) × (prefix p w_chal ≡ true) × (get_m rl ≡ true) × (t ≡ drop 28 p) × (tok_ok t ≡ true)
+
+name-kind : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (p : List ℕ) → eqb (name_pick c rl fs p).0 2 ≡ false
+name-kind c rl fs p = go (named_host rl fs) refl
+  where
+    go : (o : Option (List ℕ)) → named_host rl fs ≡ o → eqb (name_pick c rl fs p).0 2 ≡ false
+    go None f = grind only (f)
+    go (Some a) f = at (eqb (length (trim_dot (host_name a))) 0) (uname c.0 (trim_dot (host_name a))) refl refl
+      where
+        at : (z : Bool) (u : Option (List ℕ)) → eqb (length (trim_dot (host_name a))) 0 ≡ z → uname c.0 (trim_dot (host_name a)) ≡ u
+            → eqb (name_pick c rl fs p).0 2 ≡ false
+        at true u z g = grind only (f, z)
+        at false None z g = grind only (f, z, g)
+        at false (Some n) z g = grind only (f, z, g)
+
+pub chal-name : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → eqb (req_pick c rl fs).0 2 ≡ true → Asked c rl (req_pick c rl fs).2
+chal-name c rl fs e = go (eqb (gate rl fs) 0) (eq_bytes (method_of rl) w_CONNECT) (hpath (target_of rl)) refl refl refl
+  where
+    go : (g k : Bool) (o : Option (List ℕ)) → eqb (gate rl fs) 0 ≡ g → eq_bytes (method_of rl) w_CONNECT ≡ k → hpath (target_of rl) ≡ o
+        → Asked c rl (req_pick c rl fs).2
+    go false k o a b h = absurd (grind only (e, a))
+    go true true o a b h = absurd (grind only (e, a, b))
+    go true false None a b h = absurd (grind only (e, a, b, h))
+    go true false (Some p) a b h =
+        let P : req_pick c rl fs ≡ path_pick c rl fs p = grind only (a, b, h) in
+        at P (c.2 && prefix p w_chal) (eq_bytes (method_of rl) w_TRACE) (get_m rl) (tok_ok (drop 28 p)) refl refl refl refl
+      where
+        at : req_pick c rl fs ≡ path_pick c rl fs p → (x y m t : Bool) → (c.2 && prefix p w_chal) ≡ x → eq_bytes (method_of rl) w_TRACE ≡ y → get_m rl ≡ m
+            → tok_ok (drop 28 p) ≡ t → Asked c rl (req_pick c rl fs).2
+        at P true y true true u v m t =
+            let Q : req_pick c rl fs ≡ (2, 0, drop 28 p) = grind only (P, u, m, t) in
+            rw (Q) ((p, h, and-l c.2 (prefix p w_chal) u, and-r c.2 (prefix p w_chal) u, m, refl, t))
+          where
+            and-l : (a b : Bool) → (a && b) ≡ true → a ≡ true
+            and-l true b e = refl
+            and-l false b e = absurd (grind (e))
+            and-r : (a b : Bool) → (a && b) ≡ true → b ≡ true
+            and-r a true e = refl
+            and-r true false e = absurd (grind (e))
+            and-r false false e = absurd (grind (e))
+        at P true y true false u v m t = absurd (grind only (e, P, u, m, t))
+        at P true y false t u v m w = absurd (grind only (e, P, u, m))
+        at P false true m t u v m' t' = absurd (grind only (e, P, u, v))
+        at P false false m t u v m' t' =
+            let Q : req_pick c rl fs ≡ name_pick c rl fs p = grind only (P, u, v) in
+            absurd (grind only (e, Q, name-kind c rl fs p))
+
+-- chal-only: a 200 carries the token asked for, a dot and 43 characters of the base64url alphabet, and nothing else; every other
+-- file, and none, gives the 404.
+pub chal-only : (now : ℕ) (hd : Bool) (t : List ℕ) (f : Option (List ℕ))
+    → (chal_reply now hd t f ≡ chal_err now hd 404)
+      ⊎ ((k : List ℕ) × (length k ≡ 43) × (all64 k ≡ true) × (chal_reply now hd t f ≡ key_reply now hd (t ++ (46 ∷ k))))
+chal-only now hd t None = inl refl
+chal-only now hd t (Some c) = go (chal_ok t c) refl
+  where
+    go : (b : Bool) → chal_ok t c ≡ b → (chal_reply now hd t (Some c) ≡ chal_err now hd 404)
+      ⊎ ((k : List ℕ) × (length k ≡ 43) × (all64 k ≡ true) × (chal_reply now hd t (Some c) ≡ key_reply now hd (t ++ (46 ∷ k))))
+    go true e = inr (print_of t c, grind (e), grind (e), grind (e))
+    go false e = inl (grind (e))
+
+-- ---- Every reply (plain-grammar, plain-no-sts, plain-head) ----
+
+dig-field : (d : ℕ) → d < 10 → uri_chars [ digc d ] 0 ≡ true
+dig-field d h = grind (h)
+
+decs-field : (n : ℕ) → field_value (decs n) ≡ true
+decs-field n = uri-field (decs n) 0 (dgl-uri p10 n false)
+
+abbrev pub Fine : List ℕ → Type 0
+Fine b = (r : Resp) × (b ≡ render r) × (status_code r.0 ≡ true) × (reason_chars r.1 ≡ true) × (fields_wf r.2 ≡ true) × (count_named r.2 w_sts_l ≡ 0)
+
+reply-fine : (now k n : ℕ) (hd : Bool) (xs : List (List ℕ × List ℕ)) (ct b : List ℕ) → fields_wf (pl_fields now xs ct (length b)) ≡ true
+    → count_named (pl_fields now xs ct (length b)) w_sts_l ≡ 0 → Fine (pl_reply now hd k xs ct b)
+reply-fine now k n hd xs ct b g s = ((code3 k, reason_txt k, pl_fields now xs ct (length b), content hd b), refl, code3-ok k, reason-ok k, g, s)
+
+fine-as : (a b : List ℕ) → a ≡ b → Fine b → Fine a
+fine-as a b e f = rw (e) f
+
+err-fine : (now k : ℕ) (hd : Bool) → Fine (chal_err now hd k)
+err-fine now k hd = go (eqb k 405) refl
+  where
+    go : (b : Bool) → eqb k 405 ≡ b → Fine (chal_err now hd k)
+    go true e = fine-as (chal_err now hd k) (pl_reply now hd k [ f_nostore, f_gethead ] w_text_plain (own_text k)) (ap (λ b. pl_reply now hd k (f_nostore ∷ cond b [ f_gethead ] []) w_text_plain (own_text k)) e)
+      (reply-fine now k 0 hd [ f_nostore, f_gethead ] w_text_plain (own_text k) (grind (imf-value (stamp now), decs-field (length (own_text k)))) refl)
+    go false e = fine-as (chal_err now hd k) (pl_reply now hd k [ f_nostore ] w_text_plain (own_text k)) (ap (λ b. pl_reply now hd k (f_nostore ∷ cond b [ f_gethead ] []) w_text_plain (own_text k)) e)
+      (reply-fine now k 0 hd [ f_nostore ] w_text_plain (own_text k) (grind (imf-value (stamp now), decs-field (length (own_text k)))) refl)
+
+pub plain-grammar : (now : ℕ) (p : Pick × Bool × Bool) (f : Option (List ℕ)) → (eqb p.0.0 1 ≡ true → uri_chars p.0.2 0 ≡ true) → Fine (plain_reply now p f)
+plain-grammar now p f u = go (eqb p.0.0 1) (eqb p.0.0 2) (eqb p.0.0 3) refl refl refl
+  where
+    go : (a b c : Bool) → eqb p.0.0 1 ≡ a → eqb p.0.0 2 ≡ b → eqb p.0.0 3 ≡ c → Fine (plain_reply now p f)
+    go true b c x y z =
+        fine-as (plain_reply now p f) (up_reply now p.1 p.0.2) (grind only (x)) (reply-fine now 308 0 p.1 [ (w_loc, p.0.2) ] w_text_plain (own_text 308)
+          (grind (imf-value (stamp now), uri-field p.0.2 0 (u x), decs-field (length (own_text 308)))) refl)
+    go false true c x y z = fine-as (plain_reply now p f) (chal_reply now p.1 p.0.2 f) (grind only (x, y)) (at f)
+      where
+        at : (o : Option (List ℕ)) → Fine (chal_reply now p.1 p.0.2 o)
+        at None = err-fine now 404 p.1
+        at (Some d) = on (chal_ok p.0.2 d) refl
+          where
+            on : (q : Bool) → chal_ok p.0.2 d ≡ q → Fine (chal_reply now p.1 p.0.2 (Some d))
+            on true q = fine-as (chal_reply now p.1 p.0.2 (Some d)) (key_reply now p.1 (key_auth p.0.2 d)) (grind only (q)) (reply-fine now 200 0 p.1 [ f_nostore ] w_octet (key_auth p.0.2 d)
+              (grind (imf-value (stamp now), decs-field (length (key_auth p.0.2 d)))) refl)
+            on false q = fine-as (chal_reply now p.1 p.0.2 (Some d)) (chal_err now p.1 404) (grind only (q)) (err-fine now 404 p.1)
+    go false false true x y z = fine-as (plain_reply now p f) (chal_err now p.1 p.0.1) (grind only (x, y, z)) (err-fine now p.0.1 p.1)
+    go false false false x y z =
+        let G = out-gram false now p.0.1 true p.1 in
+        fine-as (plain_reply now p f) (out false now p.0.1 true p.1) (grind only (x, y, z)) ((out_resp false now p.0.1 true p.1, refl, grind only (G), grind only (G), grind only (G), sts-count false now p.0.1 true p.1))
+
+-- A HEAD gets the same bytes as a GET, without the content.
+pub plain-head : (now k : ℕ) (xs : List (List ℕ × List ℕ)) (ct b : List ℕ) → pl_reply now false k xs ct b ≡ pl_reply now true k xs ct b ++ b
+plain-head now k xs ct b = app4 (status_bytes (code3 k) (reason_txt k)) (field_lines (pl_fields now xs ct (length b))) [] b
+
+-- ---- The same for every byte a client can send ----
+
+-- A choice other than a plain error comes from a head that was read whole and is well formed.
+abbrev pub Parsed : Pn → List ℕ → Type 0
+Parsed c xs = (hb : List ℕ × List ℕ) × (p : List ℕ × List (List ℕ × List ℕ)) × (split_head xs ≡ Some hb) × (parse_head hb.0 ≡ Some p) × (pick c xs ≡ (req_pick c p.0 p.1, head_m p.0, not (eqb (framing p.0 p.1).0 0)))
+
+pub pick-parsed : (c : Pn) (xs : List ℕ) → eqb (pick c xs).0.0 0 ≡ false → Parsed c xs
+pick-parsed c xs e = go (split_head xs) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → Parsed c xs
+    go None f = absurd (grind only (e, f))
+    go (Some hb) f = at (parse_head hb.0) refl
+      where
+        at : (o : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hb.0 ≡ o → Parsed c xs
+        at None g = absurd (grind only (e, f, g))
+        at (Some p) g = (hb, p, f, g, grind only (f, g))
+
+one-not0 : (k : ℕ) → eqb k 1 ≡ true → eqb k 0 ≡ false
+one-not0 k e = grind (e)
+
+two-not0 : (k : ℕ) → eqb k 2 ≡ true → eqb k 0 ≡ false
+two-not0 k e = grind (e)
+
+-- Every 308 answers a request that Sent describes.
+pub up-parsed : (c : Pn) (xs : List ℕ) → eqb (pick c xs).0.0 1 ≡ true
+    → (q : Parsed c xs) × Sent c q.1.0 q.1.1 (pick c xs).0.2 × (eqb (req_pick c q.1.0 q.1.1).0 1 ≡ true)
+up-parsed c xs e =
+    let Q = pick-parsed c xs (one-not0 (pick c xs).0.0 e) in
+    let K : eqb (req_pick c Q.1.0 Q.1.1).0 1 ≡ true = ap (λ z. eqb z.0.0 1) (sym Q.4) ∙ e in
+    let S = req-sent c Q.1.0 Q.1.1 K in
+    let L : (req_pick c Q.1.0 Q.1.1).2 ≡ (pick c xs).0.2 = ap (λ z. z.0.2) (sym Q.4) in
+    (Q, rw (sym L) S.0, K)
+
+-- Headlines 1 and 2: whatever is sent, a redirect goes to a name of the file over https, and is a URI.
+pub up-safe : (c : Pn) (xs : List ℕ) → names_ok c.0 ≡ true → eqb (pick c xs).0.0 1 ≡ true → Up c (pick c xs).0.2
+up-safe c xs g e = let P = up-parsed c xs e in up-host c P.0.1.0 P.0.1.1 (pick c xs).0.2 g P.1
+
+pub up-uri : (c : Pn) (xs : List ℕ) → names_ok c.0 ≡ true → eqb (pick c xs).0.0 1 ≡ true → uri_chars (pick c xs).0.2 0 ≡ true
+up-uri c xs g e = (up-safe c xs g e).4
+
+-- up-refused: a request that is malformed, has an unknown name, or is TRACE or CONNECT, never gets a redirect (up-star: nor "OPTIONS *").
+pub up-refused : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ))
+    → (eqb (gate rl fs) 0 ≡ false) ⊎ ((eq_bytes (method_of rl) w_TRACE ≡ true) ⊎ ((eq_bytes (method_of rl) w_CONNECT ≡ true)
+      ⊎ ((a : List ℕ) → named_host rl fs ≡ Some a → uname c.0 (trim_dot (host_name a)) ≡ None)))
+    → eqb (req_pick c rl fs).0 1 ≡ false
+up-refused c rl fs h = go (eqb (req_pick c rl fs).0 1) refl
+  where
+    go : (b : Bool) → eqb (req_pick c rl fs).0 1 ≡ b → eqb (req_pick c rl fs).0 1 ≡ false
+    go false e = e
+    go true e =
+        let S = req-sent c rl fs e in
+        elim h [
+            inl g ↦ absurd (bad (eqb (gate rl fs) 0) g (ap (λ z. eqb z 0) S.1))
+          | inr r ↦ elim r [
+              inl t ↦ absurd (bad (eq_bytes (method_of rl) w_TRACE) S.2 t)
+            | inr r2 ↦ elim r2 [
+                inl k ↦ absurd (bad (eq_bytes (method_of rl) w_CONNECT) S.3 k)
+              | inr n ↦ absurd (none (uname c.0 (trim_dot (host_name S.0.0))) S.0.1 (n S.0.0 S.0.3) S.0.5) ] ] ]
+      where
+        bad : (b : Bool) → b ≡ false → b ≡ true → ⊥
+        bad b x y = absurd (grind (x, y))
+        none : (o : Option (List ℕ)) (n : List ℕ) → o ≡ None → o ≡ Some n → ⊥
+        none o n x y = absurd (grind (x, y))
+
+-- chal-first: with acme_webroot, a path under the prefix is never redirected, whatever the name.
+pub chal-first : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (p : List ℕ) → c.2 ≡ true → hpath (target_of rl) ≡ Some p → prefix p w_chal ≡ true
+    → eqb (req_pick c rl fs).0 1 ≡ false
+chal-first c rl fs p w h k = go (eqb (req_pick c rl fs).0 1) refl
+  where
+    go : (b : Bool) → eqb (req_pick c rl fs).0 1 ≡ b → eqb (req_pick c rl fs).0 1 ≡ false
+    go false e = e
+    go true e = absurd (grind only ((req-sent c rl fs e).4 p h, w, k))
+
+-- The token looked up, for every byte a client can send: 22 to 128 letters, digits, '-' and '_'.
+pub chal-token : (c : Pn) (xs : List ℕ) → eqb (pick c xs).0.0 2 ≡ true → (c.2 ≡ true) × (tok_ok (pick c xs).0.2 ≡ true)
+chal-token c xs e =
+    let Q = pick-parsed c xs (two-not0 (pick c xs).0.0 e) in
+    let A = chal-name c Q.1.0 Q.1.1 (ap (λ z. eqb z.0.0 2) (sym Q.4) ∙ e) in
+    let L : (req_pick c Q.1.0 Q.1.1).2 ≡ (pick c xs).0.2 = ap (λ z. z.0.2) (sym Q.4) in
+    (A.2, rw (sym L) A.6)
+
+-- Every reply, for every byte a client can send and whatever a file held: well formed, and without Strict-Transport-Security.
+pub plain-fine : (c : Pn) (now : ℕ) (xs : List ℕ) (f : Option (List ℕ)) → names_ok c.0 ≡ true → Fine (plain_reply now (pick c xs) f)
+plain-fine c now xs f g = plain-grammar now (pick c xs) f (up-uri c xs g)
+
+-- ---- The length of a name ----
+
+low-len : (l : List ℕ) → length (low l) ≡ length l
+low-len [] = refl
+low-len (c ∷ l) = grind (low-len l)
+
+hname-len : (n : List ℕ) → hname_ok n ≡ true → length n ≤ 255
+hname-len n e = go (name_ok n) refl
+  where
+    go : (b : Bool) → name_ok n ≡ b → length n ≤ 255
+    go true f = grind (f)
+    go false f = grind (e, f, drop-len 2 n)
+
+pub from-len : (ns : List (List ℕ)) (n : List ℕ) → names_ok ns ≡ true → From ns n → length n ≤ 317
+from-len ns n g f = elim f [
+    inl m ↦ (let H = hname-len n (in-ok ns n g m) in omega)
+  | inr r ↦ elim r [
+        inl b ↦ elim b [ inl e ↦ rw (e) omega | inr e ↦ rw (e) omega ]
+      | inr w ↦
+          let H = hname-len w.0 (in-ok ns w.0 g w.2) in
+          let L : length w.1 ≤ 63 = grind (w.4) in
+          rw (w.5) (grind only (H, L, low-len w.1, drop-len 1 w.0, length-append (low w.1) (drop 1 w.0)))
+      ]
+  ]
+
+-- R24: a Location is at most 347 bytes and three times the target.
+pub up-bound : (c : Pn) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) (l : List ℕ) → names_ok c.0 ≡ true → Sent c rl fs l → length l ≤ 347 + 3 * length (target_of rl)
+up-bound c rl fs l g s =
+    let A = up-len c rl fs l s in
+    let B = from-len c.0 s.1 g (uname-from c.0 (trim_dot (host_name s.0)) s.1 s.5) in
+    omega

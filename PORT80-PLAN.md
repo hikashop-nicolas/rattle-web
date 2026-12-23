@@ -68,7 +68,7 @@ Checked in this order; the first that applies answers. Every reply ends the conn
 | 1 | malformed, `Host` missing (HTTP/1.1), given twice or invalid, head too long, version other than 1.x | 400, 414, 431 or 505, by today's rules of the http crate |
 | 2 | with `acme_webroot`, a path that begins with `/.well-known/acme-challenge/` | the challenge's content, else 404 or 405; never a redirect (R8 to R12) |
 | 3 | `CONNECT`, `TRACE`, `OPTIONS *` | today's 400 or 405, and 204 for `OPTIONS *` |
-| 4 | an absolute target that is not `http://` | 421 |
+| 4 | an absolute target that is not `http://`, a challenge's path included | 421 |
 | 5 | HTTP/1.0 without `Host` | 400: there is no name to send the client to |
 | 6 | a name that is not in the file, an IP address included | 421 (O4) |
 | 7 | anything else, any method | 308 (O3) to `https://NAME[:PORT]` with the path and the query |
@@ -183,7 +183,7 @@ reader. From tlsweb, as a model to copy and shrink: `slurp`, `tick`, `probe`, th
   So a connection lasts at most 22 s, plus the second between two sweeps.
 - **R23. When every slot is taken, the oldest connection is closed for the new one.** An honest request is over within a fraction of a second, so what gets old is idle. The same
   when the system has no descriptor left (`EMFILE`, `ENFILE`), which also keeps the loop from spinning.
-- **R24. Memory**: a head of at most 8,192 bytes and one read of 4,096, then a reply of at most 268 + 3 times the target + 300 bytes instead: about 25 KB per connection,
+- **R24. Memory**: a head of at most 8,192 bytes and one read of 4,096, then a reply of at most 347 + 3 times the target (`up-bound`) + 300 bytes instead: about 25 KB per connection,
   13 MB for 512 at worst.
 - **R25. No log**, as tlsweb.
 - **Not covered**: a limit per client address (none in tlsweb either), a flood that fills the network link, IPv6 (tlsweb is IPv4 only as well; for a name with an `AAAA` record
@@ -366,3 +366,5 @@ later work, O8 (a).
 
 - 2026-12-23: plan drafted; the owner settled O1 to O8, all as recommended.
 - 2026-12-23: phase 1. The three lines are read by `pconf` into one new last field; `p80-conf-ok` and `p80-conf-none` proved. No file of `tlsweb/` changed.
+- 2026-12-23: phase 2, `http/src/plain.rt`: the choice of a reply, `Location`, the token's name and content, the replies. Headlines 1 to 3 proved for every byte a client
+  can send (`up-safe`, `up-uri`, `chal-only`, `plain-fine`).
