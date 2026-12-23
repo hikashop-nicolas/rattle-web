@@ -114,8 +114,13 @@ try:
         check("type of ." + x, code(r) == b"200" and field(r, b"Content-Type") == ct.encode() and field(r, b"X-Content-Type-Options") == b"nosniff", head_of(r))
     r = ask(get(b"/docs/"))
     check("index of a folder", code(r) == b"200" and body_of(r) == b"<p>docs</p>\n", head_of(r))
-    r = ask(get(b"/docs?x=1"))
-    check("301 adds the slash (the query is dropped)", code(r) == b"301" and field(r, b"Location") == b"/docs/", head_of(r))
+    r = ask(get(b"/docs"))
+    check("301 adds the slash", code(r) == b"301" and field(r, b"Location") == b"/docs/", head_of(r))
+    for q, loc in [("/docs?x=1", "/docs/?x=1"), ("/docs?", "/docs/"), ("/docs?a[]=1|2", "/docs/?a%5B%5D=1%7C2"),
+                  ("/docs?[]|\\^`{}", "/docs/?%5B%5D%7C%5C%5E%60%7B%7D"), ("/docs?a%5b=%41??/", "/docs/?a%5b=%41??/")]:
+        for at in ["", "https://localhost"]:
+            r = ask(get((at + q).encode()))
+            check("301 keeps the query: " + at + q, code(r) == b"301" and field(r, b"Location") == loc.encode(), head_of(r))
     r = ask(get(b"/empty/"))
     check("folder without index: 404", code(r) == b"404", head_of(r))
     r = ask(get(b"/", b"If-None-Match: " + et + b"\r\n"))
@@ -185,8 +190,6 @@ try:
         check("0x%02x in a query: 400" % c, code(r) == b"400", head_of(r))
     r = ask(get(b"/style.css?a[ ]"))
     check("space in a query: 400", code(r) == b"400", head_of(r))
-    r = ask(get(b"/docs?a[]=1|2"))
-    check("301 with raw brackets: Location is the path alone", code(r) == b"301" and field(r, b"Location") == b"/docs/", head_of(r))
     # A file that changes while it is sent: the reply stops (close_notify) without the rest.
     write(ROOT + "/grow.bin", b"x" * 40_000_000)
     s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)

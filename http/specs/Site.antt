@@ -807,7 +807,7 @@ site_k k = eqb k 0 || eqb k 1 || eqb k 4
 abbrev pub hname : List (List ℕ) → Option (List ℕ) → List ℕ
 hname ns a = rhost ns (elim a [ None ↦ [] | Some x ↦ host_name x ])
 
--- With the configured names ns: (path, HEAD, keep, fields, host name).
+-- With the configured names ns: (path, HEAD, keep, its fields and then its request line under an empty name, host name).
 abbrev pub site_req : List (List ℕ) → List ℕ → Option (List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ)
 site_req ns xs = elim (split_head xs) [
     None ↦ None
@@ -815,7 +815,7 @@ site_req ns xs = elim (split_head xs) [
         None ↦ None
       | Some p ↦ cond (site_k (after_on ns true p.0 p.1 hb.1))
           (elim (route_path (target_of p.0)) [ None ↦ None
-            | Some q ↦ Some (q, head_m p.0, keep_with ns p.0 p.1 hb.1, p.1, hname ns (named_host p.0 p.1)) ])
+            | Some q ↦ Some (q, head_m p.0, keep_with ns p.0 p.1 hb.1, p.1 ++ [ ([], p.0) ], hname ns (named_host p.0 p.1)) ])
           None ] ]
 
 -- ---- A site's reply (D4, D6) ----
@@ -839,12 +839,26 @@ sh_k kind = cond (eqb kind 3) 3 (cond (eqb kind 5) 5 4)
 abbrev pub sh_file : List ℕ × ℕ × ℕ → Bool → List ℕ × ℕ × ℕ × Bool
 sh_file r k = (r.0, r.1, r.2, k)
 
+-- ":path".
+abbrev pub w_path : List ℕ
+w_path = [ 58, 112, 97, 116, 104 ]
+
+-- The query sent of the request with these fields: its request line under an empty name, or HTTP/2's :path.
+abbrev pub asked_query : List (List ℕ × List ℕ) → List ℕ
+asked_query fs = elim (first_named fs []) [
+    Some l ↦ query_sent (target_of l)
+  | None ↦ elim (first_named fs w_path) [ None ↦ [] | Some t ↦ query_sent t ] ]
+
+-- Where a folder asked for as q, without its final '/', is: the query stays.
+abbrev pub folder_loc : List (List ℕ × List ℕ) → List ℕ → List ℕ
+folder_loc fs q = q ++ (47 ∷ cond (eqb (length (asked_query fs)) 0) [] (63 ∷ asked_query fs))
+
 abbrev pub site_head : ℕ → Bool → Bool → List (List ℕ × List ℕ) → List ℕ → Bool → List ℕ → Info → List ℕ × ℕ × ℕ × Bool
 site_head now keep hd fs q sl name inf =
     cond (eqb inf.0 0)
       (sh_file (file_head true now (year_now now) (sh_close keep inf.0) hd fs name inf.1 inf.2 inf.3) (not (sh_close keep inf.0)))
       (cond (eqb inf.0 1 && not sl)
-        (site_reply true now (sh_close keep inf.0) hd 1 (q ++ [ 47 ]), 0, 0, not (sh_close keep inf.0))
+        (site_reply true now (sh_close keep inf.0) hd 1 (folder_loc fs q), 0, 0, not (sh_close keep inf.0))
         (site_reply true now (sh_close keep inf.0) hd (sh_k inf.0) [], 0, 0, not (sh_close keep inf.0)))
 
 -- ---- HTTP/2 (D7): the same replies as a Resp, the connection kept ----
@@ -869,7 +883,7 @@ site_resp now hd fs q sl name inf =
       (fh_resp (stamp now) hd name inf.1
         (fdecide (year_now now) fs inf.1 (etag inf.1 inf.2 inf.3) (qtag (etag inf.1 inf.2 inf.3)) (fh_lm (stamp now) inf.2))
         (qtag (etag inf.1 inf.2 inf.3)) (fh_lm (stamp now) inf.2))
-      (cond (eqb inf.0 1 && not sl) (sr_resp now hd 1 (q ++ [ 47 ]), 0, 0) (sr_resp now hd (sh_k inf.0) [], 0, 0))
+      (cond (eqb inf.0 1 && not sl) (sr_resp now hd 1 (folder_loc fs q), 0, 0) (sr_resp now hd (sh_k inf.0) [], 0, 0))
 
 -- What a site opens for a path (D3, D4): the relative path, the name the type comes from, the final '/'.
 -- A path over 4096 bytes is refused (PATH_MAX).

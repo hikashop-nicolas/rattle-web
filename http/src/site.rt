@@ -1305,6 +1305,33 @@ fn sh_k(kind: u8) -> u8
     if kind == 3 { 3 } else if kind == 5 { 5 } else { 4 }
 }
 
+// The query of the request with these fields: its line under an empty name, or HTTP/2's :path.
+#[total]
+fn asked_query(fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ S.asked_query fields.now }
+{
+    match crate::first_named(fields, b"") {
+        Some(l) => query_sent(crate::parts(l).1),
+        None => match crate::first_named(fields, b":path") { None => Vec::new(), Some(t) => query_sent(t) },
+    }
+}
+
+// Where a folder asked for as q, without its final '/', is.
+#[total]
+fn folder_loc(fields: &[(Vec<u8>, Vec<u8>)], q: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.folder_loc fields.now q.now }
+{
+    let mut loc: Vec<u8> = Vec::new();
+    put(&mut loc, q);
+    loc.push(b'/');
+    let s = asked_query(fields);
+    if s.len() > 0 {
+        loc.push(b'?');
+        put(&mut loc, s.as_slice());
+    }
+    loc
+}
+
 // The head of a site's reply to what the probe found, then (first, count) of the file to send and whether
 // the connection stays open. Kinds: 0 a file (size, seconds, nanoseconds), 1 a folder, 3 forbidden or not
 // a file, 4 not found, 5 an error.
@@ -1319,9 +1346,7 @@ pub fn site_head(now: u64, keep: bool, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], 
         return (r.0, r.1, r.2, !close);
     }
     if sh_dir(kind, sl) {
-        let mut loc: Vec<u8> = Vec::new();
-        put(&mut loc, q);
-        loc.push(b'/');
+        let loc = folder_loc(fields, q);
         return (site_reply(true, now, close, hd, 1, loc.as_slice()), 0, 0, !close);
     }
     (site_reply(true, now, close, hd, sh_k(kind), b""), 0, 0, !close)
@@ -1372,9 +1397,7 @@ pub fn site_resp(now: u64, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl
         return fh_rout(st, hd, name, n, r.0, r.1, r.2, qt.as_slice(), lm);
     }
     if sh_dir(kind, sl) {
-        let mut loc: Vec<u8> = Vec::new();
-        put(&mut loc, q);
-        loc.push(b'/');
+        let loc = folder_loc(fields, q);
         return (sr_rout(now, hd, 1, loc.as_slice()), 0, 0);
     }
     (sr_rout(now, hd, sh_k(kind), b""), 0, 0)

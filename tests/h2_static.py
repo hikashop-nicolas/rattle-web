@@ -160,8 +160,10 @@ try:
     for c in b" \"#<>\x01\x7f\x80\xff":
         got = status(b"/style.css?a" + bytes([c]))
         check("0x%02x in a query: refused" % c, got != b"\x88", got)
-    st, hd, b = curl("/docs?a[]=1", "-g")
-    check("301 with raw brackets: location is the path alone", st == "301" and hd.get("location") == "/docs/", (st, hd))
+    for q, loc in [("/docs?x=1", "/docs/?x=1"), ("/docs?", "/docs/"), ("/docs?a[]=1|2", "/docs/?a%5B%5D=1%7C2"),
+                  ("/docs?[]|\\^`{}", "/docs/?%5B%5D%7C%5C%5E%60%7B%7D"), ("/docs?a%5b=%41??/", "/docs/?a%5b=%41??/")]:
+        st, hd, b = curl(q, "-g")
+        check("301 keeps the query: " + q, st == "301" and hd.get("location") == loc, (st, hd))
     a = Alone(window=5)
     a.get(1, b"/missing")
     fs = a.read(lambda f: f[0] == 0)

@@ -91,7 +91,7 @@ try:
     for p, want in served:
         r = ask(get(p))
         check("serves " + p.decode(), code(r) == b"200" and body_of(r) == want, head_of(r) + b" " + body_of(r)[:30])
-    for p, loc in [(b"/docs", b"/docs/"), (b"/docs?x=1", b"/docs/"), (b"/a/b", b"/a/b/"), (b"/a", b"/a/"),
+    for p, loc in [(b"/docs", b"/docs/"), (b"/docs?x=1", b"/docs/?x=1"), (b"/a/b", b"/a/b/"), (b"/a", b"/a/"),
                    (b"/docs/api", b"/docs/api/"), (b"/docsx", b"/docsx/"), (b"/docs/sub", b"/docs/sub/"), (b"/do%63s", b"/do%63s/")]:
         r = ask(get(p))
         check("301 at " + p.decode(), code(r) == b"301" and field(r, b"Location") == loc, head_of(r))
