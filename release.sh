@@ -1,11 +1,11 @@
 #!/bin/bash
-# Release build of tlsweb from one committed revision, with the evidence that its exact bytes passed.
+# Release build of tlsweb and port80 from one committed revision, with the evidence that its exact bytes passed.
 #   ./release.sh          HEAD, refused if the working tree is dirty
 #   ./release.sh REV      any commit (the working tree is not read)
 #   --controls FILE       the negative-control summary to cite (controls.sh's summary.txt)
 #   --controls none       cite none (CI: the controls workflow runs them and gates on its own)
 #   (no --controls)       the newest logs/controls-*/summary.txt of this checkout, as before
-# Output: out/release/<rev>/tlsweb, web, logs/ and evidence.txt (written only when everything passed).
+# Output: out/release/<rev>/tlsweb, web, port80, logs/ and evidence.txt (written only when everything passed).
 # The same script runs on the Mac (one Docker host, behind lock.sh) and on a GitHub runner.
 # Toolchain: toolchain/pin.env through tools/toolchain.sh; RW_JOBS sets Bazel's --jobs (default 6).
 set -euo pipefail
@@ -42,7 +42,7 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects"
 # Run by their own steps below, just as necessary.
-others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -67,7 +67,7 @@ note "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 git archive "$rev" | tar -xf - -C "$work/snap"
 for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
 for t in $others; do [[ -f "$work/snap/tests/$t" ]] || bad "tests/$t missing at $rev"; done
-for d in h2 fcgi fcgiprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
+for d in h2 fcgi fcgiprobe port80; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
 [[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
 
 # Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
@@ -76,26 +76,27 @@ tc_images "$work/snap"
 tc_volume
 flags=("${tc_flags[@]}")
 # fcgi: the FastCGI library, which tlsweb uses for PHP; fcgiprobe: its test tool, never released.
-pkgs=(http tls h2 fcgi fcgiprobe tlsweb)
+pkgs=(http tls h2 fcgi fcgiprobe tlsweb port80)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
-targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe"
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe //port80:port80"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
-cmp bazel-bin/tlsweb/tlsweb bazel-bin/tlsweb/tlsweb.verdict" > "$dir/logs/build.log" 2>&1 \
+cmp bazel-bin/tlsweb/tlsweb bazel-bin/tlsweb/tlsweb.verdict
+cmp bazel-bin/port80/port80 bazel-bin/port80/port80.verdict" > "$dir/logs/build.log" 2>&1 \
     || { tail -20 "$dir/logs/build.log"; bad "build or verdict comparison (logs/build.log)"; mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
-note "verdict: tlsweb and web are byte-identical to their .verdict outputs"
+note "verdict: tlsweb, web and port80 are byte-identical to their .verdict outputs"
 note "compiler_sha256: $(docker run --rm "$image" sha256sum /opt/rattle | cut -d' ' -f1)"
 note "toolchain_revision: $toolchain"
 note "check_image: $image $(docker image inspect -f '{{.Id}}' "$image")"
 note "h2tools_image: $h2image $(docker image inspect -f '{{.Id}}' "$h2image")"
 
 # Export through a temp file and an atomic rename; the copy must hash like the build output.
-for b in tlsweb web; do
+for b in tlsweb web port80; do
     want="$(docker run "${flags[@]}" "$image" sha256sum "bazel-bin/$b/$b" | cut -d' ' -f1)"
     tmp="$dir/.$b.$$"
     docker run "${flags[@]}" "$image" cat "bazel-bin/$b/$b" > "$tmp"
@@ -114,11 +115,11 @@ chmod 755 "$work/fcgiprobe"
 
 # Each suite: its own container, no network, a fresh /certs, the exported bytes read-only.
 abs="$PWD"
-suite() { # name, binary, certs mode (cert|empty|none), image, docker flags (one word), command...
-    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code pass failn
+suite() { # name, binary, certs mode (cert|empty|none), image, docker flags (one a line), command...
+    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code pass failn x
     shift 5
     mounts=(-v "$abs/$dir/$bin:/rel/$bin:ro" -v "$abs/$work/snap:/t:ro")
-    [[ -z "$extra" ]] || mounts+=("$extra")
+    while IFS= read -r x; do [[ -z "$x" ]] || mounts+=("$x"); done <<< "$extra"
     if [[ $mode != none ]]; then
         mkdir -p "$certs"; mounts+=(-v "$abs/$certs:/certs")
         if [[ $mode == cert ]]; then
@@ -148,6 +149,9 @@ for f in "$work"/snap/tests/tlsweb_*.py; do
     [[ "$not_alone" != *" $n "* ]] || continue
     if [[ "$empty_certs" == *" $n "* ]]; then py "$n" tlsweb empty "tests/$n.py"; else py "$n" tlsweb cert "tests/$n.py"; fi
 done
+# Plain HTTP (PORT80-PLAN.md): ports below 1024 refused to its user, and a small TCP send buffer.
+suite port80 port80 none "$image" "--sysctl=net.ipv4.ip_unprivileged_port_start=1024
+--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/port80.py /rel/port80
 # HTTP/2: curl, idle GOAWAY, tests/tlsweb_h2cases.py, nghttp, h2load and h2spec, with a small TCP
 # send buffer as tests/tlsweb_h2.sh has. A "KNOWN LIMIT" line is neither PASS nor FAIL.
 suite tlsweb_h2 tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" bash /t/tests/tlsweb_h2_run.sh /rel/tlsweb
@@ -185,6 +189,8 @@ host_suite() { # name, what it tests, arguments...
 host_suite fcgi_fpm fcgiprobe "$work/fcgiprobe"
 host_suite tlsweb_php tlsweb "$dir/tlsweb" "" "$image"
 host_suite h2_php tlsweb "$dir/tlsweb" "" "$h2image"
+# certbot and lego, webroot mode, against Pebble in a closed network; tlsweb then loads what they got.
+host_suite port80_acme port80 "$dir/port80" "$dir/tlsweb" "$image"
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.
@@ -205,8 +211,8 @@ if [[ -n "$ctl" ]]; then
 fi
 
 # Every field must be there before the evidence counts.
-for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 controls_summary \
-         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite h2_redirects" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 port80_sha256 controls_summary \
+         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite h2_redirects" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" "suite port80" "suite port80_acme" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
     grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
 done
 if [[ $fail -ne 0 ]]; then

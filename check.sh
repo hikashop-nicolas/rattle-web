@@ -13,10 +13,12 @@ flags=("${tc_flags[@]}")
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - http | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf http; mkdir http; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - tls | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf tls; mkdir tls; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - h2 | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf h2; mkdir h2; tar -xf - -C . '
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - port80 | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf port80; mkdir port80; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py Dockerfile.demo | docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
 docker run "${flags[@]}" --name rw-check -e RW_JOBS="$RW_JOBS" "$image" bash -ec '
-bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web
+bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web //port80:port80
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
+cmp bazel-bin/port80/port80 bazel-bin/port80/port80.verdict
 install -m755 bazel-bin/web/web web/server'
 docker run "${flags[@]}" --network none "$image" bash -ec '
 cd web

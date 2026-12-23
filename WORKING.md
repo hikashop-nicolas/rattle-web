@@ -31,13 +31,14 @@ outside these scripts: they would bypass the queue and see another worktree's fi
 |---|---|
 | `./tlsdev.sh` | fast proof trial of the tls crate; ends with "tls passes its trial" |
 | `./tlswebdev.sh` | the same for http + tls + tlsweb |
+| `./port80dev.sh`, `./port80verdict.sh` | trial and full verified build of http + port80 (plain HTTP); port80verdict copies the binary to `out/port80` |
 | `./dev.sh`, `./webdev.sh` | the same for http, and http + the plain web server |
 | `./tlsverdict.sh`, `./tlswebverdict.sh`, `./verdict.sh` | full verified builds (the verdict); tlswebverdict copies the binary to `out/tlsweb` |
 | `./h2dev.sh`, `./h2verdict.sh` | trial and full verified build of the h2 crate (HTTP/2 and HPACK) |
 | `./garden.sh` | verified build of the HTTP Garden echo server (`garden/`, test only); copies it to `out/garden` (`conformance/garden.md`) |
 | `./controls.sh [--log-dir DIR] FILE` | negative controls: each mutation in FILE must be refused (see below) |
 | `./check.sh` | the end-to-end tests (`smoke.py`, `tests/conformance.py`) |
-| `./release.sh [REV]` | release build of tlsweb with evidence (see "Releasing tlsweb") |
+| `./release.sh [REV]` | release build of tlsweb and port80 with evidence (see "Releasing tlsweb") |
 
 Keep trial output in a file (`./tlsdev.sh > logs/t1.log 2>&1`) and read the `error:` lines; a function
 with unproved goals is reported as "`fn` has goals that its tactic doesn't prove", with each goal and
@@ -50,9 +51,9 @@ and refused (run just them: put them in a file and pass it to `controls.sh`), an
 
 `./release.sh` (HEAD, refused if the tree is dirty) or `./release.sh REV` builds one committed revision
 from a `git archive` snapshot, never from the working tree. Under the build queue it:
-- builds http, tls, h2, web and tlsweb in the pinned check image, as `check.sh` does, and checks that
-  `tlsweb` and `web` are byte-identical to `tlsweb.verdict` and `web.verdict` (same `rattle_binary` rule);
-- exports both through a temp file and a rename to `out/release/<rev>/` after checking the copy's SHA-256;
+- builds http, tls, h2, web, tlsweb and port80 in the pinned check image, as `check.sh` does, and checks that
+  `tlsweb`, `web` and `port80` are byte-identical to their `.verdict` outputs (same `rattle_binary` rule);
+- exports them through a temp file and a rename to `out/release/<rev>/` after checking the copy's SHA-256;
 - runs `smoke.py` and `tests/conformance.py` on that `web`, and every `tests/tlsweb_*.py` of the revision
   (the nine known ones must exist) on that `tlsweb`: one container each, no network, the binary mounted
   read-only, a fresh throwaway P-256 certificate in /certs (an empty writable /certs for
@@ -61,6 +62,8 @@ from a `git archive` snapshot, never from the working tree. Under the build queu
   nghttp, h2load, h2spec) on that `tlsweb` in the `rattle-h2tools` image, the same way, with the
   small TCP send buffer of `tests/tlsweb_h2.sh`; h2spec must pass all of at least 146 cases, and a
   `KNOWN LIMIT` line is recorded but is not a failure;
+- runs `tests/port80.py` on that `port80`, and `tests/port80_acme.py`: certbot and lego (pinned by digest) get certificates
+  from Pebble, a test certificate authority, in a network with no way out, and tlsweb serves them;
 - writes `out/release/<rev>/evidence.txt` only if every suite passed and every field is there: git
   revision, toolchain revision, compiler and image ids, both SHA-256s, each suite's result and counts,
   and the newest `logs/controls-*/summary.txt` with its counts (a survivor or harness error fails the release).

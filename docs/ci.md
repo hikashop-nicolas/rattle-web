@@ -10,7 +10,7 @@ queue for fast trials. Pushing a rattle-web branch to `origin` is allowed. Never
 | Workflow | When | What |
 |---|---|---|
 | `checks.yml` (Source and runner checks) | every push and pull request | shell and Python syntax, `tests/controls_runner_test.sh` (about 1 min) |
-| `release.yml` (Release check) | every push; pull requests from forks | three parallel jobs on the pinned toolchain: the trials (`dev.sh`, `webdev.sh`, `tlsdev.sh`, `h2dev.sh`, `fcgidev.sh`, `tlswebdev.sh`), `./check.sh`, and `./release.sh --controls none` (verified builds, verdicts, byte-identical binaries, every suite, h2spec, `evidence.txt`) |
+| `release.yml` (Release check) | every push; pull requests from forks | three parallel jobs on the pinned toolchain: the trials (`dev.sh`, `webdev.sh`, `tlsdev.sh`, `h2dev.sh`, `fcgidev.sh`, `tlswebdev.sh`, `port80dev.sh`), `./check.sh`, and `./release.sh --controls none` (verified builds, verdicts, byte-identical binaries, every suite, h2spec, `evidence.txt`) |
 | `controls.yml` (Negative controls) | push to `main`: all of `controls.txt`; push to another branch: only the `controls.txt` lines that branch adds or changes against `main`; on demand: any ref and any lines | `controls.sh --slice K/N` on up to 20 shards, then a `merge` job that fails if a control survived, was refused elsewhere than by the proof it names, hit a harness error, or a shard is missing |
 | `garden.yml` (HTTP Garden) | push to `main`; a branch push that changes `http/`, `garden/` or the Garden files against `main`; on demand | the `garden/` echo against Garden's reference servers (nginx, Apache httpd, Go, hyper, gunicorn) on the fixed corpus; fails on a discrepancy `conformance/garden-known.tsv` does not triage (see `docs/garden.md`) |
 
@@ -40,7 +40,7 @@ every branch restores the cache from `main`.
 
 The `release` job writes the evidence into the run's summary page. It also uploads the artifact
 `release-<sha>`, which holds `out/release/<sha>/` with `evidence.txt` (or `evidence.failed.txt`),
-`logs/` and the two binaries. The `trials` and `check` jobs upload their logs as `trials-<sha>` and
+`logs/` and the three binaries. The `trials` and `check` jobs upload their logs as `trials-<sha>` and
 `check-<sha>`. Each controls shard uploads `controls-shard-K`, which holds the per-control logs,
 `results.tsv` and `summary.txt`. The merge job uploads `controls-summary`, which holds the merged
 `results.tsv` and `summary.txt`.
