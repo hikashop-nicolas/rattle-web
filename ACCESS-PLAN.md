@@ -9,7 +9,7 @@ spec, every system call in the order `tlsweb/specs/Lib.antt` allows):
 
 They share a plan because the first and the third both rest on one fact that is not proved yet: that the address we hold is the one the kernel
 gave (PHP-PLAN.md O15). Compression comes after, with its own plan. `.htaccess` is not read and will not be.
-O1 to O10 at the end wait for the owner; the text is written as if each were decided as recommended.
+The owner settled O1 to O10 on 2026-12-23, each as recommended.
 
 ## What sites need
 
@@ -173,7 +173,9 @@ decoding; one bit more or less in a range; the lookup before the rules; a 403 th
 
 Phase 1 touches other files than 2 to 4 for the most part, and can run beside them in a second session. 3 and 4 need 2. Phase 1 is useful to the live site by itself.
 
-## Open decisions
+## Decisions settled with the owner (2026-12-23)
+
+O1 to O10, each decided as recommended: (a) in all ten.
 
 - **O1. How lines combine.**
   - (a) As in A2: a `deny` that lists addresses always holds; else the most specific path decides; order never matters, as for redirects.
@@ -217,3 +219,7 @@ Phase 1 touches other files than 2 to 4 for the most part, and can run beside th
   - (a) Keep `no-cache`: always right, one round trip per file. `docs/config.md` shows the caching lines for WordPress and Joomla.
   - (b) A default of some hours for images, styles and scripts. Faster without reading the manual, but a changed file is seen late.
   - *Recommended: (a).*
+
+## Progress
+
+- 2026-12-23: plan drafted; O1 to O10 settled with the owner, all as recommended. Phase 1 started.
