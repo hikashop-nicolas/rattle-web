@@ -156,6 +156,7 @@ for v in ["//evil.example", "/\\evil.example", "b", "ftp://example.org/", "https
 refused("new address outside ASCII", R + "redirect /a 301 /caf\u00e9\n", 2, ASCII)
 refused("star only in the new address", R + "redirect /a 301 /b/*\n", 2, STAR)
 refused("address twice", R + "redirect /a 301 /b\nindex index.html\nredirect /%61 302 /c\n", 4, TWICE)
+refused("address twice, as written and percent-encoded", R + "redirect /caf\u00e9 301 /b\nredirect /caf%C3%A9 302 /c\n", 3, TWICE)
 refused("folder twice", R + "redirect /a/* 301 /b\nredirect /a/* 302 /c\n", 3, TWICE)
 starts("the same address, exact, with a slash and as a folder", R + "redirect /a 301 /b\nredirect /a/ 301 /c\nredirect /a/* 301 /d\n")
 starts("the same address in two sites", R + "redirect /a 301 /b\nhost a.example.com\nroot /srv/a\nredirect /a 301 /b\n")
