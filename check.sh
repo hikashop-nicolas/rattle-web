@@ -15,7 +15,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - tls | docker run "${flags[@]}" -i "$ima
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - h2 | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf h2; mkdir h2; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - port80 | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf port80; mkdir port80; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - gzip gzprobe | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf gzip gzprobe; tar -xf - -C . '
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py tests/gzip_zlib.py Dockerfile.demo | docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py tests/gzip_zlib.py tests/zip_rules.py Dockerfile.demo | docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
 docker run "${flags[@]}" --name rw-check -e RW_JOBS="$RW_JOBS" "$image" bash -ec '
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web //port80:port80 //gzip:gzip //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
@@ -27,6 +27,7 @@ cd web
 python3 smoke.py ./server
 python3 tests/conformance.py ./server
 python3 tests/gzip_zlib.py ./gzprobe
+python3 tests/zip_rules.py ./gzprobe
 cp Dockerfile.demo Dockerfile
 sha256sum server Dockerfile > verified.sha256
 cat verified.sha256'

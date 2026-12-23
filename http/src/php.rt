@@ -5,6 +5,7 @@ use crate::{ieq, put};
 use crate::redir::{Rd, rd_of, rd_err};
 use crate::access::{Ac, ac_of, ac_err};
 use crate::extra::{Hd, hd_of, hd_err};
+use crate::zip::{level, zc_err};
 use crate::site::{seg_ok, path_ok, pre_ok, words, segpre, psplit};
 
 ghost { use Rattle.http.specs.Php as P };
@@ -15,8 +16,8 @@ ghost { from native.List use get_or };
 pub type Fr = (Vec<u8>, Vec<u8>, usize);
 pub type Sp = (Vec<u8>, usize);
 // A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects,
-// allow and deny lines, header lines).
-pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>, Vec<Ac>, Vec<Hd>);
+// allow and deny lines, header lines, (the level of compress, its line)).
+pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>, Vec<Ac>, Vec<Hd>, (u8, usize));
 // What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line),
 // then connections_per_address and its line, which is tlsweb's (ACCESS-PLAN.md C1).
 pub type Px = (usize, usize, Vec<u8>, usize, usize, usize, usize, usize);
@@ -54,7 +55,7 @@ fn segs_copy(segs: &[Vec<u8>]) -> Vec<Vec<u8>>
 
 // The first n bytes (all of s when shorter).
 #[total]
-fn pre(s: &[u8], n: usize) -> &[u8]
+pub fn pre(s: &[u8], n: usize) -> &[u8]
     ensures { result.now ≡ take n s.now }
 {
     if n <= s.len() { s.split_at(n).0 } else { s }
@@ -350,6 +351,17 @@ fn p_hdr(k: &mut Pb, n: usize, w: &[Vec<u8>], l: &[u8]) -> u8
     0
 }
 
+// compress VALUE on line n (COMPRESSION-PLAN.md Z1)
+#[total]
+fn p_zip(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_zip k.old n w.now).0) × (k.new ≡ (P.p_zip k.old n w.now).1) }
+{
+    let e = zc_err(k.11.1, w);
+    if e != 0 { return e; }
+    k.11 = (level(word(w, 1)), n);
+    0
+}
+
 // server_port PORT
 #[total]
 fn p_port(s: &mut Pc, w: &[Vec<u8>])
@@ -499,7 +511,7 @@ fn p_close(s: &mut Pc)
         s.2 = first_line(&s.4);
         return;
     }
-    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new()));
+    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new(), (0, 0)));
     dix(&mut k);
     s.3.push(k);
 }
@@ -534,6 +546,7 @@ fn p_rule(s: &mut Pc, w: &[Vec<u8>], l: &[u8])
     let e = if d == b"allow" { p_acc(&mut s.4, false, line, w) }
         else if d == b"deny" { p_acc(&mut s.4, true, line, w) }
         else if d == b"header" { p_hdr(&mut s.4, line, w, l) }
+        else if d == b"compress" { p_zip(&mut s.4, line, w) }
         else { return p_dir(s, w); };
     if e != 0 {
         s.1 = e;
@@ -555,7 +568,7 @@ fn p_line(s: &mut Pc, l: &[u8])
 fn pconf_all(b: &[u8]) -> Pc
     ensures { result ≡ P.pconf b.now }
 {
-    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new()), 443, 0,
+    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new(), (0, 0)), 443, 0,
         (8080, 0, Vec::new(), 0, 512, 0, 64, 0));
     let mut cur: Vec<u8> = Vec::new();
     let mut rest = b;
@@ -588,7 +601,7 @@ pub fn pconf(b: &[u8]) -> Pc
 pub fn plain(k: &Pb) -> bool
     ensures { result ≡ P.plain k.now }
 {
-    !k.1 && k.4.len() == 1 && k.8.len() == 0 && k.9.len() == 0 && k.10.len() == 0
+    !k.1 && k.4.len() == 1 && k.8.len() == 0 && k.9.len() == 0 && k.10.len() == 0 && k.11.0 == 0
 }
 
 // Every block without php and with one index name.
@@ -684,6 +697,8 @@ fn p_reason(e: u8) -> &'static [u8]
     else if e == 99 { b"header: X-Content-Type-Options is nosniff or absent" }
     else if e == 100 { b"header: field given twice for the same address in a site" }
     else if e == 101 { b"header: the fields of a site take more than 8192 bytes" }
+    else if e == 102 { b"compress: on, off or a level from 1 to 9" }
+    else if e == 103 { b"compress: given twice in a site" }
     else { b"front, static and body_max need a php line in the same site" }
 }
 

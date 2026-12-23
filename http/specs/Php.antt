@@ -8,6 +8,7 @@ from Rattle.http.specs.Site use decs, seg_ok, all_ok, path_ok, pre_ok, words, w_
     site_k
 from Rattle.http.specs.Redir use Rd, rd_of, rd_err, rds_ok, rd_nodup
 from Rattle.http.specs.Access use Ac, ac_of, ac_err, acs_ok, one_key
+from Rattle.http.specs.Zip use level, zc_err
 from Rattle.http.specs.Extra use Hd, hd_of, hd_err, hds_ok, hd_nodup, room, hd_max
 from text.TextBytes use bytes
 
@@ -144,12 +145,13 @@ abbrev pub max_fs : ℕ
 max_fs = 16
 
 -- A site block's PHP options: (socket, php given, fronts, statics, index names, index given,
--- body_max in bytes, the line of body_max or 0, redirects, allow and deny lines, header lines).
+-- body_max in bytes, the line of body_max or 0, redirects, allow and deny lines, header lines,
+-- (the level of compress, its line or 0)).
 abbrev pub Pb : Type 0
-Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool × ℕ × ℕ × List Rd × List Ac × List Hd
+Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool × ℕ × ℕ × List Rd × List Ac × List Hd × (ℕ × ℕ)
 
 abbrev pub pb0 : Pb
-pb0 = ([], false, [], [], [], false, 0, 0, [], [], [])
+pb0 = ([], false, [], [], [], false, 0, 0, [], [], [], (0, 0))
 
 -- Each directive gives (error, block). Errors: 41 not one path, 42 php twice, 43 bad socket, 44 not two
 -- values, 45 bad front prefix, 46 bad front script, 47 front prefix twice, 48 17th front, 49 not one prefix,
@@ -159,12 +161,13 @@ pb0 = ([], false, [], [], [], false, 0, 0, [], [], [])
 -- 68 a loop of redirects, 69 a host site without root nor a redirect for the whole site (specs/Loops.antt),
 -- 70 bad http_port, 71 twice, 72 after a host line, 73 to 75 the same for acme_webroot, 76 to 78 for
 -- http_connections, 79 http_port 8443, 80 acme_webroot's folder cannot be opened (said by port80 alone), 81 to 83
--- connections_per_address (ACCESS-PLAN.md C1), 84 to 92 an allow or deny line (specs/Access.antt), 93 to 101 a header line (specs/Extra.antt).
+-- connections_per_address (ACCESS-PLAN.md C1), 84 to 92 an allow or deny line (specs/Access.antt), 93 to 101 a header line (specs/Extra.antt),
+-- 102 and 103 a compress line (specs/Zip.antt).
 
 -- php SOCKET
 abbrev pub p_php : Pb → List (List ℕ) → ℕ × Pb
 p_php k w = cond (not (eqb (length w) 2)) (41, k) (cond k.1 (42, k)
-    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10))))
+    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10, k.11))))
 
 -- front PREFIX SCRIPT on line n
 abbrev pub p_front : Pb → ℕ → List (List ℕ) → ℕ × Pb
@@ -173,7 +176,7 @@ p_front k n w = cond (not (eqb (length w) 3)) (44, k)
       (cond (not (fscript_ok (get_or w 2 []))) (46, k)
         (cond (has_fp k.2 (get_or w 1 [])) (47, k)
           (cond (leb max_fs (length k.2)) (48, k)
-            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10))))))
+            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10, k.11))))))
 
 -- static PREFIX on line n
 abbrev pub p_static : Pb → ℕ → List (List ℕ) → ℕ × Pb
@@ -181,29 +184,33 @@ p_static k n w = cond (not (eqb (length w) 2)) (49, k)
     (cond (not (pre_ok (get_or w 1 []))) (50, k)
       (cond (has_sp k.3 (get_or w 1 [])) (51, k)
         (cond (leb max_fs (length k.3)) (52, k)
-          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5, k.6, k.7, k.8, k.9, k.10)))))
+          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5, k.6, k.7, k.8, k.9, k.10, k.11)))))
 
 -- index NAME... (one to four)
 abbrev pub p_index : Pb → List (List ℕ) → ℕ × Pb
 p_index k w = cond (ltb (length w) 2 || ltb 5 (length w)) (53, k) (cond k.5 (54, k)
-    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true, k.6, k.7, k.8, k.9, k.10))))
+    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true, k.6, k.7, k.8, k.9, k.10, k.11))))
 
 -- body_max SIZE on line n
 abbrev pub p_bmax : Pb → ℕ → List (List ℕ) → ℕ × Pb
 p_bmax k n w = cond (not (eqb (length w) 2)) (59, k) (cond (ltb 0 k.7) (60, k)
-    (cond (not (size_of (get_or w 1 [])).0) (59, k) (0, (k.0, k.1, k.2, k.3, k.4, k.5, (size_of (get_or w 1 [])).1, n, k.8, k.9, k.10))))
+    (cond (not (size_of (get_or w 1 [])).0) (59, k) (0, (k.0, k.1, k.2, k.3, k.4, k.5, (size_of (get_or w 1 [])).1, n, k.8, k.9, k.10, k.11))))
 
 -- redirect FROM CODE TO on line n
 abbrev pub p_redir : Pb → ℕ → List (List ℕ) → ℕ × Pb
-p_redir k n w = cond (eqb (rd_err k.8 w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8 ++ [ rd_of w n ], k.9, k.10)) (rd_err k.8 w, k)
+p_redir k n w = cond (eqb (rd_err k.8 w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8 ++ [ rd_of w n ], k.9, k.10, k.11)) (rd_err k.8 w, k)
 
 -- allow or deny (d) on line n
 abbrev pub p_acc : Pb → Bool → ℕ → List (List ℕ) → ℕ × Pb
-p_acc k d n w = cond (eqb (ac_err k.9 d w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9 ++ [ ac_of d w n ], k.10)) (ac_err k.9 d w, k)
+p_acc k d n w = cond (eqb (ac_err k.9 d w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9 ++ [ ac_of d w n ], k.10, k.11)) (ac_err k.9 d w, k)
 
 -- header on line n, whose bytes are l
 abbrev pub p_hdr : Pb → ℕ → List (List ℕ) → List ℕ → ℕ × Pb
-p_hdr k n w l = cond (eqb (hd_err k.10 w l) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10 ++ [ hd_of w l n ])) (hd_err k.10 w l, k)
+p_hdr k n w l = cond (eqb (hd_err k.10 w l) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10 ++ [ hd_of w l n ], k.11)) (hd_err k.10 w l, k)
+
+-- compress VALUE on line n
+abbrev pub p_zip : Pb → ℕ → List (List ℕ) → ℕ × Pb
+p_zip k n w = cond (eqb (zc_err k.11.1 w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8, k.9, k.10, (level (get_or w 1 []), n))) (zc_err k.11.1 w, k)
 
 -- What plain HTTP needs (PORT80-PLAN.md R16): (http_port, its line or 0, acme_webroot or empty, its line,
 -- http_connections, its line, connections_per_address, its line). tlsweb looks at connections_per_address alone, port80 at the rest.
@@ -289,7 +296,7 @@ first_line k = cond (ltb 0 (length k.2)) (get_or k.2 0 ([], [], 0)).2 (cond (ltb
 
 -- D6: without index, "index.php index.html" in a PHP site, else "index.html".
 abbrev pub dix : Pb → Pb
-dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5, k.6, k.7, k.8, k.9, k.10)
+dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5, k.6, k.7, k.8, k.9, k.10, k.11)
 
 -- The current block, closed.
 abbrev pub p_close : Pc → Pc
@@ -306,11 +313,12 @@ p_dir s w = cond (eq_bytes (get_or w 0 []) w_host) (p_close s)
               (cond (eq_bytes (get_or w 0 []) w_server_port) (p_port s w)
                 (cond (eq_bytes (get_or w 0 []) w_redirect) (p_set s (p_redir s.4 s.0 w)) (p_x s w))))))))
 
--- allow, deny and header lines, else another.
+-- allow, deny, header and compress lines, else another.
 abbrev pub p_rule : Pc → List (List ℕ) → List ℕ → Pc
 p_rule s w l = cond (eq_bytes (get_or w 0 []) (bytes "allow")) (p_set s (p_acc s.4 false s.0 w))
     (cond (eq_bytes (get_or w 0 []) (bytes "deny")) (p_set s (p_acc s.4 true s.0 w))
-      (cond (eq_bytes (get_or w 0 []) (bytes "header")) (p_set s (p_hdr s.4 s.0 w l)) (p_dir s w)))
+      (cond (eq_bytes (get_or w 0 []) (bytes "header")) (p_set s (p_hdr s.4 s.0 w l))
+        (cond (eq_bytes (get_or w 0 []) (bytes "compress")) (p_set s (p_zip s.4 s.0 w)) (p_dir s w))))
 
 abbrev pub p_line : Pc → List ℕ → Pc
 p_line s l = cond (not (eqb s.1 0)) s (p_rule (pbump s) (words l) l)
@@ -388,11 +396,13 @@ p_reason e = cond (eqb e 41) [ 112, 104, 112, 58, 32, 101, 120, 112, 101, 99, 11
     (cond (eqb e 99) (bytes "header: X-Content-Type-Options is nosniff or absent")
     (cond (eqb e 100) (bytes "header: field given twice for the same address in a site")
     (cond (eqb e 101) (bytes "header: the fields of a site take more than 8192 bytes")
-    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+    (cond (eqb e 102) (bytes "compress: on, off or a level from 1 to 9")
+    (cond (eqb e 103) (bytes "compress: given twice in a site")
+    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 
--- A block served without PHP: no php line, one index name, no redirect, and no allow, deny or header line.
+-- A block served without PHP: no php line, one index name, no redirect, no allow, deny or header line, and no compression.
 abbrev pub plain : Pb → Bool
-plain k = not k.1 && eqb (length k.4) 1 && eqb (length k.8) 0 && eqb (length k.9) 0 && eqb (length k.10) 0
+plain k = not k.1 && eqb (length k.4) 1 && eqb (length k.8) 0 && eqb (length k.9) 0 && eqb (length k.10) 0 && eqb k.11.0 0
 
 abbrev pub plains : List Pb → Bool
 plains [] = true
@@ -428,14 +438,14 @@ rules_ok ls hs = acs_ok ls && one_key [] ls && hds_ok hs && hd_nodup [] hs && ro
 abbrev pub cur_ok : Pb → Bool
 cur_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
     && leb (length k.3) max_fs && (not k.5 || (all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4))
-    && (eqb k.7 0 || ltb 0 k.6) && rds_ok k.8 && rd_nodup [] k.8 && rules_ok k.9 k.10
+    && (eqb k.7 0 || ltb 0 k.6) && rds_ok k.8 && rd_nodup [] k.8 && rules_ok k.9 k.10 && leb k.11.0 9
 
 -- A closed block: front and static lines only with php, one to four safe index names.
 abbrev pub block_ok : Pb → Bool
 block_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
     && leb (length k.3) max_fs && all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4
     && (k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0 && eqb k.7 0)) && (eqb k.7 0 || ltb 0 k.6)
-    && rds_ok k.8 && rd_nodup [] k.8 && rules_ok k.9 k.10
+    && rds_ok k.8 && rd_nodup [] k.8 && rules_ok k.9 k.10 && leb k.11.0 9
 
 abbrev pub blocks_ok : List Pb → Bool
 blocks_ok [] = true

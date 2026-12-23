@@ -1,15 +1,114 @@
 //! gzprobe LEVEL PIECE [ROUNDS]: compresses standard input in pieces of PIECE bytes, as tlsweb will.
+//! gzprobe rules: one question about http::zip a line, words apart by tabs, one line of answer (tests/zip_rules.py).
 //! With ROUNDS it does so that many times and prints the best time in nanoseconds, and the slowest piece's.
 #![targets("x86_64-linux")]
 
 use std::env;
 use std::io::{self, Read, Write};
 use std::time::Instant;
+use http::redir::word;
+use http::php::{dval, p_msg, pconf, plain};
+use http::zip::{accepts, file_fields, file_goes, level, own_tag, php_fields, php_goes, risky, zips};
+
+type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+
+// The parts of l between bytes c.
+fn parts(l: &[u8], c: u8) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    for &b in l {
+        if b == c { out.push(cur); cur = Vec::new(); } else { cur.push(b); }
+    }
+    out.push(cur);
+    out
+}
+
+// Words n on: "Name=value" up to a "--", then the same after it.
+fn fields(w: &[Vec<u8>], n: usize) -> (Fields, Fields) {
+    let (mut a, mut b): (Fields, Fields) = (Vec::new(), Vec::new());
+    let (mut i, mut second) = (0usize, false);
+    for x in w {
+        if i >= n {
+            if x.as_slice() == b"--" { second = true; } else {
+                let (mut k, mut v, mut at): (Vec<u8>, Vec<u8>, bool) = (Vec::new(), Vec::new(), false);
+                for &c in x { if at { v.push(c); } else if c == b'=' { at = true; } else { k.push(c); } }
+                if second { b.push((k, v)); } else { a.push((k, v)); }
+            }
+        }
+        i = i.wrapping_add(1);
+    }
+    (a, b)
+}
+
+fn show(out: &mut Vec<u8>, fs: &[(Vec<u8>, Vec<u8>)]) {
+    for f in fs {
+        out.extend_from_slice(f.0.as_slice());
+        out.push(b'=');
+        out.extend_from_slice(f.1.as_slice());
+        out.push(9);
+    }
+}
+
+fn yes(out: &mut Vec<u8>, b: bool) {
+    out.push(if b { b'1' } else { b'0' });
+}
+
+fn answer(out: &mut Vec<u8>, l: &[u8]) {
+    let ws = parts(l, 9);
+    let w = ws.as_slice();
+    let op = word(w, 0);
+    let lv = level(word(w, 1));
+    let v11 = word(w, 2) == b"1";
+    let k = dval(word(w, 3)).1;
+    if op == b"ae" { yes(out, accepts(fields(w, 1).0.as_slice())); }
+    if op == b"risky" { yes(out, risky(fields(w, 1).0.as_slice())); }
+    if op == b"type" { yes(out, zips(word(w, 1))); }
+    if op == b"level" { out.push(48u8.wrapping_add(lv)); }
+    if op == b"tag" { out.extend_from_slice(own_tag(lv, word(w, 2)).as_slice()); }
+    if op == b"file" {
+        let n = dval(word(w, 4)).1 as u64;
+        let (rq, fs) = fields(w, 6);
+        yes(out, file_goes(lv, v11, rq.as_slice(), word(w, 5), n));
+        out.push(9);
+        show(out, file_fields(lv, v11, rq.as_slice(), word(w, 5), n, k, fs).as_slice());
+    }
+    if op == b"php" {
+        let c = if word(w, 4) == b"-" { (0, 0) } else { (1, dval(word(w, 4)).1) };
+        let (rq, fs) = fields(w, 5);
+        yes(out, php_goes(lv, v11, rq.as_slice(), k, c, fs.as_slice()));
+        out.push(9);
+        show(out, php_fields(lv, v11, rq.as_slice(), k, c, fs).as_slice());
+    }
+    // A config file, its lines apart by 1.
+    if op == b"conf" {
+        let mut file: Vec<u8> = Vec::new();
+        for &c in word(w, 1) { file.push(if c == 1 { 10 } else { c }); }
+        let r = pconf(file.as_slice());
+        if r.1 != 0 {
+            let m = p_msg(r.1, r.2);
+            for &c in &m { if c != 10 { out.push(c); } }
+        } else {
+            for b in &r.3 { out.push(48u8.wrapping_add(b.11.0)); yes(out, plain(b)); out.push(b' '); }
+        }
+    }
+    out.push(10);
+}
+
+#[unconfined]
+fn rules() {
+    let mut input: Vec<u8> = Vec::new();
+    io::stdin().read_to_end(&mut input).unwrap();
+    let mut out: Vec<u8> = Vec::new();
+    for l in &parts(input.as_slice(), 10) { answer(&mut out, l.as_slice()); }
+    io::stdout().write_all(out.as_slice()).unwrap();
+}
 
 #[unconfined]
 fn main() {
     let mut args = env::args().skip(1);
-    let level: u8 = args.next().unwrap().parse().unwrap();
+    let first = args.next().unwrap();
+    if first == "rules" { return rules(); }
+    let level: u8 = first.parse().unwrap();
     let size: usize = args.next().unwrap().parse().unwrap();
     let rounds: usize = match args.next() { Some(n) => n.parse().unwrap(), None => 0 };
     let mut input: Vec<u8> = Vec::new();

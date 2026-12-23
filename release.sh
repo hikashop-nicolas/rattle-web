@@ -42,7 +42,7 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers"
 # Run by their own steps below, just as necessary.
-others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py gzip_zlib.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -195,8 +195,9 @@ host_suite() { # name, what it tests, arguments...
 }
 # The fcgi crate alone (FCGI-PLAN.md F5), then PHP through tlsweb over HTTP/1.1 (PHP-PLAN.md P4) and HTTP/2 (P5, with h2spec).
 host_suite fcgi_fpm fcgiprobe "$work/fcgiprobe"
-# The compressor against zlib (COMPRESSION-PLAN.md phase 1).
+# The compressor against zlib, and its rules against a second reading of them (COMPRESSION-PLAN.md phases 1 and 2).
 suite gzip_zlib gzprobe none "$image" "" python3 /t/tests/gzip_zlib.py /rel/gzprobe
+suite zip_rules gzprobe none "$image" "" python3 /t/tests/zip_rules.py /rel/gzprobe
 host_suite tlsweb_php tlsweb "$dir/tlsweb" "" "$image"
 host_suite h2_php tlsweb "$dir/tlsweb" "" "$h2image"
 # certbot and lego, webroot mode, against Pebble in a closed network; tlsweb then loads what they got.

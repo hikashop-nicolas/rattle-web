@@ -1,0 +1,270 @@
+-- What the rules of compress guarantee (COMPRESSION-PLAN.md): only-asked, no-guess, vary-said, never-twice, off-same, own-again.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr, refl
+from Prim.Native.String use String
+from std.Path use sym, ap, ◌∙◌
+from std.List use append_assoc
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.http.specs use count_named, eq_bytes, ieq, prefix, token
+from Rattle.http.specs.Dress use Fd
+from Rattle.http.specs.Zip use
+    Ae, ae0, trim, elem, is_gzip, note, ae_elem, ae_scan, ae_all, w_ae, willing, accepts, file_could, file_goes, file_fields, f_vary, f_ce, shed, retag, pack, risky,
+    foreign, same_site, php_could, php_goes, php_fields, own_tag, quotes, quoted, mark, unmark, is_marked, ends_gz, cut_gz, before_q, w_gz, w_wgz,
+    level, zc_err, qval, zips
+
+-- ---- only-asked ----
+
+-- An element, spaces taken off, that gives gzip, x-gzip or "*" a weight above 0.
+abbrev pub asks : List ℕ → Bool
+asks cur = ltb 0 (length (trim cur)) && token (elem (trim cur)).0 && ltb 0 (elem (trim cur)).1 && leb (elem (trim cur)).1 1000
+    && (is_gzip (elem (trim cur)).0 || eq_bytes (elem (trim cur)).0 (bytes "*"))
+
+-- One of the elements of a value, of which cur was read, asks.
+abbrev pub asks_in : List ℕ → List ℕ → Bool
+asks_in [] cur = asks cur
+asks_in (c ∷ r) cur = cond (eqb c 44) (asks cur || asks_in r []) (asks_in r (cur ++ [ c ]))
+
+abbrev pub asked : List Fd → Bool
+asked [] = false
+asked (f ∷ fs) = (ieq f.0 w_ae && asks_in f.1 []) || asked fs
+
+-- A weight for gzip or "*" that counts.
+abbrev pub good : Ae → Bool
+good s = (leb s.1 1000 && ltb 0 s.1) || (leb s.2 1000 && ltb 0 s.2)
+
+note-good : (s : Ae) (e : List ℕ × ℕ) → good (note s e) ≡ true
+    → (good s || (token e.0 && ltb 0 e.1 && leb e.1 1000 && (is_gzip e.0 || eq_bytes e.0 (bytes "*")))) ≡ true
+note-good s e h = grind only (h)
+
+elem-good : (s : Ae) (cur : List ℕ) → good (ae_elem s cur) ≡ true → (good s || asks cur) ≡ true
+elem-good s cur h = go (eqb (length (trim cur)) 0) refl
+  where
+    go : (z : Bool) → eqb (length (trim cur)) 0 ≡ z → (good s || asks cur) ≡ true
+    go true z = grind only (h, z)
+    go false z = grind only (z, note-good s (elem (trim cur)) (grind only (h, z)))
+
+scan-good : (v cur : List ℕ) (s : Ae) → good (ae_scan v cur s) ≡ true → (good s || asks_in v cur) ≡ true
+scan-good [] cur s h = elem-good s cur h
+scan-good (c ∷ r) cur s h = go (eqb c 44) refl (scan-good r [] (ae_elem s cur)) (scan-good r (cur ++ [ c ]) s)
+  where
+    go : (z : Bool) → eqb c 44 ≡ z → (good (ae_scan r [] (ae_elem s cur)) ≡ true → (good (ae_elem s cur) || asks_in r []) ≡ true)
+        → (good (ae_scan r (cur ++ [ c ]) s) ≡ true → (good s || asks_in r (cur ++ [ c ])) ≡ true) → (good s || asks_in (c ∷ r) cur) ≡ true
+    go true z A B = grind only (z, A (grind only (h, z)), elem-good s cur)
+    go false z A B = grind only (z, B (grind only (h, z)))
+
+all-good : (fs : List Fd) (s : Ae) → good (ae_all fs s) ≡ true → (good s || asked fs) ≡ true
+all-good [] s h = grind only (h)
+all-good (f ∷ fs) s h = go (ieq f.0 w_ae) refl (all-good fs (ae_scan f.1 [] s)) (all-good fs s)
+  where
+    go : (z : Bool) → ieq f.0 w_ae ≡ z → (good (ae_all fs (ae_scan f.1 [] s)) ≡ true → (good (ae_scan f.1 [] s) || asked fs) ≡ true)
+        → (good (ae_all fs s) ≡ true → (good s || asked fs) ≡ true) → (good s || asked (f ∷ fs)) ≡ true
+    go true z A B = grind only (z, A (grind only (h, z)), scan-good f.1 [] s)
+    go false z A B = grind only (z, B (grind only (h, z)))
+
+willing-good : (s : Ae) → willing s ≡ true → good s ≡ true
+willing-good s h = grind only (h)
+
+-- A client that is sent gzip named gzip, x-gzip or "*" in an Accept-Encoding field, with a weight above 0.
+pub accepts-asked : (fs : List Fd) → accepts fs ≡ true → asked fs ≡ true
+accepts-asked fs h = grind only (all-good fs ae0 (willing-good (ae_all fs ae0) h))
+
+-- only-asked: a compressed reply goes only to a client that asked for it, only where the site has compress.
+pub only-asked-file : (lv : ℕ) (v11 : Bool) (rq : List Fd) (t : List ℕ) (n : ℕ) → file_goes lv v11 rq t n ≡ true
+    → (0 < lv) × (v11 ≡ true) × (asked rq ≡ true) × (count_named rq (bytes "range") ≡ 0)
+only-asked-file lv v11 rq t n h = (grind only (h), grind only (h), accepts-asked rq (grind only (h)), grind only (h))
+
+pub only-asked-php : (lv : ℕ) (v11 : Bool) (rq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : List Fd) → php_goes lv v11 rq k c fs ≡ true
+    → (0 < lv) × (v11 ≡ true) × (asked rq ≡ true)
+only-asked-php lv v11 rq k c fs h = (grind only (h), grind only (h), accepts-asked rq (grind only (h)))
+
+-- ---- no-guess (headline 3) ----
+
+pub no-guess : (lv : ℕ) (v11 : Bool) (rq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : List Fd) → risky rq ≡ true → php_goes lv v11 rq k c fs ≡ false
+no-guess lv v11 rq k c fs h = grind only (h)
+
+-- risky, said without the parser: a field Sec-Fetch-Site: cross-site or same-site is enough, beside a cookie.
+abbrev pub In : Fd → List Fd → Type 0
+In x [] = (true ≡ false)
+In x (y ∷ ys) = (x ≡ y) ⊎ In x ys
+
+pub guess-seen : (rq : List Fd) (f : Fd) → In f rq → ieq f.0 (bytes "sec-fetch-site") ≡ true → same_site f.1 ≡ false → foreign rq ≡ true
+guess-seen [] f m a b = absurd (grind (m))
+guess-seen (g ∷ gs) f m a b = elim m [ inl e ↦ grind (e, a, b) | inr t ↦ grind (guess-seen gs f t a b) ]
+
+-- ---- never-twice ----
+
+pub never-twice : (lv : ℕ) (v11 : Bool) (rq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : List Fd) → 0 < count_named fs (bytes "content-encoding")
+    → php_goes lv v11 rq k c fs ≡ false
+never-twice lv v11 rq k c fs h = grind only (h)
+
+-- ---- vary-said ----
+
+abbrev pub varies : List Fd → Bool
+varies [] = false
+varies (f ∷ fs) = (eq_bytes f.0 (bytes "Vary") && eq_bytes f.1 (bytes "Accept-Encoding")) || varies fs
+
+varies-end : (fs : List Fd) → varies (fs ++ [ f_vary ]) ≡ true
+varies-end [] = refl
+varies-end (f ∷ fs) = grind only (varies-end fs)
+
+varies-pack : (own goes sent : Bool) (fs : List Fd) → varies (pack own goes sent fs) ≡ true
+varies-pack own goes sent fs = varies-end (cond goes (cond sent (shed (retag own fs) ++ [ f_ce ]) (retag own fs)) fs)
+
+-- Two requests about the same file, or for which PHP gave the same reply: when the fields they get differ, both have
+-- Vary: Accept-Encoding. (The bytes differ only when file_goes or php_goes does, and then the fields do.)
+pub vary-file : (lv : ℕ) (v w : Bool) (rq sq : List Fd) (t : List ℕ) (n k : ℕ) (fs : List Fd)
+    → (file_fields lv v rq t n k fs ≡ file_fields lv w sq t n k fs)
+      ⊎ ((varies (file_fields lv v rq t n k fs) ≡ true) × (varies (file_fields lv w sq t n k fs) ≡ true))
+vary-file lv v w rq sq t n k fs = go (file_could lv t n && (eqb k 200 || eqb k 206 || eqb k 304)) refl
+  where
+    go : (z : Bool) → (file_could lv t n && (eqb k 200 || eqb k 206 || eqb k 304)) ≡ z
+        → (file_fields lv v rq t n k fs ≡ file_fields lv w sq t n k fs)
+          ⊎ ((varies (file_fields lv v rq t n k fs) ≡ true) × (varies (file_fields lv w sq t n k fs) ≡ true))
+    go true z = inr (rw (z) (varies-pack false (file_goes lv v rq t n) (eqb k 200) fs), rw (z) (varies-pack false (file_goes lv w sq t n) (eqb k 200) fs))
+    go false z = inl (rw (z) refl)
+
+as-pack : (lv : ℕ) (v : Bool) (rq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : List Fd) → php_could lv k c fs ≡ true
+    → php_fields lv v rq k c fs ≡ pack true (php_goes lv v rq k c fs) true fs
+as-pack lv v rq k c fs z = rw (z) refl
+
+pub vary-php : (lv : ℕ) (v w : Bool) (rq sq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : List Fd) → php_could lv k c fs ≡ true
+    → (varies (php_fields lv v rq k c fs) ≡ true) × (varies (php_fields lv w sq k c fs) ≡ true)
+vary-php lv v w rq sq k c fs z = (ap varies (as-pack lv v rq k c fs z) ∙ varies-pack true (php_goes lv v rq k c fs) true fs,
+    ap varies (as-pack lv w sq k c fs z) ∙ varies-pack true (php_goes lv w sq k c fs) true fs)
+
+-- ---- off-same ----
+
+pub off-same-file : (v11 : Bool) (rq : List Fd) (t : List ℕ) (n k : ℕ) (fs : List Fd) → file_fields 0 v11 rq t n k fs ≡ fs
+off-same-file v11 rq t n k fs = refl
+pub off-same-php : (v11 : Bool) (rq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : List Fd) → php_fields 0 v11 rq k c fs ≡ fs
+off-same-php v11 rq k c fs = refl
+pub off-same-tag : (v : List ℕ) → own_tag 0 v ≡ v
+off-same-tag v = refl
+
+-- ---- own-again (Z10, O7): PHP finds its own tag again ----
+
+dropl : (p q : List ℕ) (n : ℕ) → n ≡ length p → drop n (p ++ q) ≡ q
+dropl [] q n e = rw (e) refl
+dropl (x ∷ p) q n e = rw (e) (dropl p q (length p) refl)
+
+takel : (p q : List ℕ) (n : ℕ) → n ≡ length p → take n (p ++ q) ≡ p
+takel [] q n e = rw (e) refl
+takel (x ∷ p) q n e = rw (e) (ap (λ l. x ∷ l) (takel p q (length p) refl))
+
+quotes-app : (p q : List ℕ) → quotes (p ++ q) ≡ quotes p + quotes q
+quotes-app [] q = grind
+quotes-app (x ∷ p) q = grind (quotes-app p q)
+
+len-app : (p q : List ℕ) → length (p ++ q) ≡ length p + length q
+len-app [] q = grind
+len-app (x ∷ p) q = grind (len-app p q)
+
+same-self : (x : List ℕ) → eq_bytes x x ≡ true
+same-self [] = grind
+same-self (y ∷ x) = grind (same-self x)
+
+ends-with : (r : List ℕ) (b : ℕ) → get_or (b ∷ r) (length r) 0 ≡ 34 → (p : List ℕ) × (b ∷ r ≡ p ++ [ 34 ])
+ends-with [] b h = ([], grind (h))
+ends-with (c ∷ r) b h = let R = ends-with r c (grind (h)) in (b ∷ R.0, ap (λ l. b ∷ l) R.1)
+
+view : (t : List ℕ) → quoted t ≡ true → (p : List ℕ) × (t ≡ 34 ∷ (p ++ [ 34 ]))
+view [] h = absurd (grind (h))
+view (a ∷ []) h = absurd (grind (h))
+view (a ∷ b ∷ r) h =
+    let R = ends-with r b (grind (h)) in
+    (R.0, ap (λ x. x ∷ (b ∷ r)) (grind (h)) ∙ ap (λ l. 34 ∷ l) R.1)
+
+abbrev strong : List ℕ → List ℕ
+strong p = 34 ∷ (p ++ [ 34 ])
+
+marks : (p s : List ℕ) → before_q s (strong p) ≡ 34 ∷ (p ++ (s ++ [ 34 ]))
+marks p s = ap (λ l. l ++ (s ++ [ 34 ])) (takel (34 ∷ p) [ 34 ] (length (strong p) - 1) (grind (len-app p [ 34 ])))
+
+abbrev sent_as : List ℕ → List ℕ → List ℕ
+sent_as p s = 87 ∷ (47 ∷ (34 ∷ (p ++ (s ++ [ 34 ]))))
+
+at-end : (p s : List ℕ) → length (sent_as p s) - length s - 1 ≡ length (87 ∷ (47 ∷ (34 ∷ p)))
+at-end p s = grind (len-app p (s ++ [ 34 ]), len-app s [ 34 ])
+
+ends-s : (p s : List ℕ) → ends_gz s (sent_as p s) ≡ true
+ends-s p s = grind (dropl (87 ∷ (47 ∷ (34 ∷ p))) (s ++ [ 34 ]) (length (sent_as p s) - length s - 1) (at-end p s), same-self (s ++ [ 34 ]),
+    len-app p (s ++ [ 34 ]), len-app s [ 34 ])
+
+cut-s : (p s : List ℕ) → cut_gz s (sent_as p s) ≡ 87 ∷ (47 ∷ strong p)
+cut-s p s = ap (λ l. l ++ [ 34 ]) (takel (87 ∷ (47 ∷ (34 ∷ p))) (s ++ [ 34 ]) (length (sent_as p s) - length s - 1) (at-end p s))
+
+-- The long mark does not end as the short one.
+not-short : (p : List ℕ) → ends_gz w_gz (sent_as p w_wgz) ≡ false
+not-short p =
+    let A : sent_as p w_wgz ≡ (87 ∷ (47 ∷ (34 ∷ (p ++ [ 45 ])))) ++ [ 119, 103, 122, 34 ] = ap (λ l. 87 ∷ (47 ∷ (34 ∷ l))) (sym (append_assoc p [ 45 ] [ 119, 103, 122, 34 ])) in
+    let D : drop (length (sent_as p w_wgz) - 3 - 1) (sent_as p w_wgz) ≡ [ 119, 103, 122, 34 ] =
+      ap (drop (length (sent_as p w_wgz) - 3 - 1)) A
+      ∙ dropl (87 ∷ (47 ∷ (34 ∷ (p ++ [ 45 ])))) [ 119, 103, 122, 34 ] (length (sent_as p w_wgz) - 3 - 1) (grind (len-app p [ 45 ], len-app p (w_wgz ++ [ 34 ]))) in
+    grind (D)
+
+two : (p s : List ℕ) → quoted (strong p) ≡ true → quotes s ≡ 0 → quotes (sent_as p s) ≡ 2
+two p s h z = grind (h, z, quotes-app p [ 34 ], quotes-app p (s ++ [ 34 ]), quotes-app s [ 34 ])
+
+strong-again : (p : List ℕ) → quoted (strong p) ≡ true → unmark (mark (strong p)) ≡ strong p
+strong-again p h =
+    let M : mark (strong p) ≡ sent_as p w_gz = rw (h) (ap (λ l. 87 ∷ (47 ∷ l)) (marks p w_gz)) in
+    let E = ends-s p w_gz in
+    let K : is_marked (sent_as p w_gz) ≡ true = grind only (two p w_gz h refl, E) in
+    ap unmark M ∙ rw (K, E) (ap (drop 2) (cut-s p w_gz))
+
+weak-again : (p : List ℕ) → quoted (strong p) ≡ true → unmark (mark (87 ∷ (47 ∷ strong p))) ≡ 87 ∷ (47 ∷ strong p)
+weak-again p h =
+    let N : quoted (87 ∷ (47 ∷ strong p)) ≡ false = grind in
+    let M : mark (87 ∷ (47 ∷ strong p)) ≡ sent_as p w_wgz = rw (N, h) (ap (λ l. 87 ∷ (47 ∷ l)) (marks p w_wgz)) in
+    let E = ends-s p w_wgz in
+    let K : is_marked (sent_as p w_wgz) ≡ true = grind only (two p w_wgz h refl, E) in
+    ap unmark M ∙ rw (K, not-short p) (cut-s p w_wgz)
+
+own_tag-on : (lv : ℕ) (v : List ℕ) → 0 < lv → own_tag lv v ≡ unmark v
+own_tag-on lv v l = grind only (l)
+
+again : (p t : List ℕ) → t ≡ strong p → quoted t ≡ true → (unmark (mark t) ≡ t) × (unmark (mark (87 ∷ (47 ∷ t))) ≡ 87 ∷ (47 ∷ t))
+again p t e h = let H = rw (e) at h in (rw (e) (strong-again p H), rw (e) (weak-again p H))
+
+-- own-again: of a tag PHP gave, strong or weak, PHP is told exactly that tag again when the client sends back the marked one.
+pub own-again : (lv : ℕ) (t : List ℕ) → 0 < lv → quoted t ≡ true
+    → (own_tag lv (mark t) ≡ t) × (own_tag lv (mark (87 ∷ (47 ∷ t))) ≡ 87 ∷ (47 ∷ t))
+own-again lv t l h = let V = view t h in let A = again V.0 t V.1 h in
+    (own_tag-on lv (mark t) l ∙ A.0, own_tag-on lv (mark (87 ∷ (47 ∷ t))) l ∙ A.1)
+
+-- ---- Examples ----
+
+abbrev ae : String → Bool
+ae v = accepts [ (bytes "Accept-Encoding", bytes v) ]
+
+ex-browser : ae "gzip, deflate, br, zstd" ≡ true
+ex-browser = refl
+ex-old : ae "X-GZip;Q=0.001 , , deflate" ≡ true
+ex-old = refl
+ex-star : ae "br;q=1.0, *;q=0.5" ≡ true
+ex-star = refl
+ex-zero : ae "gzip;q=0.000, *" ≡ false
+ex-zero = refl
+ex-plain : ae "gzip;q=0.5, identity" ≡ false
+ex-plain = refl
+ex-broken : ae "gzip, br;q=2" ≡ false
+ex-broken = refl
+ex-none : accepts [] ≡ false
+ex-none = refl
+ex-empty : ae "" ≡ false
+ex-empty = refl
+ex-two : accepts [ (bytes "Accept-Encoding", bytes "br"), (bytes "accept-encoding", bytes "gzip") ] ≡ true
+ex-two = refl
+ex-type : zips (bytes "Text/HTML ; charset=UTF-8") ≡ true
+ex-type = refl
+ex-image : zips (bytes "image/png") ≡ false
+ex-image = refl
+ex-risky : risky [ (bytes "Cookie", bytes "a=b"), (bytes "Sec-Fetch-Site", bytes "same-site") ] ≡ true
+ex-risky = refl
+ex-own : risky [ (bytes "Cookie", bytes "a=b"), (bytes "Sec-Fetch-Site", bytes "same-origin") ] ≡ false
+ex-own = refl
+ex-level : level (bytes "9") ≡ 9
+ex-level = refl

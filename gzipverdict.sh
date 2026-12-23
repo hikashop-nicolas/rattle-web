@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./lock.sh
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - gzip gzprobe | docker exec -i rw-dev bash -ec 'rm -rf /build/rattle/gzip /build/rattle/gzprobe; tar -xf - -C /build/rattle'
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - gzip gzprobe http | docker exec -i rw-dev bash -ec 'rm -rf /build/rattle/gzip /build/rattle/gzprobe /build/rattle/http; tar -xf - -C /build/rattle'
 docker exec rw-dev bash -ec 'cd /build/rattle; bazel --output_user_root=/build/cache build --jobs=6 --define checked=off //gzip:gzip //gzprobe:gzprobe'
 mkdir -p out
 docker exec rw-dev cat /build/rattle/bazel-bin/gzprobe/gzprobe > out/gzprobe

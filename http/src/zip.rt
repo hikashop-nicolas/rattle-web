@@ -1,0 +1,455 @@
+// compress (COMPRESSION-PLAN.md): the line in the config, which replies go out compressed, and their fields.
+// Pure; each function is proved equal to its spec in specs/Zip.antt (Z below).
+
+use crate::{ieq, count_named, first_named, find_byte, is_token};
+use crate::site::{low, field};
+use crate::extra::{cut, past_ws};
+use crate::redir::{word, bytes};
+use crate::dress::Fields;
+use crate::php::pre;
+
+ghost { use Rattle.http.specs.Zip as Z };
+ghost { from native.List use get_or };
+
+// ---- The line (Z1) ----
+
+#[total]
+pub fn level(v: &[u8]) -> u8
+    ensures value { result ≡ Z.level v.now }
+    ensures most { result ≤ 10 }
+{
+    if v == b"on" { return 2; }
+    if v == b"off" { return 0; }
+    if v.len() == 1 && v[0] >= 49 && v[0] <= 57 { v[0] - 48 } else { 10 }
+}
+
+#[total]
+pub fn zc_err(n: usize, w: &[Vec<u8>]) -> u8
+    ensures { result ≡ Z.zc_err n w.now }
+{
+    if w.len() != 2 { 102 } else if n > 0 { 103 } else if level(word(w, 1)) > 9 { 102 } else { 0 }
+}
+
+// ---- Accept-Encoding (Z2) ----
+
+pub type Ae = (bool, usize, usize, usize);
+
+#[total]
+fn lesser(a: usize, b: usize) -> usize
+    ensures { result ≡ Z.lesser a b }
+{
+    if a < b { a } else { b }
+}
+
+#[total]
+fn trim(l: &[u8]) -> &[u8]
+    ensures { result.now ≡ Z.trim l.now }
+{
+    cut(past_ws(l))
+}
+
+#[total]
+fn digs(v: &[u8]) -> bool
+    ensures { result ≡ Z.digs v.now }
+{
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !(c >= 48 && c <= 57) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn dig_at(v: &[u8], i: usize) -> usize
+    ensures { result ≡ get_or v.now i 48 - 48 }
+    ensures small { result ≤ 207 }
+{
+    if i < v.len() && v[i] >= 48 { v[i] as usize - 48 } else { 0 }
+}
+
+#[total]
+fn qval(v: &[u8]) -> usize
+    ensures { result ≡ Z.qval v.now }
+{
+    let n = v.len();
+    if n == 0 || n > 5 || v[0] < 48 || v[0] > 49 { return 1001; }
+    if n > 1 && v[1] != 46 { return 1001; }
+    if n < 2 { return (v[0] as usize - 48) * 1000; }
+    let d = v.split_at(2).1;
+    if !digs(d) { return 1001; }
+    let q = (v[0] as usize - 48) * 1000 + dig_at(d, 0) * 100 + dig_at(d, 1) * 10 + dig_at(d, 2);
+    if q <= 1000 { q } else { 1001 }
+}
+
+#[total]
+fn weight(l: &[u8]) -> usize
+    ensures { result ≡ Z.weight l.now }
+{
+    if l.len() >= 2 && ieq(l.split_at(2).0, b"q=") { qval(l.split_at(2).1) } else { 1001 }
+}
+
+#[total]
+fn elem(l: &[u8]) -> (Vec<u8>, usize)
+    ensures { result ≡ Z.elem l.now }
+{
+    match find_byte(l, 59) {
+        None => (low(l), 1000),
+        Some(i) => (low(trim(l.split_at(i).0)), weight(trim(l.split_at(i + 1).1))),
+    }
+}
+
+#[total]
+fn note(s: Ae, n: &[u8], q: usize) -> Ae
+    ensures { result ≡ Z.note s (n.now, q) }
+{
+    if !is_token(n) || q > 1000 { return (false, s.1, s.2, s.3); }
+    if n == b"gzip" || n == b"x-gzip" { return (s.0, lesser(q, s.1), s.2, s.3); }
+    if n == b"*" { return (s.0, s.1, lesser(q, s.2), s.3); }
+    if n == b"identity" { return (s.0, s.1, s.2, lesser(q, s.3)); }
+    s
+}
+
+#[total]
+fn ae_elem(s: Ae, cur: &[u8]) -> Ae
+    ensures { result ≡ Z.ae_elem s cur.now }
+{
+    let t = trim(cur);
+    if t.len() == 0 { return s; }
+    let e = elem(t);
+    note(s, e.0.as_slice(), e.1)
+}
+
+#[total]
+fn ae_scan(v: &[u8], s: Ae) -> Ae
+    ensures { result ≡ Z.ae_scan v.now [] s }
+{
+    let mut s = s;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 44 {
+            s = ae_elem(s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+        rest = tail;
+    }
+    ae_elem(s, cur.as_slice())
+}
+
+#[total]
+fn ae_all(fs: &[(Vec<u8>, Vec<u8>)]) -> Ae
+    ensures { result ≡ Z.ae_all fs.now Z.ae0 }
+{
+    let mut s: Ae = (true, 1001, 1001, 1001);
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), b"accept-encoding") { s = ae_scan(f.1.as_slice(), s); }
+        rest = tail;
+    }
+    s
+}
+
+#[total]
+fn given(own: usize, star: usize) -> usize
+    ensures { result ≡ Z.given own star }
+{
+    if own <= 1000 { own } else if star <= 1000 { star } else { 0 }
+}
+
+#[total]
+pub fn accepts(fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.accepts fs.now }
+{
+    let s = ae_all(fs);
+    s.0 && given(s.1, s.2) > 0 && given(s.3, s.2) <= given(s.1, s.2)
+}
+
+// ---- Types (O5) ----
+
+#[total]
+fn media(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ Z.media t.now }
+{
+    low(trim(match find_byte(t, 59) { None => t, Some(i) => t.split_at(i).0 }))
+}
+
+#[total]
+pub fn zips(t: &[u8]) -> bool
+    ensures { result ≡ Z.zips t.now }
+{
+    let v = media(t);
+    let m = v.as_slice();
+    m == b"text/html" || m == b"text/css" || m == b"text/javascript" || m == b"application/javascript" || m == b"application/x-javascript"
+        || m == b"application/json" || m == b"application/ld+json" || m == b"application/manifest+json" || m == b"application/xml"
+        || m == b"text/xml" || m == b"application/rss+xml" || m == b"application/atom+xml" || m == b"application/xhtml+xml"
+        || m == b"image/svg+xml" || m == b"text/plain" || m == b"text/csv" || m == b"text/vtt" || m == b"application/wasm"
+        || m == b"font/ttf" || m == b"font/otf" || m == b"application/vnd.ms-fontobject" || m == b"image/x-icon"
+        || m == b"image/vnd.microsoft.icon"
+}
+
+// ---- Fields (Z7, Z8, Z9, O7) ----
+
+#[total]
+fn lost(n: &[u8]) -> bool
+    ensures { result ≡ Z.lost n.now }
+{
+    ieq(n, b"content-length") || ieq(n, b"accept-ranges")
+}
+
+#[total]
+fn weak(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ Z.weak t.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    if t.starts_with(b"\"") { v.extend_from_copies(b"W/"); }
+    v.extend_from_copies(t);
+    v
+}
+
+#[total]
+fn quotes(t: &[u8]) -> usize
+    ensures { result ≡ Z.quotes t.now }
+{
+    let mut n: usize = 0;
+    let mut rest = t;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 34 { n += 1; }
+        rest = tail;
+    }
+    n
+}
+
+#[total]
+fn quoted(t: &[u8]) -> bool
+    ensures { result ≡ Z.quoted t.now }
+{
+    quotes(t) == 2 && t.len() >= 2 && t.starts_with(b"\"") && t[t.len() - 1] == 34
+}
+
+// W/, then t with s before its last byte.
+#[total]
+fn marked(s: &[u8], t: &[u8]) -> Vec<u8>
+    requires { 1 ≤ length t.now }
+    ensures { result ≡ 87 ∷ (47 ∷ Z.before_q s.now t.now) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(b"W/");
+    v.extend_from_copies(t.split_at(t.len() - 1).0);
+    v.extend_from_copies(s);
+    v.push(34);
+    v
+}
+
+#[total]
+fn mark(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ Z.mark t.now }
+{
+    if quoted(t) { return marked(b"-gz", t); }
+    if t.starts_with(b"W/") {
+        let r = t.split_at(2).1;
+        if quoted(r) { return marked(b"-wgz", r); }
+    }
+    bytes(t)
+}
+
+#[total]
+fn retag(own: bool, fs: &[(Vec<u8>, Vec<u8>)]) -> Fields
+    ensures { result ≡ Z.retag own fs.now }
+{
+    let mut out: Fields = Vec::new();
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), b"etag") {
+            let t = if own { mark(f.1.as_slice()) } else { weak(f.1.as_slice()) };
+            field(&mut out, f.0.as_slice(), t.as_slice());
+        } else {
+            field(&mut out, f.0.as_slice(), f.1.as_slice());
+        }
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn shed(fs: &[(Vec<u8>, Vec<u8>)]) -> Fields
+    ensures { result ≡ Z.shed fs.now }
+{
+    let mut out: Fields = Vec::new();
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if !lost(f.0.as_slice()) { field(&mut out, f.0.as_slice(), f.1.as_slice()); }
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn pack(own: bool, goes: bool, sent: bool, fs: Fields) -> Fields
+    ensures { result ≡ Z.pack own goes sent fs }
+{
+    let mut out = fs;
+    if goes {
+        out = retag(own, out.as_slice());
+        if sent {
+            out = shed(out.as_slice());
+            field(&mut out, b"Content-Encoding", b"gzip");
+        }
+    }
+    field(&mut out, b"Vary", b"Accept-Encoding");
+    out
+}
+
+// ---- Files (Z3) ----
+
+#[total]
+pub fn file_could(lv: u8, t: &[u8], n: u64) -> bool
+    ensures { result ≡ Z.file_could lv t.now n }
+{
+    lv > 0 && n >= 512 && zips(t)
+}
+
+#[total]
+pub fn file_goes(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], t: &[u8], n: u64) -> bool
+    ensures { result ≡ Z.file_goes lv v11 rq.now t.now n }
+{
+    file_could(lv, t, n) && v11 && count_named(rq, b"range") == 0 && accepts(rq)
+}
+
+#[total]
+pub fn file_fields(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], t: &[u8], n: u64, k: usize, fs: Fields) -> Fields
+    ensures { result ≡ Z.file_fields lv v11 rq.now t.now n k fs }
+{
+    if !file_could(lv, t, n) || !(k == 200 || k == 206 || k == 304) { return fs; }
+    pack(false, file_goes(lv, v11, rq, t, n), k == 200, fs)
+}
+
+// ---- PHP (Z4, Z10, Z11) ----
+
+#[total]
+fn foreign(fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.foreign fs.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        let v = f.1.as_slice();
+        if ieq(f.0.as_slice(), b"sec-fetch-site") && !(v == b"same-origin" || v == b"none") { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+pub fn risky(rq: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.risky rq.now }
+{
+    (count_named(rq, b"cookie") > 0 || count_named(rq, b"authorization") > 0) && foreign(rq)
+}
+
+#[total]
+fn holds(s: &[u8], pat: &[u8]) -> bool
+    ensures { result ≡ Z.holds s.now pat.now }
+{
+    let mut rest = s;
+    while let Some((_, tail)) = rest.split_first() {
+        if ieq(pre(rest, pat.len()), pat) { return true; }
+        rest = tail;
+    }
+    pat.len() == 0
+}
+
+#[total]
+fn no_change(fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.no_change fs.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), b"cache-control") && holds(f.1.as_slice(), b"no-transform") { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn type_zips(fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.zips (Z.type_of fs.now) }
+{
+    match first_named(fs, b"content-type") { None => zips(b""), Some(t) => zips(t) }
+}
+
+#[total]
+pub fn php_could(lv: u8, k: usize, c: (usize, usize), fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.php_could lv k c fs.now }
+{
+    lv > 0 && !(k == 204 || k == 205 || k == 206 || k == 304) && (c.0 != 1 || c.1 >= 512)
+        && count_named(fs, b"content-encoding") == 0 && !no_change(fs) && type_zips(fs)
+}
+
+#[total]
+pub fn php_goes(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], k: usize, c: (usize, usize), fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.php_goes lv v11 rq.now k c fs.now }
+{
+    php_could(lv, k, c, fs) && v11 && !risky(rq) && accepts(rq)
+}
+
+#[total]
+fn ends_gz(s: &[u8], t: &[u8]) -> bool
+    requires { length s.now ≤ 4 }
+    ensures { result ≡ Z.ends_gz s.now t.now }
+{
+    if t.len() < s.len() + 4 { return false; }
+    let e = t.split_at(t.len() - s.len() - 1).1;
+    let (a, b) = e.split_at(s.len());
+    a == s && b == b"\""
+}
+
+#[total]
+fn is_marked(t: &[u8]) -> bool
+    ensures { result ≡ Z.is_marked t.now }
+{
+    quotes(t) == 2 && t.starts_with(b"W/\"") && (ends_gz(b"-gz", t) || ends_gz(b"-wgz", t))
+}
+
+#[total]
+fn unmark(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ Z.unmark t.now }
+{
+    if !is_marked(t) { return bytes(t); }
+    let mut v: Vec<u8> = Vec::new();
+    if ends_gz(b"-gz", t) {
+        v.extend_from_copies(t.split_at(t.len() - 4).0.split_at(2).1);
+    } else {
+        v.extend_from_copies(pre(t, if t.len() >= 5 { t.len() - 5 } else { 0 }));
+    }
+    v.push(34);
+    v
+}
+
+#[total]
+pub fn own_tag(lv: u8, v: &[u8]) -> Vec<u8>
+    ensures { result ≡ Z.own_tag lv v.now }
+{
+    if lv > 0 { unmark(v) } else { bytes(v) }
+}
+
+#[total]
+fn php_kept(lv: u8, rq: &[(Vec<u8>, Vec<u8>)], k: usize) -> bool
+    ensures { result ≡ Z.php_kept lv rq.now k }
+{
+    if lv == 0 || k != 304 { return false; }
+    match first_named(rq, b"if-none-match") { None => false, Some(v) => is_marked(v) }
+}
+
+#[total]
+pub fn php_fields(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], k: usize, c: (usize, usize), fs: Fields) -> Fields
+    ensures { result ≡ Z.php_fields lv v11 rq.now k c fs }
+{
+    if php_could(lv, k, c, fs.as_slice()) {
+        let goes = php_goes(lv, v11, rq, k, c, fs.as_slice());
+        return pack(true, goes, true, fs);
+    }
+    if php_kept(lv, rq, k) { return pack(true, true, false, fs); }
+    fs
+}
