@@ -1,9 +1,9 @@
-# Compression · draft of 23 December 2026
+# Compression · plan of 23 December 2026
 
 Pages, styles and scripts go out compressed with gzip to clients that accept it, over HTTP/1.1 and HTTP/2, held to the standard of the plans before (spec, code proved equal to it, theorems
 about the spec, every system call in the order `tlsweb/specs/Lib.antt` allows). The theorem that matters: **what the client unpacks is exactly the file, or exactly what PHP wrote.**
 
-Nothing here is started. "Open decisions" at the end lists what the owner settles first.
+The owner settled O1 to O9 on 2026-12-23, each as recommended.
 
 ## What it saves
 
@@ -142,7 +142,7 @@ Rows to write again, because there is now more than one representation: S-197 an
 
 Phases 1 and 2 touch different files and can run at the same time. If `joined` turns out much harder than it looks, phase 1 stops and says so before anything is built on it.
 
-## Open decisions
+## Decisions of the owner
 
 | | Question | Recommended | Otherwise |
 |---|---|---|---|
