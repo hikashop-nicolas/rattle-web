@@ -327,6 +327,9 @@ def client(binary, part, parts=None):
                        shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     dead = socket.socket(socket.AF_UNIX); dead.bind("/run/stub/dead.sock"); dead.close()
     stub("/run/stub/stub.sock")
+    seen = socket.socket(socket.AF_UNIX); seen.bind("/run/stub/seen.sock"); seen.listen(8); seen.settimeout(0)
+    global fpm_seen
+    fpm_seen = seen
     with open("/config/rattle.conf", "w") as f:
         f.write("server_port 443\nroot /srv/www\nphp /run/fpm/php.sock\nfront / /index.php\nfront /api /api/index.php\n"
                 "static /up\nlocation /files /srv/files\n\n"
@@ -335,6 +338,8 @@ def client(binary, part, parts=None):
                 "host dead.example.com\nroot /srv/www\nphp /run/stub/dead.sock\n\n"
                 "host one.example.com\nroot /srv/www\nphp /run/fpm/one.sock\n\n"
                 "host lazy.example.com\nroot /srv/www\nphp /run/fpm/lazy.sock\n\n"
+                "host moved.example.com\nroot /srv/www\nphp /run/stub/seen.sock\nfront / /index.php\nlocation /files /srv/files\n"
+                "redirect /hello.php 301 /new\nredirect /old/* 302 /new/*\nredirect /files/f.txt 302 /new\nredirect /style.css 302 /new\n\n"
                 "host stub.example.com\nroot /opt/stub\nphp /run/stub/stub.sock\n\n"
                 "host plain.example.com\nroot /srv/plain\nindex a.html b.html\n")
     for _ in range(200):
@@ -351,12 +356,31 @@ def client(binary, part, parts=None):
         web.kill()
 
 
+def untouched():
+    """Whether nobody has connected to the FastCGI socket of moved.example.com."""
+    try: fpm_seen.accept()[0].close(); return False
+    except BlockingIOError: return True
+
+
+MOVED = [("/hello.php?a=1", 301, b"/new?a=1"), ("/old/x.php/y", 302, b"/new/x.php/y"), ("/old/wp-config.php.bak", 302, b"/new/wp-config.php.bak"),
+         ("/files/f.txt", 302, b"/new"), ("/style.css", 302, b"/new")]
+
 text = lambda path, **k: ask(path, **k).body
 sums = lambda b: b"%d:%s:%d" % (len(b), hashlib.sha256(b).hexdigest().encode(), len(b))
 s = lambda n: ask(f"/{n}.php", host="stub.example.com")
 
 
 def dispatch(web):
+    # ---- redirects in front of a PHP site (REDIRECTS-PLAN.md R7) ----
+    for p, code, to in MOVED:
+        r = ask(p, host="moved.example.com", method="POST", body=b"x" * 20000)
+        check(f"{p} is redirected with its content unread", (r.code, r.get(b"location"), r.get(b"connection")) == (code, to, b"close"), r.head)
+        r = ask(p, host="moved.example.com"); check(f"{p} is redirected", (r.code, r.get(b"location")) == (code, to), r.head)
+    check("PHP-FPM saw no connection for them", untouched())
+    r = ask("/files/index.html", host="moved.example.com"); check("a neighbour in a location is served", r.body == b"files index\n", r.head)
+    with dial() as t:
+        t.sendall(req("/hello.php/x", host="moved.example.com")); time.sleep(.3)
+        check("a neighbour goes to PHP-FPM", not untouched())
     # ---- dispatch ----
     r = ask("/hello.php")
     check("a script answers", (r.code, r.body) == (200, b"hello from php"), (r.head, r.body))

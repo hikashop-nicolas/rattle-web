@@ -213,6 +213,14 @@ whole = lambda r: r.end and r.rst is None
 
 
 def dispatch(web):
+    # ---- redirects in front of a PHP site (REDIRECTS-PLAN.md R7) ----
+    for p, code, to in P.MOVED:
+        for body in (None, b"x" * 20000):
+            r = ask(p, "POST" if body else "GET", host="moved.example.com", body=body)
+            check(f"{p} is redirected ({len(body or b'')} bytes of content)", (r.code, r.get(b"location")) == (code, to) and r.end, r)
+    check("PHP-FPM saw no connection for them", P.untouched())
+    with H2() as t:
+        t.head("/hello.php/x", host="moved.example.com"); t.rest(.3); check("a neighbour goes to PHP-FPM", not P.untouched())
     r = ask("/hello.php")
     check("a script answers", (r.code, bytes(r.body)) == (200, b"hello from php") and whole(r), r)
     check("no field of HTTP/1.1 framing", r.get(b"transfer-encoding") is None and r.get(b"connection") is None, r)

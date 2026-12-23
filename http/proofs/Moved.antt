@@ -1,0 +1,405 @@
+-- A redirect from request to reply (REDIRECTS-PLAN.md): whatever the request, its Location is a valid URI at the place
+-- the file names, and the reply is well formed.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.List use append-nil, append_assoc
+from std.Path use sym, ◌∙◌, ap, subst
+from text.TextBytes use bytes
+from Rattle.http.specs use uri_chars, target_char, target_chars, query_chars, query_raw, find, prefix, scheme, scheme_rest, auth_end, hier, absolute_form,
+    origin_form, before_query, abs_path, split_head, parse_head, route_path, target_of, field_value, field_chars, starts_vchar, ends_vchar, field_vchar, fields_wf, HEXDIG,
+    status_code, reason_chars, imf, stamp, count_named, render, misdirected, token, status_bytes, field_lines, w_HEAD, eq_bytes, method_of, w_TRACE, w_CONNECT, Req, misdirected_req
+from Rattle.http.specs.Site use path_map, all_ok, query_sent, qenc, segpre, hname, close_field, decs, Ht, Hs, Cf
+from Rattle.http.specs.Php use Pb, Pc, blocks_ok, pb0, pconf, block_ok
+from Rattle.http.specs.Preq use php_req, php_ok, h2_php, h2_line, h2_host
+from Rattle.http.specs.Redir use Rd, rd_ok, rds_ok, code_ok, whole, rt_ok, tpath_ok, path_in
+from Rattle.http.specs.Loops use hit, rpick, locate, new_path, new_query, after, or_slash, rcheck, rds_at, rootless, loops, named
+from Rattle.http.specs.Plan use Brief, brief, h2_brief, path_of, redir, block
+from Rattle.http.specs.Prep use code3, reason_txt, own_text, moved_fields, moved_reply, moved_resp
+from Rattle.http.crate.proofs.Query use path-go
+from Rattle.http.crate.proofs.Location use qenc-uri
+from Rattle.http.crate.proofs.Locate use loc-uri, loc-host, lone, lone-query, find-parts
+from Rattle.http.crate.proofs.Redir use Mem, redir-only, conf-root, whole-all
+from Rattle.http.crate.proofs.Php use conf-ok
+from Rattle.http.crate.proofs.Preq use h2-target
+from Rattle.http.crate.proofs.Render use imf-value
+from Rattle.http.crate.proofs.Prep use code3-ok, reason-ok, wf-append
+
+-- ---- An accepted file's redirects (redir-conf-ok) ----
+
+rds-mem : (rs : List Rd) (r : Rd) → rds_ok rs ≡ true → Mem r rs → rd_ok r ≡ true
+rds-mem [] r g m = absurd (grind (m))
+rds-mem (x ∷ xs) r g m = elim m [ inl e ↦ grind (g, e) | inr t ↦ rds-mem xs r (grind (g)) t ]
+
+block-rds : (ks : List Pb) (i : ℕ) → blocks_ok ks ≡ true → rds_ok (block ks i).8 ≡ true
+block-rds [] i g = refl
+block-rds (k ∷ ks) zero g = grind (g)
+block-rds (k ∷ ks) (suc i) g = block-rds ks i (grind (g))
+
+pub redir-conf-ok : (b : List ℕ) (i : ℕ) (r : Rd) → Mem r (block (pconf b).3 i).8 → rd_ok r ≡ true
+redir-conf-ok b i r m = rds-mem (block (pconf b).3 i).8 r (block-rds (pconf b).3 i (conf-ok b)) m
+
+-- ---- The path and the query of a target ----
+
+abbrev pub no63 : List ℕ → Bool
+no63 [] = true
+no63 (c ∷ r) = not (eqb c 63) && no63 r
+
+-- What follows the first '?'.
+abbrev pub q_after : List ℕ → List ℕ
+q_after t = elim (find 63 t) [ None ↦ [] | Some i ↦ drop (suc i) t ]
+
+q-skip1 : (c : ℕ) (t : List ℕ) → eqb c 63 ≡ false → q_after (c ∷ t) ≡ q_after t
+q-skip1 c t n = go (find 63 t) refl
+  where
+    go : (o : Option ℕ) → find 63 t ≡ o → q_after (c ∷ t) ≡ q_after t
+    go None e = grind (n, e)
+    go (Some i) e = grind (n, e)
+
+q-skip : (x y : List ℕ) → no63 x ≡ true → q_after (x ++ y) ≡ q_after y
+q-skip [] y n = refl
+q-skip (c ∷ x) y n = q-skip1 c (x ++ y) (grind (n)) ∙ q-skip x y (grind (n))
+
+q-here : (t : List ℕ) → q_after (63 ∷ t) ≡ t
+q-here t = refl
+
+q-chars : (t : List ℕ) (h : ℕ) → target_chars t h ≡ true → query_chars (q_after t) 0 ≡ true
+q-chars [] h e = refl
+q-chars (c ∷ t) zero e = go (eqb c 63) refl (q-chars t 0) (q-chars t 2)
+  where
+    go : (z : Bool) → eqb c 63 ≡ z → (target_chars t 0 ≡ true → query_chars (q_after t) 0 ≡ true)
+        → (target_chars t 2 ≡ true → query_chars (q_after t) 0 ≡ true) → query_chars (q_after (c ∷ t)) 0 ≡ true
+    go true n a b = grind (n, e)
+    go false n a b = rw (q-skip1 c t n) (grind (n, e, a, b))
+q-chars (c ∷ t) (suc h) e = rw (q-skip1 c t (grind (e))) (q-chars t h (grind (e)))
+
+sch-63 : (s : List ℕ) → scheme_rest s ≡ true → no63 s ≡ true
+sch-63 [] e = refl
+sch-63 (c ∷ s) e = grind (e, sch-63 s)
+
+scheme-63 : (s : List ℕ) → scheme s ≡ true → no63 s ≡ true
+scheme-63 [] e = refl
+scheme-63 (c ∷ s) e = grind (e, sch-63 s)
+
+auth-63 : (s : List ℕ) → no63 (take (auth_end s) s) ≡ true
+auth-63 [] = refl
+auth-63 (c ∷ s) = go (eqb c 47 || eqb c 63) refl (auth-63 s)
+  where
+    go : (z : Bool) → (eqb c 47 || eqb c 63) ≡ z → no63 (take (auth_end s) s) ≡ true → no63 (take (auth_end (c ∷ s)) (c ∷ s)) ≡ true
+    go true e a = grind (e)
+    go false e a = grind (e, a)
+
+no63-app : (a b : List ℕ) → no63 a ≡ true → no63 b ≡ true → no63 (a ++ b) ≡ true
+no63-app [] b e f = f
+no63-app (c ∷ a) b e f = grind (e, no63-app a b (grind (e)) f)
+
+take-drop-m : (n : ℕ) (l : List ℕ) → take n l ++ drop n l ≡ l
+take-drop-m n [] = grind
+take-drop-m zero (x ∷ r) = grind
+take-drop-m (suc n) (x ∷ r) = grind (take-drop-m n r)
+
+prefix-2 : (r : List ℕ) → prefix r [ 47, 47 ] ≡ true → r ≡ [ 47, 47 ] ++ drop 2 r
+prefix-2 [] e = absurd (grind (e))
+prefix-2 (a ∷ []) e = absurd (grind (e))
+prefix-2 (a ∷ (b ∷ r)) e = grind (e)
+
+find-58 : (a : List ℕ) (i : ℕ) → find 58 a ≡ Some i → a ≡ take i a ++ (58 ∷ drop (suc i) a)
+find-58 a i e = find-parts a 58 i e
+
+-- An absolute-form target: its path is RFC 3986's, and so is its query but for the eight raw bytes.
+abs-go : (t p : List ℕ) (i : ℕ) → find 58 t ≡ Some i → absolute_form t ≡ true → abs_path (take i t) (drop (suc i) t) ≡ Some p
+    → (uri_chars p 0 ≡ true) × (query_chars (q_after t) 0 ≡ true)
+abs-go t p i f a e =
+    let r = drop (suc i) t in
+    let P : prefix r [ 47, 47 ] ≡ true = grind (e) in
+    let H : hier r ≡ true = grind (f, a) in
+    let G : scheme (take i t) ≡ true = grind (f, a) in
+    let s = drop 2 r in
+    let n = auth_end s in
+    let T : target_chars (drop n s) 0 ≡ true = grind (H, P) in
+    let U : before_query (drop n s) ≡ p = grind (e) in
+    let W : no63 (take i t ++ (58 ∷ (47 ∷ (47 ∷ take n s)))) ≡ true = no63-app (take i t) (58 ∷ (47 ∷ (47 ∷ take n s))) (scheme-63 (take i t) G) (grind (auth-63 s)) in
+    let E : t ≡ (take i t ++ (58 ∷ (47 ∷ (47 ∷ take n s)))) ++ drop n s =
+      find-58 t i f ∙ ap (λ z. take i t ++ (58 ∷ z)) (prefix-2 r P ∙ ap (λ z. 47 ∷ (47 ∷ z)) (sym (take-drop-m n s)))
+        ∙ sym (append_assoc (take i t) (58 ∷ (47 ∷ (47 ∷ take n s))) (drop n s)) in
+    (subst (λ z. uri_chars z 0 ≡ true) U (path-go (drop n s) 0 (find 63 (drop n s)) refl T),
+     subst (λ z. query_chars (q_after z) 0 ≡ true) (sym E) (rw (q-skip (take i t ++ (58 ∷ (47 ∷ (47 ∷ take n s)))) (drop n s) W) (q-chars (drop n s) 0 T)))
+
+org-chars : (t : List ℕ) → origin_form t ≡ true → target_chars t 0 ≡ true
+org-chars [] e = absurd (grind (e))
+org-chars (c ∷ t) e = grind (e)
+
+pub target-parts : (t p : List ℕ) → route_path t ≡ Some p → (uri_chars p 0 ≡ true) × (query_chars (q_after t) 0 ≡ true)
+target-parts t p e = go (origin_form t) (absolute_form t) (find 58 t) refl refl refl
+  where
+    go : (o a : Bool) (f : Option ℕ) → origin_form t ≡ o → absolute_form t ≡ a → find 58 t ≡ f
+        → (uri_chars p 0 ≡ true) × (query_chars (q_after t) 0 ≡ true)
+    go true a f h k l =
+        let T = org-chars t h in
+        let U : before_query t ≡ p = grind (e, h) in
+        (subst (λ z. uri_chars z 0 ≡ true) U (path-go t 0 (find 63 t) refl T), q-chars t 0 T)
+    go false false f h k l = absurd (grind (e, h, k))
+    go false true None h k l = absurd (grind (e, h, k, l))
+    go false true (Some i) h k l = abs-go t p i l k (grind (e, h, k, l))
+
+query-sent : (t : List ℕ) → query_chars (q_after t) 0 ≡ true → uri_chars (query_sent t) 0 ≡ true
+query-sent t e = go (find 63 t) refl
+  where
+    go : (o : Option ℕ) → find 63 t ≡ o → uri_chars (query_sent t) 0 ≡ true
+    go None f = grind (f)
+    go (Some i) f = grind (f, e, qenc-uri (drop (suc i) t) 0)
+
+-- loc-query: the query sent is the request's, percent-encoded; decoded, both are the same (qenc-same).
+pub loc-query : (t : List ℕ) → query_sent t ≡ qenc (q_after t)
+loc-query t = go (find 63 t) refl
+  where
+    go : (o : Option ℕ) → find 63 t ≡ o → query_sent t ≡ qenc (q_after t)
+    go None f = grind (f)
+    go (Some i) f = grind (f)
+
+-- ---- The Location of any request (loc-uri, loc-host) ----
+
+-- What a redirect answers: a line of the site for this address, and its Location a URI at the place the line names.
+abbrev pub Moved : List Pb → Brief → ℕ → ℕ × List ℕ → Type 0
+Moved ks b i m = (r : Rd) × (x : List ℕ) × Mem r (block ks i).8 × (hit r b.6 b.7 ≡ true) × (m.0 ≡ r.3) × (code_ok m.0 ≡ true)
+    × (uri_chars m.1 0 ≡ true) × (m.1 ≡ r.4.0 ++ x) × (lone x ≡ true)
+
+-- The same line, for that address alone: where the request has no path at all ("GET https://name HTTP/1.1").
+abbrev pub no-star : Rd → Rd
+no-star r = (r.0, r.1, r.2, r.3, (r.4.0, r.4.1, false, r.4.3, r.4.4), r.5, r.6)
+
+ltb-len : (l : List ℕ) → eqb (length l) 0 ≡ false → ltb 0 (length l) ≡ true
+ltb-len [] e = absurd (grind (e))
+ltb-len (x ∷ l) e = grind
+
+path_in-weak : (p : List ℕ) (f : Bool) → path_in p f ≡ true → path_in p false ≡ true
+path_in-weak p f e = go (path_map false p) refl
+  where
+    go : (o : Option (List (List ℕ) × Bool)) → path_map false p ≡ o → path_in p false ≡ true
+    go None h = absurd (grind (e, h))
+    go (Some m) h = grind (h)
+
+or-1 : (a b : Bool) → a ≡ true → (false || a || b) ≡ true
+or-1 true b e = refl
+or-1 false b e = absurd (grind (e))
+
+star-ok : (r : Rd) → rd_ok r ≡ true → eqb (length r.4.1) 0 ≡ false → rd_ok (no-star r) ≡ true
+star-ok r g n =
+    let P : path_in r.4.1 r.4.2 ≡ true = grind (g) in
+    let Q = path_in-weak r.4.1 r.4.2 P in
+    let W = or-1 (ltb 0 (length r.4.1)) (ltb 0 (length r.4.0)) (ltb-len r.4.1 n) in
+    let T : tpath_ok r.4.0 r.4.1 false ≡ true = grind only (g, Q, W) in
+    grind only (g, T)
+
+placed : (r : Rd) (p q : List ℕ) (m : List (List ℕ) × Bool) → rd_ok r ≡ true → path_map true p ≡ Some m → hit r m.0 m.1 ≡ true
+    → (x : List ℕ) × (locate r p q ≡ r.4.0 ++ x) × (lone x ≡ true)
+placed r [] q m g e h = go (eqb (length r.4.1) 0) refl
+  where
+    none : (l : List (List ℕ)) → segpre l [] ≡ true → l ≡ []
+    none [] e = refl
+    none (x ∷ l) e = absurd (grind (e))
+    nil : (l : List ℕ) → eqb (length l) 0 ≡ true → l ≡ []
+    nil [] e = refl
+    nil (x ∷ l) e = absurd (grind (e))
+    go : (z : Bool) → eqb (length r.4.1) 0 ≡ z → (x : List ℕ) × (locate r [] q ≡ r.4.0 ++ x) × (lone x ≡ true)
+    go true n =
+        let Z : r.0 ≡ [] = none r.0 (grind (e, h)) in
+        let P = nil r.4.1 n in
+        let N : new_path r [] ≡ [ 47 ] = grind (Z, P) in
+        (new_path r [] ++ new_query r.4 q, refl, lone-query (new_path r []) r.4 q (rw (N) refl))
+    go false n =
+        let Z : r.0 ≡ [] = none r.0 (grind (e, h)) in
+        let N : m ≡ ([], true) = grind (e) in
+        let H : hit (no-star r) [] true ≡ true = rw (N) at h in
+        let L = loc-host (no-star r) [] q ([], true) (star-ok r g n) refl H in
+        (L.0, grind (L.1, Z, append-nil r.4.1), L.2)
+placed r (c ∷ p) q m g e h =
+    let C : c ≡ 47 = grind (e) in
+    let L = loc-host r p q m g (rw (C) at e) h in
+    (L.0, rw (C) L.1, L.2)
+
+pub redir-moved : (ks : List Pb) (i : ℕ) (b : Brief) (m : ℕ × List ℕ) (p : List ℕ) → blocks_ok ks ≡ true → route_path (target_of b.0) ≡ Some p
+    → b.5 ≡ p → path_map true b.5 ≡ Some (b.6, b.7) → redir (block ks i) b ≡ Some m → Moved ks b i m
+redir-moved ks i b m p g t u e d = go (rpick (block ks i).8 b.6 b.7) refl
+  where
+    go : (o : Option Rd) → rpick (block ks i).8 b.6 b.7 ≡ o → Moved ks b i m
+    go None f = absurd (grind (d, f))
+    go (Some r) f =
+        let O = redir-only (block ks i).8 b.6 b.7 r f in
+        let R = rds-mem (block ks i).8 r (block-rds ks i g) O.0 in
+        let T = target-parts (target_of b.0) p t in
+        let M : m ≡ (r.3, locate r b.5 (query_sent (target_of b.0))) = grind (d, f) in
+        let L = placed r b.5 (query_sent (target_of b.0)) (b.6, b.7) R e O.1 in
+        rw (M) ((r, L.0, O.0, O.1, refl, grind (R), loc-uri r b.5 (query_sent (target_of b.0)) R (rw (u) T.0) (query-sent (target_of b.0) T.1), L.1, L.2))
+
+php_req-ok : (ns : List (List ℕ)) (xs : List ℕ) (r : List ℕ × List (List ℕ × List ℕ) × List ℕ) → php_req ns xs ≡ Some r → php_ok ns r.0 r.1 ≡ true
+php_req-ok ns xs r e = go (split_head xs) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → php_ok ns r.0 r.1 ≡ true
+    go None f = absurd (grind (e, f))
+    go (Some hb) f = at (parse_head hb.0) refl
+      where
+        at : (o : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hb.0 ≡ o → php_ok ns r.0 r.1 ≡ true
+        at None g = absurd (grind (e, f, g))
+        at (Some p) g = grind (e, f, g)
+
+brief-parts : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (b : Brief) → brief ns hs xs ≡ Some b
+    → (php_ok ns b.0 b.1 ≡ true) × (b.5 ≡ path_of b.0) × (path_map true b.5 ≡ Some (b.6, b.7))
+brief-parts ns hs xs b e = go (php_req ns xs) refl
+  where
+    go : (o : Option (List ℕ × List (List ℕ × List ℕ) × List ℕ)) → php_req ns xs ≡ o
+        → (php_ok ns b.0 b.1 ≡ true) × (b.5 ≡ path_of b.0) × (path_map true b.5 ≡ Some (b.6, b.7))
+    go None f = absurd (grind (e, f))
+    go (Some r) f = at (path_map true (path_of r.0)) refl
+      where
+        ok : php_ok ns r.0 r.1 ≡ true
+        ok = php_req-ok ns xs r f
+        at : (o : Option (List (List ℕ) × Bool)) → path_map true (path_of r.0) ≡ o
+            → (php_ok ns b.0 b.1 ≡ true) × (b.5 ≡ path_of b.0) × (path_map true b.5 ≡ Some (b.6, b.7))
+        at None h = absurd (grind (e, f, h))
+        at (Some s) h = (grind (e, f, h, ok), grind (e, f, h), grind (e, f, h))
+
+routed-some : (ns : List (List ℕ)) (rl : List ℕ) (fs : List (List ℕ × List ℕ)) → php_ok ns rl fs ≡ true
+    → (p : List ℕ) × (route_path (target_of rl) ≡ Some p) × (path_of rl ≡ p)
+routed-some ns rl fs k = go (route_path (target_of rl)) refl
+  where
+    go : (o : Option (List ℕ)) → route_path (target_of rl) ≡ o → (p : List ℕ) × (route_path (target_of rl) ≡ Some p) × (path_of rl ≡ p)
+    go None e = absurd (grind (k, e))
+    go (Some p) e = (p, e, grind (e))
+
+-- Over HTTP/1.1: whatever bytes the client sent.
+pub moved-h1 : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (b : Brief) (ks : List Pb) (m : ℕ × List ℕ) → blocks_ok ks ≡ true
+    → brief ns hs xs ≡ Some b → redir (block ks b.4) b ≡ Some m → Moved ks b b.4 m
+moved-h1 ns hs xs b ks m g e d =
+    let B = brief-parts ns hs xs b e in
+    let P = routed-some ns b.0 b.1 B.0 in
+    redir-moved ks b.4 b m P.0 g P.1 (B.1 ∙ P.2) B.2 d
+
+-- Over HTTP/2: for any request the serve layer hands over.
+pub moved-h2 : (ns : List (List ℕ)) (fl : List Bool) (r : Req) (w : List ℕ × Bool × List (List ℕ × List ℕ) × List ℕ) (hs : List Ht) (b : Brief)
+    (ks : List Pb) (m : ℕ × List ℕ) → blocks_ok ks ≡ true
+    → h2_php ns fl r ≡ Some w → h2_brief hs w.2 w.3 ≡ Some b → redir (block ks b.4) b ≡ Some m → Moved ks b b.4 m
+moved-h2 ns fl r w hs b ks m g h e d =
+    let K : token r.0 ≡ true = grind (h) in
+    let O : origin_form r.1 ≡ true = grind (h) in
+    let T = h2-target r.0 r.1 K O in
+    let W : w ≡ (before_query r.1, eq_bytes r.0 w_HEAD, ([], h2_line r.0 r.1) ∷ h2_host r.2 r.3, hname ns r.2) = grind (h) in
+    let R : route_path (target_of (h2_line r.0 r.1)) ≡ Some (before_query r.1) = rw (T) (grind (O)) in
+    let Q : path_of (h2_line r.0 r.1) ≡ before_query r.1 = grind only (R) in
+    at R Q (path_map true (path_of (h2_line r.0 r.1))) refl (rw (W) at e)
+  where
+    at : route_path (target_of (h2_line r.0 r.1)) ≡ Some (before_query r.1) → path_of (h2_line r.0 r.1) ≡ before_query r.1
+        → (o : Option (List (List ℕ) × Bool)) → path_map true (path_of (h2_line r.0 r.1)) ≡ o
+        → h2_brief hs (([], h2_line r.0 r.1) ∷ h2_host r.2 r.3) (hname ns r.2) ≡ Some b → Moved ks b b.4 m
+    at R Q None p f = absurd (grind (f, p))
+    at R Q (Some s) p f =
+        let B0 : b.0 ≡ h2_line r.0 r.1 = grind (f, p) in
+        let B5 : b.5 ≡ path_of (h2_line r.0 r.1) = grind (f, p) in
+        let B6 : (b.6, b.7) ≡ s = grind (f, p) in
+        redir-moved ks b.4 b m (before_query r.1) g (rw (B0) R) (B5 ∙ Q) (rw (B5, B6) p) d
+
+-- ---- What is never redirected (redir-421, redir-dot) ----
+
+pub redir-421 : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (b : Brief) → brief ns hs xs ≡ Some b → misdirected ns true b.0 b.1 ≡ false
+redir-421 ns hs xs b e = grind ((brief-parts ns hs xs b e).0)
+
+pub redir-421-h2 : (ns : List (List ℕ)) (fl : List Bool) (r : Req) → misdirected_req ns true r ≡ true → h2_php ns fl r ≡ None
+redir-421-h2 ns fl r e = grind (e)
+
+pub redir-method : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (b : Brief) → brief ns hs xs ≡ Some b
+    → (eq_bytes (method_of b.0) w_TRACE ≡ false) × (eq_bytes (method_of b.0) w_CONNECT ≡ false)
+redir-method ns hs xs b e = let B = (brief-parts ns hs xs b e).0 in (grind (B), grind (B))
+
+pub redir-dot : (ns : List (List ℕ)) (hs : List Ht) (xs : List ℕ) (r : List ℕ × List (List ℕ × List ℕ) × List ℕ) → php_req ns xs ≡ Some r
+    → path_map true (path_of r.0) ≡ None → brief ns hs xs ≡ None
+redir-dot ns hs xs r e p = grind (e, p)
+
+pub redir-dot-h2 : (hs : List Ht) (f : List ℕ × List ℕ) (fs : List (List ℕ × List ℕ)) (h : List ℕ) → path_map true (path_of f.1) ≡ None
+    → h2_brief hs (f ∷ fs) h ≡ None
+redir-dot-h2 hs f fs h p = grind (p)
+
+-- ---- The reply (redir-head, redir-grammar, redir-sts-once) ----
+
+app4 : (a b c d : List ℕ) → a ++ (b ++ (13 ∷ (10 ∷ (c ++ d)))) ≡ (a ++ (b ++ (13 ∷ (10 ∷ c)))) ++ d
+app4 a b c d = grind (append_assoc a (b ++ (13 ∷ (10 ∷ c))) d, append_assoc b (13 ∷ (10 ∷ c)) d)
+
+pub redir-head : (now : ℕ) (close : Bool) (k : ℕ) (loc : List ℕ) → moved_reply now close false k loc ≡ moved_reply now close true k loc ++ own_text k
+redir-head now close k loc = app4 (status_bytes (code3 k) (reason_txt k)) (field_lines (moved_fields now k loc ++ close_field close)) [] (own_text k)
+
+pub redir-head-h2 : (now k : ℕ) (loc : List ℕ) → ((moved_resp now true k loc).2 ≡ (moved_resp now false k loc).2) × ((moved_resp now true k loc).3 ≡ [])
+redir-head-h2 now k loc = (refl, refl)
+
+uri-vchar : (c : ℕ) → (target_char c || eqb c 37 || HEXDIG c) ≡ true → field_vchar c ≡ true
+uri-vchar c e = grind (e)
+
+ends-cons : (c : ℕ) (r : List ℕ) → field_vchar c ≡ true → ends_vchar r ≡ true → ends_vchar (c ∷ r) ≡ true
+ends-cons c [] a b = grind (a)
+ends-cons c (d ∷ r) a b = grind (b)
+
+and3 : (a b c : Bool) → (a && b && c) ≡ true → (a ≡ true) × (c ≡ true)
+and3 true true true e = (refl, refl)
+and3 true true false e = absurd (grind (e))
+and3 true false c e = absurd (grind (e))
+and3 false b c e = absurd (grind (e))
+
+fv-cons : (c : ℕ) (r : List ℕ) → field_vchar c ≡ true → field_value r ≡ true → field_value (c ∷ r) ≡ true
+fv-cons c r a b =
+    let P = and3 (field_chars r) (starts_vchar r) (ends_vchar r) b in
+    let E = ends-cons c r a P.1 in
+    let Q : field_chars (c ∷ r) ≡ true = grind only (a, P.0) in
+    grind only (Q, E, a)
+
+step0 : (c : ℕ) (u : List ℕ) → uri_chars (c ∷ u) 0 ≡ true → (field_vchar c ≡ true) × ((uri_chars u 0 ≡ true) ⊎ (uri_chars u 2 ≡ true))
+step0 c u e = go (eqb c 37) (target_char c) refl refl
+  where
+    go : (a b : Bool) → eqb c 37 ≡ a → target_char c ≡ b → (field_vchar c ≡ true) × ((uri_chars u 0 ≡ true) ⊎ (uri_chars u 2 ≡ true))
+    go true b h k = (uri-vchar c (grind (h)), inr (grind (e, h)))
+    go false true h k = (uri-vchar c (grind (k)), inl (grind (e, h, k)))
+    go false false h k = absurd (grind (e, h, k))
+
+uri-field : (u : List ℕ) (h : ℕ) → uri_chars u h ≡ true → field_value u ≡ true
+uri-field [] h e = refl
+uri-field (c ∷ u) zero e = let S = step0 c u e in fv-cons c u S.0 (elim S.1 [ inl a ↦ uri-field u 0 a | inr b ↦ uri-field u 2 b ])
+uri-field (c ∷ u) (suc h) e =
+    let H : HEXDIG c ≡ true = grind (e) in
+    fv-cons c u (uri-vchar c (grind (H))) (uri-field u h (grind (e)))
+
+decs-field : (k : ℕ) → code_ok k ≡ true → field_value (decs (length (own_text k))) ≡ true
+decs-field k e = grind (e)
+
+pub redir-grammar : (now k : ℕ) (loc : List ℕ) (close : Bool) → code_ok k ≡ true → uri_chars loc 0 ≡ true
+    → (status_code (code3 k) ≡ true) × (reason_chars (reason_txt k) ≡ true) × (fields_wf (moved_fields now k loc ++ close_field close) ≡ true)
+redir-grammar now k loc close c u =
+    (code3-ok k, reason-ok k, wf-append (moved_fields now k loc) (close_field close) (grind (imf-value (stamp now), uri-field loc 0 u, decs-field k c)) (ends close))
+  where
+    ends : (z : Bool) → fields_wf (close_field z) ≡ true
+    ends true = refl
+    ends false = refl
+
+pub redir-sts-once : (now k : ℕ) (loc : List ℕ) (close : Bool)
+    → (count_named (moved_fields now k loc ++ close_field close) (bytes "strict-transport-security") ≡ 1) × (count_named (moved_fields now k loc ++ close_field close) (bytes "location") ≡ 1)
+redir-sts-once now k loc true = (refl, refl)
+redir-sts-once now k loc false = (refl, refl)
+
+-- ---- A host site without root (rootless-closed) ----
+
+rcheck-zero : (c : Cf) (p : Pc) → eqb (rcheck c p).0 0 ≡ true → rcheck c p ≡ (0, 0)
+rcheck-zero c p e = go (rootless c.4 (drop 1 p.3)).1 (loops p.3 (named c.4) p.5 0 p.3).1 refl refl
+  where
+    go : (a b : Bool) → (rootless c.4 (drop 1 p.3)).1 ≡ a → (loops p.3 (named c.4) p.5 0 p.3).1 ≡ b → rcheck c p ≡ (0, 0)
+    go true true h k = grind only (h, k)
+    go false b h k = absurd (grind only (e, h))
+    go true false h k = absurd (grind only (e, h, k))
+
+-- Every request of it that names a path is redirected: none is left for a lookup.
+pub rootless-moved : (c : Cf) (p : Pc) (i : ℕ) (d : Hs) (b : Brief) → eqb (rcheck c p).0 0 ≡ true → i < length c.4 → (get_or c.4 i d).2.1 ≡ false
+    → redir (block p.3 (suc i)) b ≡ None → ⊥
+rootless-moved c p i d b e l f n =
+    let W = conf-root c p i d (rcheck-zero c p e) l f in
+    go W (rpick (block p.3 (suc i)).8 b.6 b.7) refl
+  where
+    go : whole (rds_at p.3 (suc i)) ≡ true → (o : Option Rd) → rpick (block p.3 (suc i)).8 b.6 b.7 ≡ o → ⊥
+    go W None h = absurd (grind only (whole-all (block p.3 (suc i)).8 b.6 b.7 W h))
+    go W (Some r) h = absurd (grind (n, h))
