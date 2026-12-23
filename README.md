@@ -46,7 +46,7 @@ Add `-i` to the second command to see `206 Partial Content` and `Content-Range: 
 <details>
 <summary><strong>Build and test the HTTPS server</strong></summary>
 
-After bootstrap, run `./release.sh` from a clean Git checkout. It builds both servers, compares their bytes with the verified outputs and runs the socket suites. Inspect `out/release/<commit>/evidence.txt` for the results.
+After bootstrap, run `./release.sh` from a clean Git checkout. It builds the three servers, compares their bytes with the verified outputs and runs the socket suites. Inspect `out/release/<commit>/evidence.txt` for the results.
 
 The HTTPS tests use temporary certificates. Use `localhost` or the example hostname `rattle-web.example.com` for local tests. Keep deployment keys out of the checkout. See the [release procedure](WORKING.md#releasing-tlsweb).
 
@@ -59,6 +59,7 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 | **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
 | **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
+| **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certbot or lego can renew certificates through it |
 | **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
 
 One [configuration file](docs/config.md) describes it all. A PHP site next to a plain one:
@@ -76,7 +77,7 @@ static /uploads
 
 PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 177 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** access rules and extra headers, `.htaccess` files, compression, plain HTTP on port 80, reverse proxying and automatic certificates.
+**Not supported today:** access rules and extra headers, `.htaccess` files, compression, reverse proxying and automatic certificates.
 
 ## Read a proof
 
@@ -95,6 +96,7 @@ Together those bytes must match the replies to a prefix of the requests received
 | Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Lib.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
 | Can a PHP reply that was cut short look complete? | [Reply and upload proofs](tlsweb/proofs/Streams.antt) |
 | Where does one request body end and the next request begin? | [Framing rules and proofs](BODIES-PLAN.md#status) |
+| Can a plain HTTP request choose where it is redirected? | [Redirect and challenge proofs](http/proofs/Plain.antt) · [What the program opens and sends](port80/proofs/Order.antt) |
 | When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
 ### Protocol coverage
@@ -126,7 +128,7 @@ flowchart TD
 
 The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
-**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work. Plain HTTP on port 80, access rules and extra headers come next. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work, and [plain HTTP](PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). Access rules and extra headers come next. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 

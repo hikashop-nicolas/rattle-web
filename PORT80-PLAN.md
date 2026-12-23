@@ -318,6 +318,30 @@ restated loop of tlsweb, with the risk in the server that is live.
 | Redirects per second and CPU per redirect, beside nginx's `return 308` | the same order as nginx; every request is a new connection |
 | Memory at 512 idle connections and with 512 long replies waiting | within R24 |
 
+**What it showed** (2026-12-23, `rigs/http/bench.sh`, one round of 4 s for each figure on 4 cores that other sites also use, so differences of up to about 10 % mean nothing;
+"main" is the revision this branch starts from):
+
+| HTTPS on one core | HTTP/1.1 requests/s | HTTP/2 requests/s | new handshakes/s | `port80` used |
+|---|---|---|---|---|
+| main | 9,010 | 15,338 | 780 | |
+| this branch, `port80` not running | 9,994 | 15,585 | 799 | |
+| `port80` idle on another core | 9,500 | 15,070 | 722 | |
+| `port80` flooded on another core | 9,469 | 14,975 | 584 | 56 % of a core |
+| `port80` flooded on HTTPS's core | 4,918 | 7,395 | 381 | 48 % |
+| the same, `port80` limited to 0.2 core | 7,183 | 12,163 | 587 | 20 % |
+
+- Open connections do not notice a flood of `port80` on another core. New handshakes do: 19 % fewer than with `port80` idle, 27 % fewer than without it. That is more than expected; the likely reason, not
+  examined, is the kernel's own work for thousands of new connections a second, which no choice of core for `port80` takes away.
+- On a shared core the limit works about as hoped: HTTPS loses 19 % (HTTP/2) to 24 % (HTTP/1.1) with 0.2 core, about half without a limit. So `docs/config.md` advises one.
+
+| Redirects, a new connection each | per second | CPU each |
+|---|---|---|
+| nginx, one worker | 14,494 and 13,736 | 37.5 and 39.5 us |
+| `port80` | 13,705 and 14,761 | 43.1 and 40.8 us |
+
+Memory (resident, without the kernel's socket buffers): 0.6 MB at rest and with 512 idle connections, 9 MB with 512 replies of 24 KB that nobody reads, within the 13 MB of R24. With all 512 places
+taken a new request was still answered, in under 1 ms.
+
 ## Decisions of the owner (settled on 2026-12-23)
 
 All eight as recommended: O1 (a), O2 (a), O3 (a), O4 (a), O5 (c), which today is one folder for all sites, O6 (a), O7 (a) for this plan with (b) as
@@ -362,6 +386,15 @@ later work, O8 (a).
   - (b) Any small file with an allowed name, as nginx. Easier to try out; what is in the folder is public.
   - *Recommended: (a).*
 
+## Open decision
+
+- **O9. tlsweb reads P-256 keys only, and says nothing when it gets another kind** (exit code 25, no text). Found with certbot 5.12, whose own choice is now P-384: whoever follows certbot's
+  manual gets a certificate tlsweb does not start with. `docs/config.md` names the option to give (`--elliptic-curve secp256r1`).
+  - (a) Only that, as now.
+  - (b) tlsweb also writes a line that says what is wrong, for the default certificate as for those of `cert` lines. Small, in tlsweb's start-up.
+  - (c) tlsweb signs with P-384 as well. Large: a second proved curve.
+  - *Recommended: (b)*, as its own small change after this plan.
+
 ## Progress
 
 - 2026-12-23: plan drafted; the owner settled O1 to O8, all as recommended.
@@ -372,3 +405,7 @@ later work, O8 (a).
   `p80-oldest`, `p80-closed` proved; `p80-swept` is the condition of the empty function `swept`, which every round of the loop ends with. Two details found on the way: when the
   system cannot give a descriptor and there is no connection to close, the listener is ignored until the next second, so the loop does not spin; and a connection's
   number stops growing at 2^64 - 1, so `p80-oldest` speaks of the runs before that. `tests/port80.py`: 177 checks.
+- 2026-12-23: phase 4. 89 controls; `check.sh`, `release.sh` and the workflows build and test `port80`; 13 rows of the matrix. `tests/port80_acme.py`: certbot 5.12 and lego 5.10 get
+  certificates from Pebble at the same time, certbot a second time after `.well-known` was deleted, and tlsweb serves both. `rigs/http/rig.py`: 45 requests to `port80` and nginx,
+  33 answered alike, 12 differences, each planned; Chromium goes from `http://` to the page and sends a form through the 308.
+- 2026-12-23: phase 5. The figures above; `docs/config.md` with a whole renewal example; README.
