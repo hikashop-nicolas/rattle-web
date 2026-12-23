@@ -15,12 +15,16 @@ def cpu():
     return int(open("/proc/%d/schedstat" % srv.pid).read().split()[0]) / 1e6
 
 
+turn = 0
 def connect(alpn):
+    """From eight addresses by turns: one has at most 64 connections (ACCESS-PLAN.md C1)."""
+    global turn
+    turn += 1
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
     ctx.set_alpn_protocols([alpn])
     for _ in range(100):
         try:
-            s = socket.create_connection(("127.0.0.1", 8443), timeout=30); break
+            s = socket.create_connection(("127.0.0.1", 8443), timeout=30, source_address=("127.0.0.%d" % (1 + turn % 8), 0)); break
         except OSError: time.sleep(.05)
     return ctx.wrap_socket(s, server_hostname="localhost")
 

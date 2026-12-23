@@ -234,7 +234,8 @@ refused("prefix twice in a site", base + "host a.example.com\nroot /srv/a\nlocat
 refused("unknown directive in a site", base + "host a.example.com\nroot /srv/a\nlisten 80\n", 4, "unknown directive")
 for name, good, bad, why in [("http_port", "8081", ["0", "65536", "x", "80 81", ""], "one port, 1 to 65535"),
                              ("acme_webroot", "/srv/acme", ["srv/acme", "/srv/../acme", "/srv/.acme", "/srv//acme", ""], "the folder is an absolute path of plain names"),
-                             ("http_connections", "512", ["15", "4097", "-1", "many", "16 17", ""], "one number, 16 to 4096")]:
+                             ("http_connections", "512", ["15", "4097", "-1", "many", "16 17", ""], "one number, 16 to 4096"),
+                             ("connections_per_address", "0", ["4097", "-1", "many", "16 17", ""], "one number, 0 (no limit) to 4096")]:
     for b in bad: refused("%s %s" % (name, b), base + name + " " + b + "\n", 2, name + ": " + why)
     refused(name + " twice", base + (name + " " + good + "\n") * 2, 3, name + ": given twice")
     refused(name + " in a site", base + "host a.example.com\nroot /srv/a\n" + name + " " + good + "\n", 4, name + ": before the first host line")
