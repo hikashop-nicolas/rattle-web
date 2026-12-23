@@ -346,9 +346,11 @@ What a client sees when it uploads 1 MiB or 20 MiB to a redirected address, and 
 | HTTP/1.1, curl | the reply or a reset, about as often | the same |
 | HTTP/1.1, curl waiting for `100-continue` (its default from 1 MiB) | 20 MiB: always the reply; 1 MiB: the reply or a reset | the same |
 | HTTP/1.1, a client that writes everything before it reads | nearly always a reset | the same |
+| HTTP/1.1, Chromium, 7 MB (`fetch`, in the rig) | the reply in one run, a reset in the other; nginx: the reply | not tried |
+| HTTP/2, Chromium, 7 MB | the reply, as nginx | not tried |
 | HTTP/2, curl | always the reply, after at most 65535 bytes sent | the same |
 
-So a redirect behaves as the 413 does. Browsers speak HTTP/2 here. O11 has the remedy for the rest.
+So a redirect behaves as the 413 does. Browsers speak HTTP/2 to tlsweb, so this concerns other clients first. O11 has the remedy.
 
 ## Cost
 
@@ -379,3 +381,5 @@ cost each request of that site 10 to 40 µs of CPU, and nothing to the other sit
   there, or from `:path` over HTTP/2.
 - 2026-12-23: phase 4: controls for every rule and headline, conformance rows, the rig. nginx's `return` and our `redirect` agree on all 16 redirected requests and on their two
   neighbours, over both protocols, and Chromium follows them on both servers, a POST at 303 and 308 and a 7 MB upload included. Cost measured, see above.
+- 2026-12-23: phases 1 to 5 finished: the three verdicts and `./release.sh` pass, every new control is refused, the rig's 177 requests differ from nginx only as `known.py`
+  allows, and Chromium passes every step over both protocols. Left: O11, O12 and port 80 (phase 6), each its own work.

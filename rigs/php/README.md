@@ -269,7 +269,7 @@ article (TinyMCE), the media manager and the Web Services API at both addresses.
 at 303 and 308 and an upload of 7 MB. Any reply of 400 or more, failed
 request or script error that a step does not expect is a failure.
 
-On 2026-12-22 every step passed on `nginx-a`, and on 2026-12-23 every step passes on the slot, over both protocols. Before O20
+On 2026-12-23 every step passes on `nginx-a` and on the slot, over both protocols (over HTTP/1.1 the slot may reset the 7 MB upload to a redirected address, REDIRECTS-PLAN.md O11). Before O20
 two failed there: WordPress's Detach link in the media list (`upload.php?...&media[]=15`) and the counters of Joomla's
 category list (`?option=com_content&filter[category_id]=2`).
 
