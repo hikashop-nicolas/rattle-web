@@ -454,7 +454,7 @@ struct Conn {
     pend: Vec<u8>,
     inbox: Vec<u8>,
     until: u64,
-    // The last move with no HTTP/1.1 request in progress, and whether one was answered since (D8).
+    // The last move with no handshake or HTTP/1.1 request in progress, and whether one was answered since (D8).
     born: u64,
     done: bool,
     // Its full head waits for the sweep to take it to PHP (PHP-PLAN.md D28).
@@ -1656,7 +1656,15 @@ fn later(now: u64) -> u64
     if now < 0xffff_ffff_0000_0000 { now + 10 } else { now }
 }
 
-// BODIES-PLAN.md D8: a request being read must arrive whole within 30 s of born.
+// When a handshake began: its first event (a new slot's born is 0).
+#[total]
+fn began(born: u64, now: u64) -> u64
+    ensures { (born ≢ 0) → result ≡ born }
+{
+    if born == 0 { now } else { born }
+}
+
+// BODIES-PLAN.md D8: a request, or a handshake, must arrive whole within 30 s of born.
 #[total]
 fn cap(until: u64, born: u64) -> u64
     ensures { (result ≤ until) × ((born < 2 ^ 63) → result ≤ born + 30) }
@@ -1697,6 +1705,7 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     ensures { (9 ≤ k.new.tag) → 9 ≤ k.old.tag }
     ensures waits { (k.old.tag ≡ 3) → (k.old.park ≡ true) → (k.old.wait ≡ true) → (k.new.tag ≡ 3) → (k.new.park ≡ true) → k.new.until ≡ k.old.until }
     ensures watch { (k.old.tag ≤ 8) → (k.new.tag ≢ 0) → specs.Watched result k.old.tag k.new.tag }
+    ensures limit { (up ≡ false) → (k.old.tag ≢ 0) → (k.old.tag ≤ 8) → ((k.new.tag ≡ 1) ⊎ (k.new.tag ≡ 2)) → (k.new.born < 2 ^ 63) → k.new.until ≤ k.new.born + 30 }
     ensures share { k.new.most ≤ k.old.most }
 {
     if k.tag == 0 {
@@ -1710,6 +1719,7 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         return 0;
     }
     let was = k.tag >= 5;
+    let greeting = k.tag <= 2;
     // What a request that already waits for its turn may still wait.
     let kept = if k.park && k.wait { Some(k.until) } else { None };
     let r = advance(k, chain, d, site, now, up);
@@ -1722,7 +1732,11 @@ fn on_event(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     if k.tag == 3 && k.bs.0 != 0 {
         // D15: the sink has one second more per 16 KiB it took.
         k.until = cap(k.until, slack(k.born, k.sunk));
-    } else if k.tag != 3 || k.done || k.head.len() == 0 {
+    } else if k.tag == 1 || k.tag == 2 {
+        // The handshake too: 30 s from its first event.
+        k.born = began(k.born, now);
+        k.until = cap(k.until, k.born);
+    } else if k.tag != 3 || k.done || greeting || (k.head.len() == 0 && k.inbox.len() == 0) {
         k.born = now;
         k.done = false;
     } else {

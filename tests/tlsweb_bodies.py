@@ -5,7 +5,7 @@ when the content will be read, 417 otherwise (RFC 9110 10.1.1); a body trickled 
 Run like tests/tlsweb_hosts.py, in a Linux container with a P-256 key and certificate in /certs:
   docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-web-check:3237c14 python3 /t/tests/tlsweb_bodies.py /t/out/tlsweb
 """
-import re, socket, ssl, subprocess, sys, time
+import re, socket, ssl, subprocess, sys, threading, time
 
 srv = subprocess.Popen([sys.argv[1]])
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
@@ -135,26 +135,85 @@ check("other expectation: 417, then close", codes(r) == b"417" and r.endswith(b"
 r = ask(b"POST / HTTP/1.0\r\nContent-Length: 2\r\nExpect: something-else\r\n\r\nhi")
 check("HTTP/1.0 ignores Expect", codes(r) == b"405", r)
 
-# A slow body (D8): one byte every 5 s keeps the connection busy, but the request must be whole within 30 s.
-with connect() as t:
-    start = time.time()
-    t.sendall(m(b"POST", b"Content-Length: 100\r\n\r\n"))
-    t.settimeout(1)
-    got, closed = b"", None
-    while time.time() - start < 60 and closed is None:
-        try:
-            t.sendall(b"x")
-        except (ssl.SSLError, OSError):
-            closed = time.time() - start; break
-        end = time.time() + 5
+# Slow clients (D8), all at the same time: one byte every 5 s keeps a connection busy, but a handshake or a
+# request must be whole within 30 s, the TLS record that carries it included.
+def hello_bytes():
+    i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
+    try: ctx.wrap_bio(i, o, server_hostname="localhost").do_handshake()
+    except ssl.SSLWantReadError: pass
+    return o.read()
+
+
+def raw():
+    return socket.create_connection(("127.0.0.1", 8443), timeout=10)
+
+
+class Tap:
+    """TLS over a socket, with the records we send in hand."""
+    def __init__(self):
+        self.s, self.i, self.o = raw(), ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.t = ctx.wrap_bio(self.i, self.o, server_hostname="localhost")
+
+    def step(self, f):
+        while True:
+            try: r = f()
+            except ssl.SSLWantReadError:
+                self.s.sendall(self.o.read()); self.i.write(self.s.recv(65536)); continue
+            return r
+
+    def shake(self, finish=True):
+        while True:
+            try: self.t.do_handshake(); break
+            except ssl.SSLWantReadError: self.s.sendall(self.o.read()); self.i.write(self.s.recv(65536))
+        last = self.o.read()
+        if finish: self.s.sendall(last)
+        return last
+
+    def record(self, b):
+        self.t.write(b); return self.o.read()
+
+
+def drip(s, data, out, name, gap=5):
+    """data byte by byte; when the server closed, and what it sent before."""
+    start, got, n = time.time(), b"", 0
+    s.settimeout(.5)
+    while time.time() - start < 60:
+        try: s.sendall(data[n:n + 1]); n += 1
+        except OSError: out[name] = (time.time() - start, got); return
+        end = time.time() + gap
         while time.time() < end:
-            try: d = t.recv(65536)
+            try: d = s.recv(65536)
             except socket.timeout: continue
-            except (ssl.SSLError, OSError): d = b""
-            if not d: closed = time.time() - start; break
+            except OSError: d = b""
+            if not d: out[name] = (time.time() - start, got); return
             got += d
+    out[name] = (None, got)
+
+
+out = {}
+body = connect(); body.sendall(m(b"POST", b"Content-Length: 100\r\n\r\n"))
+fin = Tap(); last = fin.shake(finish=False)
+rec = Tap(); rec.shake()
+again = Tap(); again.shake(); again.s.sendall(again.record(m(b"GET", b"\r\n")))
+again.i.write(again.s.recv(65536)); first = again.step(lambda: again.t.read(65536))
+idle = raw()
+work = [(body, b"x" * 100, "body"), (raw(), hello_bytes(), "hello"), (fin.s, last, "finished"),
+        (rec.s, rec.record(get_close), "record"), (again.s, again.record(get_close), "next record")]
+ts = [threading.Thread(target=drip, args=(s, d, out, n)) for s, d, n in work]
+ts.append(threading.Thread(target=drip, args=(idle, b"", out, "silent")))
+[t.start() for t in ts]
+time.sleep(12); r = ask(get_close)
+check("another client is served meanwhile", codes(r) == b"200", r)
+[t.join() for t in ts]
+at, got = out["body"]
 check("slow body: closed within 30 s (and the sweep) of the head, without a reply",
-      closed is not None and 25 <= closed <= 45 and codes(got) == b"", b"%r %r" % (closed, got))
+      at is not None and 25 <= at <= 45 and codes(got) == b"", b"%r %r" % (at, got))
+for n in ("hello", "finished", "record", "next record"):
+    at, got = out[n]
+    check("slow %s: closed within 30 s (and the sweep)" % n, at is not None and 25 <= at <= 45, b"%r %r" % (at, got[:80]))
+at, got = out["silent"]
+check("no byte at all: closed after 10 s", at is not None and 9 <= at <= 14, b"%r" % at)
+check("a kept-alive connection was answered first", first.startswith(b"HTTP/1.1 200"), first)
 
 srv.kill()
 raise SystemExit(fails)

@@ -68,6 +68,8 @@ What this branch adds is listed under the phases below.
   was last idle with nothing buffered (the end of the previous reply, or the handshake), on top of the
   10 s rule for a connection that makes no progress. A body trickled at one byte every 9 s used to hold
   a slot for hours; now 30 s. The deadline sweep (`Deadline.antt`) ends the slot with close_notify.
+  Since 2026-12-23 the same 30 s hold for the TLS handshake, from its first event (`limit`, an ensures of `on_event`), and for the
+  first TLS record of a request: both were cut only after 10 s without a byte, so one byte every 9 s held a slot for hours.
   HTTP/2 streams: see open item B-2.
 - **D9. Matrix.** Rows Excluded because the server was read-only are reclassified one by one: where
   the statement binds what the server does with a state-changing method and every built-in handler
