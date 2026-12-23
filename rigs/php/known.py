@@ -11,7 +11,7 @@ import re
 STATIC_FILES = ["*/static-get", "*/static-head", "*/static-query", "*/static-encoded", "*/static-if-none-match-other",
                 "*/static-range-first", "*/static-range-suffix", "*/static-if-range-etag"]
 IMAGES = ["*/image-get", "*/image-range", "wp/rest-media-file", "joomla/api-media-file"]
-OWN_PAGES = ["*/redirect-dir-no-slash", "*/static-missing", "*/static-range-unsatisfiable"]
+OWN_PAGES = ["*/redirect-dir-no-slash", "*/redirect-dir-query", "*/static-missing", "*/static-range-unsatisfiable"]
 NOT_MODIFIED = ["*/static-if-none-match", "*/static-if-modified-since"]
 
 # id, cases, {what: (nginx, tlsweb)}, why. "what" is "status", "body" or a header name. The body rule is the name of a
@@ -28,6 +28,8 @@ KNOWN = [
      "a 304 carries the Cache-Control of the 200 and the ETag; Last-Modified is optional then (RFC 9110 15.4.5)"),
     ("own-pages", OWN_PAGES, {"cache-control": (None, "no-store"), "content-type": ("text/html", "text/plain")},
      "each server's own short page for a 301, a 404 and a 416"),
+    ("moved-pages", ["*/moved-*"], {"content-type": ("text/html", "text/plain")},
+     "each server's own short page for a configured redirect (REDIRECTS-PLAN.md R13)"),
     ("dot-segments", ["wp/dot-segments"],
      {"status": (200, 404), "accept-ranges": ("bytes", None), "cache-control": (None, "no-store"),
       "content-type": ("text/html", "text/plain"), "etag": ("<etag present>", None), "last-modified": ("<NOW>", None),

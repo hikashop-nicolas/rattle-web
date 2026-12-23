@@ -21,7 +21,8 @@ const env = Object.fromEntries(readFileSync(new URL("../.env", import.meta.url),
 const hide = (s) => Object.values(env).filter((v) => v.length >= 8).reduce((t, v) => t.split(v).join("<secret>"), String(s));
 
 const WP = "https://wp.localhost", JO = "https://joomla.localhost";
-const mapped = [WP, JO].map((u) => `MAP ${new URL(u).host}:443 ${target}`).join(",");
+const WWW = "https://www.wp.localhost", OLD = "https://old.wp.localhost";
+const mapped = [WP, JO, WWW, OLD].map((u) => `MAP ${new URL(u).host}:443 ${target}`).join(",");
 const browser = await chromium.launch({
   args: [`--host-resolver-rules=${mapped}`, ...(proto === "h1" ? ["--disable-http2"] : [])],
 });
@@ -232,6 +233,49 @@ await step("joomla: a missing page is the template's 404", async () => {
   await visit(page, `${JO}/no-such-page`, 404);
   ok(await page.locator("header, .header").count() > 0, "no template header");
 });
+
+// ---- Configured redirects (slot/php.conf, nginx/conf.d/)
+const lands = async (from, to) => {
+  await visit(page, from);
+  ok(page.url() === to, `${from} led to ${page.url()}, wanted ${to}`);
+};
+await step("redirects: www to the main name, path and query kept", async () => {
+  await lands(`${WWW}/`, `${WP}/`);
+  await lands(`${WWW}/about/team/?utm_source=a%20b`, `${WP}/about/team/?utm_source=a%20b`);
+  await lands(`${OLD}/some/old/page`, `${WP}/about/?from=old`);
+});
+await step("redirects: raw brackets in the query arrive percent-encoded or as they were", async () => {
+  await visit(page, `${WWW}/about/?a[]=1&a[]=2`);
+  const u = new URL(page.url());
+  ok(u.host === "wp.localhost" && u.searchParams.getAll("a[]").join() === "1,2", page.url());
+});
+await step("redirects: an old post, old folders", async () => {
+  await lands(`${WP}/old-post?x=1`, `${WP}/hello-rig/?x=1`);
+  await lands(`${WP}/blog/`, `${WP}/category/news/`);
+  await lands(`${JO}/old-news/hello-rig`, `${JO}/news/hello-rig`);
+});
+await step("redirects: a POST becomes a GET at 303, stays a POST with its content at 308", async () => {
+  await visit(page, `${WP}/`);
+  const a = await inPage(page, "/old-form", { method: "POST", body: "a=1" });
+  ok(a.redirected && a.status === 200 && a.url === `${WP}/about/`, JSON.stringify(a));
+  const call = "<?xml version='1.0'?><methodCall><methodName>demo.sayHello</methodName></methodCall>";
+  const b = await page.evaluate(async (body) => {
+    const r = await fetch("/old-rpc", { method: "POST", body, headers: { "Content-Type": "text/xml" } });
+    return { url: r.url, text: await r.text() };
+  }, call);
+  ok(b.url === `${WP}/xmlrpc.php` && b.text.includes("Hello!"), JSON.stringify(b).slice(0, 300));
+});
+await step("redirects: an upload of 7 MB to a redirected address", async () => {
+  const r = await page.evaluate(async () => {
+    try {
+      const x = await fetch("/old-form", { method: "POST", body: new Uint8Array(7_000_000) });
+      return `${x.status} ${x.url}`;
+    } catch (e) { return String(e); }
+  });
+  if (proto === "h2") ok(r === `200 ${WP}/about/`, r); // over HTTP/1.1 a reset is possible (REDIRECTS-PLAN.md O11)
+  return r;
+});
+
 // ---- Joomla, as an editor
 await step("joomla: /administrator leads to the login form, then log in", async () => {
   await visit(page, `${JO}/administrator`);

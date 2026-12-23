@@ -177,6 +177,7 @@ WP = [
     dict(name="wp/redirect-no-slash-category", site="wp", path="/category/news", expect=301),
     dict(name="wp/redirect-no-slash-page", site="wp", path="/about/team", expect=301),
     dict(name="wp/redirect-dir-no-slash", site="wp", path="/wp-admin", expect=301, body_cmp="ignore"),
+    dict(name="wp/redirect-dir-query", site="wp", path="/wp-admin?a=1&b=%2F%5B%5D", expect=301, body_cmp="ignore"),
     dict(name="wp/redirect-admin-anon", site="wp", path="/wp-admin/", expect=302),
     dict(name="wp/redirect-login-alias", site="wp", path="/login", expect=302),
     # Not found, and what must stay hidden
@@ -357,7 +358,36 @@ JO = [
     dict(name="joomla/admin-after-logout", site="joomla", path="/administrator/index.php", expect=200),
 ] + static_cases("joomla", "jo", CSS_JO, IMG_JO)
 
-CASES = WP + JO
+
+
+def moved(name, site, path, expect, **more):
+    return dict(name=f"{site}/moved-{name}", site=site, path=path, expect=expect, body_cmp="ignore", **more)
+
+
+# The redirect lines of slot/php.conf and nginx/conf.d/.
+MOVED = [
+    moved("home", "www", "/", 301),
+    moved("deep", "www", "/2024/03/?page=2&x=%2F%20y", 301),
+    moved("encoded-path", "www", "/%61bout/caf%C3%A9/", 301),
+    moved("post", "www", "/wp-login.php", 301, method="POST", headers=FORM, body=b"log=nobody"),
+    moved("head", "www", "/about/", 301, method="HEAD"),
+    moved("one-page", "old", "/any/where", 302),
+    moved("address", "wp", "/old-post", 301),
+    moved("address-query", "wp", "/old-post?utm_source=rig", 301),
+    moved("folder", "wp", "/blog", 302),
+    moved("folder-slash", "wp", "/blog/", 302),
+    moved("folder-deep", "wp", "/blog/page/2/?x=1", 302),
+    moved("script", "wp", "/old.php?id=7", 301),
+    moved("form", "wp", "/old-form", 303, method="POST", headers=FORM, body=b"a=1"),
+    moved("rpc", "wp", "/old-rpc", 308, method="POST", headers=[("Content-Type", "text/xml")], body=b"<x/>"),
+    moved("folder", "joomla", "/old-news/hello-rig", 301),
+    moved("address-query", "joomla", "/old-about?tmpl=component", 307),
+    # Not the redirected ones: their neighbours go to the CMS.
+    dict(name="wp/not-moved-slash", site="wp", path="/old-post/", expect=(301, 404)),
+    dict(name="wp/not-moved-neighbour", site="wp", path="/blogs", expect=(301, 404)),
+]
+
+CASES = WP + JO + MOVED
 
 # Requests a front can answer from the WordPress docroot alone, without PHP: static files,
 # conditionals, ranges, a directory redirect, 404s. For a front that serves files only today
