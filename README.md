@@ -76,7 +76,7 @@ static /uploads
 
 PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 158 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** configurable redirects, access rules and extra headers, `.htaccess` files, compression, plain HTTP on port 80, reverse proxying and automatic certificates.
+**Not supported today:** access rules and extra headers, `.htaccess` files, compression, plain HTTP on port 80, reverse proxying and automatic certificates.
 
 ## Read a proof
 

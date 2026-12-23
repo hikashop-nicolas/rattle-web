@@ -512,7 +512,7 @@ O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
     allows is accepted (`uri-target`); each of the eight is refused before the first `?` (`raw-path-refused`, `raw-bare-refused`)
     and accepted at any place between two parts of a query (`raw-accepted`); the bytes named above are in no accepted target (`never-in`).
   - What takes the query further: `REQUEST_URI` and `QUERY_STRING` have it byte for byte (`uri-origin`, `from_q`). The `Location` we write, the
-    301 of a folder, is made of the path alone, never the query, so it stays a valid URI (`origin-path`). tlsweb logs no target.
+    301 of a folder, was made of the path alone; since REDIRECTS-PLAN.md O9 it keeps the query, the eight percent-encoded, and stays a valid URI (`folder-h1`). tlsweb logs no target.
 - **O21. More content types.** Decided: the common fonts, images, video, audio, archives and documents (`ctype_more`; the
   list is in `docs/config.md`), still with `nosniff`; anything else stays `application/octet-stream`. What could run script:
   - `svg` is `image/svg+xml` and `html` is `text/html`, as before.

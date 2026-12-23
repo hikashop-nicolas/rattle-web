@@ -106,10 +106,11 @@ The coordinator or the owner can overturn any of them. Those marked with an O nu
   - HTTP/1.1: up to 16384 bytes are read first, as for every request, and the connection stays open. A longer
     one, or one of unknown length past that, is not read: the redirect goes out with `Connection: close`. A 413
     or 411 never hides a redirect.
-  - HTTP/2: the reply goes out at once and ends the stream, then RST_STREAM NO_ERROR; what is queued is
-    credited back (PHP-PLAN.md D18). This check comes before the wait for content without a length (O13 there).
+  - HTTP/2: the reply goes out at once and ends the stream; what is queued is credited back (PHP-PLAN.md D18). This check
+    comes before the wait for content without a length (O13 there). No RST_STREAM NO_ERROR follows, as after today's own 413
+    and 411: RFC 9113 8.1 says MAY, and the stream's window is not renewed, so a client can send at most 65535 bytes in vain.
   - Known limit, the same as for today's 413: tlsweb closes without reading the rest, so a client that sends a
-    large upload over HTTP/1.1 without looking at the reply may see a reset instead of the redirect.
+    large upload over HTTP/1.1 without looking at the reply may see a reset instead of the redirect. Tested: "Large uploads" below, and O11.
 
 ### The reply
 
@@ -160,22 +161,32 @@ The coordinator or the owner can overturn any of them. Those marked with an O nu
 
 | Name | Statement |
 |---|---|
-| `redir-code`, `pconf` (extended) | the code equals the spec: parser, matching, `Location`, dispatch |
+| the `ensures` of `redir.rt` and `loops.rt`, `pconf` (extended) | the code equals the spec: parser, matching, `Location`, dispatch |
 | `redir-conf-ok` | an accepted file: every `FROM` safe, given once in its site; every code one of the five; every `TO` in R4's grammar, `*` only with a `*` in `FROM`; a block without `root` has a whole-site redirect |
-| `redir-none` | a block without a `redirect` line never redirects, and `decide` on it is today's |
+| `moving-none` | a file without a `redirect` line never redirects (`Stays`), and what follows is today's |
 | `redir-exact`, `redir-longest`, `redir-only` | headline 1: the line chosen matches the request; an exact one wins; no longer folder matches; none is chosen only when none matches |
 | `redir-order` | the result does not depend on the order of the lines |
 | `loc-uri` | headline 2: every `Location` is an RFC 3986 URI reference, so no CR, LF, space, control byte, backslash or byte from 0x80 on, whatever the request |
 | `loc-host` | headline 3, no open redirect: with an absolute `TO`, scheme, name and port are exactly those of the file (what follows them is empty or starts with `/` or `?`); with a path, the `Location` starts with one `/` and not two |
 | `loc-kept` | for a folder rule, the segments of the new path are those of `TO`, then those of the request after `FROM`, none of them empty, `.` or `..` |
-| `loc-query`, `loc-query-raw` | the query sent is the request's, only the eight bytes of O20 changed; decoded, both are equal |
+| `loc-query`, `qenc-same` | the query sent is the request's, only the eight bytes of O20 changed; decoded, both are equal |
 | `loc-len` | R13's bound |
 | `redir-first` | when a line matches, no lookup is made: the I/O spec has no `openat2` and no connection to FPM between the request and its reply |
 | `redir-421`, `redir-dot` | a request for another site's name, or with a refused path, is never redirected |
 | `redir-settles` | for an accepted file, each address R14 tries leads to one with no redirect, or off this server, in at most 10 steps |
 | `rootless-closed` | a site without `root` never opens a file |
 | `redir-head`, `redir-grammar`, `redir-sts-once` | HEAD has the fields of GET and no content; the reply is well formed; HSTS once |
+| `moved-h1`, `moved-h2` | the three headlines together, for any bytes of a client and any accepted file, over both protocols |
+| `folder-h1`, `folder-h2`, `folder-uri` | the 301 of a folder (O9): its query is the request's, encoded as above, and its `Location` a valid URI reference |
 | `InOrder`, `H2Order` (restated) | the new reply takes its place in order, with one clock reading |
+
+Two statements changed, and neither is weaker:
+
+- `InOrder` (HTTP/1.1) has one more way to answer a request: a redirect. It fixes that reply byte for byte (`moved_reply` of the clock reading, the code and
+  `Location` that `moves` gives), and only for a request that a line matches (`moves site b ≡ Some m`). The ways that look a file up or ask PHP now also
+  need `moves site b ≡ None` (`Mine`), so they allow fewer traces than before. Without a `redirect` line `moves` is always `None` (`moving-none`), and the statement is the old one.
+- `H2Order` reads as before. The replies it allows for a request that waits have the same addition, with `Mine2`.
+- A config that starts: "each host site has a root" became "a root, or a redirect for the whole site", as O7 decided. A site without root opens nothing (`rootless-closed`).
 
 Not proved: that the target exists, or that a chain through PHP or another server ends.
 
@@ -308,7 +319,42 @@ O1 to O10, each decided as recommended: (a) in all ten.
   - (c) Never: left to another program for good.
   - *Recommended: (a).* It is the largest piece, it touches the proofs of the event loop, and it is only complete with the challenge folder.
 
+## New decisions
+
+Found while building. Nothing waits on them; each has a recommendation.
+
+- **O11. A large upload over HTTP/1.1 that gets an early reply** (a redirect, but also today's 413 and 411).
+  - (a) Leave it: the client may see a reset instead of the reply ("Large uploads" below).
+  - (b) A lingering close, as nginx has: send the reply and close_notify, shut down our writing side, then read and drop what still comes, up to a
+    limit (say 5 s without a byte, 30 s and 64 MiB in all), and close. Nothing dropped is kept or decrypted, so it costs a descriptor and a buffer.
+    It adds a state to the event loop, so `Legal` and the bound on open connections change. That state must count against the connection limit, or clients
+    could hold more connections than today.
+  - *Recommended: (b), as its own work, after redirects*. It helps every early reply, and matters most for 413, where the user should learn why.
+- **O12. Pipelined HTTP/1.1 requests on the road of PHP sites.** Several requests sent at once on one connection to a site with PHP, with several index names or with
+  redirects are answered about one second apart (6 in 5.0 s): after a reply, what is already in the buffer waits for the next tick. It was so before this branch;
+  a site without any of those answers them at once. Browsers do not pipeline.
+  - (a) Leave it.
+  - (b) After a reply, go round again at once when a whole request is already there.
+  - *Recommended: (b)*, small, its own commit: a site gets slower for such clients by adding one `redirect` line.
+
+## Large uploads
+
+What a client sees when it uploads 1 MiB or 20 MiB to a redirected address, and to one that answers 413 (tlsweb in a container on the same host, 5 tries each):
+
+| Client | Redirect | 413 |
+|---|---|---|
+| HTTP/1.1, curl | the reply or a reset, about as often | the same |
+| HTTP/1.1, curl waiting for `100-continue` (its default from 1 MiB) | 20 MiB: always the reply; 1 MiB: the reply or a reset | the same |
+| HTTP/1.1, a client that writes everything before it reads | nearly always a reset | the same |
+| HTTP/2, curl | always the reply, after at most 65535 bytes sent | the same |
+
+So a redirect behaves as the 413 does. Browsers speak HTTP/2 here. O11 has the remedy for the rest.
+
 ## Progress
 
 - 2026-12-23: plan drafted.
 - 2026-12-23: O1 to O10 settled with the owner, all as recommended; the coordinator agreed with R1 to R18.
+- 2026-12-23: phases 1 to 3 built and proved over both protocols. Differences from the plan: no RST_STREAM after an early reply (R10); over HTTP/2 a request to another site
+  of a file with redirects has its `Brief` made twice (R18: measured); a request whose stream the client already reset is dropped before its redirect is computed.
+- 2026-12-23: phase 5: the folder 301 keeps its query. `site_req` gives the request line under an empty name after the fields, and `folder_loc` takes the query from
+  there, or from `:path` over HTTP/2.
