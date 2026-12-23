@@ -1,0 +1,677 @@
+// Plain HTTP: every request is sent to https, or answered as an HTTP-01 challenge (PORT80-PLAN.md). One thread (epoll).
+// specs/Lib.antt states the order of every system call; see Legal.
+#![targets("x86_64-linux")]
+
+use std::io;
+use std::os::linux;
+
+// The names and server_port, http_port, http_connections, the challenge folder's descriptor (0: none).
+type Set = (http::plain::Pn, usize, usize, u32);
+
+// The event data of the listening socket; a connection's is its place in the table.
+const LISTENER: usize = 0xffff_ffff;
+
+#[total]
+fn copy(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ v.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_copies(v);
+    out
+}
+
+// ---- Start-up ----
+
+// A whole file, read 4096 bytes at a time; at most 1 MiB. gone: there is no such file (ENOENT).
+#[never_panics]
+fn slurp(path: &[u8], gone: &mut bool) -> Option<Vec<u8>>
+    requires { specs.is_string path.now ≡ true }
+    always io { specs.Own (specs.Slurping path.now io.old) io.log }
+    ensures io { elim result [ Some xs ↦ specs.Slurped path.now io.old io.new xs | None ↦ ((gone.new ≡ true) → specs.Absent path.now io.old io.new) × specs.Slurping path.now io.old io.new ] }
+{
+    let raw = linux::openat(0xffff_ff9c, path, 0x80100, 0);
+    if raw < 0 || raw > 0x7fff_ffff {
+        *gone = raw == -2;
+        return None;
+    }
+    let f = raw as u32;
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < 1048576 {
+        match io::read(f, &mut buf) {
+            Err(_) => {
+                *gone = false;
+                return None;
+            }
+            Ok(n) => {
+                if n == 0 {
+                    // No owning file object exists for this descriptor. Never retry close.
+                    if unsafe { linux::close(f) } != 0 {
+                        *gone = false;
+                        return None;
+                    }
+                    return Some(out);
+                }
+                out.extend_from_copies(buf.as_slice().split_at(n).0);
+            }
+        }
+    }
+    *gone = false;
+    None
+}
+
+// What /config/rattle.conf says; the built-in names on port 8080 without the file. None: it cannot be read, or it is refused (the
+// reason goes to stderr).
+#[never_panics]
+fn configure() -> Option<Set>
+    always io { specs.Own (specs.Configuring io.old) io.log }
+    ensures io { elim result [ Some c ↦ specs.Configured io.old io.new c | None ↦ Unit ] }
+{
+    let mut gone = false;
+    let b = match slurp(b"/config/rattle.conf\0", &mut gone) {
+        None => {
+            if gone { return Some(((Vec::new(), 443, false), 8080, 512, 0)); }
+            return None;
+        }
+        Some(b) => b,
+    };
+    let c = http::site::conf(b.as_slice());
+    if c.1 != 0 {
+        let m = http::site::conf_msg(c.1, c.2);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    let q = http::php::pconf(b.as_slice());
+    if q.1 != 0 {
+        let m = http::php::p_msg(q.1, q.2);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    let z = http::loops::rcheck(&c, &q);
+    if z.0 != 0 {
+        let m = http::php::p_msg(z.0, z.1);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    let pn = http::plain::pn_of(&c, &q);
+    if q.7.2.len() == 0 { return Some((pn, q.7.0, q.7.4, 0)); }
+    let p = http::site::cstr(q.7.2.as_slice());
+    let raw = linux::openat(0xffff_ff9c, p.as_slice(), 0x90100, 0);
+    if raw < 3 || raw > 0x7fff_ffff {
+        let m = http::php::p_msg(80, q.7.3);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    Some((pn, q.7.0, q.7.4, raw as u32))
+}
+
+#[total]
+fn places(cap: usize, lim: u64) -> usize
+    ensures { result ≡ specs.places cap lim }
+{
+    if lim == 0 { return cap; }
+    if lim <= 17 { return 1; }
+    if lim - 16 < cap as u64 { (lim - 16) as usize } else { cap }
+}
+
+// How many connections: http_connections, or what the limit on descriptors leaves.
+#[never_panics]
+fn room(cap: usize) -> usize
+    always io { specs.Own (specs.Limit io.old) io.log }
+    ensures io { specs.Roomed cap io.old io.new result }
+{
+    let mut lim = [0u8; 16];
+    linux::prlimit64(0, 7, 0, &mut lim);
+    places(cap, http::secs_of(&lim))
+}
+
+// Linux x86-64 sockaddr_in: the port in network byte order, any address.
+#[total]
+fn address(p: usize) -> [u8; 16]
+    ensures { result ≡ specs.addr p }
+{
+    [2, 0, (p / 256 % 256) as u8, (p % 256) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+// Why the port cannot be had; r is what bind answered.
+#[total]
+fn bind_msg(p: usize, r: isize) -> Vec<u8>
+    ensures { 0 < length result }
+{
+    let mut m = copy(b"port80: port ");
+    m.extend_from_copies(http::site::decs(p as u64).as_slice());
+    m.extend_from_copies(if r == -13 { b": no permission\n" } else if r == -98 { b": already in use\n" } else { b": cannot be used\n" });
+    m
+}
+
+// ---- One connection ----
+
+// A place in the table (specs.place): tag 0 none, 1 reading the head, 2 sending the reply, 3 dropping what still comes.
+#[derive(Drop)]
+struct Conn {
+    tag: u8,
+    fd: u32,
+    until: u64,
+    // Its number in the order of arrival.
+    born: u64,
+    head: Vec<u8>,
+    state: http::RState,
+    // Whether bytes may follow the head (R5).
+    more: bool,
+    out: Vec<u8>,
+    n: usize,
+}
+
+#[total]
+fn vacant() -> Conn
+    ensures { result.tag ≡ 0 }
+{
+    Conn { tag: 0, fd: 0, until: 0, born: 0, head: Vec::new(), state: http::reader(), more: false, out: Vec::new(), n: 0 }
+}
+
+#[total]
+fn later(t: u64, k: u64) -> u64
+    requires { k ≤ 10 }
+    ensures { result ≡ specs.later t k }
+{
+    if t < 0x8000_0000_0000_0000 { t + k } else { t }
+}
+
+// Clock w: 0 the time of day, 1 the time since boot.
+#[never_panics]
+fn tick(w: u32) -> u64
+    requires { w ≤ 1 }
+    always io { specs.Own (specs.Appends (specs.syscall "clock_gettime" [ w ] []) io.old) io.log }
+    ensures io { specs.Ticked w io.old io.new result }
+{
+    let mut clock = [0u8; 16];
+    linux::clock_gettime(w, &mut clock);
+    http::secs_of(&clock)
+}
+
+#[total]
+fn is_file(st: isize, b: &[u8; 144]) -> bool
+    ensures { result ≡ (specs.is_zero st && eqb (specs.stat_info b.now).0 0) }
+{
+    st == 0 && http::site::stat_info(b).0 == 0
+}
+
+#[total]
+fn fd_of(r: isize) -> Option<u32>
+    ensures { result ≡ specs.fd_of r }
+{
+    if r < 0 || r > 0x7fff_ffff { None } else { Some(r as u32) }
+}
+
+#[total]
+fn token_path(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.token_path t.now }
+{
+    let mut p = copy(b".well-known/acme-challenge/");
+    p.extend_from_copies(t);
+    p.push(0);
+    p
+}
+
+// The file of token t beneath the folder d, opened anew each time (R9 to R11).
+#[never_panics]
+fn look(d: u32, t: &[u8]) -> Option<Vec<u8>>
+    requires { specs.tok_ok t.now ≡ true }
+    always io { specs.Own (specs.Looking d t.now io.old) io.log }
+    ensures io { specs.Looked d t.now io.old io.new result }
+{
+    let p = token_path(t);
+    let how = [0u8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0];
+    let r = linux::openat2(d, p.as_slice(), &how, 24);
+    match fd_of(r) {
+        None => None,
+        Some(f) => {
+            let mut b = [0u8; 144];
+            let st = linux::fstat(f, &mut b);
+            if !is_file(st, &b) {
+                // No owning file object exists for this descriptor. Never retry close.
+                unsafe { linux::close(f) };
+                return None;
+            }
+            let mut c = [0u8; 1025];
+            let got = io::read(f, &mut c);
+            unsafe { linux::close(f) };
+            match got {
+                Err(_) => None,
+                Ok(n) => Some(copy(c.as_slice().split_at(n).0)),
+            }
+        }
+    }
+}
+
+// Bytes fed to the head until it ends. Gives whether any were left.
+#[total]
+fn eat(head: &mut Vec<u8>, state: &mut http::RState, m: &[u8]) -> bool
+    requires { state.old ≡ specs.rstate head.old }
+    ensures { (head.new ≡ specs.eat head.old m.now) × (state.new ≡ specs.rstate head.new) × (result ≡ specs.spilt head.old m.now) }
+{
+    let mut rest = m;
+    while let Some((&x, tail)) = rest.split_first() {
+        if http::plain::head_in(state, head.as_slice()) { return true; }
+        head.push(x);
+        http::step(state, head.as_slice());
+        rest = tail;
+    }
+    false
+}
+
+// One read of the head: 0 the connection is over, 1 nothing came or more is needed, 2 a reply can be chosen.
+#[never_panics]
+fn hear(fd: u32, head: &mut Vec<u8>, state: &mut http::RState, more: &mut bool) -> u8
+    requires { (state.old ≡ specs.rstate head.old) × (specs.head_in head.old ≡ false) }
+    always io { specs.Own (specs.Reads fd 4096 io.old) io.log }
+    ensures { state.new ≡ specs.rstate head.new }
+    ensures { ((result ≡ 1) → specs.head_in head.new ≡ false) × ((result ≡ 2) → specs.head_in head.new ≡ true) × (result ≤ 2) }
+    ensures io { specs.Hears fd head.old more.old io.old io.new head.new more.new result }
+{
+    let mut buf = [0u8; 4096];
+    match io::read(fd, &mut buf) {
+        Err(e) => if e.0 == 11 { 1 } else { 0 },
+        Ok(n) => {
+            if n == 0 { return 0; }
+            *more = eat(head, state, buf.as_slice().split_at(n).0);
+            if http::plain::head_in(state, head.as_slice()) { 2 } else { 1 }
+        }
+    }
+}
+
+// The reply for a head that was read whole, and whether bytes may follow.
+#[never_panics]
+fn answer(c: &http::plain::Pn, d: u32, xs: &[u8]) -> (bool, Vec<u8>)
+    always io { specs.Own (specs.Answering c.now d xs.now io.old) io.log }
+    ensures io { specs.Answered c.now d xs.now io.old io.new result.0 result.1 }
+{
+    let p = http::plain::pick(c, xs);
+    if p.0.0 == 2 {
+        let f = look(d, p.0.2.as_slice());
+        let now = tick(0);
+        return (p.2, http::plain::plain_reply(now, &p, f));
+    }
+    let now = tick(0);
+    (p.2, http::plain::plain_reply(now, &p, None))
+}
+
+// The reply is out: 0 when nothing can follow it, 2 when the write side was shut (R5).
+#[never_panics]
+fn finish(fd: u32, more: bool) -> u8
+    always io { specs.Own (λ now. (more ≡ true) × specs.Shuts fd io.old now) io.log }
+    ensures io { specs.Finished fd more io.old io.new result }
+{
+    if !more { return 0; }
+    linux::shutdown(fd, 1);
+    2
+}
+
+// One write of the reply: 0 the connection is over, 1 the rest waits, 2 the reply is out and the write side shut.
+#[never_panics]
+fn push(fd: u32, more: bool, out: &mut Vec<u8>) -> u8
+    always io { specs.Own (specs.Pushing fd more out.old io.old) io.log }
+    ensures io { specs.Pushed fd more out.old io.old io.new out.new result }
+{
+    if out.len() == 0 { return finish(fd, more); }
+    match io::write(fd, out.as_slice()) {
+        Err(e) => if e.0 == 11 { 1 } else { 0 },
+        Ok(n) => {
+            if n == 0 { return 0; }
+            let rest = copy(out.as_slice().split_at(n).1);
+            *out = rest;
+            if out.len() > 0 { return 1; }
+            finish(fd, more)
+        }
+    }
+}
+
+// What the client still sends after the reply is dropped. False: the connection is over.
+#[never_panics]
+fn dump(fd: u32, n: &mut usize) -> bool
+    always io { specs.Own (specs.Dumping fd n.old io.old) io.log }
+    ensures io { specs.Dumped fd n.old io.old io.new n.new result }
+{
+    if *n >= 65536 { return false; }
+    let mut buf = [0u8; 4096];
+    match io::read(fd, &mut buf) {
+        Err(e) => e.0 == 11,
+        Ok(k) => {
+            if k == 0 { return false; }
+            *n += k;
+            true
+        }
+    }
+}
+
+// One write for a connection whose reply is ready, and what epoll is to watch: 0 the connection is over, 1 as before, 2 writing,
+// 3 reading. new: the reply was made just now.
+#[never_panics]
+fn send(k: &mut Conn, t: u64, new: bool) -> u8
+    requires { k.old.tag ≡ 2 }
+    always io { specs.Own (specs.Pushing k.old.fd k.old.more k.old.out io.old) io.log }
+    ensures { (k.new.fd ≡ k.old.fd) × (k.new.born ≡ k.old.born) × (2 ≤ k.new.tag) × ((k.new.until ≡ k.old.until) ⊎ (t ≤ k.new.until)) }
+    ensures io { (c : specs.Pn) → (d : ℕ) → specs.Turned c d t k.old.fd io.old k.old.until (specs.reply k.old.more k.old.out) io.new k.new.until (specs.phase_of k.new.tag k.new.head k.new.more k.new.out k.new.n) result }
+{
+    let w = push(k.fd, k.more, &mut k.out);
+    if w == 0 { return 0; }
+    if w == 1 { return if new { 2 } else { 1 }; }
+    k.tag = 3;
+    k.n = 0;
+    k.until = later(t, 2);
+    if new { 1 } else { 3 }
+}
+
+// An event on a connection: as far as it goes without waiting. Gives what send gives.
+#[never_panics]
+fn turn(k: &mut Conn, c: &http::plain::Pn, d: u32, t: u64) -> u8
+    requires { (¬ (k.old.tag ≡ 0)) × specs.Calm k.old.tag k.old.state k.old.head }
+    always io { specs.Own (specs.Turning c.now d t k.old.fd io.old k.old.until (specs.phase_of k.old.tag k.old.head k.old.more k.old.out k.old.n)) io.log }
+    ensures { (k.new.fd ≡ k.old.fd) × (k.new.born ≡ k.old.born) × (¬ (k.new.tag ≡ 0)) × ((k.new.until ≡ k.old.until) ⊎ (t ≤ k.new.until)) }
+    ensures calm { (¬ (result ≡ 0)) → specs.Calm k.new.tag k.new.state k.new.head }
+    ensures io { specs.Turned c.now d t k.old.fd io.old k.old.until (specs.phase_of k.old.tag k.old.head k.old.more k.old.out k.old.n) io.new k.new.until (specs.phase_of k.new.tag k.new.head k.new.more k.new.out k.new.n) result }
+{
+    if k.tag == 1 {
+        let h = hear(k.fd, &mut k.head, &mut k.state, &mut k.more);
+        if h == 0 { return 0; }
+        if h == 1 { return 1; }
+        let (m, r) = answer(c, d, k.head.as_slice());
+        k.more = k.more || m;
+        k.out = r;
+        k.tag = 2;
+        k.until = later(t, 10);
+        k.head = Vec::new();
+        return send(k, t, true);
+    }
+    if k.tag == 2 { return send(k, t, false); }
+    if dump(k.fd, &mut k.n) { 1 } else { 0 }
+}
+
+// ---- The table ----
+
+// epoll_event: what to watch for (1 EPOLLIN, 4 EPOLLOUT), and the place as its data.
+#[total]
+fn event(w: u8, i: usize) -> [u8; 12]
+{
+    [w, 0, 0, 0, (i % 256) as u8, (i / 256 % 256) as u8, (i / 65536 % 256) as u8, (i / 16777216 % 256) as u8, 0, 0, 0, 0]
+}
+
+#[total]
+fn data(events: &[u8; 768], j: usize) -> usize
+    requires { j < 64 }
+{
+    let b = 12 * j + 4;
+    (events[b] as usize) + (events[b + 1] as usize) * 256 + (events[b + 2] as usize) * 65536 + (events[b + 3] as usize) * 16777216
+}
+
+// Whether a connection has this descriptor.
+#[total]
+fn holds(conns: &[Conn], fd: u32) -> bool
+    ensures { result ≡ false → specs.Unheld fd (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) }
+{
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag != 0 && conns[i].fd == fd { return true; }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn vacancy(conns: &[Conn]) -> Option<usize>
+    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+{
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag == 0 { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+// The place of the connection that came first.
+#[total]
+fn oldest(conns: &[Conn]) -> Option<usize>
+    ensures { elim result [ Some i ↦ specs.Eldest (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) i | None ↦ ⊤ ] }
+{
+    let mut best: Option<usize> = None;
+    let mut low: u64 = 0;
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag != 0 && (best.is_none() || conns[i].born < low) {
+            best = Some(i);
+            low = conns[i].born;
+        }
+        i += 1;
+    }
+    best
+}
+
+// Closes the oldest connection. Gives its place; None when there is no connection.
+#[never_panics]
+fn evict(conns: &mut Vec<Conn>) -> Option<usize>
+    requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
+    always io { specs.Own (specs.Evicting (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old) io.log }
+    ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
+    ensures place { elim result [ Some i ↦ (i < length conns.new) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+    ensures due { (t : ℕ) → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
+    ensures io { ((io.new ≡ io.old) × (conns.new ≡ conns.old)) ⊎ specs.Evicted (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) io.new }
+{
+    match oldest(conns.as_slice()) {
+        None => None,
+        Some(i) => {
+            let fd = conns[i].fd;
+            // No owning file object exists for this descriptor. Never retry close.
+            unsafe { linux::close(fd) };
+            conns[i] = vacant();
+            Some(i)
+        }
+    }
+}
+
+// A free place, the oldest connection's when all are taken (R23).
+#[never_panics]
+fn spare(conns: &mut Vec<Conn>) -> Option<usize>
+    requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
+    always io { specs.Own (specs.Evicting (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old) io.log }
+    ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
+    ensures place { elim result [ Some i ↦ (i < length conns.new) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+    ensures due { (t : ℕ) → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
+    ensures io { ((io.new ≡ io.old) × (conns.new ≡ conns.old)) ⊎ specs.Evicted (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) io.new }
+{
+    match vacancy(conns.as_slice()) {
+        Some(i) => Some(i),
+        None => evict(conns),
+    }
+}
+
+// A connection just accepted, number n: 10 seconds for its head (R22).
+#[total]
+fn newborn(fd: u32, t: u64, n: u64) -> Conn
+    ensures { (result.tag ≡ 1) × (result.fd ≡ fd) × (result.until ≡ specs.later t 10) × (result.born ≡ n) × (result.head ≡ []) × (result.more ≡ false) × (result.state ≡ specs.rstate []) }
+{
+    Conn { tag: 1, fd: fd, until: later(t, 10), born: n, head: Vec::new(), state: http::reader(), more: false, out: Vec::new(), n: 0 }
+}
+
+#[total]
+fn next(n: u64) -> u64
+    ensures { result ≡ specs.next n }
+{
+    if n < 0xffff_ffff_ffff_ffff { n + 1 } else { n }
+}
+
+// One new connection, the n-th. Gives the next one's number, and whether to stop accepting for a while: the system has no
+// descriptor or memory left, and no connection could be closed for it.
+#[never_panics]
+fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, t: u64, n: u64) -> (u64, bool)
+    requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
+    always io { specs.Own (λ now. (c : specs.Pn) → (d : ℕ) → specs.Within c d server ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
+    ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
+    ensures due { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
+    ensures io { (c : specs.Pn) → (d : ℕ) → specs.Run c d server ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t result.0 io.new }
+{
+    let i = match spare(conns) {
+        None => return (n, false),
+        Some(i) => i,
+    };
+    let r = linux::accept4_no_address(server, 0, 0, 0x80800);
+    if r == -24 || r == -23 {
+        let e = evict(conns);
+        return (n, e.is_none());
+    }
+    if r < 3 || r > 0x7fff_ffff { return (n, r == -12 || r == -105); }
+    let fd = r as u32;
+    if fd == server || holds(conns.as_slice(), fd) { return (n, false); }
+    if linux::epoll_ctl_add(ep, 1, fd, Some(&event(1, i))) != 0 {
+        // No owning file object exists for this descriptor. Never retry close.
+        unsafe { linux::close(fd) };
+        return (n, false);
+    }
+    conns[i] = newborn(fd, t, n);
+    (next(n), false)
+}
+
+// An event for place i.
+#[never_panics]
+fn touch(conns: &mut Vec<Conn>, i: usize, c: &http::plain::Pn, d: u32, ep: u32, t: u64)
+    requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
+    always io { specs.Own (λ now. (s n : ℕ) → specs.Within c.now d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
+    ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
+    ensures due { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
+    ensures io { (s n : ℕ) → specs.Run c.now d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t n io.new }
+{
+    if i >= conns.len() { return; }
+    if conns[i].tag == 0 { return; }
+    let fd = conns[i].fd;
+    let w = turn(&mut conns[i], c, d, t);
+    if w == 0 {
+        // No owning file object exists for this descriptor. Never retry close.
+        unsafe { linux::close(fd) };
+        conns[i] = vacant();
+        return;
+    }
+    if w >= 2 { linux::epoll_ctl_mod(ep, 3, fd, Some(&event(if w == 2 { 4 } else { 1 }, i))); }
+}
+
+// Closes every connection whose deadline passed.
+#[never_panics]
+fn sweep(conns: &mut Vec<Conn>, t: u64)
+    requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
+    always io { specs.Own (λ now. (c : specs.Pn) → (d s ep n : ℕ) → specs.Within c d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
+    ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
+    ensures due { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
+    ensures io { (c : specs.Pn) → (d s ep n : ℕ) → specs.Run c d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t n io.new }
+{
+    let mut i: usize = 0;
+    while i < conns.len() {
+        if conns[i].tag != 0 && conns[i].until <= t {
+            let fd = conns[i].fd;
+            // No owning file object exists for this descriptor. Never retry close.
+            unsafe { linux::close(fd) };
+            conns[i] = vacant();
+        }
+        i += 1;
+    }
+}
+
+// Where each round ends: no connection is past its deadline (R22). A no-op; the checker proves its requires.
+#[total]
+fn swept(conns: &[Conn], t: u64)
+    requires { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.now }
+{
+}
+
+#[total]
+fn table(n: usize) -> Vec<Conn>
+    ensures { (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) result ≡ specs.replicate n specs.free) × specs.Every (λ k. specs.Calm k.tag k.state k.head) result }
+{
+    let mut conns: Vec<Conn> = Vec::new();
+    while conns.len() < n { conns.push(vacant()); }
+    conns
+}
+
+// ---- The program ----
+
+// The port, and epoll watching it: (0, the socket, epoll's descriptor), or the exit status.
+#[never_panics]
+fn open_port(p: usize) -> (u8, u32, u32)
+    always io { specs.Own (specs.Starting p io.old) io.log }
+    ensures io { (result.0 ≡ 0) → specs.Polling p result.1 result.2 io.old io.new }
+{
+    let raw = linux::socket(2, 0x801, 0);
+    if raw < 3 || raw > 0x7fff_ffff { return (1, 0, 0); }
+    let server = raw as u32;
+    if linux::setsockopt_reuseaddr(server, 1, 2, Some(&[1,0,0,0]), 4) != 0 { return (2, 0, 0); }
+    // Several copies may share the port; the kernel spreads connections over them.
+    if linux::setsockopt_reuseport(server, 1, 15, Some(&[1,0,0,0]), 4) != 0 { return (8, 0, 0); }
+    if linux::setsockopt_nodelay(server, 6, 1, Some(&[1,0,0,0]), 4) != 0 { return (9, 0, 0); }
+    let b = linux::bind(server, Some(&address(p)), 16);
+    if b != 0 {
+        let m = bind_msg(p, b);
+        let _ = io::write(2, m.as_slice());
+        return (3, 0, 0);
+    }
+    if linux::listen(server, 511) != 0 { return (4, 0, 0); }
+    let made = linux::epoll_create1(0x80000);
+    if made < 3 || made > 0x7fff_ffff { return (5, 0, 0); }
+    let ep = made as u32;
+    if ep == server { return (6, 0, 0); }
+    if linux::epoll_ctl_add(ep, 1, server, Some(&event(1, LISTENER))) != 0 { return (7, 0, 0); }
+    (0, server, ep)
+}
+
+// Every connection, for ever, at most n at once.
+#[never_panics]
+fn serve(c: &http::plain::Pn, d: u32, server: u32, ep: u32, n: usize) -> u8
+    always io { specs.Own (specs.Within c.now d server ep (specs.replicate n specs.free) 0 0 io.old) io.log }
+{
+    let mut conns = table(n);
+    let mut events = [0u8; 768];
+    let mut last: u64 = 0;
+    let mut count: u64 = 0;
+    let mut paused = false;
+    loop {
+        let got = linux::epoll_wait(ep, &mut events, 64, 1000);
+        let t = tick(1);
+        let mut fresh = false;
+        let mut j: usize = 0;
+        while j < 64 && (j as isize) < got {
+            let i = data(&events, j);
+            if i == LISTENER { fresh = true; }
+            touch(&mut conns, i, c, d, ep, t);
+            j += 1;
+        }
+        // Last: its place may be one that an event of this batch freed.
+        if fresh {
+            let (k, p) = admit(&mut conns, server, ep, t, count);
+            count = k;
+            if p {
+                paused = true;
+                linux::epoll_ctl_mod(ep, 3, server, Some(&event(0, LISTENER)));
+            }
+        }
+        if t != last {
+            sweep(&mut conns, t);
+            last = t;
+            if paused {
+                paused = false;
+                linux::epoll_ctl_mod(ep, 3, server, Some(&event(1, LISTENER)));
+            }
+        }
+        swept(conns.as_slice(), t);
+    }
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Legal io.log }
+{
+    let c = match configure() {
+        None => return 27,
+        Some(c) => c,
+    };
+    let n = room(c.2);
+    let p = open_port(c.1);
+    if p.0 != 0 { return p.0; }
+    serve(&c.0, c.3, p.1, p.2, n)
+}

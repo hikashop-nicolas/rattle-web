@@ -10,7 +10,8 @@ from Rattle.http.specs use Req, allows, site_host, host_name, named_host, split_
 from Rattle.http.specs.Site use Loc, psplit, site_req, site_k, site_route
 from Rattle.http.specs.Php use Dv, runs, php_go, kerr, d_front, d_ix, d_files, d_php, dispatch, loc_ix, pick_ix, like, any_like, fphp, one_php,
     ends_php, under, st_segs, loc_segs, slashed, pinfo, front_of, req_host,
-    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf, p_bmax, p_port, port_ok, size_of,
+    Pb, Pc, Fr, Sp, pb0, pc0, p_php, p_front, p_static, p_index, p_set, p_close, p_dir, p_line, p_scan, p_end, pconf, p_bmax, p_port, port_ok, port_of, size_of,
+    Px, px0, px_ok, conns_ok, conns_of, hport_err, xerr, xset, p_hport, p_acme, p_conns, p_x,
     pbump, dix, need_php, first_line, cur_ok, block_ok, blocks_ok, fronts_ok, statics_ok, nophp_ok, nophps_ok, sock_ok, fpre_ok, fscript_ok,
     plain, plains, p_redir, w_redirect, w_body_max, w_server_port, w_host, w_php, w_front, w_static
 from Rattle.http.specs.Redir use Rd, rd_of, rd_err, rd_ok, rds_ok, rd_nodup, has_rd, segs_of, stem
@@ -21,6 +22,7 @@ from Rattle.http.specs.Site use map_path, path_map, Ht, w_index
 from Rattle.http.specs.Preq use php_ok, php_req, pmeth
 from Rattle.http.specs.Plan use brief
 from std.Path use sym
+from text.TextBytes use bytes
 
 -- ---- Lists ----
 
@@ -101,7 +103,7 @@ p_bmax-ok k n w g = grind (g, size-pos (get_or w 1 []))
 
 -- What the parser keeps true: the closed blocks are good and a block without php has no PHP option.
 abbrev pub pinv : Pc → Bool
-pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4 && port_ok s.5
+pinv s = blocks_ok s.3 && nophps_ok s.3 && cur_ok s.4 && port_ok s.5 && px_ok s.7
 
 pub dix-ok : (k : Pb) → cur_ok k ≡ true → need_php k ≡ false → (block_ok (dix k) ≡ true) × (nophp_ok (dix k) ≡ true)
 dix-ok k g n = grind (g, n)
@@ -120,6 +122,31 @@ p_set-ok s r g c = grind (g, c)
 pub p_port-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_port s w) ≡ true
 p_port-ok s w g = grind (g)
 
+conns-of-ok : (v : List ℕ) → eqb (conns_of v) 0 ≡ false → conns_ok (conns_of v) ≡ true
+conns-of-ok v h = grind (h)
+
+hport-of-ok : (v : List ℕ) → hport_err v ≡ 0 → (port_ok (port_of v) ≡ true) × (eqb (port_of v) 8443 ≡ false)
+hport-of-ok v h = (grind (h), grind (h))
+
+pub xset-ok : (s : Pc) (e : ℕ) (x : Px) → pinv s ≡ true → (e ≡ 0 → px_ok x ≡ true) → pinv (xset s e x) ≡ true
+xset-ok s zero x g f = grind (g, f refl)
+xset-ok s (suc e) x g f = grind (g)
+
+pub p_hport-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_hport s w) ≡ true
+p_hport-ok s w g = xset-ok s (xerr s w 70 s.7.1 (hport_err (get_or w 1 []))) (port_of (get_or w 1 []), s.0, s.7.2, s.7.3, s.7.4, s.7.5) g
+    (λ e. grind (g, hport-of-ok (get_or w 1 []) (grind (e))))
+
+pub p_acme-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_acme s w) ≡ true
+p_acme-ok s w g = xset-ok s (xerr s w 73 s.7.3 (cond (path_ok (get_or w 1 [])) 0 73)) (s.7.0, s.7.1, get_or w 1 [], s.0, s.7.4, s.7.5) g
+    (λ e. grind (g, e))
+
+pub p_conns-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_conns s w) ≡ true
+p_conns-ok s w g = xset-ok s (xerr s w 76 s.7.5 (cond (eqb (conns_of (get_or w 1 [])) 0) 76 0)) (s.7.0, s.7.1, s.7.2, s.7.3, conns_of (get_or w 1 []), s.0) g
+    (λ e. grind (g, conns-of-ok (get_or w 1 []) (grind (e))))
+
+pub p_x-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_x s w) ≡ true
+p_x-ok s w g = grind only (g, p_hport-ok s w g, p_acme-ok s w g, p_conns-ok s w g)
+
 pub p_dir-ok : (s : Pc) (w : List (List ℕ)) → pinv s ≡ true → pinv (p_dir s w) ≡ true
 p_dir-ok s w g =
     let A = p_close-ok s g in
@@ -131,8 +158,9 @@ p_dir-ok s w g =
     let G = p_port-ok s w g in
     let H = p_set-ok s (p_redir s.4 s.0 w) g (p_redir-ok s.4 s.0 w (grind (g))) in
     let d = get_or w 0 [] in
-    let R = cond (eq_bytes d w_redirect) (p_set s (p_redir s.4 s.0 w)) s in
-    let T : pinv R ≡ true = grind only (g, H) in
+    let R = cond (eq_bytes d w_redirect) (p_set s (p_redir s.4 s.0 w)) (p_x s w) in
+    let X = p_x-ok s w g in
+    let T : pinv R ≡ true = grind only (X, H) in
     let Q = cond (eq_bytes d w_body_max) (p_set s (p_bmax s.4 s.0 w)) (cond (eq_bytes d w_server_port) (p_port s w) R) in
     let U : pinv Q ≡ true = grind only (F, G, T) in
     let E1 : p_dir s w ≡ cond (eq_bytes d w_host) (p_close s) (cond (eq_bytes d w_php) (p_set s (p_php s.4 w))
@@ -152,6 +180,7 @@ p_scan-ok (c ∷ r) cur s g = grind (p_scan-ok r [] (p_line s cur) (p_line-ok s 
 -- safe prefixes, front scripts ending in .php; one to four safe index names; and a block without php has no
 -- front, no static, and the index line's names or index.html as today.
 pub pconf-ok : (b : List ℕ) → (blocks_ok (pconf b).3 ≡ true) × (nophps_ok (pconf b).3 ≡ true) × (port_ok (pconf b).5 ≡ true)
+    × (px_ok (pconf b).7 ≡ true)
 pconf-ok b = let G = p_scan-ok b [] pc0 refl in grind (G, p_close-ok (p_scan b [] pc0) G)
 
 -- Names the plan gives these (PHP-PLAN.md): the parser equals its spec by pconf's `value` (conf-code).
@@ -164,6 +193,42 @@ conf-nophp b = (pconf-ok b).1
 -- D30, D31: an accepted config's server_port is 1 to 65535, and a body_max is at least one byte (block_ok).
 pub conf-port : (b : List ℕ) → port_ok (pconf b).5 ≡ true
 conf-port b = (pconf-ok b).2
+
+-- p80-conf-ok (PORT80-PLAN.md): what port80 is started with. http_port is 1 to 65535 and not 8443, http_connections
+-- 16 to 4096, and acme_webroot, when given, an absolute path of safe segments.
+pub p80-conf-ok : (b : List ℕ) → px_ok (pconf b).7 ≡ true
+p80-conf-ok b = (pconf-ok b).3
+
+-- No line of the file (cur what is read of the first) begins with one of the three words.
+abbrev pub x_word : List ℕ → Bool
+x_word n = eq_bytes n (bytes "http_port") || eq_bytes n (bytes "acme_webroot") || eq_bytes n (bytes "http_connections")
+
+abbrev pub no_x : List ℕ → List ℕ → Bool
+no_x [] cur = not (x_word (get_or (words cur) 0 []))
+no_x (c ∷ r) cur = cond (eqb c 10) (not (x_word (get_or (words cur) 0 [])) && no_x r []) (no_x r (cur ++ [ c ]))
+
+p_x-none : (s : Pc) (w : List (List ℕ)) → x_word (get_or w 0 []) ≡ false → p_x s w ≡ s
+p_x-none s w h = grind (h)
+
+p_dir-px : (s : Pc) (w : List (List ℕ)) → x_word (get_or w 0 []) ≡ false → (p_dir s w).7 ≡ s.7
+p_dir-px s w h = grind (p_x-none s w h)
+
+p_line-px : (s : Pc) (l : List ℕ) → x_word (get_or (words l) 0 []) ≡ false → (p_line s l).7 ≡ s.7
+p_line-px s l h = grind (p_dir-px (pbump s) (words l) h)
+
+p_scan-px : (b cur : List ℕ) (s : Pc) → no_x b cur ≡ true → (p_scan b cur s).7 ≡ s.7
+p_scan-px [] cur s h = p_line-px s cur (grind (h))
+p_scan-px (c ∷ r) cur s h = go (eqb c 10) refl (p_scan-px r [] (p_line s cur)) (p_scan-px r (cur ++ [ c ]) s)
+  where
+    go : (z : Bool) → eqb c 10 ≡ z → (no_x r [] ≡ true → (p_scan r [] (p_line s cur)).7 ≡ (p_line s cur).7)
+        → (no_x r (cur ++ [ c ]) ≡ true → (p_scan r (cur ++ [ c ]) s).7 ≡ s.7) → (p_scan (c ∷ r) cur s).7 ≡ s.7
+    go true e f g = grind (e, f (grind (h, e)), p_line-px s cur (grind (h, e)))
+    go false e f g = grind (e, g (grind (h, e)))
+
+-- p80-conf-none: a file without the three lines gives the values port80 has without a file. Every other field of
+-- pconf comes from p_dir's branches as before (the last one, p_x, then changes nothing: p_x-none).
+pub p80-conf-none : (b : List ℕ) → no_x b [] ≡ true → (pconf b).7 ≡ px0
+p80-conf-none b h = grind (p_scan-px b [] pc0 h)
 
 -- ---- PHP runs only what it may (only-php) ----
 

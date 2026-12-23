@@ -1,0 +1,458 @@
+-- What Legal means for a whole run (PORT80-PLAN.md, "What gets proved"): which files are opened, one reply for each connection, its
+-- deadline, how many connections there are and which one makes room.
+from RattleGenerated.Prelude use ThisTarget
+mod Order ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
+from Prim.Native.Nat use suc, zero
+from Prim.Native.String use String
+from RattleGenerated.Prelude use List, ℕ, Bool, [], ◌∷◌, ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌+◌, ◌||◌, inl, inr, refl, Some, None, Option, pos, true, false, length, eqb, cond
+from RattleDenotation.Platform use SystemRequest
+from RattleGuarantees.Calls use is_named
+from native.List use get_or, set, replicate, take, drop, length-set, length-replicate, get_or-set_same, take-append-drop
+from std.Path use sym, ◌∙◌, ap
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, bytes_written, count_of
+from Rattle.std.specs.System.Linux use Appends
+from Rattle.port80.specs use Pn, Phase, head, reply, drain, Move, Moves, still, then, quiet, heard, answered, wrote, shut, dropped, eat, spilt, head_in, pick, plain_reply, tok_ok,
+    Chose, Looked, Looking, Answering, Asks, Over, TOpen, Close, FStat, fd_of, token_path, how, Live, free, live, Every, Oldest, next, later,
+    Step, waited, clocked, tried, joined, ejected, moved, watched, closed, evicted, Run, origin, onward, Turning, Partway, Within, Legal,
+    conf_path, pconf, Slurp, begun, got, Slurping, Slurped, Configured, Configuring, Refused, FolderOpen, Sock, Opted, Reused, Prompt, Binding, Bound, Listening, Created, Polling, Starting
+from Rattle.port80.crate.proofs.Base use every-push, below-succ
+
+-- ---- never-keys: what is opened ----
+
+abbrev pub opens : String → Bool
+opens n = is_named "open" n || is_named "openat" n || is_named "openat2" n
+
+-- The configuration file, the folder it names, or a token of 22 to 128 letters, digits, '-' and '_' beneath a descriptor.
+abbrev pub Known : SystemRequest → Type 0
+Known r =
+  (r.sent ≡ [ conf_path ])
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path [] mid b × (r.sent ≡ [ (pconf b).7.2 ++ [ 0 ] ]))
+  ⊎ ((t : List ℕ) × (tok_ok t ≡ true) × (r.sent ≡ [ token_path t, how ]))
+
+abbrev pub Opens : List Exchange → Type 0
+Opens now = Every (λ c. opens c.request.name ≡ true → Known c.request) now
+
+none-open : Opens []
+unfolding Every
+none-open = tt
+
+k-app : {r : SystemRequest} {a now : List Exchange} → Opens a → (it : Appends r a now) → (opens r.name ≡ true → Known r) → Opens now
+k-app {a = a} K it F = rw (← it.is_next) (every-push a it.call K (rw (it.is_call.0) F))
+
+k-q : {r : SystemRequest} {a now : List Exchange} → Opens a → Appends r a now → opens r.name ≡ false → Opens now
+k-q K it q = k-app K it (λ h. absurd (grind (h, q)))
+
+k-r : {f n : ℕ} {a now : List Exchange} → Opens a → Reads f n a now → Opens now
+k-r {a = a} K r = rw (← r.is_next) (every-push a r.call K (rw (r.name) (λ h. absurd (grind (h)))))
+
+k-w : {f : ℕ} {b : List ℕ} {a now : List Exchange} → Opens a → Writes f b a now → Opens now
+k-w {a = a} K w = rw (← w.is_next) (every-push a w.call K (rw (w.name) (λ h. absurd (grind (h)))))
+
+k-slurp : {f : ℕ} {a now : List Exchange} {xs : List ℕ} → Opens a → Slurp f a now xs → Opens now
+k-slurp K begun = K
+k-slurp K (got prev next xs s l r p) = k-r (k-slurp K s) r
+
+k-slurping : {now : List Exchange} → Slurping conf_path [] now → Opens now
+k-slurping S = elim S [
+    inl x ↦ k-app {a = []} none-open x (λ _. inl refl)
+  | inr y ↦ elim y [
+        inl x ↦ k-r (k-slurp (k-app {a = []} none-open x.4.0 (λ _. inl refl)) x.5) x.7
+      | inr x ↦ k-q (k-r (k-slurp (k-app {a = []} none-open x.5.0 (λ _. inl refl)) x.6) x.7) x.9 refl ] ]
+
+k-slurped : {now : List Exchange} {b : List ℕ} → Slurped conf_path [] now b → Opens now
+k-slurped x = k-q (k-r (k-slurp (k-app {a = []} none-open x.4.0 (λ _. inl refl)) x.5) x.6) x.8 refl
+
+k-folder : {b : List ℕ} {mid now : List Exchange} → Slurped conf_path [] mid b → FolderOpen (pconf b).7.2 mid now → Opens now
+k-folder {b = b} {mid = mid} S O = k-app (k-slurped S) O (λ _. inr (inl (b, mid, S, refl)))
+
+k-refused : {now : List Exchange} {msg : List ℕ} → Refused [] now msg → Opens now
+k-refused R = elim R [
+    inl x ↦ k-slurped x.1
+  | inr y ↦ elim y [ inl x ↦ k-slurped x.1 | inr z ↦ elim z [ inl x ↦ k-slurped x.1 | inr x ↦ k-folder x.2 x.4 ] ] ]
+
+k-configuring : {now : List Exchange} → Configuring [] now → Opens now
+k-configuring C = elim C [ inl x ↦ k-slurping x | inr y ↦ elim y [ inl x ↦ k-folder x.2 x.4 | inr x ↦ k-w (k-refused x.2) x.3 ] ]
+
+k-configured : {now : List Exchange} {c : Pn × ℕ × ℕ × ℕ} → Configured [] now c → Opens now
+k-configured C = elim C [
+    inl x ↦ k-app {a = []} none-open x.0.0 (λ _. inl refl)
+  | inr x ↦ elim x.7 [ inl y ↦ rw (y.1) (k-slurped x.2) | inr y ↦ k-folder x.2 y.0 ] ]
+
+k-sock : {s : ℕ} {b now : List Exchange} → Opens b → Sock s b now → Opens now
+k-sock K x = k-q K x.0 refl
+k-opted : {s : ℕ} {b now : List Exchange} → Opens b → Opted s b now → Opens now
+k-opted K x = k-q (k-sock K x.1) x.2 refl
+k-reused : {s : ℕ} {b now : List Exchange} → Opens b → Reused s b now → Opens now
+k-reused K x = k-q (k-opted K x.1) x.2 refl
+k-prompt : {s : ℕ} {b now : List Exchange} → Opens b → Prompt s b now → Opens now
+k-prompt K x = k-q (k-reused K x.1) x.2 refl
+k-binding : {p s : ℕ} {b now : List Exchange} → Opens b → Binding p s b now → Opens now
+k-binding K x = k-q (k-prompt K x.1) x.2 refl
+k-listening : {p s : ℕ} {b now : List Exchange} → Opens b → Listening p s b now → Opens now
+k-listening K x = k-q (k-binding K x.1.0) x.2 refl
+k-created : {p s ep : ℕ} {b now : List Exchange} → Opens b → Created p s ep b now → Opens now
+k-created K x = k-q (k-listening K x.1) x.2 refl
+k-polling : {p s ep : ℕ} {b now : List Exchange} → Opens b → Polling p s ep b now → Opens now
+k-polling K x = k-q (k-created K x.2) x.3 refl
+
+k-starting : {p : ℕ} {b now : List Exchange} → Opens b → Starting p b now → Opens now
+k-starting K S = elim S [
+    inl x ↦ k-q K x refl
+  | inr S1 ↦ elim S1 [ inl x ↦ k-q (k-sock K x.2) x.3 refl
+  | inr S2 ↦ elim S2 [ inl x ↦ k-q (k-opted K x.2) x.3 refl
+  | inr S3 ↦ elim S3 [ inl x ↦ k-q (k-reused K x.2) x.3 refl
+  | inr S4 ↦ elim S4 [ inl x ↦ k-binding K x.1
+  | inr S5 ↦ elim S5 [ inl x ↦ k-w (k-binding K x.3) x.4
+  | inr S6 ↦ elim S6 [ inl x ↦ k-q (k-binding K x.2.0) x.3 refl
+  | inr S7 ↦ elim S7 [ inl x ↦ k-q (k-listening K x.2) x.3 refl
+  | inr x ↦ k-q (k-created K x.4) x.5 refl ] ] ] ] ] ] ] ]
+
+k-topen : {d : ℕ} {t : List ℕ} {a now : List Exchange} → Opens a → tok_ok t ≡ true → TOpen d t a now → Opens now
+k-topen {t = t} K T o = k-app K o (λ _. inr (inr (t, T, refl)))
+
+k-looked : {d : ℕ} {t : List ℕ} {a now : List Exchange} {f : Option (List ℕ)} → Opens a → tok_ok t ≡ true → Looked d t a now f → Opens now
+k-looked K T L = elim L [
+    inl x ↦ k-topen K T x.0
+  | inr x ↦ elim x.6 [
+        inl y ↦ k-q (k-q (k-topen K T x.3) x.5 refl) y.1 refl
+      | inr y ↦ k-q (k-r (k-q (k-topen K T x.3) x.5 refl) y.2) y.3 refl ] ]
+
+k-looking : {d : ℕ} {t : List ℕ} {a now : List Exchange} → Opens a → tok_ok t ≡ true → Looking d t a now → Opens now
+k-looking K T L = elim L [
+    inl x ↦ k-topen K T x
+  | inr x ↦ elim x.4 [
+        inl y ↦ k-q (k-topen K T x.2) y refl
+      | inr y ↦
+          let S = k-q (k-topen K T x.2) y.1 refl in
+          elim y.2 [ inl z ↦ k-r S z.1 | inr q ↦ elim q [ inl z ↦ k-q S z refl | inr z ↦ k-q (k-r S z.1) z.2 refl ] ] ] ]
+
+k-chose : (c : Pn) (d : ℕ) (xs : List ℕ) {a now : List Exchange} (f : Option (List ℕ)) → Opens a → Chose c d xs a now f → Opens now
+k-chose c d xs {a = a} {now = now} f K = go (eqb (pick c xs).0.0 2)
+  where
+    go : (b : Bool) → cond b ((tok_ok (pick c xs).0.2 ≡ true) × Looked d (pick c xs).0.2 a now f) ((now ≡ a) × (f ≡ None)) → Opens now
+    go true x = k-looked K x.0 x.1
+    go false x = rw (x.0) K
+
+k-move : {c : Pn} {d t fd u u2 : ℕ} {a b : List Exchange} {p p2 : Phase} → Opens a → Move c d t fd a u p b u2 p2 → Opens b
+k-move K (quiet a b u xs m r z) = k-r K r
+k-move K (heard a b u xs m h r) = k-r K r
+k-move {c = c} {d = d} K (answered a mid b u xs m f now h x y) = k-q (k-chose c d xs f K x) y.0 refl
+k-move K (wrote a b u m left w) = k-w K w
+k-move K (shut a b u x) = k-q K x refl
+k-move K (dropped a b u n l r) = k-r K r
+
+k-moves : {c : Pn} {d t fd u : ℕ} {a : List Exchange} {p : Phase} {b : List Exchange} {u2 : ℕ} {p2 : Phase} → Opens a → Moves c d t fd a u p b u2 p2 → Opens b
+k-moves K still = K
+k-moves K (then b e u1 u2 p1 p2 m x) = k-move (k-moves K m) x
+
+k-over : {t fd u : ℕ} {a now : List Exchange} {p : Phase} → Opens a → Over t fd a u p now → Opens now
+k-over K O = elim O [ inl x ↦ rw (x.0) K | inr y ↦ elim y [ inl x ↦ k-r K x.0 | inr x ↦ k-w K x.3 ] ]
+
+k-answering : {c : Pn} {d : ℕ} {xs : List ℕ} {a now : List Exchange} → Opens a → Answering c d xs a now → Opens now
+k-answering {c = c} {d = d} {xs = xs} K A = elim A [ inl x ↦ k-looking K x.1 x.2 | inr x ↦ k-q (k-chose c d xs x.1 K x.2) x.3 refl ]
+
+k-asks : {c : Pn} {d fd : ℕ} {a now : List Exchange} (p : Phase) → Opens a → Asks c d fd a p now → Opens now
+k-asks {c = c} {d = d} (head xs m) K A = elim A [ inl x ↦ k-r K x.1 | inr x ↦ k-answering {c = c} {d = d} {xs = xs} K x.1 ]
+k-asks (reply m left) K A = elim A [ inl x ↦ k-w K x | inr x ↦ k-q K x.2 refl ]
+k-asks (drain n) K A = k-r K A.1
+
+k-step : {c : Pn} {d s ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange} → Opens a → Step c d s ep w t n a w2 t2 n2 now → Opens now
+k-step K (waited w t n a now x) = k-q K x refl
+k-step K (clocked w t n t2 a now x) = k-q K x.0 refl
+k-step K (tried w t n a now x) = k-q K x refl
+k-step K (joined w t n i fd a mid now ev g l U A it z) = k-q (k-q K A.0 refl) it refl
+k-step K (ejected w t n fd a mid tr now ev U A it x) = k-q (k-q (k-q K A.0 refl) it refl) x refl
+k-step K (moved w t n i fd u b u2 p p2 a now g m) = k-moves K m
+k-step K (watched w t n fd a now ev x) = k-q K x refl
+k-step K (closed w t n i fd u b p a mid now g o x) = k-q (k-over K o) x refl
+k-step K (evicted w t n i fd u b p a now g o x) = k-q K x refl
+
+k-run : {c : Pn} {d s ep t n : ℕ} {w : List Live} {a : List Exchange} {w2 : List Live} {t2 n2 : ℕ} {now : List Exchange} → Opens a → Run c d s ep w t n a w2 t2 n2 now → Opens now
+k-run K origin = K
+k-run K (onward w t n b w2 t2 n2 now r st) = k-step (k-run K r) st
+
+k-partway : {c : Pn} {d s ep t : ℕ} {w : List Live} {a now : List Exchange} → Opens a → Partway c d s ep w t a now → Opens now
+k-partway {c = c} {d = d} K P = elim P [
+    inl x ↦ rw (x) K
+  | inr y ↦ elim y [
+        inl x ↦ let T = x.6 in k-asks {c = c} {d = d} T.2 (k-moves K T.3) T.4
+      | inr x ↦ k-q (k-q K x.4.0 refl) x.5 refl ] ]
+
+-- never-keys: whatever the program opens, at any moment, is the configuration file, the challenge folder it names, or a token's
+-- file beneath a folder. No key, no certificate, no page.
+pub never-keys : (now : List Exchange) → Legal now → Opens now
+never-keys now L = elim L [
+    inl x ↦ k-configuring x
+  | inr x ↦
+      let K = k-configured x.2 in
+      elim x.3 [
+          inl y ↦ k-q K y refl
+        | inr y ↦
+            let K2 = k-q K y.2.0 refl in
+            elim y.3 [ inl z ↦ k-starting K2 z | inr z ↦ let W = z.4 in k-partway (k-run (k-polling K2 z.3) W.4) W.5 ] ] ]
+
+-- ---- p80-closed: a token's file ----
+
+-- p80-closed: when the look-up of a token is over, its file was not opened, or closing it was the last call.
+pub p80-closed : (c : Pn) (d : ℕ) (xs : List ℕ) (a now : List Exchange) (f : Option (List ℕ)) → eqb (pick c xs).0.0 2 ≡ true → Chose c d xs a now f
+    → ((o : TOpen d (pick c xs).0.2 a now) × (fd_of o.call.result ≡ None))
+      ⊎ ((fd : ℕ) × (m1 mid : List Exchange) × (o : TOpen d (pick c xs).0.2 a m1) × (fd_of o.call.result ≡ Some fd) × Close fd mid now)
+p80-closed c d xs a now f e C =
+    let L : (tok_ok (pick c xs).0.2 ≡ true) × Looked d (pick c xs).0.2 a now f = rw (e) at C in
+    elim L.1 [
+        inl x ↦ inl (x.0, x.1)
+      | inr x ↦ elim x.6 [ inl y ↦ inr (x.0, x.1, x.2, x.3, x.4, y.1) | inr y ↦ inr (x.0, x.1, y.1, x.3, x.4, y.3) ] ]
+
+-- ---- p80-deadline ----
+
+abbrev pub rank : Phase → ℕ
+rank (head xs m) = 0
+rank (reply m left) = 1
+rank (drain n) = 2
+
+rank-move : {c : Pn} {d t fd u u2 : ℕ} {a b : List Exchange} {p p2 : Phase} → Move c d t fd a u p b u2 p2 → (rank p ≤ rank p2) × (rank p ≡ rank p2 → u2 ≡ u)
+rank-move (quiet a b u xs m r z) = (grind, λ _. refl)
+rank-move (heard a b u xs m h r) = (grind, λ _. refl)
+rank-move (answered a mid b u xs m f now h x y) = (grind, λ e. absurd (grind (e)))
+rank-move (wrote a b u m left w) = (grind, λ _. refl)
+rank-move (shut a b u x) = (grind, λ e. absurd (grind (e)))
+rank-move (dropped a b u n l r) = (grind, λ _. refl)
+
+-- p80-deadline: a connection reads its head, then is sent its reply, then drops what still comes, never back; and as long as it stays in
+-- one of the three, no byte that arrives or leaves moves its deadline.
+pub p80-deadline : {c : Pn} {d t fd u : ℕ} {a : List Exchange} {p : Phase} {b : List Exchange} {u2 : ℕ} {p2 : Phase} → Moves c d t fd a u p b u2 p2 → (rank p ≤ rank p2) × (rank p ≡ rank p2 → u2 ≡ u)
+p80-deadline still = (grind, λ _. refl)
+p80-deadline (then b e u1 u2 p1 p2 m x) =
+    let A = p80-deadline m in
+    let B = rank-move x in
+    (grind (A.0, B.0), λ h. B.1 (grind (A.0, B.0, h)) ∙ A.1 (grind (A.0, B.0, h)))
+
+-- ---- p80-slots ----
+
+len-step : {c : Pn} {d s ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange} → Step c d s ep w t n a w2 t2 n2 now → length w2 ≡ length w
+len-step (waited w t n a now x) = refl
+len-step (clocked w t n t2 a now x) = refl
+len-step (tried w t n a now x) = refl
+len-step (joined w t n i fd a mid now ev g l U A it z) = length-set w i _
+len-step (ejected w t n fd a mid tr now ev U A it x) = refl
+len-step (moved w t n i fd u b u2 p p2 a now g m) = length-set w i _
+len-step (watched w t n fd a now ev x) = refl
+len-step (closed w t n i fd u b p a mid now g o x) = length-set w i _
+len-step (evicted w t n i fd u b p a now g o x) = length-set w i _
+
+-- p80-slots: the table has n places for ever, so never more than n connections are open.
+pub p80-slots : {c : Pn} {d s ep n : ℕ} {a : List Exchange} {w : List Live} {t k : ℕ} {now : List Exchange} → Run c d s ep (replicate n free) 0 0 a w t k now → length w ≡ n
+p80-slots {n = n} origin = length-replicate n free
+p80-slots (onward w t n b w2 t2 n2 now r st) = len-step st ∙ p80-slots r
+
+-- ---- p80-oldest ----
+
+set-other : (w : List Live) (i j : ℕ) (l : Live) → ¬ (j ≡ i) → get_or (set w i l) j free ≡ get_or w j free
+set-other [] i j l h = refl
+set-other (x ∷ w) zero zero l h = absurd (h refl)
+set-other (x ∷ w) zero (suc j) l h = refl
+set-other (x ∷ w) (suc i) zero l h = refl
+set-other (x ∷ w) (suc i) (suc j) l h = set-other w i j l (λ e. h (grind (e)))
+
+-- Place j after a set at i: it holds what was put there, or i ≢ j and it is as it was.
+at-set : (w : List Live) (i j : ℕ) (l : Live) {fd u b : ℕ} {p : Phase} → get_or (set w i l) j free ≡ live fd u b p
+    → ((j ≡ i) × (l ≡ live fd u b p)) ⊎ ((¬ (j ≡ i)) × (get_or w j free ≡ live fd u b p))
+at-set [] i j l e = absurd (grind (e))
+at-set (x ∷ w) zero zero l e = inl (refl, e)
+at-set (x ∷ w) zero (suc j) l e = inr (λ h. absurd (grind (h)), e)
+at-set (x ∷ w) (suc i) zero l e = inr (λ h. absurd (grind (h)), e)
+at-set (x ∷ w) (suc i) (suc j) l e = elim (at-set w i j l e) [ inl y ↦ inl (ap suc y.0, y.1) | inr y ↦ inr (λ h. y.0 (grind (h)), y.1) ]
+
+none-live : (n j : ℕ) {fd u b : ℕ} {p : Phase} → ¬ (get_or (replicate n free) j free ≡ live fd u b p)
+unfolding replicate
+none-live zero j e = absurd (grind (e))
+none-live (suc n) zero e = absurd (grind (e))
+none-live (suc n) (suc j) e = none-live n j e
+
+-- Every open connection came before number k, and no two have one number.
+abbrev pub Numbered : List Live → ℕ → Type 0
+Numbered w k = ((j fd u b : ℕ) (p : Phase) → get_or w j free ≡ live fd u b p → b < k)
+    × ((i j fd fd2 u u2 b : ℕ) (p p2 : Phase) → get_or w i free ≡ live fd u b p → get_or w j free ≡ live fd2 u2 b p2 → i ≡ j)
+
+born-of : {f u b f2 u2 b2 : ℕ} {p p2 : Phase} → live f u b p ≡ live f2 u2 b2 p2 → b ≡ b2
+born-of h = grind (h)
+
+num-free : (w : List Live) (k i : ℕ) → Numbered w k → Numbered (set w i free) k
+num-free w k i N = (λ j fd u b p e. elim (at-set w i j free e) [ inl y ↦ absurd (grind (y.1)) | inr y ↦ N.0 j fd u b p y.1 ],
+    λ x y fd fd2 u u2 b p p2 e e2. elim (at-set w i x free e) [
+        inl z ↦ absurd (grind (z.1))
+      | inr z ↦ elim (at-set w i y free e2) [ inl z2 ↦ absurd (grind (z2.1)) | inr z2 ↦ N.1 x y fd fd2 u u2 b p p2 z.1 z2.1 ] ])
+
+num-same : (w : List Live) (k i fd u b u2 : ℕ) (p p2 : Phase) → get_or w i free ≡ live fd u b p → Numbered w k → Numbered (set w i (live fd u2 b p2)) k
+num-same w k i fd u b u2 p p2 g N = (λ j f v c q e. let O = old j e in N.0 j O.0 O.1 c O.2 O.3,
+    λ x y f f2 v v2 c q q2 e e2. let O = old x e in let O2 = old y e2 in N.1 x y O.0 O2.0 O.1 O2.1 c O.2 O2.2 O.3 O2.3)
+  where
+    old : (j : ℕ) {f v c : ℕ} {q : Phase} → get_or (set w i (live fd u2 b p2)) j free ≡ live f v c q
+        → (f0 v0 : ℕ) × (q0 : Phase) × (get_or w j free ≡ live f0 v0 c q0)
+    old j {f = f} {v = v} {q = q} e = elim (at-set w i j _ e) [
+        inl y ↦ (fd, u, p, rw (y.0, ← born-of y.1) g)
+      | inr y ↦ (f, v, q, y.1) ]
+
+num-new : (w : List Live) (k i fd u : ℕ) (p : Phase) → Numbered w k → Numbered (set w i (live fd u k p)) (k + 1)
+num-new w k i fd u p N = (λ j f v c q e. elim (at-set w i j _ e) [ inl y ↦ grind (born-of y.1) | inr y ↦ grind (N.0 j f v c q y.1) ],
+    λ x y f f2 v v2 c q q2 e e2. elim (at-set w i x _ e) [
+        inl z ↦ elim (at-set w i y _ e2) [
+            inl z2 ↦ z.0 ∙ sym z2.0
+          | inr z2 ↦ absurd (grind (born-of z.1, N.0 y f2 v2 c q2 z2.1)) ]
+      | inr z ↦ elim (at-set w i y _ e2) [
+            inl z2 ↦ absurd (grind (born-of z2.1, N.0 x f v c q z.1))
+          | inr z2 ↦ N.1 x y f f2 v v2 c q q2 z.1 z2.1 ] ])
+
+abbrev pub last_number : ℕ
+last_number = 18446744073709551615
+
+next-lt : (k : ℕ) → next k < last_number → (k < last_number) × (next k ≡ k + 1)
+next-lt k h = grind (h)
+
+num-step : {c : Pn} {d s ep t k t2 k2 : ℕ} {w w2 : List Live} {a now : List Exchange} → Step c d s ep w t k a w2 t2 k2 now
+    → (k < last_number → Numbered w k) → k2 < last_number → Numbered w2 k2
+num-step (waited w t n a now x) N h = N h
+num-step (clocked w t n t2 a now x) N h = N h
+num-step (tried w t n a now x) N h = N h
+num-step (joined w t n i fd a mid now ev g l U A it z) N h = let L = next-lt n h in rw (L.1) (num-new w n i fd (later t 10) (head [] false) (N L.0))
+num-step (ejected w t n fd a mid tr now ev U A it x) N h = N h
+num-step (moved w t n i fd u b u2 p p2 a now g m) N h = num-same w n i fd u b u2 p p2 g (N h)
+num-step (watched w t n fd a now ev x) N h = N h
+num-step (closed w t n i fd u b p a mid now g o x) N h = num-free w n i (N h)
+num-step (evicted w t n i fd u b p a now g o x) N h = num-free w n i (N h)
+
+pub numbered : {c : Pn} {d s ep n : ℕ} {a : List Exchange} {w : List Live} {t k : ℕ} {now : List Exchange} → Run c d s ep (replicate n free) 0 0 a w t k now
+    → k < last_number → Numbered w k
+numbered {n = n} origin h = (λ j fd u b p e. absurd (none-live n j e), λ i j fd fd2 u u2 b p p2 e e2. absurd (none-live n i e))
+numbered (onward w t n b w2 t2 n2 now r st) h = num-step st (numbered r) h
+
+-- p80-oldest: connections are numbered as they come, and the one closed for a newcomer came before every other that is open.
+pub p80-oldest : {c : Pn} {d s ep n : ℕ} {a : List Exchange} {w : List Live} {t k : ℕ} {now : List Exchange} → Run c d s ep (replicate n free) 0 0 a w t k now → k < last_number
+    → (i j fd u b fd2 u2 b2 : ℕ) (p p2 : Phase) → get_or w i free ≡ live fd u b p → Oldest b w → ¬ (j ≡ i) → get_or w j free ≡ live fd2 u2 b2 p2 → b < b2
+p80-oldest r h i j fd u b fd2 u2 b2 p p2 g O N g2 =
+    let U = numbered r h in
+    less (O j fd2 u2 b2 p2 g2) (λ e. N (U.1 j i fd2 fd u2 u b p2 p (rw (e) g2) g))
+  where
+    less : {x y : ℕ} → x ≤ y → ¬ (x ≡ y) → x < y
+    less l n = omega (l, n)
+
+-- ---- one-reply ----
+
+-- What a step reads from the connection, and what it sends.
+unfoldable pub reads_of : {c : Pn} {d t fd u u2 : ℕ} {a b : List Exchange} {p p2 : Phase} → Move c d t fd a u p b u2 p2 → List ℕ
+reads_of (quiet a b u xs m r z) = bytes_read r.call
+reads_of (heard a b u xs m h r) = bytes_read r.call
+reads_of (answered a mid b u xs m f now h x y) = []
+reads_of (wrote a b u m left w) = []
+reads_of (shut a b u x) = []
+reads_of (dropped a b u n l r) = bytes_read r.call
+
+unfoldable pub sends_of : {c : Pn} {d t fd u u2 : ℕ} {a b : List Exchange} {p p2 : Phase} → Move c d t fd a u p b u2 p2 → List ℕ
+sends_of (quiet a b u xs m r z) = []
+sends_of (heard a b u xs m h r) = []
+sends_of (answered a mid b u xs m f now h x y) = []
+sends_of (wrote a b u m left w) = bytes_written w.call
+sends_of (shut a b u x) = []
+sends_of (dropped a b u n l r) = []
+
+-- A connection fd from its start: its phase, all it sent us, all it was sent. Other connections' calls may come between the steps.
+pub data Life (c : Pn) (d fd : ℕ) : Phase → List ℕ → List ℕ → Type 0 where
+  born : Life c d fd (head [] false) [] []
+  lives : (t u u2 : ℕ) (a b : List Exchange) (p p2 : Phase) (h s : List ℕ) → Life c d fd p h s → (m : Move c d t fd a u p b u2 p2)
+    → Life c d fd p2 (h ++ reads_of m) (s ++ sends_of m)
+
+-- s, then what is left, is one reply: the spec's for a head xs the connection sent.
+abbrev pub OneReply : Pn → List ℕ → List ℕ → List ℕ → Type 0
+OneReply c h s left = (xs rest : List ℕ) × (now : ℕ) × (f : Option (List ℕ)) × (xs ++ rest ≡ h) × (head_in xs ≡ true) × (s ++ left ≡ plain_reply now (pick c xs) f)
+
+abbrev pub Whole : Pn → Phase → List ℕ → List ℕ → Type 0
+Whole c (head xs m) h s = (s ≡ []) × (rest : List ℕ) × (xs ++ rest ≡ h) × (head_in xs ≡ false → rest ≡ [])
+Whole c (reply m left) h s = OneReply c h s left
+Whole c (drain n) h s = OneReply c h s []
+
+app-nil : (xs : List ℕ) → xs ++ [] ≡ xs
+app-nil [] = refl
+app-nil (x ∷ xs) = ap (λ z. x ∷ z) (app-nil xs)
+
+app-assoc : (xs ys zs : List ℕ) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+app-assoc [] ys zs = refl
+app-assoc (x ∷ xs) ys zs = ap (λ z. x ∷ z) (app-assoc xs ys zs)
+
+-- What eat leaves is what came after the head.
+eat-split : (xs m : List ℕ) → (r : List ℕ) × (eat xs m ++ r ≡ xs ++ m) × (head_in (eat xs m) ≡ false → r ≡ [])
+unfolding eat
+eat-split xs [] = ([], refl, λ _. refl)
+eat-split xs (x ∷ m) = go (eat-split (xs ++ [ x ]) m) (head_in xs) refl
+  where
+    go : (r : List ℕ) × (eat (xs ++ [ x ]) m ++ r ≡ (xs ++ [ x ]) ++ m) × (head_in (eat (xs ++ [ x ]) m) ≡ false → r ≡ [])
+      → (b : Bool) → head_in xs ≡ b → (r : List ℕ) × (cond b xs (eat (xs ++ [ x ]) m) ++ r ≡ xs ++ (x ∷ m)) × (head_in (cond b xs (eat (xs ++ [ x ]) m)) ≡ false → r ≡ [])
+    go I true e = (x ∷ m, refl, λ h. absurd (grind (e, h)))
+    go I false e = (I.0, I.1 ∙ app-assoc xs [ x ] m, I.2)
+
+more-heard : {c : Pn} {h s left : List ℕ} (k : List ℕ) → OneReply c h s left → OneReply c (h ++ k) s left
+more-heard k O = (O.0, O.1 ++ k, O.2, O.3, sym (app-assoc O.0 O.1 k) ∙ ap (λ z. z ++ k) O.4, O.5, O.6)
+
+whole-move : {c : Pn} {d t fd u u2 : ℕ} {a b : List Exchange} {p p2 : Phase} {h s : List ℕ} → Whole c p h s → (m : Move c d t fd a u p b u2 p2)
+    → Whole c p2 (h ++ reads_of m) (s ++ sends_of m)
+unfolding reads_of sends_of
+whole-move {h = h} {s = s} W (quiet a b u xs m r z) =
+    let E : bytes_read r.call ≡ [] = grind (r.has_bytes, z) in
+    rw (E, app-nil h, app-nil s) W
+whole-move {h = h} {s = s} W (heard a b u xs m hf r) =
+    let S = eat-split xs (bytes_read r.call) in
+    let H : xs ≡ h = sym (app-nil xs) ∙ ap (λ z. xs ++ z) (sym (W.3 hf)) ∙ W.2 in
+    (rw (app-nil s) W.0, S.0, S.1 ∙ ap (λ z. z ++ bytes_read r.call) H, S.2)
+whole-move {h = h} {s = s} W (answered a mid b u xs m f now hi x y) =
+    rw (app-nil h, app-nil s, W.0) (xs, W.1, now, f, W.2, hi, refl)
+whole-move {h = h} {s = s} W (wrote a b u m left w) =
+    let E : bytes_written w.call ++ drop (count_of w.call) left ≡ left = rw (w.sent) (take-append-drop (count_of w.call) left) in
+    rw (app-nil h) (W.0, W.1, W.2, W.3, W.4, W.5, app-assoc s (bytes_written w.call) (drop (count_of w.call) left) ∙ ap (λ z. s ++ z) E ∙ W.6)
+whole-move {h = h} {s = s} W (shut a b u x) = rw (app-nil h, app-nil s) W
+whole-move {c = c} {h = h} {s = s} W (dropped a b u n l r) = rw (app-nil s) (more-heard {c = c} {h = h} {s = s} {left = []} (bytes_read r.call) W)
+
+pub life-whole : {c : Pn} {d fd : ℕ} {p : Phase} {h s : List ℕ} → Life c d fd p h s → Whole c p h s
+life-whole born = (refl, [], refl, λ _. refl)
+life-whole (lives t u u2 a b p p2 h s l m) = whole-move (life-whole l) m
+
+abbrev pub Lived : Pn → ℕ → ℕ → Phase → Type 0
+Lived c d fd p = (h s : List ℕ) × Life c d fd p h s
+
+lived-moves : {c : Pn} {d t fd u : ℕ} {a : List Exchange} {p : Phase} {b : List Exchange} {u2 : ℕ} {p2 : Phase} → Lived c d fd p → Moves c d t fd a u p b u2 p2 → Lived c d fd p2
+lived-moves L still = L
+lived-moves L (then b e u1 u2 p1 p2 m x) = let M = lived-moves L m in (_, _, lives _ _ _ _ _ _ _ _ _ M.2 x)
+
+abbrev pub AllLived : Pn → ℕ → List Live → Type 0
+AllLived c d w = (j fd u b : ℕ) (p : Phase) → get_or w j free ≡ live fd u b p → Lived c d fd p
+
+parts : {f u b f2 u2 b2 : ℕ} {p p2 : Phase} → live f u b p ≡ live f2 u2 b2 p2 → (f ≡ f2) × (p ≡ p2)
+parts h = (grind (h), grind (h))
+
+lived-free : {c : Pn} {d : ℕ} (w : List Live) (i : ℕ) → AllLived c d w → AllLived c d (set w i free)
+lived-free w i A j fd u b p e = elim (at-set w i j free e) [ inl y ↦ absurd (grind (y.1)) | inr y ↦ A j fd u b p y.1 ]
+
+lived-put : {c : Pn} {d : ℕ} (w : List Live) (i f v n : ℕ) (q : Phase) → AllLived c d w → Lived c d f q → AllLived c d (set w i (live f v n q))
+lived-put w i f v n q A L j fd u b p e = elim (at-set w i j _ e) [
+    inl y ↦ let P = parts y.1 in rw (← P.0, ← P.1) L
+  | inr y ↦ A j fd u b p y.1 ]
+
+lived-step : {c : Pn} {d s ep t k t2 k2 : ℕ} {w w2 : List Live} {a now : List Exchange} → AllLived c d w → Step c d s ep w t k a w2 t2 k2 now → AllLived c d w2
+lived-step A (waited w t n a now x) = A
+lived-step A (clocked w t n t2 a now x) = A
+lived-step A (tried w t n a now x) = A
+lived-step A (joined w t n i fd a mid now ev g l U Ac it z) = lived-put w i fd (later t 10) n (head [] false) A ([], [], born)
+lived-step A (ejected w t n fd a mid tr now ev U Ac it x) = A
+lived-step A (moved w t n i fd u b u2 p p2 a now g m) = lived-put w i fd u2 b p2 A (lived-moves (A i fd u b p g) m)
+lived-step A (watched w t n fd a now ev x) = A
+lived-step A (closed w t n i fd u b p a mid now g o x) = lived-free w i A
+lived-step A (evicted w t n i fd u b p a now g o x) = lived-free w i A
+
+pub all-lived : {c : Pn} {d s ep n : ℕ} {a : List Exchange} {w : List Live} {t k : ℕ} {now : List Exchange} → Run c d s ep (replicate n free) 0 0 a w t k now → AllLived c d w
+all-lived {n = n} origin = λ j fd u b p e. absurd (none-live n j e)
+all-lived (onward w t n b w2 t2 n2 now r st) = lived-step (all-lived r) st
+
+-- one-reply: whichever connection is looked at, at any moment of the loop, all it was sent so far is nothing, or the start of one reply:
+-- the spec's for a head at the start of what that connection itself sent.
+pub one-reply : {c : Pn} {d s ep n : ℕ} {a : List Exchange} {w : List Live} {t k : ℕ} {now : List Exchange} → Run c d s ep (replicate n free) 0 0 a w t k now
+    → (i fd u b : ℕ) (p : Phase) → get_or w i free ≡ live fd u b p → (h sent : List ℕ) × Life c d fd p h sent × Whole c p h sent
+one-reply r i fd u b p g = let L = all-lived r i fd u b p g in (L.0, L.1, L.2, life-whole L.2)

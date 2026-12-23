@@ -107,14 +107,102 @@ the old name must be in the default certificate, or the site needs its own `cert
 **A large upload** to a redirected address over HTTP/1.1 may end in a connection error instead of the redirect, as with a 413: the reply is
 sent at once and the connection closes while the client still writes. Over HTTP/2 the reply arrives.
 
-**From `http://` to `https://`**: tlsweb has no port without TLS. Until it does, a server in front of port 80 can answer:
+**From `http://` to `https://`** is not a `redirect` line: `port80` does it for every name of the file (see "Plain HTTP"). `redirect` lines apply over
+HTTPS only, so `http://old.example.com/x` goes to `https://old.example.com/x` first, and from there where the line says.
+
+## Plain HTTP (PORT80-PLAN.md)
+
+tlsweb speaks TLS only. `port80`, a second small program, answers plain HTTP beside it: a 308 to `https://` with the same name, path and query, or a
+certificate client's HTTP-01 challenge. It never serves a site, and holds no key. It reads the same file, `/config/rattle.conf`, whose `host` lines say
+which names it redirects; another name gets 421. `server_port`, unless 443, is in the addresses it sends clients to.
+
+Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. Each at most once, before the first `host` line:
+
+| Name | Value | Default |
+|---|---|---|
+| `http_port` | the port for plain HTTP, 1 to 65535 except 8443, which is tlsweb's | 8080 |
+| `acme_webroot` | the folder a certificate client writes its HTTP-01 challenges beneath, an absolute path of safe segments as `root`'s. Outside every site. | none |
+| `http_connections` | how many plain HTTP connections may be open at once, 16 to 4096 | 512 |
+
+Refusals, with exit code 27: `http_port: one port, 1 to 65535`, `http_port: 8443 is the port tlsweb listens on`, `acme_webroot: the folder is an
+absolute path of plain names`, `http_connections: one number, 16 to 4096`, and for each name `given twice` and `before the first host line`.
+`port80` alone also refuses a folder it cannot open: `acme_webroot: the folder cannot be opened`. A port it cannot have is exit code 3, and stderr
+says why: `port80: port 80: no permission` or `already in use`.
+
+**Port 80 without root.** In a container with published ports, keep 8080 and publish `80:8080`. Elsewhere use `http_port 80` and give the program
+the right to it: `AmbientCapabilities=CAP_NET_BIND_SERVICE` with systemd, or `net.ipv4.ip_unprivileged_port_start=80`.
+
+**Limits.** One request per connection; 10 s to send its head, 10 s to take the reply, 2 s for what still comes after it. When every place is taken the
+oldest connection makes room. No log.
+Give it a processor limit as well (`--cpus 0.25` with Docker), so that a flood of port 80 cannot take HTTPS's share.
+
+**Trying the challenge folder by hand.** Only a real challenge answer leaves it: the file must hold its own name, a dot and 43 letters, digits, `-` or `_`.
+
+```sh
+t=test-test-test-test-test; mkdir -p /srv/acme/.well-known/acme-challenge
+printf '%s.%043d' "$t" 0 > "/srv/acme/.well-known/acme-challenge/$t"
+curl -i "http://example.com/.well-known/acme-challenge/$t"
+```
+
+**Behind a proxy that ends TLS** and passes plain HTTP on, `port80` would send the client back to `https://`, so to the same proxy, for ever. Such a proxy must
+use HTTPS towards tlsweb. A server that already owns port 80 can redirect by itself, and `port80` then need not run. For nginx:
 
 ```
 server {
     listen 80 default_server;
-    return 308 https://$host$request_uri;
+    location ^~ /.well-known/acme-challenge/ { root /srv/acme; }
+    location / { return 308 https://$host$request_uri; }
 }
 ```
+
+### Certificates that renew themselves
+
+An example with certbot; lego is the same with `--http --http.webroot /srv/acme --key-type EC256`. The file:
+
+```
+root /srv/site
+acme_webroot /srv/acme
+
+host example.com www.example.com
+root /srv/example
+cert /certs/example
+```
+
+`port80` first. It never looks at `cert` folders, so it starts before the first certificate exists. Mount `/srv/acme` itself, not a folder inside it: certbot
+deletes and makes those again.
+
+```sh
+docker run -d --name port80 --restart unless-stopped -p 80:8080 --cpus 0.25 --user 65532 --read-only --cap-drop ALL \
+  -v /srv/rattle/config:/config:ro -v /srv/acme:/srv/acme:ro IMAGE /port80
+```
+
+A deploy hook, `/etc/letsencrypt/renewal-hooks/deploy/tlsweb.sh`, executable. certbot runs it after every new certificate. It is needed because certbot keeps keys for
+root only, and because tlsweb reads certificates when it starts:
+
+```sh
+#!/bin/sh
+set -e
+case "$RENEWED_LINEAGE" in */example.com) to=/srv/rattle/certs/example ;; *) exit 0 ;; esac
+mkdir -p "$to"
+for f in privkey.pem fullchain.pem; do
+  install -o 65532 -g 65532 -m 0400 "$RENEWED_LINEAGE/$f" "$to/$f.new"
+  mv "$to/$f.new" "$to/$f"
+done
+# One copy after the other: the others take the new connections meanwhile.
+for c in tlsweb-1 tlsweb-2; do
+  if docker inspect "$c" >/dev/null 2>&1; then docker restart "$c"; sleep 2; fi
+done
+```
+
+Then the first certificate, and after it tlsweb:
+
+```sh
+certbot certonly --webroot -w /srv/acme --cert-name example.com -d example.com -d www.example.com --key-type ecdsa --elliptic-curve secp256r1
+```
+
+`--elliptic-curve secp256r1` matters: tlsweb reads P-256 keys only, and certbot 5.12 makes P-384 ones unless told. certbot remembers all of this for `certbot renew`,
+which its package runs on a timer; `certbot renew --dry-run` tries it. To add a site later, run certbot for its name first (challenges are answered for any name), then
+add its `host` block and restart both programs. Wildcard certificates need another kind of challenge, DNS-01.
 
 ## PHP sites (PHP-PLAN.md)
 

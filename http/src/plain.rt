@@ -1,0 +1,399 @@
+// Plain HTTP (PORT80-PLAN.md): which requests are sent to https, which are a challenge, and the replies. Pure; each
+// function is proved equal to its spec in specs/Plain.antt (L below).
+
+use crate::{put, imf, stamp, find_byte, ieq, trim_dot, site_host, host_name, named_host, nmatch, parts, byte_at, is_absolute_form,
+    is_authority_form, route_path, host_ok, framing, get_m, head_m, head_like, limit_code, split_head, parse_head, out, rstop, RState};
+use crate::site::{Cf, all_names, low, decs, qenc, render, field, close_field};
+use crate::php::Pc;
+use crate::prep::{code3, reason_txt, own_text};
+
+ghost { use Rattle.http.specs.Plain as L };
+ghost { use Rattle.http.specs.Site as S };
+ghost { use Rattle.http.specs.Prep as R };
+
+// Every host site's names, server_port, whether challenges are answered.
+pub type Pn = (Vec<Vec<u8>>, usize, bool);
+
+#[total]
+pub fn pn_of(c: &Cf, p: &Pc) -> Pn
+    ensures { result ≡ L.pn_of c.now p.now }
+{
+    (all_names(c.4.as_slice()), p.5, p.7.2.len() > 0)
+}
+
+#[total]
+fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// ---- The name (R1) ----
+
+#[total]
+fn gname<'a>(w: bool, ns: &'a [Vec<u8>], h: &[u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ L.gname w ns.now h.now ≡ None
+          | Some n ↦ L.gname w ns.now h.now ≡ Some n.now ]
+    }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if nmatch(w, n.as_slice(), h) { return Some(n.as_slice()); }
+        rest = tail;
+    }
+    None
+}
+
+#[total]
+fn b64(c: u8) -> bool
+    ensures { result ≡ L.b64 c }
+{
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-' || c == b'_'
+}
+
+#[total]
+fn all64(s: &[u8]) -> bool
+    ensures { result ≡ L.all64 s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !b64(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn label(h: &[u8]) -> &[u8]
+    ensures { result.now ≡ L.label h.now }
+{
+    match find_byte(h, b'.') { None => b"", Some(i) => h.split_at(i).0 }
+}
+
+#[total]
+fn label_ok(l: &[u8]) -> bool
+    ensures { result ≡ L.label_ok l.now }
+{
+    l.len() > 0 && l.len() <= 63 && all64(l)
+}
+
+#[total]
+fn wname(h: &[u8], n: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.wname h.now n.now }
+{
+    let mut v = low(label(h));
+    if n.len() > 1 { put(&mut v, n.split_at(1).1); }
+    v
+}
+
+#[total]
+fn wpick(ns: &[Vec<u8>], h: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ L.wpick ns.now h.now }
+{
+    match gname(true, ns, h) {
+        None => None,
+        Some(n) => if label_ok(label(h)) { Some(wname(h, n)) } else { None },
+    }
+}
+
+// The file's name for host h, without its final dot and not empty.
+#[total]
+fn uname(ns: &[Vec<u8>], h: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ L.uname ns.now h.now }
+{
+    match gname(false, ns, h) {
+        Some(n) => Some(bytes(n)),
+        None => {
+            if !site_host(h) { return wpick(ns, h); }
+            Some(bytes(if ieq(h, b"localhost") { b"localhost" } else { b"rattle-web.example.com" }))
+        }
+    }
+}
+
+// ---- Location (R2, R3) ----
+
+#[total]
+fn put_query(v: &mut Vec<u8>, t: &[u8])
+    ensures { v.new ≡ v.old ++ L.q_tail t.now }
+{
+    match find_byte(t, b'?') {
+        None => {}
+        Some(i) => {
+            v.push(b'?');
+            put(v, qenc(t.split_at(i + 1).1).as_slice());
+        }
+    }
+}
+
+#[total]
+fn put_port(v: &mut Vec<u8>, port: usize)
+    ensures { v.new ≡ v.old ++ L.port_txt port }
+{
+    if port != 443 {
+        v.push(b':');
+        put(v, decs(port as u64).as_slice());
+    }
+}
+
+// https://NAME[:PORT], the path p as sent, the query of the target t.
+#[total]
+fn up_loc(port: usize, n: &[u8], p: &[u8], t: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.up_loc port n.now p.now t.now }
+{
+    let mut v = bytes(b"https://");
+    put(&mut v, n);
+    put_port(&mut v, port);
+    put(&mut v, if p.len() == 0 { b"/" } else { p });
+    put_query(&mut v, t);
+    v
+}
+
+// ---- Which reply ----
+
+// (0, k, _) reply k of this crate, (1, _, l) 308 to l, (2, _, t) the challenge of token t, (3, k, _) status k.
+pub type Pick = (u8, usize, Vec<u8>);
+
+#[total]
+fn plainly(k: u8) -> Pick
+    ensures { result ≡ (0, k, []) }
+{
+    (0, k as usize, Vec::new())
+}
+
+#[total]
+fn abs_other(t: &[u8]) -> bool
+    ensures { result ≡ L.abs_other t.now }
+{
+    is_absolute_form(t) && match find_byte(t, b':') { None => true, Some(i) => !ieq(t.split_at(i).0, b"http") }
+}
+
+#[total]
+fn hpath(t: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [ None ↦ L.hpath t.now ≡ None
+          | Some p ↦ L.hpath t.now ≡ Some p.now ]
+    }
+{
+    if abs_other(t) { None } else { route_path(t) }
+}
+
+#[total]
+fn gate(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    ensures { result ≡ L.gate rl.now fields.now }
+{
+    let v = parts(rl).2;
+    if byte_at(v, 5) != b'1' { return 7; }
+    if !host_ok(fields, byte_at(v, 7) != b'0') { return 3; }
+    let f = framing(rl, fields);
+    if f.0 == 3 && f.1 == 3 { 3 } else { 0 }
+}
+
+#[total]
+fn tok_ok(t: &[u8]) -> bool
+    ensures { result ≡ L.tok_ok t.now }
+{
+    t.len() >= 22 && t.len() <= 128 && all64(t)
+}
+
+const CHAL: &[u8] = b"/.well-known/acme-challenge/";
+
+#[total]
+fn chal_pick(rl: &[u8], p: &[u8]) -> Pick
+    ensures { result ≡ L.chal_pick rl.now p.now }
+    ensures small { result.1 < 256 ⊎ result.0 ≡ 3 }
+{
+    if !get_m(rl) { return (3, 405, Vec::new()); }
+    let t = if p.len() > 28 { p.split_at(28).1 } else { b"" };
+    if tok_ok(t) { (2, 0, bytes(t)) } else { (3, 404, Vec::new()) }
+}
+
+#[total]
+fn name_pick(c: &Pn, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], p: &[u8]) -> Pick
+    ensures { result ≡ L.name_pick c.now rl.now fields.now p.now }
+    ensures small { result.1 < 256 ⊎ result.0 ≡ 3 }
+{
+    let a = match named_host(rl, fields) { None => return plainly(3), Some(a) => a };
+    let h = trim_dot(host_name(a));
+    if h.len() == 0 { return plainly(3); }
+    match uname(c.0.as_slice(), h) {
+        None => plainly(11),
+        Some(n) => (1, 0, up_loc(c.1, n.as_slice(), p, parts(rl).1)),
+    }
+}
+
+#[total]
+fn path_pick(c: &Pn, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], p: &[u8]) -> Pick
+    ensures { result ≡ L.path_pick c.now rl.now fields.now p.now }
+    ensures small { result.1 < 256 ⊎ result.0 ≡ 3 }
+{
+    if c.2 && p.starts_with(CHAL) { return chal_pick(rl, p); }
+    if parts(rl).0 == b"TRACE" { return plainly(5); }
+    name_pick(c, rl, fields, p)
+}
+
+#[total]
+fn no_path(rl: &[u8]) -> u8
+    ensures { result ≡ L.no_path rl.now }
+{
+    let (m, t, _) = parts(rl);
+    if m == b"OPTIONS" && t == b"*" { 2 } else if abs_other(t) { 11 } else { 3 }
+}
+
+#[total]
+fn route_pick(c: &Pn, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Pick
+    ensures { result ≡ L.route_pick c.now rl.now fields.now }
+    ensures small { result.1 < 256 ⊎ result.0 ≡ 3 }
+{
+    let (m, t, _) = parts(rl);
+    if m == b"CONNECT" { return plainly(if is_authority_form(t) { 5 } else { 3 }); }
+    match hpath(t) {
+        None => plainly(no_path(rl)),
+        Some(p) => path_pick(c, rl, fields, p),
+    }
+}
+
+#[total]
+fn req_pick(c: &Pn, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Pick
+    ensures { result ≡ L.req_pick c.now rl.now fields.now }
+    ensures small { result.1 < 256 ⊎ result.0 ≡ 3 }
+{
+    let g = gate(rl, fields);
+    if g == 0 { route_pick(c, rl, fields) } else { plainly(g) }
+}
+
+// The choice for everything read, whether the request is a HEAD, and whether content may follow (R5).
+#[total]
+fn chosen(c: &Pn, xs: &[u8]) -> (Pick, bool, bool)
+    ensures { result ≡ L.pick c.now xs.now }
+    ensures small { result.0.1 < 256 ⊎ result.0.0 ≡ 3 }
+{
+    match split_head(xs) {
+        None => (plainly(if xs.len() >= 8192 { limit_code(xs) } else { 3 }), head_like(xs), true),
+        Some((h, _)) => match parse_head(h.as_slice()) {
+            None => (plainly(3), head_like(xs), true),
+            Some(p) => (req_pick(c, p.0.as_slice(), p.1.as_slice()), head_m(p.0.as_slice()), framing(p.0.as_slice(), p.1.as_slice()).0 != 0),
+        },
+    }
+}
+
+// The same, and that a token looked up is one (up to 128 letters, digits, '-' and '_').
+#[total]
+pub fn pick(c: &Pn, xs: &[u8]) -> (Pick, bool, bool)
+    ensures { result ≡ L.pick c.now xs.now }
+    ensures small { result.0.1 < 256 ⊎ result.0.0 ≡ 3 }
+    ensures token { result.0.0 ≡ 2 → L.tok_ok result.0.2 ≡ true }
+{
+    chosen(c, xs)
+}
+
+// Whether enough was read to choose, from the reader's state.
+#[total]
+pub fn head_in(st: &RState, xs: &[u8]) -> bool
+    requires { st.now ≡ specs.rstate xs.now }
+    ensures { result ≡ L.head_in xs.now }
+{
+    st.0 != 0 || rstop(st, xs.len())
+}
+
+// ---- What a challenge file may hold (R11) ----
+
+#[total]
+fn blanks(s: &[u8]) -> bool
+    ensures { result ≡ L.blanks s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !(c == 9 || c == 10 || c == 13 || c == 32) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// "TOKEN." and 43 letters, digits, '-' or '_', when that is what c holds, but for blanks after it.
+#[total]
+fn key_auth(t: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ cond (L.chal_ok t.now c.now) (Some (L.key_auth t.now c.now)) None }
+{
+    if c.len() > 1024 { return None; }
+    let mut v = bytes(t);
+    v.push(b'.');
+    if !c.starts_with(v.as_slice()) { return None; }
+    let r = c.split_at(v.len()).1;
+    if r.len() < 43 { return None; }
+    let (k, z) = r.split_at(43);
+    if !all64(k) || !blanks(z) { return None; }
+    put(&mut v, k);
+    Some(v)
+}
+
+// ---- Replies (R6, R12) ----
+
+#[total]
+fn pl_reply(now: u64, hd: bool, k: usize, xs: Vec<(Vec<u8>, Vec<u8>)>, ct: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.pl_reply now hd k xs ct.now b.now }
+{
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    field(&mut fs, b"Date", imf(stamp(now)).as_slice());
+    for x in xs.as_slice() { field(&mut fs, x.0.as_slice(), x.1.as_slice()); }
+    field(&mut fs, b"Content-Type", ct);
+    field(&mut fs, b"Content-Length", decs(b.len() as u64).as_slice());
+    close_field(&mut fs, true);
+    let c = code3(k);
+    render(&c, reason_txt(k), fs.as_slice(), if hd { b"" } else { b })
+}
+
+#[total]
+fn up_reply(now: u64, hd: bool, l: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.up_reply now hd l.now }
+{
+    let mut xs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    field(&mut xs, b"Location", l);
+    pl_reply(now, hd, 308, xs, b"text/plain", own_text(308).as_slice())
+}
+
+#[total]
+fn chal_err(now: u64, hd: bool, k: usize) -> Vec<u8>
+    ensures { result ≡ L.chal_err now hd k }
+{
+    let mut xs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    field(&mut xs, b"Cache-Control", b"no-store");
+    if k == 405 { field(&mut xs, b"Allow", b"GET, HEAD"); }
+    pl_reply(now, hd, k, xs, b"text/plain", own_text(k).as_slice())
+}
+
+#[total]
+fn key_reply(now: u64, hd: bool, b: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.key_reply now hd b.now }
+{
+    let mut xs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    field(&mut xs, b"Cache-Control", b"no-store");
+    pl_reply(now, hd, 200, xs, b"application/octet-stream", b)
+}
+
+#[total]
+fn chal_reply(now: u64, hd: bool, t: &[u8], f: Option<Vec<u8>>) -> Vec<u8>
+    ensures { result ≡ L.chal_reply now hd t.now f }
+{
+    match f {
+        None => chal_err(now, hd, 404),
+        Some(c) => match key_auth(t, c.as_slice()) {
+            None => chal_err(now, hd, 404),
+            Some(b) => key_reply(now, hd, b.as_slice()),
+        },
+    }
+}
+
+// The whole reply for choice p; f is what the challenge's file held, if it was read.
+#[total]
+pub fn plain_reply(now: u64, p: &(Pick, bool, bool), f: Option<Vec<u8>>) -> Vec<u8>
+    requires { p.now.0.1 < 256 ⊎ p.now.0.0 ≡ 3 }
+    ensures { result ≡ L.plain_reply now p.now f }
+{
+    if p.0.0 == 1 { return up_reply(now, p.1, p.0.2.as_slice()); }
+    if p.0.0 == 2 { return chal_reply(now, p.1, p.0.2.as_slice(), f); }
+    if p.0.0 == 3 { return chal_err(now, p.1, p.0.1); }
+    out(false, now, p.0.1 as u8, true, p.1)
+}

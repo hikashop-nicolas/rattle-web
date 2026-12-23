@@ -1,0 +1,191 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.http.specs use ALPHA, DIGIT, nmatch, site_host, ieq, w_site, w_localhost, find, prefix, absolute_form, asterisk_form, authority_form, w_http,
+    route_path, target_of, method_of, version_of, eq_bytes, w_OPTIONS, w_CONNECT, w_TRACE, host_ok, framing, get_m, head_m, head_like, head_max,
+    limit_code, named_host, trim_dot, host_name, split_head, parse_head, stop, out, render, imf, stamp
+from Rattle.http.specs.Site use low, decs, qenc, all_names, close_field, content, w_ct, w_cl, w_loc, w_text_plain, w_octet, Cf
+from Rattle.http.specs.Php use Pc
+from Rattle.http.specs.Prep use code3, reason_txt, own_text
+from Rattle.http.specs.Redir use w_https_ss
+
+-- Plain HTTP (PORT80-PLAN.md): a redirect to https, an HTTP-01 challenge, or an error. Pure.
+
+-- What the configuration gives: every host site's names, server_port, whether challenges are answered.
+abbrev pub Pn : Type 0
+Pn = List (List ℕ) × ℕ × Bool
+
+abbrev pub pn_of : Cf → Pc → Pn
+pn_of c p = (all_names c.4, p.5, ltb 0 (length p.7.2))
+
+-- ---- The name (R1) ----
+
+-- The first name of ns that holds h (nmatch: exactly, or as a wildcard).
+abbrev pub gname : Bool → List (List ℕ) → List ℕ → Option (List ℕ)
+gname w [] h = None
+gname w (n ∷ ns) h = cond (nmatch w n h) (Some n) (gname w ns h)
+
+-- Letters, digits, '-' and '_': the base64url alphabet, and what a wildcard's label may hold.
+abbrev pub b64 : ℕ → Bool
+b64 c = ALPHA c || DIGIT c || eqb c 45 || eqb c 95
+
+abbrev pub all64 : List ℕ → Bool
+all64 [] = true
+all64 (c ∷ r) = b64 c && all64 r
+
+-- The first label of a host name with a dot.
+abbrev pub label : List ℕ → List ℕ
+label h = elim (find 46 h) [ None ↦ [] | Some i ↦ take i h ]
+
+abbrev pub label_ok : List ℕ → Bool
+label_ok l = ltb 0 (length l) && leb (length l) 63 && all64 l
+
+-- The client's label in lower case, then the wildcard's ".REST".
+abbrev pub wname : List ℕ → List ℕ → List ℕ
+wname h n = low (label h) ++ drop 1 n
+
+abbrev pub wpick : List (List ℕ) → List ℕ → Option (List ℕ)
+wpick ns h = elim (gname true ns h) [ None ↦ None | Some n ↦ cond (label_ok (label h)) (Some (wname h n)) None ]
+
+abbrev pub builtin : List ℕ → List ℕ
+builtin h = cond (ieq h w_localhost) w_localhost w_site
+
+-- The name of the file for host h, without its final dot and not empty: an exact one, a built-in one, a wildcard's.
+abbrev pub uname : List (List ℕ) → List ℕ → Option (List ℕ)
+uname ns h = elim (gname false ns h) [
+    None ↦ cond (site_host h) (Some (builtin h)) (wpick ns h)
+  | Some n ↦ Some n ]
+
+-- ---- Location (R2, R3) ----
+
+abbrev pub port_txt : ℕ → List ℕ
+port_txt p = cond (eqb p 443) [] (58 ∷ decs p)
+
+-- The query, a lone '?' kept.
+abbrev pub q_tail : List ℕ → List ℕ
+q_tail t = elim (find 63 t) [ None ↦ [] | Some i ↦ 63 ∷ qenc (drop (suc i) t) ]
+
+abbrev pub or_root : List ℕ → List ℕ
+or_root p = cond (eqb (length p) 0) [ 47 ] p
+
+-- https://NAME[:PORT], the path as sent, the query of target t.
+abbrev pub up_loc : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+up_loc port n p t = w_https_ss ++ (n ++ (port_txt port ++ (or_root p ++ q_tail t)))
+
+-- ---- Which reply (the table of the plan) ----
+
+-- (0, k, _) reply k of the http crate, (1, _, l) 308 to l, (2, _, t) the challenge of token t, (3, k, _) status k for a challenge.
+abbrev pub Pick : Type 0
+Pick = ℕ × ℕ × List ℕ
+
+-- An absolute target that is not http://.
+abbrev pub abs_other : List ℕ → Bool
+abs_other t = absolute_form t && elim (find 58 t) [ None ↦ true | Some i ↦ not (ieq (take i t) w_http) ]
+
+abbrev pub hpath : List ℕ → Option (List ℕ)
+hpath t = cond (abs_other t) None (route_path t)
+
+-- 505, 400 without one valid Host (HTTP/1.1) or with a framing that is wrong, 0 else. How much content is announced does not matter.
+abbrev pub gate : List ℕ → List (List ℕ × List ℕ) → ℕ
+gate rl fs = cond (not (eqb (get_or (version_of rl) 5 0) 49)) 7
+    (cond (not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))) 3
+      (cond (eqb (framing rl fs).0 3 && eqb (framing rl fs).1 3) 3 0))
+
+abbrev pub w_chal : List ℕ
+w_chal = bytes "/.well-known/acme-challenge/"
+
+abbrev pub tok_ok : List ℕ → Bool
+tok_ok t = leb 22 (length t) && leb (length t) 128 && all64 t
+
+abbrev pub chal_pick : List ℕ → List ℕ → Pick
+chal_pick rl p = cond (not (get_m rl)) (3, 405, [])
+    (cond (tok_ok (drop 28 p)) (2, 0, drop 28 p) (3, 404, []))
+
+-- The path p of a request whose method may be redirected.
+abbrev pub name_pick : Pn → List ℕ → List (List ℕ × List ℕ) → List ℕ → Pick
+name_pick c rl fs p = elim (named_host rl fs) [
+    None ↦ (0, 3, [])
+  | Some a ↦ cond (eqb (length (trim_dot (host_name a))) 0) (0, 3, [])
+      (elim (uname c.0 (trim_dot (host_name a))) [
+          None ↦ (0, 11, [])
+        | Some n ↦ (1, 0, up_loc c.1 n p (target_of rl)) ]) ]
+
+abbrev pub path_pick : Pn → List ℕ → List (List ℕ × List ℕ) → List ℕ → Pick
+path_pick c rl fs p = cond (c.2 && prefix p w_chal) (chal_pick rl p)
+    (cond (eq_bytes (method_of rl) w_TRACE) (0, 5, []) (name_pick c rl fs p))
+
+abbrev pub no_path : List ℕ → ℕ
+no_path rl = cond (eq_bytes (method_of rl) w_OPTIONS && asterisk_form (target_of rl)) 2 (cond (abs_other (target_of rl)) 11 3)
+
+abbrev pub route_pick : Pn → List ℕ → List (List ℕ × List ℕ) → Pick
+route_pick c rl fs = cond (eq_bytes (method_of rl) w_CONNECT) (0, cond (authority_form (target_of rl)) 5 3, [])
+    (elim (hpath (target_of rl)) [ None ↦ (0, no_path rl, []) | Some p ↦ path_pick c rl fs p ])
+
+abbrev pub req_pick : Pn → List ℕ → List (List ℕ × List ℕ) → Pick
+req_pick c rl fs = cond (eqb (gate rl fs) 0) (route_pick c rl fs) (0, gate rl fs, [])
+
+-- Everything read: the choice, whether the request is a HEAD, and whether content may follow (R5).
+abbrev pub pick : Pn → List ℕ → Pick × Bool × Bool
+pick c xs = elim (split_head xs) [
+    None ↦ ((0, cond (leb head_max (length xs)) (limit_code xs) 3, []), head_like xs, true)
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ ((0, 3, []), head_like xs, true)
+      | Some p ↦ (req_pick c p.0 p.1, head_m p.0, not (eqb (framing p.0 p.1).0 0)) ] ]
+
+-- Whether enough was read to choose: the whole head, its limit, or a line no head has.
+abbrev pub head_in : List ℕ → Bool
+head_in xs = elim (split_head xs) [ None ↦ stop xs | Some hb ↦ true ]
+
+-- ---- What a challenge file may hold (R11) ----
+
+abbrev pub blanks : List ℕ → Bool
+blanks [] = true
+blanks (c ∷ r) = (eqb c 9 || eqb c 10 || eqb c 13 || eqb c 32) && blanks r
+
+-- The 43 bytes after "TOKEN.".
+abbrev pub print_of : List ℕ → List ℕ → List ℕ
+print_of t c = take 43 (drop (length t + 1) c)
+
+abbrev pub chal_ok : List ℕ → List ℕ → Bool
+chal_ok t c = leb (length c) 1024 && prefix c (t ++ [ 46 ]) && eqb (length (print_of t c)) 43 && all64 (print_of t c)
+    && blanks (drop 43 (drop (length t + 1) c))
+
+abbrev pub key_auth : List ℕ → List ℕ → List ℕ
+key_auth t c = t ++ (46 ∷ print_of t c)
+
+-- ---- Replies (R6, R12): every one closes, none has HSTS ----
+
+abbrev pub pl_fields : ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ → List (List ℕ × List ℕ)
+pl_fields now xs ct n = (bytes "Date", imf (stamp now)) ∷ (xs ++ ((w_ct, ct) ∷ ((w_cl, decs n) ∷ close_field true)))
+
+abbrev pub pl_reply : ℕ → Bool → ℕ → List (List ℕ × List ℕ) → List ℕ → List ℕ → List ℕ
+pl_reply now hd k xs ct b = render (code3 k, reason_txt k, pl_fields now xs ct (length b), content hd b)
+
+abbrev pub f_nostore : List ℕ × List ℕ
+f_nostore = (bytes "Cache-Control", bytes "no-store")
+
+abbrev pub f_gethead : List ℕ × List ℕ
+f_gethead = (bytes "Allow", bytes "GET, HEAD")
+
+abbrev pub up_reply : ℕ → Bool → List ℕ → List ℕ
+up_reply now hd l = pl_reply now hd 308 [ (w_loc, l) ] w_text_plain (own_text 308)
+
+abbrev pub chal_err : ℕ → Bool → ℕ → List ℕ
+chal_err now hd k = pl_reply now hd k (f_nostore ∷ cond (eqb k 405) [ f_gethead ] []) w_text_plain (own_text k)
+
+abbrev pub key_reply : ℕ → Bool → List ℕ → List ℕ
+key_reply now hd b = pl_reply now hd 200 [ f_nostore ] w_octet b
+
+-- The reply for token t, f what its file held, None without a file.
+abbrev pub chal_reply : ℕ → Bool → List ℕ → Option (List ℕ) → List ℕ
+chal_reply now hd t f = elim f [
+    None ↦ chal_err now hd 404
+  | Some c ↦ cond (chal_ok t c) (key_reply now hd (key_auth t c)) (chal_err now hd 404) ]
+
+abbrev pub plain_reply : ℕ → Pick × Bool × Bool → Option (List ℕ) → List ℕ
+plain_reply now p f = cond (eqb p.0.0 1) (up_reply now p.1 p.0.2)
+    (cond (eqb p.0.0 2) (chal_reply now p.1 p.0.2 f)
+      (cond (eqb p.0.0 3) (chal_err now p.1 p.0.1) (out false now p.0.1 true p.1)))

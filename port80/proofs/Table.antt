@@ -1,0 +1,497 @@
+-- The table: places, the connection closed for another, new ones, the sweep.
+from RattleGenerated.Prelude use ThisTarget
+mod Table ⦃this_target : ThisTarget⦄ where
+use Rattle.port80.crate.needs as needs
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, ℕ, Bool, [], ◌∷◌, ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌+◌, ◌&&◌, ◌||◌, inl, inr, refl, Some, None, Option, pos, true, false, length, eqb, cond, ⊤
+from RattleIntegers.Integer use ℤ, positive_part, ◌≤ℤ◌
+from native.List use get_elem?, get_or, set, replicate, length-map, length-set, map-set, set-set, get_or-set_same, length-append
+from std.List use map
+from std.Path use sym, ◌∙◌, ap, subst
+from RattleStatements.Proofs.OwnCalls use own_steps
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.port80.contracts use Conn-Value
+from Rattle.port80.crate.invariants use cm, Cool, Due, Swept, Best
+from Rattle.port80.specs use Pn, Phase, head, Live, free, live, place, phase_of, Calm, Every, Unheld, Oldest, Eldest, Evicted, Run, origin, onward, Step, tried, joined, ejected, moved, watched, closed, evicted, Within, Evicting,
+    AcceptCall, Accepted, Close, Moves, still, Turned, Turning, Over, later, next
+from Rattle.port80.crate.proofs.Base use atleast3, lt-or-ge, below-succ, at-map, past-map, get-set-same, get-set-other, get-some-lt, every-set, every-push, every-at, every-of
+from Rattle.port80.crate.proofs.Conn use later-le
+
+-- ---- A place ----
+
+pub place-live : (k : Conn-Value) → ¬ (k.tag ≡ 0) → cm k ≡ live k.fd k.until k.born (phase_of k.tag k.head k.more k.out k.n)
+place-live k h = let E : eqb k.tag 0 ≡ false = grind (h) in rw (E) refl
+
+pub place-free : (k : Conn-Value) → k.tag ≡ 0 → cm k ≡ free
+place-free k h = rw (h) refl
+
+free-live : {fd u b : ℕ} {p : Phase} → free ≡ live fd u b p → ⊥
+free-live h = grind (h)
+
+live-same : {f u b f2 u2 b2 : ℕ} {p p2 : Phase} → live f u b p ≡ live f2 u2 b2 p2 → (f ≡ f2) × (b ≡ b2)
+live-same h = (grind (h), grind (h))
+
+place-inv : (k : Conn-Value) {fd u b : ℕ} {p : Phase} → cm k ≡ live fd u b p → (¬ (k.tag ≡ 0)) × (k.fd ≡ fd) × (k.born ≡ b)
+place-inv k h =
+    let N : ¬ (k.tag ≡ 0) = λ z. free-live (sym (place-free k z) ∙ h) in
+    let L = live-same (sym (place-live k N) ∙ h) in
+    (N, L.0, L.1)
+
+set-free : (l : List Conn-Value) (i : ℕ) (k : Conn-Value) → k.tag ≡ 0 → map cm (set l i k) ≡ set (map cm l) i free
+set-free l i k h = map-set cm l i k ∙ ap (set (map cm l) i) (place-free k h)
+
+calm-free : (k : Conn-Value) → k.tag ≡ 0 → Calm k.tag k.state k.head
+calm-free k h o = absurd (grind (h, o))
+
+due-free : (k : Conn-Value) (t : ℕ) → k.tag ≡ 0 → k.until < t → k.tag ≡ 0
+due-free k t h _ = h
+
+-- ---- Looking through it ----
+
+pub holds-loop-i-preserved {𝓁} : needs.holds-loop-i-preserved-goal {𝓁}
+holds-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     λ j u b p lt e. elim (below-succ j k.loop-i.i (omega (lt, k.i.is))) [
+         inl a ↦ inv.1 j u b p a e
+       | inr q ↦
+           let v = k.element-conns.value in
+           let F = place-inv v (sym (at-map k.args.conns.now k.loop-i.i v cm free k.element-conns.is) ∙ rw (q) at e) in
+           elim k.not-then-tag-ne0.branch [ inl x ↦ F.0 x.if-tag-ne0.is | inr x ↦ x.if-fd-fd.is F.1 ]
+       ])
+
+pub holds-returns {𝓁} : needs.holds-returns-goal {𝓁}
+holds-returns k =
+    let inv = k.loop-i.invariant in
+    λ _ j u b p e. elim (lt-or-ge j k.loop-i.i) [
+        inl a ↦ inv.1 j u b p a e
+      | inr a ↦ free-live (sym (past-map k.args.conns.now j cm free (grind (a, k.loop-i-test.is, k.len.ensures.value))) ∙ e)
+      ]
+
+pub vacancy-returns-then-tag-eq0 {𝓁} : needs.vacancy-returns-then-tag-eq0-goal {𝓁}
+vacancy-returns-then-tag-eq0 k =
+    let v = k.element-conns.value in
+    (grind (k.loop-i-test.is, k.len.ensures.value), at-map k.args.conns.now k.loop-i.i v cm free k.element-conns.is ∙ place-free v k.if-tag-eq0.is)
+
+-- ---- Closing the oldest ----
+
+lt-map : {l : List Conn-Value} {i fd u b : ℕ} {p : Phase} → get_or (map cm l) i free ≡ live fd u b p → i < length l
+lt-map {l = l} {i = i} e = elim (lt-or-ge i (length l)) [ inl a ↦ a | inr a ↦ absurd (free-live (sym (past-map l i cm free a) ∙ e)) ]
+
+pub evict-in_bounds-value {𝓁} : needs.evict-in_bounds-value-goal {𝓁}
+evict-in_bounds-value k =
+    let E = (rw k.in-Some.is at k.oldest.ensures).value in
+    rw (k.deref-fd.ensures.value) (lt-map (rw (k.as_slice.ensures.value) at E.4))
+
+pub evict-in_bounds-value-2 {𝓁} : needs.evict-in_bounds-value-2-goal {𝓁}
+evict-in_bounds-value-2 k =
+    let E = (rw k.in-Some.is at k.oldest.ensures).value in
+    rw (k.deref_mut.ensures.before) (lt-map (rw (k.as_slice.ensures.value) at E.4))
+
+eldest-of : {l : List Conn-Value} {i : ℕ} {v : Conn-Value} → Eldest (map cm l) i → get_elem? l i ≡ Some v
+    → (get_or (map cm l) i free ≡ live v.fd v.until v.born (phase_of v.tag v.head v.more v.out v.n)) × Oldest v.born (map cm l)
+eldest-of {l = l} {i = i} {v = v} E g =
+    let G = at-map l i v cm free g in
+    let F = place-inv v (sym G ∙ E.4) in
+    (G ∙ place-live v F.0, rw (sym F.2) at E.5)
+
+pub evict-close-always {𝓁} : needs.evict-close-always-goal {𝓁}
+evict-close-always k =
+    let E = rw (k.as_slice.ensures.value) at (rw k.in-Some.is at k.oldest.ensures).value in
+    let X = eldest-of E (rw (k.deref-fd.ensures.value) at k.element-value.is) in
+    own_steps λ _ e. (_, _, _, _, _, X.0, X.1, e)
+
+pub evict-returns {𝓁} : needs.evict-returns-goal {𝓁}
+evict-returns k = elim k.match-oldest.branch [
+    inl b ↦ rw (b.value-is, b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain, refl); place = tt; due = λ t h. h }; io = inl (refl, refl) })
+  | inr b ↦
+      let E = rw (k.as_slice.ensures.value) at (rw b.in-Some.is at k.oldest.ensures).value in
+      let X = eldest-of E (rw (b.deref-fd.ensures.value) at b.element-value.is) in
+      let i = b.in-Some.field-0 in
+      let K = b.vacant-deref_mut.result in
+      let Z = b.vacant-deref_mut.ensures.value in
+      let DM = b.deref_mut.ensures in
+      let l = k.args.conns.old in
+      let C : k.args.conns.new ≡ set l i K = sym DM.after ∙ b.end-value ∙ ap (λ m. set m i K) DM.before in
+      let L : i < length l = lt-map E.4 in
+      let S = set-free l i K Z in
+      rw (b.value-is, b.io-is, C) (record {
+        plain = record { value = (every-set l i K k.requires.plain (calm-free K Z), length-set l i K);
+          place = (rw (length-set l i K) L, rw (S) (get_or-set_same (map cm l) i free free (rw (length-map l cm) L)));
+          due = λ t h. every-set l i K h (due-free K t Z) };
+        io = inr (_, _, _, _, _, X.0, X.1, b.close.ensures.io.0, S) })
+  ]
+
+-- ---- The oldest ----
+
+is-none-of : {o : Option ℕ} {b : Bool} → b ≡ elim o [ Some _ ↦ false | None ↦ true ] → b ≡ true → o ≡ None
+is-none-of {o = None} e f = refl
+is-none-of {o = Some x} e f = absurd (grind (e, f))
+
+pub best-new : (l : List Conn-Value) (i n : ℕ) (best : Option ℕ) (low : ℕ) (v : Conn-Value) → n ≡ i + 1 → get_elem? l i ≡ Some v → ¬ (v.tag ≡ 0)
+    → (best ≡ None) ⊎ (v.born < low) → Best l i best low → Best l n (Some i) v.born
+best-new l i n best low v N g T W B =
+    let G = at-map l i v cm free g in
+    (v.fd, v.until, phase_of v.tag v.head v.more v.out v.n, G ∙ place-live v T, λ j fd2 u2 b2 p2 lt e. elim (below-succ j i (grind (lt, N))) [
+        inr q ↦ let F = place-inv v (sym G ∙ rw (q) at e) in grind (F.2)
+      | inl a ↦ go best W B j fd2 u2 b2 p2 a e
+      ])
+  where
+    go : (o : Option ℕ) → (o ≡ None) ⊎ (v.born < low) → Best l i o low → (j fd2 u2 b2 : ℕ) (p2 : Phase) → j < i
+        → get_or (map cm l) j free ≡ live fd2 u2 b2 p2 → v.born ≤ b2
+    go None w b j fd2 u2 b2 p2 a e = absurd (b j fd2 u2 b2 p2 a e)
+    go (Some o) (inl w) b j fd2 u2 b2 p2 a e = absurd (grind (w))
+    go (Some o) (inr w) b j fd2 u2 b2 p2 a e = grind (b.4 j fd2 u2 b2 p2 a e, w)
+
+pub best-old : (l : List Conn-Value) (i n : ℕ) (best : Option ℕ) (low : ℕ) (v : Conn-Value) → n ≡ i + 1 → get_elem? l i ≡ Some v
+    → (v.tag ≡ 0) ⊎ ((¬ (best ≡ None)) × (low ≤ v.born)) → Best l i best low → Best l n best low
+best-old l i n None low v N g W B = λ j fd u b p lt e. elim (below-succ j i (grind (lt, N))) [
+      inl a ↦ B j fd u b p a e
+    | inr q ↦ elim W [ inl z ↦ (place-inv v (sym (at-map l i v cm free g) ∙ rw (q) at e)).0 z | inr z ↦ z.0 refl ]
+    ]
+best-old l i n (Some o) low v N g W B = (B.0, B.1, B.2, B.3, λ j fd u b p lt e. elim (below-succ j i (grind (lt, N))) [
+      inl a ↦ B.4 j fd u b p a e
+    | inr q ↦
+        let F = place-inv v (sym (at-map l i v cm free g) ∙ rw (q) at e) in
+        elim W [ inl z ↦ absurd (F.0 z) | inr z ↦ grind (z.1, F.2) ]
+    ])
+
+pub best-done : (l : List Conn-Value) (i : ℕ) (best : Option ℕ) (low : ℕ) → length l ≤ i → Best l i best low
+    → elim best [ Some o ↦ Eldest (map cm l) o | None ↦ ⊤ ]
+best-done l i None low h B = tt
+best-done l i (Some o) low h B = (B.0, B.1, low, B.2, B.3, λ j fd u b p e. elim (lt-or-ge j i) [
+      inl a ↦ B.4 j fd u b p a e
+    | inr a ↦ absurd (free-live (sym (past-map l j cm free (grind (a, h))) ∙ e)) ])
+
+pub oldest-loop-i-init {𝓁} : needs.oldest-loop-i-init-goal {𝓁}
+oldest-loop-i-init k = (grind, λ j fd u b p lt e. absurd (grind (lt)))
+
+pub oldest-loop-i-preserved {𝓁} : needs.oldest-loop-i-preserved-goal {𝓁}
+oldest-loop-i-preserved k =
+    let I = k.loop-i.invariant in
+    let v = k.element-conns.value in
+    let l = k.args.conns.now in
+    let i = k.loop-i.i in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value), elim k.after-if-tag-ne0.branch [
+        inl b ↦ rw (b.best-is, b.low-is) (best-new l i k.i.result k.loop-i.best k.loop-i.low v k.i.is k.element-conns.is b.if-tag-ne0.is
+          (elim b.after-if-is_none.branch [ inl c ↦ inl (is-none-of b.is_none.ensures.value c.if-is_none.is) | inr c ↦ inr c.if-born-low.is ]) I.1)
+      | inr b ↦ rw (b.best-is, b.low-is) (best-old l i k.i.result k.loop-i.best k.loop-i.low v k.i.is k.element-conns.is
+          (elim b.not-then-tag-ne0.branch [
+              inl c ↦ inl c.if-tag-ne0.is
+            | inr c ↦ inr (λ e. absurd (grind (c.is_none.ensures.value, c.if-is_none.is, e)), c.if-born-low.is) ]) I.1)
+      ])
+
+pub oldest-returns {𝓁} : needs.oldest-returns-goal {𝓁}
+oldest-returns k = best-done k.args.conns.now k.loop-i.i k.loop-i.best k.loop-i.low (grind (k.loop-i-test.is, k.len.ensures.value)) k.loop-i.invariant.1
+
+-- ---- Runs ----
+
+pub run-one : {c : Pn} {d s ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange}
+    → Step c d s ep w t n a w2 t2 n2 now → Run c d s ep w t n a w2 t2 n2 now
+run-one st = onward _ _ _ _ _ _ _ _ origin st
+
+pub run-trans : {c : Pn} {d s ep t n t1 n1 : ℕ} {w w1 : List Live} {a b : List Exchange} {w2 : List Live} {t2 n2 : ℕ} {e : List Exchange}
+    → Run c d s ep w t n a w1 t1 n1 b → Run c d s ep w1 t1 n1 b w2 t2 n2 e → Run c d s ep w t n a w2 t2 n2 e
+run-trans r origin = r
+run-trans r (onward w3 t3 n3 x w4 t4 n4 y q st) = onward w3 t3 n3 x w4 t4 n4 y (run-trans r q) st
+
+pub run-to : {c : Pn} {d s ep t n t1 n1 : ℕ} {w w1 w2 : List Live} {a b : List Exchange} → w1 ≡ w2
+    → Run c d s ep w t n a w1 t1 n1 b → Run c d s ep w t n a w2 t1 n1 b
+run-to e r = rw (sym e) r
+
+pub within-trans : {c : Pn} {d s ep t n t1 n1 : ℕ} {w w1 : List Live} {a b now : List Exchange}
+    → Run c d s ep w t n a w1 t1 n1 b → Within c d s ep w1 t1 n1 b now → Within c d s ep w t n a now
+within-trans r x = (x.0, x.1, x.2, x.3, run-trans r x.4, x.5)
+
+pub within-step : {c : Pn} {d s ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange}
+    → Step c d s ep w t n a w2 t2 n2 now → Within c d s ep w t n a now
+within-step st = (_, _, _, _, run-one st, inl refl)
+
+evicted-run : {c : Pn} {d s ep t n : ℕ} {l l2 : List Conn-Value} {a now : List Exchange}
+    → ((now ≡ a) × (l2 ≡ l)) ⊎ Evicted (map cm l) a (map cm l2) now → Run c d s ep (map cm l) t n a (map cm l2) t n now
+evicted-run (inl x) = rw (x.0, x.1) origin
+evicted-run (inr x) = rw (x.8) (run-one (evicted _ _ _ _ _ _ _ _ _ _ x.5 x.6 x.7))
+
+evicting-within : {c : Pn} {d s ep t n : ℕ} {w : List Live} {a now : List Exchange} → Evicting w a now → Within c d s ep w t n a now
+evicting-within x = within-step (evicted _ _ _ _ _ _ _ _ _ _ x.5 x.6 x.7)
+
+-- ---- A new connection ----
+
+pub admit-spare-always {𝓁} : needs.admit-spare-always-goal {𝓁}
+admit-spare-always k = own_steps λ _ e c d. evicting-within e
+
+pub admit-returns-in-None {𝓁} : needs.admit-returns-in-None-goal {𝓁}
+admit-returns-in-None k =
+    let P = k.spare.ensures.plain in
+    rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t }; io = λ c d. evicted-run k.spare.ensures.io })
+
+pub admit-accept4_no_address-r-always {𝓁} : needs.admit-accept4_no_address-r-always-goal {𝓁}
+admit-accept4_no_address-r-always k = own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (within-step (tried _ _ _ _ _ e))
+
+pub admit-evict-e-always {𝓁} : needs.admit-evict-e-always-goal {𝓁}
+admit-evict-e-always k = own_steps λ _ e c d.
+    within-trans (run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0))) (evicting-within e)
+
+pub admit-returns-then-r-eq {𝓁} : needs.admit-returns-then-r-eq-goal {𝓁}
+admit-returns-then-r-eq k =
+    let P = k.spare.ensures.plain in
+    let Q = k.evict-e.ensures.plain in
+    record { plain = record { value = (Q.value.0, Q.value.1 ∙ P.value.1); due = λ h. Q.due k.args.t (P.due k.args.t h) };
+      io = λ c d. run-trans (run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0))) (evicted-run k.evict-e.ensures.io) }
+
+pub admit-returns-then-r-gt {𝓁} : needs.admit-returns-then-r-gt-goal {𝓁}
+admit-returns-then-r-gt k =
+    let P = k.spare.ensures.plain in
+    rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t };
+      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0)) })
+
+pub admit-returns-then-holds {𝓁} : needs.admit-returns-then-holds-goal {𝓁}
+admit-returns-then-holds k =
+    let P = k.spare.ensures.plain in
+    rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t };
+      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0)) })
+
+accepted-of : {s fd : ℕ} {a b : List Exchange} (it : AcceptCall s a b) (r : ℤ) → r ≡ it.call.result → pos 3 ≤ℤ r → fd ≡ positive_part r → ¬ (fd ≡ s)
+    → Accepted s fd a b
+accepted-of it r g h f n = (it, sym g ∙ (atleast3 r h).0 ∙ ap pos (sym f), rw (f) (atleast3 r h).1, n)
+
+pub admit-epoll_ctl_add-always {𝓁} : needs.admit-epoll_ctl_add-always-goal {𝓁}
+admit-epoll_ctl_add-always k =
+    let A = k.accept4_no_address-r.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (_, _, _, _, origin, inr (inr (_, _, _, U, AC, e)))
+
+pub admit-close-always {𝓁} : needs.admit-close-always-goal {𝓁}
+admit-close-always k =
+    let A = k.accept4_no_address-r.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (within-step (ejected _ _ _ _ _ _ _ _ _ U AC k.epoll_ctl_add.ensures.io.0 e))
+
+pub admit-returns-then-epoll_ctl_add-ne0 {𝓁} : needs.admit-returns-then-epoll_ctl_add-ne0-goal {𝓁}
+admit-returns-then-epoll_ctl_add-ne0 k =
+    let P = k.spare.ensures.plain in
+    let A = k.accept4_no_address-r.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t };
+      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (ejected _ _ _ _ _ _ _ _ _ U AC k.epoll_ctl_add.ensures.io.0 k.close.ensures.io.0)) })
+
+pub admit-returns {𝓁} : needs.admit-returns-goal {𝓁}
+admit-returns k =
+    let P = k.spare.ensures.plain in
+    let F = (rw k.in-Some.is at P.place) in
+    let A = k.accept4_no_address-r.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let l = k.borrow-spare.new in
+    let i = k.in-Some.field-0 in
+    let K = k.newborn-deref_mut.result in
+    let NB = k.newborn-deref_mut.ensures.value in
+    let DM = k.deref_mut.ensures in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let C : k.args.conns.new ≡ set l i K = sym DM.after ∙ k.end-value ∙ ap (λ m. set m i K) DM.before in
+    let CM : cm K ≡ live k.fd.result (later k.args.t 10) k.args.n (head [] false) = rw (NB.0, NB.1, NB.2, NB.3, NB.4, NB.5) refl in
+    let W : set (map cm l) i (live k.fd.result (later k.args.t 10) k.args.n (head [] false)) ≡ map cm k.args.conns.new =
+      ap (set (map cm l) i) (sym CM) ∙ sym (map-set cm l i K) ∙ ap (map cm) (sym C) in
+    let CK : Calm K.tag K.state K.head = λ _. (NB.6 ∙ ap Rattle.http.specs.rstate (sym NB.4), rw (NB.4) refl) in
+    let DK : K.until < k.args.t → K.tag ≡ 0 = λ h. absurd (grind (rw (NB.2) at h, later-le k.args.t 10)) in
+    record { plain = record { value = (rw (C) (every-set l i K P.value.0 CK), ap length C ∙ length-set l i K ∙ P.value.1);
+        due = λ h. rw (C) (every-set l i K (P.due k.args.t h) DK) };
+      io = λ c d. let J = joined _ _ _ i _ _ _ _ _ F.1 (rw (length-map l cm) F.0) U AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+        rw (k.next.ensures.value) (run-to W (run-trans (evicted-run k.spare.ensures.io) (run-one J))) }
+
+-- ---- An event for a place ----
+
+pub touch-returns-then-i-len {𝓁} : needs.touch-returns-then-i-len-goal {𝓁}
+touch-returns-then-i-len k = rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); due = λ h. h }; io = λ s n. origin })
+
+pub touch-returns-then-tag-eq0 {𝓁} : needs.touch-returns-then-tag-eq0-goal {𝓁}
+touch-returns-then-tag-eq0 k = rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); due = λ h. h }; io = λ s n. origin })
+
+same-elem : (l : List Conn-Value) (i : ℕ) {v v2 : Conn-Value} → get_elem? l i ≡ Some v → get_elem? l i ≡ Some v2 → v ≡ v2
+same-elem l i a b = grind (sym a ∙ b)
+
+pub touch-turn-w-requires {𝓁} : needs.touch-turn-w-requires-goal {𝓁}
+touch-turn-w-requires k =
+    let E3 : get_elem? k.args.conns.old k.args.i ≡ Some k.element-value-3.value = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let V = same-elem k.args.conns.old k.args.i (rw (k.deref.ensures.value) at k.element-value.is) E3 in
+    record { plain = (rw (V) at k.if-tag-eq0.is, every-at _ _ _ k.requires.plain E3); io = tt }
+
+live-at : (l : List Conn-Value) (i : ℕ) (v : Conn-Value) → get_elem? l i ≡ Some v → ¬ (v.tag ≡ 0)
+    → get_or (map cm l) i free ≡ live v.fd v.until v.born (phase_of v.tag v.head v.more v.out v.n)
+live-at l i v g T = at-map l i v cm free g ∙ place-live v T
+
+pub touch-turn-w-always {𝓁} : needs.touch-turn-w-always-goal {𝓁}
+touch-turn-w-always k =
+    let E3 : get_elem? k.args.conns.old k.args.i ≡ Some k.element-value-3.value = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let V = same-elem k.args.conns.old k.args.i (rw (k.deref.ensures.value) at k.element-value.is) E3 in
+    let G = live-at k.args.conns.old k.args.i k.element-value-3.value E3 (rw (V) at k.if-tag-eq0.is) in
+    own_steps λ _ e s n. (_, _, _, _, origin, inr (inl (_, _, _, _, _, G, e)))
+
+-- The moves of the connection at i, then its close when it is over.
+ended-run : {c : Pn} {d s ep t n i fd u b : ℕ} {p : Phase} {w : List Live} {a mid : List Exchange}
+    → get_or w i free ≡ live fd u b p → i < length w
+    → (E : (m : List Exchange) × (u1 : ℕ) × (p1 : Phase) × Moves c d t fd a u p m u1 p1 × Over t fd m u1 p1 mid)
+    → (now : List Exchange) → Close fd mid now → Run c d s ep w t n a (set w i free) t n now
+ended-run {i = i} {w = w} G L E now cl =
+    let S1 = moved _ _ _ i _ _ _ _ _ _ _ _ G E.3 in
+    let S2 = closed _ _ _ i _ _ _ _ _ _ _ (get_or-set_same w i _ free L) E.4 cl in
+    run-to (set-set w i _ free) (run-trans (run-one S1) (run-one S2))
+
+pub touch-close-always {𝓁} : needs.touch-close-always-goal {𝓁}
+touch-close-always k =
+    let E3 : get_elem? k.args.conns.old k.args.i ≡ Some k.element-value-3.value = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let V = same-elem k.args.conns.old k.args.i (rw (k.deref.ensures.value) at k.element-value.is) E3 in
+    let F = ap (λ v. v.fd) (same-elem k.args.conns.old k.args.i (rw (k.deref-fd.ensures.value) at k.element-value-2.is) E3) in
+    let G = live-at k.args.conns.old k.args.i k.element-value-3.value E3 (rw (V) at k.if-tag-eq0.is) in
+    let L : k.args.i < length (map cm k.args.conns.old) = rw (length-map k.args.conns.old cm) (get-some-lt _ _ _ E3) in
+    let T = k.turn-w.ensures.io.0 k.if-w-eq0.is in
+    own_steps λ _ e s n. (_, _, _, _, ended-run G L T _ (rw (F) at e), inl refl)
+
+pub touch-returns-then-w-eq0 {𝓁} : needs.touch-returns-then-w-eq0-goal {𝓁}
+touch-returns-then-w-eq0 k =
+    let E3 : get_elem? k.args.conns.old k.args.i ≡ Some k.element-value-3.value = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let V = same-elem k.args.conns.old k.args.i (rw (k.deref.ensures.value) at k.element-value.is) E3 in
+    let F = ap (λ v. v.fd) (same-elem k.args.conns.old k.args.i (rw (k.deref-fd.ensures.value) at k.element-value-2.is) E3) in
+    let G = live-at k.args.conns.old k.args.i k.element-value-3.value E3 (rw (V) at k.if-tag-eq0.is) in
+    let L : k.args.i < length (map cm k.args.conns.old) = rw (length-map k.args.conns.old cm) (get-some-lt _ _ _ E3) in
+    let T = k.turn-w.ensures.io.0 k.if-w-eq0.is in
+    let l = k.args.conns.old in
+    let i = k.args.i in
+    let K = k.vacant-deref_mut.result in
+    let Z = k.vacant-deref_mut.ensures.value in
+    let C1 : k.borrow-deref_mut.new ≡ set l i k.borrow-turn.new = sym k.deref_mut.ensures.after ∙ k.end-value ∙ ap (λ m. set m i k.borrow-turn.new) k.deref_mut.ensures.before in
+    let DM = k.deref_mut-then-w-eq0.ensures in
+    let C : k.args.conns.new ≡ set l i K = sym DM.after ∙ k.end-value-2 ∙ ap (λ m. set m i K) (DM.before ∙ C1) ∙ set-set l i _ K in
+    record { plain = record { value = rw (C) (every-set l i K k.requires.plain (calm-free K Z), length-set l i K);
+        due = λ h. rw (C) (every-set l i K h (due-free K k.args.t Z)) };
+      io = λ s n. run-to (sym (set-free l i K Z) ∙ ap (map cm) (sym C)) (ended-run G L T _ (rw (F) at k.close.ensures.io.0)) }
+
+turned-run : {c : Pn} {d s ep t n i : ℕ} {l l2 : List Conn-Value} {v v2 : Conn-Value} {a now : List Exchange}
+    → get_elem? l i ≡ Some v → ¬ (v.tag ≡ 0) → l2 ≡ set l i v2 → (v2.fd ≡ v.fd) × (v2.born ≡ v.born) × (¬ (v2.tag ≡ 0))
+    → Moves c d t v.fd a v.until (phase_of v.tag v.head v.more v.out v.n) now v2.until (phase_of v2.tag v2.head v2.more v2.out v2.n)
+    → Run c d s ep (map cm l) t n a (map cm l2) t n now
+turned-run {i = i} {l = l} {v = v} {v2 = v2} g T C S M =
+    let W : cm v2 ≡ live v.fd v2.until v.born (phase_of v2.tag v2.head v2.more v2.out v2.n) = place-live v2 S.2 ∙ rw (S.0, S.1) refl in
+    run-to (ap (set (map cm l) i) (sym W) ∙ sym (map-set cm l i v2) ∙ ap (map cm) (sym C)) (run-one (moved _ _ _ i _ _ _ _ _ _ _ _ (live-at l i v g T) M))
+
+pub touch-epoll_ctl_mod-always {𝓁} : needs.touch-epoll_ctl_mod-always-goal {𝓁}
+touch-epoll_ctl_mod-always k =
+    let E3 : get_elem? k.args.conns.old k.args.i ≡ Some k.element-value-3.value = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let V = same-elem k.args.conns.old k.args.i (rw (k.deref.ensures.value) at k.element-value.is) E3 in
+    let T = k.turn-w.ensures.io.1 k.if-w-eq0.is in
+    let X = k.turn-w.ensures.plain.value in
+    own_steps λ _ e s n. within-trans (turned-run {v2 = k.borrow-turn.new} E3 (rw (V) at k.if-tag-eq0.is) refl (X.0, X.1, X.2) T) (within-step (watched _ _ _ _ _ _ _ e))
+
+pub touch-returns {𝓁} : needs.touch-returns-goal {𝓁}
+touch-returns k =
+    let E3 : get_elem? k.args.conns.old k.args.i ≡ Some k.element-value-3.value = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let V = same-elem k.args.conns.old k.args.i (rw (k.deref.ensures.value) at k.element-value.is) E3 in
+    let T = k.turn-w.ensures.io.1 k.if-w-eq0.is in
+    let X = k.turn-w.ensures.plain.value in
+    let l = k.args.conns.old in
+    let i = k.args.i in
+    let N = k.borrow-turn.new in
+    let C : k.args.conns.new ≡ set l i N =
+      k.end-conns ∙ sym k.deref_mut.ensures.after ∙ k.end-value ∙ ap (λ m. set m i N) k.deref_mut.ensures.before in
+    record { plain = record { value = rw (C) (every-set l i N k.requires.plain (k.turn-w.ensures.plain.calm k.if-w-eq0.is), length-set l i N);
+        due = λ h. rw (C) (every-set l i N h (λ u. elim X.3 [
+            inl y ↦ absurd (rw (V) at k.if-tag-eq0.is (every-at _ _ _ h E3 (rw (y) at u)))
+          | inr y ↦ absurd (grind (u, y)) ])) };
+      io = λ s n. let R = turned-run {s = s} {ep = k.args.ep} {n = n} E3 (rw (V) at k.if-tag-eq0.is) C (X.0, X.1, X.2) T in
+        elim k.if-w-ge2.branch [
+            inl b ↦ rw (b.io-is) (run-trans R (run-one (watched _ _ _ _ _ _ _ b.epoll_ctl_mod.ensures.io.0)))
+          | inr b ↦ rw (b.io-is) R ] }
+
+-- ---- The deadlines ----
+
+pub sweep-loop-i-init {𝓁} : needs.sweep-loop-i-init-goal {𝓁}
+sweep-loop-i-init k = (λ c d s ep n. origin, k.requires.plain, refl, λ j v lt. absurd (grind (lt)))
+
+expired-run : {c : Pn} {d s ep t n i : ℕ} {l : List Conn-Value} {v : Conn-Value} {a now : List Exchange}
+    → get_elem? l i ≡ Some v → ¬ (v.tag ≡ 0) → v.until ≤ t → Close v.fd a now → Run c d s ep (map cm l) t n a (set (map cm l) i free) t n now
+expired-run {i = i} {l = l} {v = v} g T u cl = run-one (closed _ _ _ i _ _ _ _ _ _ _ (live-at l i v g T) (inl (refl, inl u)) cl)
+
+pub sweep-close-always {𝓁} : needs.sweep-close-always-goal {𝓁}
+sweep-close-always k =
+    let I = k.loop-i.invariant in
+    let E : get_elem? k.loop-i.conns k.loop-i.i ≡ Some k.element-value.value = rw (k.deref.ensures.value) at k.element-value.is in
+    let V2 = same-elem k.loop-i.conns k.loop-i.i (rw (k.deref-then-tag-ne0.ensures.value) at k.element-value-2.is) E in
+    let V3 = same-elem k.loop-i.conns k.loop-i.i (rw (k.deref-fd.ensures.value) at k.element-value-3.is) E in
+    own_steps λ _ e c d s ep n. (_, _, _, _, run-trans (I.0 c d s ep n) (expired-run E k.if-tag-ne0.is (rw (V2) at k.if-until-t.is) (rw (V3) at e)), inl refl)
+
+swept-one : (l : List Conn-Value) (i n t : ℕ) (e : Conn-Value) → n ≡ i + 1 → Swept i l t → i < length l → (e.until < t → e.tag ≡ 0) → Swept n (set l i e) t
+swept-one l i n t e N S L G j v lt g u = elim (below-succ j i (grind (lt, N))) [
+    inl a ↦ S j v a (sym (get-set-other l i j e (λ q. absurd (grind (a, q)))) ∙ g) u
+  | inr q ↦
+      let V : e ≡ v = same-elem (set l i e) i (get-set-same l i e L) (rw (q) at g) in
+      rw (sym V) (G (rw (V) u))
+  ]
+
+swept-same : (l : List Conn-Value) (i n t : ℕ) (e : Conn-Value) → n ≡ i + 1 → Swept i l t → get_elem? l i ≡ Some e → (e.until < t → e.tag ≡ 0) → Swept n l t
+swept-same l i n t e N S E G j v lt g u = elim (below-succ j i (grind (lt, N))) [
+    inl a ↦ S j v a g u
+  | inr q ↦
+      let V : e ≡ v = same-elem l i E (rw (q) at g) in
+      rw (sym V) (G (rw (V) u))
+  ]
+
+pub sweep-loop-i-preserved {𝓁} : needs.sweep-loop-i-preserved-goal {𝓁}
+sweep-loop-i-preserved k =
+    let I = k.loop-i.invariant in
+    let E : get_elem? k.loop-i.conns k.loop-i.i ≡ Some k.element-value.value = rw (k.deref.ensures.value) at k.element-value.is in
+    let l = k.loop-i.conns in
+    let i = k.loop-i.i in
+    elim k.after-if-tag-ne0.branch [
+        inl b ↦
+          let V2 = same-elem k.loop-i.conns k.loop-i.i (rw (b.deref-then-tag-ne0.ensures.value) at b.element-value-2.is) E in
+          let V3 = same-elem k.loop-i.conns k.loop-i.i (rw (b.deref-fd.ensures.value) at b.element-value-3.is) E in
+          let K = b.vacant-deref_mut.result in
+          let Z = b.vacant-deref_mut.ensures.value in
+          let DM = b.deref_mut.ensures in
+          let C : k.after-if-tag-ne0.conns ≡ set l i K = b.conns-is ∙ sym DM.after ∙ b.end-value ∙ ap (λ m. set m i K) DM.before in
+          rw (C, b.io-is) (λ c d s ep n. run-to (sym (set-free l i K Z))
+              (run-trans (I.0 c d s ep n) (expired-run E b.if-tag-ne0.is (rw (V2) at b.if-until-t.is) (rw (V3) at b.close.ensures.io.0))),
+            every-set l i K I.1 (calm-free K Z), length-set l i K ∙ I.2,
+            swept-one l i _ _ K k.i.is I.3 (get-some-lt _ _ _ E) (due-free K _ Z))
+      | inr b ↦ rw (b.conns-is, b.io-is) (I.0, I.1, I.2, swept-same l i _ _ _ k.i.is I.3 E (λ u. elim b.not-then-tag-ne0.branch [
+            inl c ↦ c.if-tag-ne0.is
+          | inr c ↦
+              let V2 = same-elem k.loop-i.conns k.loop-i.i (rw (c.deref-then-tag-ne0.ensures.value) at c.element-value-2.is) E in
+              absurd (grind (rw (V2) at c.if-until-t.is, u)) ]))
+      ]
+
+pub sweep-returns {𝓁} : needs.sweep-returns-goal {𝓁}
+sweep-returns k =
+    let I = k.loop-i.invariant in
+    rw (k.end-conns) (record { plain = record { value = (I.1, I.2);
+        due = every-of k.loop-i.conns (λ j v g u. I.3 j v (grind (get-some-lt k.loop-i.conns j v g, k.loop-i-test.is, k.len.ensures.value)) g u) };
+      io = I.0 })
+
+-- ---- An empty table ----
+
+snoc-free : (n : ℕ) → replicate n free ++ [ free ] ≡ replicate (suc n) free
+unfolding native.List.replicate
+snoc-free zero = refl
+snoc-free (suc n) = ap (λ z. free ∷ z) (snoc-free n)
+
+map-snoc : (l : List Conn-Value) (k : Conn-Value) → map cm (l ++ [ k ]) ≡ map cm l ++ [ cm k ]
+map-snoc [] k = refl
+map-snoc (x ∷ l) k = ap (λ z. cm x ∷ z) (map-snoc l k)
+
+pub table-loop-conns-init {𝓁} : needs.table-loop-conns-init-goal {𝓁}
+unfolding replicate Every
+table-loop-conns-init k = rw (k.new-conns.ensures.value) (refl, tt, grind)
+
+pub table-loop-conns-preserved {𝓁} : needs.table-loop-conns-preserved-goal {𝓁}
+table-loop-conns-preserved k =
+    let I = k.loop-conns.invariant in
+    let Z = k.vacant.ensures.value in
+    let l = k.loop-conns.conns in
+    let LL : length (l ++ [ k.vacant.result ]) ≡ suc (length l) = grind (length-append l [ k.vacant.result ]) in
+    rw (k.push.ensures.value) (map-snoc l k.vacant.result ∙ rw (I.0, place-free k.vacant.result Z, LL) (snoc-free (length l)),
+      every-push l k.vacant.result I.1 (calm-free k.vacant.result Z), rw (LL) (grind (k.loop-conns-test.is, k.len.ensures.value)))

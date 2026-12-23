@@ -156,6 +156,22 @@ try:
 finally:
     srv.kill(); srv.wait()
 
+# The lines of plain HTTP (PORT80-PLAN.md R16) change nothing here.
+conf("http_port 8081\nroot /srv/site\nacme_webroot /srv/acme\nhttp_connections 16\nlocation /docs /srv/ddocs\n"
+     "host a.example.com\nroot /srv/a\n")
+srv = subprocess.Popen([BIN])
+try:
+    for h, p, want in [(b"localhost", b"/", b"default index\n"), (b"a.example.com", b"/a.txt", b"a file\n"), (b"localhost", b"/docs/x.txt", b"default docs x\n")]:
+        r = ask(get(h, p))
+        check("plain HTTP lines: %s %s" % (h.decode(), p.decode()), code(r) == b"200" and body_of(r) == want, head_of(r))
+    r = ask(get(b"localhost", b"/.well-known/acme-challenge/" + b"a" * 43))
+    check("plain HTTP lines: no challenge over HTTPS", code(r) == b"404", head_of(r))
+    s = socket.socket()
+    check("plain HTTP lines: tlsweb does not listen on http_port", s.connect_ex(("127.0.0.1", 8081)) != 0)
+    s.close()
+finally:
+    srv.kill(); srv.wait()
+
 # No cap (H18): 40 host sites of 12 names and a wildcard each, 100 locations; the last ones answer.
 for i in range(40): os.makedirs("/srv/h/%d" % i, exist_ok=True)
 write("/srv/h/39/index.html", b"h39\n")
@@ -216,5 +232,12 @@ refused("default root missing", "host a.example.com\nroot /srv/a\n", 0, "root is
 refused("root twice in a site", base + "host a.example.com\nroot /srv/a\nroot /srv/b\n", 4, "directive given twice")
 refused("prefix twice in a site", base + "host a.example.com\nroot /srv/a\nlocation /d /srv/adocs\nlocation /d /srv/ddocs\n", 5, "location: prefix given twice")
 refused("unknown directive in a site", base + "host a.example.com\nroot /srv/a\nlisten 80\n", 4, "unknown directive")
+for name, good, bad, why in [("http_port", "8081", ["0", "65536", "x", "80 81", ""], "one port, 1 to 65535"),
+                             ("acme_webroot", "/srv/acme", ["srv/acme", "/srv/../acme", "/srv/.acme", "/srv//acme", ""], "the folder is an absolute path of plain names"),
+                             ("http_connections", "512", ["15", "4097", "-1", "many", "16 17", ""], "one number, 16 to 4096")]:
+    for b in bad: refused("%s %s" % (name, b), base + name + " " + b + "\n", 2, name + ": " + why)
+    refused(name + " twice", base + (name + " " + good + "\n") * 2, 3, name + ": given twice")
+    refused(name + " in a site", base + "host a.example.com\nroot /srv/a\n" + name + " " + good + "\n", 4, name + ": before the first host line")
+refused("http_port 8443", base + "http_port 8443\n", 2, "http_port: 8443 is the port tlsweb listens on")
 os.remove("/config/rattle.conf")
 sys.exit(fail)

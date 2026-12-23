@@ -1,0 +1,127 @@
+-- Small facts the proofs share: what a call's answer says, buffers, lists.
+from RattleGenerated.Prelude use ThisTarget
+mod Base ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌+◌, ◌-◌, inl, inr, refl, Some, None, Option, pos, true, false, length, eqb, cond, Ok, Err, Result
+from RattleIntegers.Integer use negsuc, positive_part, ℤ, ◌≤ℤ◌
+from Rattle.std.types use io-Errno
+from native.List use get_elem?, get_or, set, take, drop, replicate, length-append
+from std.List use map
+from std.Path use sym, ◌∙◌, ap
+from Rattle.std.specs.Lemmas.Io use take-drop
+from Rattle.std.specs.System.Io use StartsWith, bytes_read, decode, Exchange, Reads, Writes, count_of
+from Rattle.std.specs.System.Linux use AreFilled
+from Rattle.http.specs use chop
+from Rattle.port80.specs use Every
+
+abbrev failure : ℕ → Result ℕ io-Errno
+failure m = Err (record { field-0 = m })
+
+pub positive : (z : ℤ) (n : ℕ) → decode Ok failure z ≡ Ok n → z ≡ pos n
+positive (pos k) n h = grind
+positive (negsuc _) _ h = absurd (grind)
+
+pub nonneg : (z : ℤ) → pos 0 ≤ℤ z → z ≡ pos (positive_part z)
+nonneg (pos k) h = refl
+nonneg (negsuc n) h = absurd omega
+
+pub atleast3 : (z : ℤ) → pos 3 ≤ℤ z → (z ≡ pos (positive_part z)) × (3 ≤ positive_part z)
+atleast3 (pos k) h = (refl, omega)
+atleast3 (negsuc n) h = absurd omega
+
+pub got-bytes : {f size : ℕ} {prev next : List Exchange} {buf : List ℕ} (r : Reads f size prev next) → StartsWith buf r.call
+    → (n : ℕ) → r.call.result ≡ pos n → (count_of r.call ≡ n) × (bytes_read r.call ≡ take n buf)
+got-bytes r start n is =
+    let count : count_of r.call ≡ n = ap (λ (z : ℤ). count_of (record r.call { result = z })) is in
+    (count, grind (start, count))
+
+-- The same read, its size named otherwise; the call is the same term.
+abbrev pub resize : {f m n : ℕ} {prev next : List Exchange} → (r : Reads f m prev next) → m ≡ n → Reads f n prev next
+resize {f} r e = record { call = r.call; is_next = r.is_next; name = r.name; arguments = r.arguments ∙ ap (λ x. f ∷ x ∷ []) e;
+    not_empty = rw (← e) r.not_empty; at_most = rw (← e) r.at_most; has_bytes = r.has_bytes }
+
+pub zcount : (z : ℤ) (e : io-Errno) → decode Ok failure z ≡ Err e → elim z [ pos count ↦ count | _ ↦ 0 ] ≡ 0
+zcount (pos k) e h = absurd (grind (h))
+zcount (negsuc n) e h = refl
+
+pub wcount : {f : ℕ} {bytes : List ℕ} {a b : List Exchange} (w : Writes f bytes a b) (n : ℕ) → w.call.result ≡ pos n → count_of w.call ≡ n
+wcount w n is = ap (λ (z : ℤ). count_of (record w.call { result = z })) is
+
+-- A buffer after a call: what the call gave, over what it held.
+pub filled-buf : (z : List ℕ) (c : Exchange) (b : List ℕ) → AreFilled ((z, b) ∷ []) c.received
+    → b ≡ get_or c.received 0 [] ++ drop (length (get_or c.received 0 [])) z
+filled-buf z c b A = sym (take-drop (length (get_or c.received 0 [])) b) ∙ rw (A.0.1, A.1.0) refl
+
+pub none-left : (l : List ℕ) → length l ≤ 0 → l ≡ []
+none-left [] e = refl
+none-left (y ∷ l) e = absurd (grind (e))
+
+pub take-len : (l r : List ℕ) → take (length l) (l ++ r) ≡ l
+take-len [] r = grind
+take-len (x ∷ l) r = grind (take-len l r)
+
+pub chop-snoc : (l : List ℕ) (x : ℕ) → chop (l ++ [ x ]) ≡ l
+chop-snoc l x = grind (length-append, take-len l [ x ])
+
+-- ---- Lists ----
+
+pub lt-or-ge : (j i : ℕ) → (j < i) ⊎ (i ≤ j)
+lt-or-ge j zero = inr (grind)
+lt-or-ge zero (suc i) = inl (grind)
+lt-or-ge (suc j) (suc i) = elim (lt-or-ge j i) [ inl a ↦ inl (grind (a)) | inr a ↦ inr (grind (a)) ]
+
+pub below-succ : (j i : ℕ) → j < suc i → (j < i) ⊎ (j ≡ i)
+below-succ zero zero h = inr refl
+below-succ zero (suc i) h = inl (grind)
+below-succ (suc j) zero h = absurd (grind (h))
+below-succ (suc j) (suc i) h = elim (below-succ j i (grind (h))) [ inl a ↦ inl (grind (a)) | inr e ↦ inr (ap suc e) ]
+
+pub at-map : {A B : Type 0} (l : List A) (n : ℕ) (v : A) (f : A → B) (e : B) → get_elem? l n ≡ Some v → get_or (map f l) n e ≡ f v
+at-map [] n v f e h = absurd (grind (h))
+at-map (x ∷ r) zero v f e h = grind (h)
+at-map (x ∷ r) (suc n) v f e h = at-map r n v f e (grind (h))
+
+pub past-map : {A B : Type 0} (l : List A) (n : ℕ) (f : A → B) (e : B) → length l ≤ n → get_or (map f l) n e ≡ e
+past-map [] n f e h = refl
+past-map (x ∷ r) zero f e h = absurd (grind (h))
+past-map (x ∷ r) (suc n) f e h = past-map r n f e (grind (h))
+
+pub get-set-same : {A : Type 0} (l : List A) (i : ℕ) (a : A) → i < length l → get_elem? (set l i a) i ≡ Some a
+get-set-same [] i a h = absurd (grind (h))
+get-set-same (x ∷ r) zero a h = refl
+get-set-same (x ∷ r) (suc i) a h = get-set-same r i a (grind (h))
+
+pub get-set-other : {A : Type 0} (l : List A) (i j : ℕ) (a : A) → ¬ (j ≡ i) → get_elem? (set l i a) j ≡ get_elem? l j
+get-set-other [] i j a h = refl
+get-set-other (x ∷ r) zero zero a h = absurd (h refl)
+get-set-other (x ∷ r) zero (suc j) a h = refl
+get-set-other (x ∷ r) (suc i) zero a h = refl
+get-set-other (x ∷ r) (suc i) (suc j) a h = get-set-other r i j a (λ e. h (grind (e)))
+
+pub get-some-lt : {A : Type 0} (l : List A) (j : ℕ) (v : A) → get_elem? l j ≡ Some v → j < length l
+get-some-lt [] j v h = absurd (grind (h))
+get-some-lt (x ∷ r) zero v h = grind
+get-some-lt (x ∷ r) (suc j) v h = grind (get-some-lt r j v (grind (h)))
+
+pub every-set : {A : Type 0} {P : A → Type 0} (l : List A) (i : ℕ) (a : A) → Every P l → P a → Every P (set l i a)
+unfolding Every
+every-set [] i a E p = tt
+every-set (x ∷ l) zero a E p = (p, E.1)
+every-set (x ∷ l) (suc i) a E p = (E.0, every-set l i a E.1 p)
+
+pub every-push : {A : Type 0} {P : A → Type 0} (l : List A) (a : A) → Every P l → P a → Every P (l ++ [ a ])
+unfolding Every
+every-push [] a E p = (p, tt)
+every-push (x ∷ l) a E p = (E.0, every-push l a E.1 p)
+
+pub every-at : {A : Type 0} {P : A → Type 0} (l : List A) (i : ℕ) (v : A) → Every P l → get_elem? l i ≡ Some v → P v
+unfolding Every
+every-at [] i v E h = absurd (grind (h))
+every-at {P = P} (x ∷ l) zero v E h = let q : x ≡ v = grind (h) in rw (sym q) E.0
+every-at (x ∷ l) (suc i) v E h = every-at l i v E.1 (grind (h))
+
+pub every-of : {A : Type 0} {P : A → Type 0} (l : List A) → ((j : ℕ) (v : A) → get_elem? l j ≡ Some v → P v) → Every P l
+unfolding Every
+every-of [] f = tt
+every-of (x ∷ r) f = (f zero x refl, every-of r (λ j v g. f (suc j) v g))
