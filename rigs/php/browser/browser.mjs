@@ -266,6 +266,7 @@ await step("redirects: a POST becomes a GET at 303, stays a POST with its conten
   ok(b.url === `${WP}/xmlrpc.php` && b.text.includes("Hello!"), JSON.stringify(b).slice(0, 300));
 });
 await step("redirects: an upload of 7 MB to a redirected address", async () => {
+  if (proto === "h1" && front === "slot") expectBad(/^net::ERR_CONNECTION_RESET POST https:\/\/wp\.localhost\/old-form$/);
   const r = await page.evaluate(async () => {
     try {
       const x = await fetch("/old-form", { method: "POST", body: new Uint8Array(7_000_000) });

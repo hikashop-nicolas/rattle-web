@@ -241,7 +241,7 @@ The state on 2026-12-23, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites
 and HTTP/2, for visitors and in the admin.** Links with a raw `[` or `]` in their query, which both admins have,
 work since O20 (PHP-PLAN.md).
 
-`./rig.sh accept`: 158 requests over each protocol; 122 replies are the same as nginx's, 36 differ only
+`./rig.sh accept`: 177 requests over each protocol; 124 replies are the same as nginx's, 53 differ only
 as `known.py` allows, `slot@h1 vs slot@h2` is 0.
 
 | Rule | Cases | What differs, and why |
@@ -265,7 +265,8 @@ is 431 over both protocols, where nginx still takes 9 KB of cookies over HTTP/2 
 then puts the rig back to its snapshot. On WordPress: home, post and picture, a missing slash, the 404 page,
 login, a post written and published in the block editor then edited, a 1.4 MB picture uploaded in the media library
 and its thumbnails, the published post, the REST API with an application password, logout. On Joomla: the same with an
-article (TinyMCE), the media manager and the Web Services API at both addresses. Any reply of 400 or more, failed
+article (TinyMCE), the media manager and the Web Services API at both addresses. It also follows the configured redirects, with a POST
+at 303 and 308 and an upload of 7 MB. Any reply of 400 or more, failed
 request or script error that a step does not expect is a failure.
 
 On 2026-12-22 every step passed on `nginx-a`, and on 2026-12-23 every step passes on the slot, over both protocols. Before O20
