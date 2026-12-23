@@ -97,7 +97,7 @@ exist only for these local throwaway sites. Nothing prints them, and `compare.py
 
 ## The requests (cases.py)
 
-158 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
+177 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
 (one stream per connection, ALPN `h2` required), with a cookie jar per site (cookies sent to
 every path of the site):
 
@@ -106,6 +106,8 @@ every path of the site):
   dot segments, PATH_INFO (`/index.php/...`), a query string with encoded characters;
 - redirects: `?p=ID` to the permalink, a missing trailing slash (by WordPress, and by the front
   for a directory such as `/wp-admin`), `/index.php` to `/` in Joomla, admin pages to login;
+- configured redirects, the same in `nginx/conf.d/` and `slot/php.conf`: `www` to the main name, a whole old name to one page, old posts,
+  folders and scripts, with and without a query, POSTs at 303 and 308, and their neighbours, which go to the CMS;
 - 404s through the CMS (unknown pages, a missing upload) and from the front (a missing `.php`);
 - what must stay hidden: draft, scheduled and protected posts by URL, by id and by REST;
   the password form, then the form POST and the unlocked post;
@@ -227,6 +229,7 @@ The two nginx files in `nginx/conf.d/`, said in `rattle.conf` (docs/config.md):
 | `location / { try_files $uri $uri/ /index.php?$args; }` | `front / /index.php` |
 | Joomla's `location /api/ { try_files ... /api/index.php?$args; }` | `front /api /api/index.php` |
 | the `location ~ [^/]\.php(/\|$)` block | `php /run/fpm/php-fpm.sock` |
+| `location = /old { return 301 /new; }`, a `server` with one `return` | `redirect /old 301 /new`, a `host` without `root` and `redirect /* 301 https://NAME/*` |
 | nothing: nginx runs a `.php` wherever it lies | `static /wp-content/uploads`, `static /images`: never PHP in an upload folder |
 
 `server_port 443` is the port in the sites' addresses. The default site (`localhost`) has an empty folder as its
@@ -246,7 +249,8 @@ as `known.py` allows, `slot@h1 vs slot@h2` is 0.
 | `file-headers` | 23 | tlsweb's files have `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`; nginx sends neither (STATIC-PLAN.md D6) |
 | `css-charset`, `html-charset` | 17 | `; charset=utf-8` on text files (STATIC-PLAN.md D6) |
 | `not-modified` | 4 | a 304 has `Cache-Control` and no `Last-Modified`, which is optional there (RFC 9110 15.4.5) |
-| `own-pages` | 6 | the server's own 301, 404 and 416: `text/plain` and `no-store` |
+| `own-pages` | 7 | the server's own 301, 404 and 416: `text/plain` and `no-store` |
+| `moved-pages` | 16 | the server's own short page of a configured redirect: `text/plain` (REDIRECTS-PLAN.md R13) |
 | `dot-segments` | 1 | `/wp-includes/../readme.html` is a 404 (settled; browsers resolve dot segments themselves) |
 | `static-prefix-404` | 1 | a missing file in an upload folder is the server's own short 404, not the theme's page (PHP-PLAN.md D5) |
 | `server-software` | 1 | WordPress's permalink settings page: see "Needed by the applications" |
@@ -274,7 +278,7 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 
 | Need | WordPress | Joomla |
 |---|---|---|
-| Redirects: `www`, old addresses, and port 80 to HTTPS (tlsweb listens on one port, TLS only) | yes | yes |
+| Port 80 to HTTPS (tlsweb listens on one port, TLS only; `www` and old addresses are `redirect` lines) | yes | yes |
 | Access rules: refuse `xmlrpc.php`, `readme.html`, `wp-content/debug.log`; limit the admin by address | usual advice | `htaccess.txt`, `cli/`, `administrator/logs/` |
 | Extra or other headers: a long `Cache-Control` for versioned files (`?ver=`), CSP | each file is asked again, and answered 304, on every page | the same |
 | Compression (gzip or br) of files and pages | the block editor's scripts and styles are large | the same |
@@ -302,6 +306,8 @@ worker, the same 8 PHP-FPM workers have two cores, the client one; 8 requests at
 
 PHP decides the time of a WordPress page, so both fronts give the same within 3 %; tlsweb uses about 4 to 5 times nginx's CPU
 to send it. The CPU figures include the warm-up's requests, so they are a little high, for both alike.
+
+`bench/redirects.sh OLD_TLSWEB NEW_TLSWEB` measures what `redirect` lines cost, in the same way; the results are in REDIRECTS-PLAN.md.
 
 ## Limits
 

@@ -350,6 +350,25 @@ What a client sees when it uploads 1 MiB or 20 MiB to a redirected address, and 
 
 So a redirect behaves as the 413 does. Browsers speak HTTP/2 here. O11 has the remedy for the rest.
 
+## Cost
+
+2026-12-23, on the demos box (4 cores), one round of `rigs/php/bench/redirects.sh`: one core for the server, another for the client, 10 connections (HTTP/2: 10 streams each), 4 s
+a line, TLS_AES_128_GCM_SHA256, no failed request. Requests per second, and the server's CPU per request; the first two are means of three, taken in turn:
+
+| | HTTP/1.1 | HTTP/2 |
+|---|---|---|
+| main, a 1 KB file | 9,460 (130 µs) | 15,445 (80 µs) |
+| this branch, no `redirect` line, the same file | 9,444 (129 µs) | 15,492 (80 µs) |
+| 10 lines, the file | 9,099 (136 µs) | 14,410 (85 µs) |
+| 10 lines, an address the last line redirects | 22,731 (54 µs) | 55,550 (22 µs) |
+| 10 lines, a file of a site without any | 9,110 (134 µs) | 15,348 (82 µs) |
+| 1,000 lines, the file | 7,200 (171 µs) | 13,630 (91 µs) |
+| 1,000 lines, an address the last line redirects | 16,077 (76 µs) | 31,412 (40 µs) |
+| 1,000 lines, a file of a site without any | 8,980 (133 µs) | 15,912 (79 µs) |
+
+Without a `redirect` line there is no difference beyond the noise (the three runs of one build differ by up to 10 %). Ten lines cost nothing that shows. A thousand
+cost each request of that site 10 to 40 µs of CPU, and nothing to the other sites; a redirect itself is cheaper than a file.
+
 ## Progress
 
 - 2026-12-23: plan drafted.
@@ -358,3 +377,5 @@ So a redirect behaves as the 413 does. Browsers speak HTTP/2 here. O11 has the r
   of a file with redirects has its `Brief` made twice (R18: measured); a request whose stream the client already reset is dropped before its redirect is computed.
 - 2026-12-23: phase 5: the folder 301 keeps its query. `site_req` gives the request line under an empty name after the fields, and `folder_loc` takes the query from
   there, or from `:path` over HTTP/2.
+- 2026-12-23: phase 4: controls for every rule and headline, conformance rows, the rig. nginx's `return` and our `redirect` agree on all 16 redirected requests and on their two
+  neighbours, over both protocols, and Chromium follows them on both servers, a POST at 303 and 308 and a 7 MB upload included. Cost measured, see above.
