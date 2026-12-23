@@ -48,6 +48,7 @@ redirect /* 301 https://a.example.com/*
 | `host` | one or more host names | Starts a site; any number of sites and names. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above. A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port. A wildcard is `*.` then such a name, and stands for exactly one label in its place. Names are compared without case, and each is given once in the file (a wildcard too). `localhost` and `rattle-web.example.com` belong to the default site unless a host site is given one: then that site serves it. |
 | `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 | `redirect` | an old address, a code, a new address | Any number, in any order, in the default site or a `host` site: see [Redirects](#redirects). |
+| `header` | an optional address, a field's name and its value | Any number, in any order, in the default site or a `host` site: see [Extra fields](#extra-fields-on-replies). |
 
 One line is about the whole server, at most once and before the first `host` line:
 
@@ -68,8 +69,6 @@ sites. A file without a `host` line serves exactly as before.
 
 The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
 config. Certificates are read only at start: renew them outside (certbot, lego), then restart the server.
-
-Reserved for later, refused today with "not supported yet": `header` (`header NAME VALUE`).
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
@@ -158,6 +157,56 @@ deny /* 198.51.100.7 192.0.2.0/24
 Refusals at start: `allow and deny: the address is an absolute path without a query, /* only at its end`, `allow and deny: who is all, an IPv4 address or a range like 203.0.113.0/24`,
 `allow and deny: the range has bits set after its prefix`, `allow and deny: tlsweb listens on IPv4 only, so an IPv6 address never comes`, `allow: all stands alone`,
 `deny: to refuse everybody, give the address alone`, and `allow and deny: address given twice in a site` for two lines of the kind where the most specific one decides.
+
+## Extra fields on replies
+
+`header [WHERE] NAME VALUE` adds a field to a site's replies (ACCESS-PLAN.md).
+
+```
+header X-Frame-Options SAMEORIGIN
+header X-Content-Type-Options nosniff
+header Referrer-Policy strict-origin-when-cross-origin
+header Strict-Transport-Security max-age=31536000
+header /wp-content/* Cache-Control max-age=2592000
+header *.svg Content-Security-Policy script-src 'none'
+```
+
+- **`WHERE`** is an address of the site (`/page`), a folder and all that is in it (`/wp-content/*`), or the last extension of the address asked for
+  (`*.svg`, which also takes `.SVG`). Without it the line is for the whole site.
+- **The value** is the rest of the line, up to its end: printable ASCII, spaces and tabs. `#` and quotes are part of it.
+- **Lines with different names add up.** For one name, one line counts: the address itself, else the extension, else the longest folder, else the
+  whole site. The order of the lines does not matter.
+- **On which replies**: all those of the site, files, PHP's, redirects, 403, 404 and 502. Not on a request that is refused before the site's lines are
+  read: a malformed one, a name that is not served (421), an address with `..` or a dotfile.
+- **When PHP sends the field itself, PHP's stays** and the line does nothing on that reply. The application knows its page better.
+- **A line never repeats or changes a field the server sends already**, with two exceptions:
+  - `Cache-Control` on a file (200, 206, 304) takes the line's value in place of `no-cache`. PHP's replies, errors and redirects keep theirs: a visitor's
+    page must not end up in a cache because of a folder's line.
+  - `Strict-Transport-Security` takes the line's value in place of `max-age=86400`, on every reply. It is for the whole site only, and one that PHP sends
+    is left out.
+
+**Caching for WordPress and Joomla.** Without a line the browser asks again for each file, and gets a short 304. These lines let it keep them, for 30 days
+here; both add the version to the address of their own scripts and styles, so an update is seen at once. A picture replaced under the same name is not,
+until the time is over.
+
+```
+# WordPress
+header /wp-content/* Cache-Control max-age=2592000
+header /wp-includes/* Cache-Control max-age=2592000
+# Joomla
+header /media/* Cache-Control max-age=2592000
+header /images/* Cache-Control max-age=2592000
+```
+
+**Try a long `Strict-Transport-Security` with a short time first.** Browsers keep it, with `includeSubDomains` for every name below the site's, and it
+cannot be taken back before its time.
+
+Refused at start, because these fields describe the message or belong to the server: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`,
+`TE`, `Trailer`, `Upgrade`, `Content-Length`, `Content-Type`, `Content-Encoding`, `Content-Range`, `Accept-Ranges`, `Vary`, `ETag`, `Last-Modified`, `Date`, `Location`, `Allow`,
+`Status`, `Set-Cookie`, `WWW-Authenticate` and all that begin with `X-Accel-`. Also refused: `X-Content-Type-Options` with another value than `nosniff`, a
+name given twice for the same place, and more than 8192 bytes of fields in a site (each counts its name, its value and 8).
+
+A site with one of these lines takes the longer road for its files, as one with a `redirect` does.
 
 ## Plain HTTP (PORT80-PLAN.md)
 

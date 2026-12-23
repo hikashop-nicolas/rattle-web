@@ -45,6 +45,9 @@ from Rattle.tlsweb.specs.Php use Slot
 from Rattle.tlsweb.specs.Plan use Dec, decide
 pub from Rattle.http.specs.Plan use Brief, brief, h2_brief, mine, ask, block
 pub from Rattle.http.specs.Prep use own_reply, own_resp
+from Rattle.http.specs.Extra use Hd
+pub from Rattle.http.specs.Dress use dressed, worn_resp, worn_head, worn_served
+from Rattle.tlsweb.specs.Plan use lines_of
 from Rattle.http.specs use head_m, get_m, options_m
 
 -- ---- The records the client sends (RFC 8446 5.1) ----
@@ -288,6 +291,13 @@ fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1,
 abbrev pub fnext : Src → ℕ → Src
 fnext src n = (src.0, src.1 + n, src.2 - n, src.3, src.4, src.5, src.6)
 
+-- The same for a site with header lines, hs those that the reply carries (ACCESS-PLAN.md H2, H3).
+abbrev pub whead : List Hd → Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × Bool
+whead hs site t r inf = worn_head hs t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
+
+abbrev pub wsrc : List Hd → Site → Req → Info → ℕ → Src
+wsrc hs site r inf t = (r.0, (whead hs site t r inf).1, (whead hs site t r inf).2, inf.1, inf.2, inf.3, r.4)
+
 -- HTTP/2 (D7): the reply to the waiting request w (stream, path, HEAD, fields) at clock reading t, as a
 -- Resp with the first position and count of the file to send, and the source of its pieces.
 abbrev pub hresp : Site → ℕ → Wq → Info → Resp × ℕ × ℕ
@@ -373,6 +383,13 @@ early site who b = early_in site.4.0 who b
 -- Request head on a connection with ClientHello record rec is b, for a site with PHP, several index names, redirects, or allow or deny lines.
 abbrev pub Briefed : Site → List ℕ → List ℕ → Brief → Type 0
 Briefed site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
+
+-- The header lines that the reply to b carries, b being the request as the lookups see it (ACCESS-PLAN.md H2).
+abbrev pub worn : Site → Option Brief → List Hd
+worn site o = elim o [ None ↦ [] | Some b ↦ lines_of (block site.4.0 b.4) b ]
+
+abbrev pub worn1 : Site → List ℕ → List ℕ → List Hd
+worn1 site rec head = worn site (brief (cview site rec) site.3 head)
 
 -- The same, no redirect is for it, and its client may have what it asks for: only such a request is looked up, or goes to PHP.
 abbrev pub Mine : Site → List ℕ → List ℕ → List ℕ → Brief → Type 0
@@ -531,9 +548,12 @@ abbrev pub Settled2 : Site → List ℕ → Wq → List Exchange → List Exchan
 Settled2 site who w a now inf d = (b : Brief) × (loc ks : List ℕ) × Mine2 site who w b × Asked site b a now ks inf
     × (asks site b ks ≡ None) × (d ≡ goes2 site who loc b ks)
 
+abbrev pub worn2 : Site → Wq → List Hd
+worn2 site w = worn site (h2_brief site.3 w.3 w.4)
+
 -- The reply with the file at p that the lookups chose, and the source of its pieces, as hresp and hsrc.
 abbrev pub presp : Site → ℕ → Wq → List ℕ → Info → Resp × ℕ × ℕ
-presp site t w p inf = site_resp t w.2 w.3 p (tsl (sway site w.4 p).1) (tname (sway site w.4 p).1) (sinf (sway site w.4 p).2 inf)
+presp site t w p inf = worn_resp (worn2 site w) t w.2 w.3 p (tsl (sway site w.4 p).1) (tname (sway site w.4 p).1) (sinf (sway site w.4 p).2 inf)
 
 abbrev pub psrc : Site → ℕ → Wq → List ℕ → Info → Src
 psrc site t w p inf = (p, (presp site t w p inf).1, (presp site t w p inf).2, inf.1, inf.2, inf.3, w.4)
@@ -581,7 +601,7 @@ pub data Hstep (g : C) : List Exchange → Hup → List Exchange → Act → Hup
   -- It failed before the head, maybe at an end of file: the server's own reply n (502, 503, 504).
   hfail : (prev mid now : List Exchange) (s f : ℕ) (u v : Slot) (w : List ℕ) (x y : Note) (t n : ℕ)
     → (mid ≡ prev) ⊎ Deaf f prev mid → Ticked mid now t
-    → Hstep g prev (s, (f, false, u), w, false, x) now (qown t s (own_resp t u.5.0 n) no_src) (s, (f, false, v), [], true, y)
+    → Hstep g prev (s, (f, false, u), w, false, x) now (qown t s (own_resp t u.5.0 n u.5.3) no_src) (s, (f, false, v), [], true, y)
   -- It failed after the head: RST_STREAM INTERNAL_ERROR, never END_STREAM.
   hcut : (prev now : List Exchange) (s f : ℕ) (hd : Bool) (u v : Slot) (w : List ℕ) (x y : Note)
     → (now ≡ prev) ⊎ Deaf f prev now
@@ -611,7 +631,7 @@ pub data Pm (site : Site) (who : List ℕ) (g : C) : List Exchange → Ph → Li
   -- A redirect of its site (REDIRECTS-PLAN.md R7), or 403 (ACCESS-PLAN.md A5): the clock is the only call.
   mmoved : (prev now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t : ℕ) (b : Brief) (m : ℕ × List ℕ)
     → Briefed2 site w b → early site who b ≡ Some m → Ticked prev now t
-    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (early_resp t w.2 m.0 m.1) no_src) (r, q)
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (early_resp t w.2 m.0 m.1 (worn2 site w)) no_src) (r, q)
   -- After its lookups (D7, D8): a file,
   mfile : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
     → Settled2 site who w prev mid inf e → e.0 ≡ 0 → Ticked mid now t
@@ -619,11 +639,11 @@ pub data Pm (site : Site) (who : List ℕ) (g : C) : List Exchange → Ph → Li
   -- or the http crate's reply (204 to OPTIONS, else 405),
   mserved : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ) (b : Brief)
     → Settled2 site who w prev mid inf e → e.0 ≡ 2 → Mine2 site who w b → Ticked mid now t
-    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (h2_resp t (cond (options_m b.0) 2 5) false) no_src) (r, q)
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (dressed false (worn2 site w) (h2_resp t (cond (options_m b.0) 2 5) false)) no_src) (r, q)
   -- or the server's own (404, 403, 500, 411, 413),
   mown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
     → Settled2 site who w prev mid inf e → e.0 ≡ 3 → Ticked mid now t
-    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t e.2.1 e.1) no_src) (r, q)
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t e.2.1 e.1 (worn2 site w)) no_src) (r, q)
   -- or 502 when no socket could be made, 503 when it waited too long (D28), 500 for a decision that is none of these,
   -- 411 for content of unknown length past 16384 bytes (D14, O13).
   mdown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t k : ℕ)
@@ -631,7 +651,7 @@ pub data Pm (site : Site) (who : List ℕ) (g : C) : List Exchange → Ph → Li
       ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled2 site who w prev mid inf e) ⊎ ((k ≡ 500) × (mid ≡ prev) × ((b : Brief) → Briefed2 site w b → ⊥))
       ⊎ ((k ≡ 411) × (mid ≡ prev) × (too_big g w ≡ true))
     → Stays2 site who w → Ticked mid now t
-    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t w.2 k) no_src) (r, q)
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t w.2 k (worn2 site w)) no_src) (r, q)
   -- Its stream was reset while it waited.
   mgone : (now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) → sends g w.0 ≡ false
     → Pm site who g now (r, (w, n) ∷ q) now (qleave w.0) (r, q)
@@ -821,20 +841,20 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchang
   pmoved : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (b : Brief) (m : ℕ × List ℕ)
     → full head ≡ true → Briefed site rec head b → early site fd.1 b ≡ Some m → Ticked prev now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib
-        now (writing (rep rec c s cs ss (early_reply t (not (stays b)) (head_m b.0) m.0 m.1) (stays b) pend no_src) []) ib
+        now (writing (rep rec c s cs ss (early_reply t (not (stays b)) (head_m b.0) m.0 m.1 (worn1 site rec head)) (stays b) pend no_src) []) ib
   -- A request to a site with PHP (PHP-PLAN.md D7): after its lookups, a file as in fanswered,
   pfile : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (r : Req) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 0 → site_req (cview site rec) head ≡ Some r → Ticked mid now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib
-        now (writing (rep rec c s cs ss (fhead site t (at_path e.3 r) inf).0 (fhead site t (at_path e.3 r) inf).3 pend (fsrc site (at_path e.3 r) inf t)) []) ib
+        now (writing (rep rec c s cs ss (whead (worn1 site rec head) site t (at_path e.3 r) inf).0 (whead (worn1 site rec head) site t (at_path e.3 r) inf).3 pend (wsrc (worn1 site rec head) site (at_path e.3 r) inf t)) []) ib
   -- or the http crate's reply (405),
   pserved : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 2 → site_req (cview site rec) head ≡ None → Ticked mid now t
-    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (served (cview site rec) t head) (keep (cview site rec) head) pend no_src) []) ib
+    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (worn_served (worn1 site rec head) (cview site rec) t head) (keep (cview site rec) head) pend no_src) []) ib
   -- or the server's own (404, 403, 500, 411, 413),
   pown : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 3 → Ticked mid now t
-    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (own_reply t (not e.2.0) e.2.1 e.1) e.2.0 pend no_src) []) ib
+    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (own_reply t (not e.2.0) e.2.1 e.1 (worn1 site rec head)) e.2.0 pend no_src) []) ib
   -- or 502 when no socket could be made, 503 when it waited too long for its turn (D28); 500 for a decision
   -- that is none of these.
   pdown : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (b : Brief) (k : ℕ)
@@ -842,7 +862,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchang
     → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled site fd.1 rec head pend prev m1 inf e × Socket m1 mid)
       ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled site fd.1 rec head pend prev mid inf e)
     → Ticked mid now t
-    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (own_reply t true (head_m b.0) k) false pend no_src) []) ib
+    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (own_reply t true (head_m b.0) k (worn1 site rec head)) false pend no_src) []) ib
   -- Or it needs PHP, which has no place for it: it waits as it is.
   pwait : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site fd.1 rec head pend prev now inf e → e.0 ≡ 1
@@ -877,7 +897,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchang
   -- It failed before the head: the server's own reply n (502, 503, 504).
   pfail : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (k : Bool) (pend ib : List ℕ) (up : Up) (t n : ℕ)
     → up.1 ≡ false → Ticked prev mid t → FClose up.0 mid now
-    → Move chain d site fd prev (reading (php rec c s cs ss [] k pend up)) ib now (writing (rep rec c s cs ss (own_reply t true up.2.5.0 n) false pend no_src) []) ib
+    → Move chain d site fd prev (reading (php rec c s cs ss [] k pend up)) ib now (writing (rep rec c s cs ss (own_reply t true up.2.5.0 n up.2.5.3) false pend no_src) []) ib
   -- It failed after the head, or the client's side did: the connection ends with no close_notify, so the
   -- client can tell the reply was cut.
   pcut : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (out : List ℕ) (k : Bool) (pend ib : List ℕ) (up : Up)
@@ -1960,10 +1980,10 @@ To site who rec h e = (b : Brief) × (loc ks pend : List ℕ) × Mine site who r
 -- PHP's (D19 to D24), begun from the state its head gave; or the redirect its site has for it (REDIRECTS-PLAN.md R7),
 -- or the 403 of its allow and deny lines (ACCESS-PLAN.md A5), and then no other.
 abbrev pub PhpAns : Site → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Type 0
-PhpAns site who rec t h a = ((e : Dec) × To site who rec h e × (((e.0 ≡ 2) × (a ≡ served (cview site rec) t h)) ⊎ ((e.0 ≡ 3) × (a ≡ own_reply t (not e.2.0) e.2.1 e.1))
+PhpAns site who rec t h a = ((e : Dec) × To site who rec h e × (((e.0 ≡ 2) × (a ≡ worn_served (worn1 site rec h) (cview site rec) t h)) ⊎ ((e.0 ≡ 3) × (a ≡ own_reply t (not e.2.0) e.2.1 e.1 (worn1 site rec h)))
       ⊎ ((e.0 ≡ 1) × Given e.4 e.2.0 t a)))
-  ⊎ ((b : Brief) × (hd : Bool) × (k : ℕ) × Mine site who rec h b × (a ≡ own_reply t true hd k))
-  ⊎ ((b : Brief) × (m : ℕ × List ℕ) × Briefed site rec h b × (early site who b ≡ Some m) × (a ≡ early_reply t (not (stays b)) (head_m b.0) m.0 m.1))
+  ⊎ ((b : Brief) × (hd : Bool) × (k : ℕ) × Mine site who rec h b × (a ≡ own_reply t true hd k (worn1 site rec h)))
+  ⊎ ((b : Brief) × (m : ℕ × List ℕ) × Briefed site rec h b × (early site who b ≡ Some m) × (a ≡ early_reply t (not (stays b)) (head_m b.0) m.0 m.1 (worn1 site rec h)))
 
 -- A reply a to request h at clock reading t on a connection whose ClientHello record is rec, with n
 -- bytes of a file still to come: the http crate's (no site, or a request the site does not answer),
@@ -1977,7 +1997,7 @@ Ans site who rec t h a n = ((a ≡ served (cview site rec) t h) × (n ≡ 0) × 
   ⊎ ((bs : Bs) × (p : (ℕ × ℕ) × List ℕ) × (a ≡ sink_out t bs) × (n ≡ 0) × (site.0 ≡ 0) × (sink_head h ≡ Some p))
   ⊎ ((n ≡ 0) × PhpAns site who rec t h a)
   ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (e : Dec) × To site who rec h e × (e.0 ≡ 0) × (site_req (cview site rec) h ≡ Some r)
-    × (a ≡ (fhead site t (at_path e.3 r) inf).0 ++ body) × (length body + n ≤ (fhead site t (at_path e.3 r) inf).2))
+    × (a ≡ (whead (worn1 site rec h) site t (at_path e.3 r) inf).0 ++ body) × (length body + n ≤ (whead (worn1 site rec h) site t (at_path e.3 r) inf).2))
 
 -- Replies ys, one to each request of hs, the i-th at the i-th clock reading of ts.
 unfoldable pub Fits : Site → List ℕ → List ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Type 0

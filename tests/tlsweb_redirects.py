@@ -118,7 +118,8 @@ def uploads():
     [t.join() for t in ts]
     check("a silent client is cut after 5 s", 4 <= out["silent"][0] <= 9, out)
     check("a slow one after 30 s", 28 <= out["slow"][0] <= 36, out)
-    check("an endless one after 64 MiB or 30 s", (64 << 20) <= out["endless"][1] <= (80 << 20) or 28 <= out["endless"][0] <= 36, out)
+    # The server counts bytes of the socket, records included: a little less than 64 MiB of content.
+    check("an endless one after 64 MiB or 30 s", (63 << 20) <= out["endless"][1] <= (80 << 20) or 28 <= out["endless"][0] <= 36, out)
 
 C.setup()
 with Server() as srv:

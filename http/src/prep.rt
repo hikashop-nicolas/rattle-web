@@ -3,6 +3,8 @@
 
 use crate::{put, imf, stamp, hsts, ieq};
 use crate::site::{decs, render, front, field, close_field};
+use crate::extra::Hd;
+use crate::dress::dress;
 
 ghost { use Rattle.http.specs.Prep as R };
 ghost { use Rattle.http.specs.Site as S };
@@ -139,11 +141,12 @@ fn passed(k: usize, fs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)>
 
 // The head of PHP's reply: status k, its reason phrase r, the fields it passes, the framing f.
 #[total]
-pub fn php_head(now: u64, keep: bool, k: usize, r: Option<Vec<u8>>, fs: Vec<(Vec<u8>, Vec<u8>)>, f: (u8, usize)) -> Vec<u8>
-    ensures { result ≡ R.php_head now keep k r fs f }
+pub fn php_head(now: u64, keep: bool, k: usize, r: Option<Vec<u8>>, fs: Vec<(Vec<u8>, Vec<u8>)>, f: (u8, usize), hs: &[Hd]) -> Vec<u8>
+    ensures { result ≡ R.php_head now keep k r fs f hs.now }
 {
     let mut all = passed(k, fs);
     own_fields(&mut all, now, keep, f);
+    let all = dress(false, hs, all);
     let c = code3(k);
     match r {
         None => render(&c, reason_txt(k), all.as_slice(), b""),
@@ -200,8 +203,8 @@ pub fn own_text(k: usize) -> Vec<u8>
 }
 
 #[total]
-pub fn own_reply(now: u64, close: bool, hd: bool, k: usize) -> Vec<u8>
-    ensures { result ≡ R.own_reply now close hd k }
+pub fn own_reply(now: u64, close: bool, hd: bool, k: usize, hs: &[Hd]) -> Vec<u8>
+    ensures { result ≡ R.own_reply now close hd k hs.now }
 {
     let t = own_text(k);
     let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -209,14 +212,15 @@ pub fn own_reply(now: u64, close: bool, hd: bool, k: usize) -> Vec<u8>
     field(&mut fs, b"Content-Type", b"text/plain");
     field(&mut fs, b"Content-Length", decs(t.len() as u64).as_slice());
     close_field(&mut fs, close);
+    let fs = dress(false, hs, fs);
     let c = code3(k);
     render(&c, reason_txt(k), fs.as_slice(), if hd { b"" } else { t.as_slice() })
 }
 
 // The same over HTTP/2 (P5): no field about the connection.
 #[total]
-pub fn own_resp(now: u64, hd: bool, k: usize) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
-    ensures { result ≡ R.own_resp now hd k }
+pub fn own_resp(now: u64, hd: bool, k: usize, hs: &[Hd]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
+    ensures { result ≡ R.own_resp now hd k hs.now }
 {
     let t = own_text(k);
     let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -227,13 +231,13 @@ pub fn own_resp(now: u64, hd: bool, k: usize) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>
     c.extend_from_copies(&code3(k));
     let mut why: Vec<u8> = Vec::new();
     why.extend_from_copies(reason_txt(k));
-    (c, why, fs, if hd { Vec::new() } else { t })
+    (c, why, dress(false, hs, fs), if hd { Vec::new() } else { t })
 }
 
 // The same head over HTTP/2 (P5): nothing about framing, the content follows as DATA frames.
 #[total]
-pub fn php_resp(now: u64, k: usize, r: Option<Vec<u8>>, fs: Vec<(Vec<u8>, Vec<u8>)>) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
-    ensures { result ≡ R.php_resp now k r fs }
+pub fn php_resp(now: u64, k: usize, r: Option<Vec<u8>>, fs: Vec<(Vec<u8>, Vec<u8>)>, hs: &[Hd]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
+    ensures { result ≡ R.php_resp now k r fs hs.now }
 {
     let mut all = passed(k, fs);
     own_fields(&mut all, now, true, (0, 0));
@@ -241,7 +245,7 @@ pub fn php_resp(now: u64, k: usize, r: Option<Vec<u8>>, fs: Vec<(Vec<u8>, Vec<u8
     c.extend_from_copies(&code3(k));
     let mut why: Vec<u8> = Vec::new();
     match r { None => why.extend_from_copies(reason_txt(k)), Some(v) => why.extend_from_copies(v.as_slice()) }
-    (c, why, all, Vec::new())
+    (c, why, dress(false, hs, all), Vec::new())
 }
 
 // ---- A configured redirect: status k, Location loc (REDIRECTS-PLAN.md R13) ----
@@ -261,20 +265,21 @@ fn moved_fields(now: u64, k: usize, n: u64, loc: &[u8]) -> Vec<(Vec<u8>, Vec<u8>
 }
 
 #[total]
-pub fn moved_reply(now: u64, close: bool, hd: bool, k: usize, loc: &[u8]) -> Vec<u8>
-    ensures { result ≡ R.moved_reply now close hd k loc.now }
+pub fn moved_reply(now: u64, close: bool, hd: bool, k: usize, loc: &[u8], hs: &[Hd]) -> Vec<u8>
+    ensures { result ≡ R.moved_reply now close hd k loc.now hs.now }
 {
     let t = own_text(k);
     let mut fs = moved_fields(now, k, t.len() as u64, loc);
     close_field(&mut fs, close);
+    let fs = dress(false, hs, fs);
     let c = code3(k);
     render(&c, reason_txt(k), fs.as_slice(), if hd { b"" } else { t.as_slice() })
 }
 
 // The same over HTTP/2: no field about the connection.
 #[total]
-pub fn moved_resp(now: u64, hd: bool, k: usize, loc: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
-    ensures { result ≡ R.moved_resp now hd k loc.now }
+pub fn moved_resp(now: u64, hd: bool, k: usize, loc: &[u8], hs: &[Hd]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
+    ensures { result ≡ R.moved_resp now hd k loc.now hs.now }
 {
     let t = own_text(k);
     let fs = moved_fields(now, k, t.len() as u64, loc);
@@ -282,21 +287,21 @@ pub fn moved_resp(now: u64, hd: bool, k: usize, loc: &[u8]) -> (Vec<u8>, Vec<u8>
     c.extend_from_copies(&code3(k));
     let mut why: Vec<u8> = Vec::new();
     why.extend_from_copies(reason_txt(k));
-    (c, why, fs, if hd { Vec::new() } else { t })
+    (c, why, dress(false, hs, fs), if hd { Vec::new() } else { t })
 }
 
 // ---- A reply that needs no lookup: the 403 of an allow or deny line (ACCESS-PLAN.md A5), else a redirect ----
 
 #[total]
-pub fn early_reply(now: u64, close: bool, hd: bool, k: usize, loc: &[u8]) -> Vec<u8>
-    ensures { result ≡ R.early_reply now close hd k loc.now }
+pub fn early_reply(now: u64, close: bool, hd: bool, k: usize, loc: &[u8], hs: &[Hd]) -> Vec<u8>
+    ensures { result ≡ R.early_reply now close hd k loc.now hs.now }
 {
-    if k == 403 { own_reply(now, close, hd, k) } else { moved_reply(now, close, hd, k, loc) }
+    if k == 403 { own_reply(now, close, hd, k, hs) } else { moved_reply(now, close, hd, k, loc, hs) }
 }
 
 #[total]
-pub fn early_resp(now: u64, hd: bool, k: usize, loc: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
-    ensures { result ≡ R.early_resp now hd k loc.now }
+pub fn early_resp(now: u64, hd: bool, k: usize, loc: &[u8], hs: &[Hd]) -> (Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)
+    ensures { result ≡ R.early_resp now hd k loc.now hs.now }
 {
-    if k == 403 { own_resp(now, hd, k) } else { moved_resp(now, hd, k, loc) }
+    if k == 403 { own_resp(now, hd, k, hs) } else { moved_resp(now, hd, k, loc, hs) }
 }

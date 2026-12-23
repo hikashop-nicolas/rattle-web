@@ -1,0 +1,398 @@
+-- The fields that header lines add to a reply (ACCESS-PLAN.md phase 4): field-once, field-safe, cache-files, php-wins, lines-none,
+-- and which line wins for one name.
+from RattleGenerated.Prelude use [], List, Option, Some, None, Bool, true, false, cond, not, ℕ, eqb, leb, ltb, length, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌, ◌∷◌, ◌++◌, ◌&&◌, ◌||◌, ◌+◌, ◌⊎◌, inl, inr, refl
+from native.List use get_or
+from Rattle.http.specs use render, served, Resp, eq_bytes, ieq, lower, count_named, first_named, fields_wf, token, field_value
+from Rattle.http.specs.Site use low, Info, site_resp, sh_close
+from Rattle.http.specs.Extra use Hd, hd_ok, hds_ok, is_sts, name_free, among, ours
+from Rattle.http.specs.Dress use Fd, about, closer, rank, put, choose, chosen, is_cc, swap, wear, dress, dressed, worn_resp, worn_head, worn_served, ending
+from Rattle.http.crate.proofs.Prep use wf-append, count-append
+from Rattle.http.crate.proofs.Response use eq-sound
+from Prim.Native.Nat use suc, zero
+from std.Path use sym, ap, subst, ◌∙◌
+from text.TextBytes use bytes
+
+-- ---- Names ----
+
+ieq-low : (a n : List ℕ) → ieq a n ≡ eq_bytes (low a) n
+ieq-low [] [] = refl
+ieq-low [] (y ∷ n) = grind
+ieq-low (x ∷ a) [] = grind
+ieq-low (x ∷ a) (y ∷ n) = grind (ieq-low a n)
+
+eq-self : (a : List ℕ) → eq_bytes a a ≡ true
+eq-self [] = grind
+eq-self (x ∷ a) = grind (eq-self a)
+
+-- A line's field is named n exactly when its lower case name is n.
+named : (h : Hd) (n : List ℕ) → hd_ok h ≡ true → ieq h.3 n ≡ eq_bytes h.6 n
+named h n g = rw (ieq-low h.3 n, eq-sound h.6 (low h.3) (grind only (g))) refl
+
+eq-both : (a b n : List ℕ) → eq_bytes a n ≡ true → ieq b a ≡ ieq b n
+eq-both a b n e = rw (eq-sound a n e) refl
+
+-- ---- lines-none ----
+
+-- lines-none: without header lines every reply is byte for byte what it was.
+pub lines-none : (page : Bool) (s : List (List ℕ)) (r : Resp) → dressed page (chosen [] s) r ≡ r
+lines-none page s r = refl
+
+-- The same of a file's reply over both protocols, and of the http crate's.
+pub lines-none-h2 : (now : ℕ) (hd : Bool) (fs : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → worn_resp [] now hd fs q sl name inf ≡ site_resp now hd fs q sl name inf
+lines-none-h2 now hd fs q sl name inf = refl
+
+pub lines-none-h1 : (now : ℕ) (keep hd : Bool) (fs : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → worn_head [] now keep hd fs q sl name inf ≡ (render (ending (sh_close keep inf.0) (site_resp now hd fs q sl name inf).0),
+        (site_resp now hd fs q sl name inf).1, (site_resp now hd fs q sl name inf).2, not (sh_close keep inf.0))
+lines-none-h1 now keep hd fs q sl name inf = refl
+
+pub lines-none-served : (ns : List (List ℕ)) (now : ℕ) (xs : List ℕ) → worn_served [] ns now xs ≡ served ns now xs
+lines-none-served ns now xs = refl
+
+-- ---- One line on a reply ----
+
+swap-count : (n v m : List ℕ) (fs : List Fd) → count_named (swap n v fs) m ≡ count_named fs m
+swap-count n v m [] = refl
+swap-count n v m (f ∷ fs) = grind (swap-count n v m fs)
+
+swap-other : (n v m : List ℕ) (fs : List Fd) → eq_bytes n m ≡ false → first_named (swap n v fs) m ≡ first_named fs m
+swap-other n v m [] e = refl
+swap-other n v m (f ∷ fs) e = go (ieq f.0 n) (ieq f.0 m) refl refl (swap-other n v m fs e)
+  where
+    go : (a b : Bool) → ieq f.0 n ≡ a → ieq f.0 m ≡ b → first_named (swap n v fs) m ≡ first_named fs m
+      → first_named (swap n v (f ∷ fs)) m ≡ first_named (f ∷ fs) m
+    go true true p q R = absurd (grind (e, eq-self n, eq-sound (low f.0) n (sym (ieq-low f.0 n) ∙ p), eq-sound (low f.0) m (sym (ieq-low f.0 m) ∙ q)))
+    go true false p q R = grind only (p, q, R)
+    go false b p q R = grind only (p, q, R)
+
+swap-same : (n v : List ℕ) (fs : List Fd) → 0 < count_named fs n → first_named (swap n v fs) n ≡ Some v
+swap-same n v [] h = absurd (grind (h))
+swap-same n v (f ∷ fs) h = go (ieq f.0 n) refl (swap-same n v fs)
+  where
+    go : (a : Bool) → ieq f.0 n ≡ a → (0 < count_named fs n → first_named (swap n v fs) n ≡ Some v) → first_named (swap n v (f ∷ fs)) n ≡ Some v
+    go true p R = grind only (p)
+    go false p R = grind only (p, R (grind (h, p)))
+
+swap-wf : (n v : List ℕ) (fs : List Fd) → field_value v ≡ true → fields_wf fs ≡ true → fields_wf (swap n v fs) ≡ true
+swap-wf n v [] a b = refl
+swap-wf n v (f ∷ fs) a b = go (ieq f.0 n) refl (swap-wf n v fs a (grind only (b)))
+  where
+    go : (z : Bool) → ieq f.0 n ≡ z → fields_wf (swap n v fs) ≡ true → fields_wf (swap n v (f ∷ fs)) ≡ true
+    go true p R = grind only (p, a, b, R)
+    go false p R = grind only (p, a, b, R)
+
+first-append : (n : List ℕ) (fs gs : List Fd) → first_named (fs ++ gs) n ≡ cond (eqb (count_named fs n) 0) (first_named gs n) (first_named fs n)
+first-append n [] gs = grind
+first-append n (f ∷ fs) gs = grind (first-append n fs gs)
+
+-- The two fields that a line changes instead of adding.
+abbrev pub ruled : List ℕ → Bool
+ruled n = is_cc n || is_sts n
+
+-- wear, one case at a time.
+data Worn (page : Bool) (fs : List Fd) (h : Hd) : Type 0 where
+  kept : wear page fs h ≡ fs → (is_cc h.6 ≡ true) × (page ≡ false) ⊎ (0 < count_named fs h.6) × (ruled h.6 ≡ false) → Worn page fs h
+  changed : wear page fs h ≡ swap h.6 h.4 fs → ruled h.6 ≡ true → (page ≡ true) ⊎ (is_cc h.6 ≡ false) → Worn page fs h
+  added : wear page fs h ≡ fs ++ [ (h.3, h.4) ] → count_named fs h.6 ≡ 0 → ruled h.6 ≡ false → Worn page fs h
+
+worn : (page : Bool) (fs : List Fd) (h : Hd) → Worn page fs h
+worn page fs h = go page (is_cc h.6) (is_sts h.6) (count_named fs h.6) refl refl refl refl
+  where
+    go : (p a b : Bool) (k : ℕ) → page ≡ p → is_cc h.6 ≡ a → is_sts h.6 ≡ b → count_named fs h.6 ≡ k → Worn page fs h
+    go true true b k ep ea eb ek = changed (grind only (ep, ea)) (grind only (ea)) (inl ep)
+    go false true b k ep ea eb ek = kept (grind only (ep, ea)) (inl (ea, ep))
+    go p false true k ep ea eb ek = changed (grind only (ea, eb)) (grind only (eb)) (inr ea)
+    go p false false zero ep ea eb ek = added (grind only (ea, eb, ek)) ek (grind only (ea, eb))
+    go p false false (suc k) ep ea eb ek = kept (grind only (ea, eb, ek)) (inr (rw (ek) (omega), grind only (ea, eb)))
+
+one-count : (h : Hd) (n : List ℕ) → hd_ok h ≡ true → count_named [ (h.3, h.4) ] n ≡ cond (eq_bytes h.6 n) 1 0
+one-count h n g = grind only (named h n g)
+
+one-first : (h : Hd) (n : List ℕ) → hd_ok h ≡ true → first_named [ (h.3, h.4) ] n ≡ cond (eq_bytes h.6 n) (Some h.4) None
+one-first h n g = grind only (named h n g)
+
+-- ---- field-once ----
+
+add-zero : (k : ℕ) → k + 0 ≡ k
+add-zero k = omega
+
+-- How many fields are named n: as many as before, or one where there was none.
+wear-count : (page : Bool) (fs : List Fd) (h : Hd) (n : List ℕ) → hd_ok h ≡ true
+    → (count_named (wear page fs h) n ≡ count_named fs n) ⊎ (count_named fs n ≡ 0) × (count_named (wear page fs h) n ≡ 1) × (eq_bytes h.6 n ≡ true)
+wear-count page fs h n g = go (worn page fs h)
+  where
+    go : Worn page fs h → (count_named (wear page fs h) n ≡ count_named fs n) ⊎ (count_named fs n ≡ 0) × (count_named (wear page fs h) n ≡ 1) × (eq_bytes h.6 n ≡ true)
+    go (kept e _) = inl (rw (e) refl)
+    go (changed e _ _) = inl (rw (e) (swap-count h.6 h.4 n fs))
+    go (added e z _) = more (eq_bytes h.6 n) refl
+      where
+        more : (b : Bool) → eq_bytes h.6 n ≡ b → (count_named (wear page fs h) n ≡ count_named fs n) ⊎ (count_named fs n ≡ 0) × (count_named (wear page fs h) n ≡ 1) × (eq_bytes h.6 n ≡ true)
+        more true q = inr (subst (λ m. count_named fs m ≡ 0) (eq-sound h.6 n q) z,
+          rw (e, count-append n fs [ (h.3, h.4) ], one-count h n g, q, subst (λ m. count_named fs m ≡ 0) (eq-sound h.6 n q) z) refl, q)
+        more false q = inl (rw (e, count-append n fs [ (h.3, h.4) ], one-count h n g, q) (add-zero _))
+
+-- field-once: a field that a reply had stays there as often as it was, and one it had not is there at most once.
+pub field-once : (page : Bool) (hs : List Hd) (fs : List Fd) (n : List ℕ) → hds_ok hs ≡ true
+    → ((0 < count_named fs n) → count_named (dress page hs fs) n ≡ count_named fs n) × ((count_named fs n ≡ 0) → count_named (dress page hs fs) n ≤ 1)
+field-once page [] fs n g = (λ _. refl, λ z. rw (z) (omega))
+field-once page (h ∷ hs) fs n g = go (wear-count page fs h n (grind only (g))) (field-once page hs (wear page fs h) n (grind only (g)))
+  where
+    go : (count_named (wear page fs h) n ≡ count_named fs n) ⊎ (count_named fs n ≡ 0) × (count_named (wear page fs h) n ≡ 1) × (eq_bytes h.6 n ≡ true)
+      → ((0 < count_named (wear page fs h) n) → count_named (dress page hs (wear page fs h)) n ≡ count_named (wear page fs h) n)
+        × ((count_named (wear page fs h) n ≡ 0) → count_named (dress page hs (wear page fs h)) n ≤ 1)
+      → ((0 < count_named fs n) → count_named (dress page hs (wear page fs h)) n ≡ count_named fs n) × ((count_named fs n ≡ 0) → count_named (dress page hs (wear page fs h)) n ≤ 1)
+    go (inl e) R = (λ p. R.0 (rw (e) p) ∙ e, λ z. R.1 (e ∙ z))
+    go (inr e) R = (λ p. absurd (omega (p, e.0)), λ z. rw (R.0 (rw (e.1) (omega)), e.1) (omega))
+
+-- ---- What no line changes: php-wins, cache-files, and half of field-safe ----
+
+-- The fields named n are what they were.
+abbrev pub Kept : List Fd → List Fd → List ℕ → Type 0
+Kept fs gs n = (count_named gs n ≡ count_named fs n) × (first_named gs n ≡ first_named fs n)
+
+wear-other : (page : Bool) (fs : List Fd) (h : Hd) (n : List ℕ) → hd_ok h ≡ true → eq_bytes h.6 n ≡ false → Kept fs (wear page fs h) n
+wear-other page fs h n g d = go (worn page fs h)
+  where
+    pick : (k : ℕ) (o : Option (List ℕ)) → (k ≡ 0 → o ≡ None) → cond (eqb k 0) None o ≡ o
+    pick zero o z = sym (z refl)
+    pick (suc k) o z = grind
+    none : (l : List Fd) → count_named l n ≡ 0 → first_named l n ≡ None
+    none [] z = refl
+    none (f ∷ l) z = grind (z, none l (grind (z)))
+    go : Worn page fs h → Kept fs (wear page fs h) n
+    go (kept e _) = (rw (e) refl, rw (e) refl)
+    go (changed e _ _) = (rw (e) (swap-count h.6 h.4 n fs), rw (e) (swap-other h.6 h.4 n fs d))
+    go (added e z _) = (rw (e, count-append n fs [ (h.3, h.4) ], one-count h n g, d) (omega),
+      rw (e, first-append n fs [ (h.3, h.4) ], one-first h n g, d) (pick (count_named fs n) (first_named fs n) (none fs)))
+
+pub kept-trans : {a b c : List Fd} {n : List ℕ} → Kept a b n → Kept b c n → Kept a c n
+kept-trans x y = (y.0 ∙ x.0, y.1 ∙ x.1)
+
+true-false : true ≡ false → ⊥
+true-false e = grind (e)
+
+-- php-wins: a field the reply already has, other than the two with their own rule, is not touched.
+pub php-wins : (page : Bool) (hs : List Hd) (fs : List Fd) (n : List ℕ) → hds_ok hs ≡ true → ruled n ≡ false → 0 < count_named fs n
+    → Kept fs (dress page hs fs) n
+php-wins page [] fs n g r p = (refl, refl)
+php-wins page (h ∷ hs) fs n g r p =
+    let K = one (eq_bytes h.6 n) refl in
+    kept-trans K (php-wins page hs (wear page fs h) n (grind only (g)) r (rw (K.0) p))
+  where
+    one : (b : Bool) → eq_bytes h.6 n ≡ b → Kept fs (wear page fs h) n
+    one false q = wear-other page fs h n (grind only (g)) q
+    one true q = same (worn page fs h)
+      where
+        E : h.6 ≡ n
+        E = eq-sound h.6 n q
+        same : Worn page fs h → Kept fs (wear page fs h) n
+        same (kept e _) = (rw (e) refl, rw (e) refl)
+        same (changed e u _) = absurd (true-false (sym u ∙ ap ruled E ∙ r))
+        same (added e z _) = absurd (omega (p, sym (ap (count_named fs) E) ∙ z))
+
+-- cache-files: on a reply that is not a file's 200, 206 or 304, Cache-Control is what it was, or is still not there.
+pub cache-files : (hs : List Hd) (fs : List Fd) → hds_ok hs ≡ true → Kept fs (dress false hs fs) (bytes "cache-control")
+cache-files [] fs g = (refl, refl)
+cache-files (h ∷ hs) fs g = kept-trans (one (is_cc h.6) refl) (cache-files hs (wear false fs h) (grind only (g)))
+  where
+    one : (b : Bool) → is_cc h.6 ≡ b → Kept fs (wear false fs h) (bytes "cache-control")
+    one true q = let W : wear false fs h ≡ fs = grind only (q) in (rw (W) refl, rw (W) refl)
+    one false q = wear-other false fs h (bytes "cache-control") (grind only (g)) q
+
+among-not : (l : List (List ℕ)) (a n : List ℕ) → among a l ≡ false → among n l ≡ true → eq_bytes a n ≡ false
+among-not l a n x y = go (eq_bytes a n) refl
+  where
+    go : (b : Bool) → eq_bytes a n ≡ b → eq_bytes a n ≡ false
+    go false q = q
+    go true q = absurd (clash (sym x ∙ ap (λ z. among z l) (eq-sound a n q) ∙ y))
+      where
+        clash : false ≡ true → ⊥
+        clash e = grind (e)
+
+-- field-safe, the framing: the fields of H5 (Content-Length, Transfer-Encoding, Connection, Location, Set-Cookie...) are what they were.
+pub field-safe-ours : (page : Bool) (hs : List Hd) (fs : List Fd) (n : List ℕ) → hds_ok hs ≡ true → among n ours ≡ true → Kept fs (dress page hs fs) n
+field-safe-ours page [] fs n g m = (refl, refl)
+field-safe-ours page (h ∷ hs) fs n g m =
+    kept-trans (wear-other page fs h n (grind only (g)) (among-not ours h.6 n (grind only (g)) m)) (field-safe-ours page hs (wear page fs h) n (grind only (g)) m)
+
+-- ---- field-safe ----
+
+-- field-safe: names stay tokens and values field values, so no value holds CR, LF or NUL: no line adds a second one.
+pub field-safe : (page : Bool) (hs : List Hd) (fs : List Fd) → hds_ok hs ≡ true → fields_wf fs ≡ true → fields_wf (dress page hs fs) ≡ true
+field-safe page [] fs g w = w
+field-safe page (h ∷ hs) fs g w = field-safe page hs (wear page fs h) (grind only (g)) (go (worn page fs h))
+  where
+    go : Worn page fs h → fields_wf (wear page fs h) ≡ true
+    go (kept e _) = rw (e) w
+    go (changed e _ _) = rw (e) (swap-wf h.6 h.4 fs (grind only (g)) w)
+    go (added e _ _) = rw (e) (wf-append fs [ (h.3, h.4) ] w (grind only (g)))
+
+-- ---- Which line wins (H2) ----
+
+-- The first of the lines l whose name is n.
+abbrev pub line_for : List ℕ → List Hd → Option Hd
+line_for n [] = None
+line_for n (h ∷ l) = cond (eq_bytes h.6 n) (Some h) (line_for n l)
+
+abbrev pub names : List ℕ → List Hd → ℕ
+names n [] = 0
+names n (h ∷ l) = cond (eq_bytes h.6 n) 1 0 + names n l
+
+same-name : (a b n : List ℕ) → eq_bytes a b ≡ true → eq_bytes a n ≡ eq_bytes b n
+same-name a b n e = ap (λ z. eq_bytes z n) (eq-sound a b e)
+
+put-names : (l : List Hd) (h : Hd) (n : List ℕ) → names n l ≤ 1 → names n (put l h) ≤ 1
+put-names l h n a = (count l).0 a
+  where
+    count : (l : List Hd) → ((names n l ≤ 1) → names n (put l h) ≤ 1) × ((eq_bytes h.6 n ≡ false) → names n (put l h) ≡ names n l) × ((names n l ≡ 0) → names n (put l h) ≤ 1)
+    count [] = (λ _. grind, λ e. grind (e), λ _. grind)
+    count (g ∷ r) = go (eq_bytes g.6 h.6) refl (count r)
+      where
+        go : (b : Bool) → eq_bytes g.6 h.6 ≡ b
+          → ((names n r ≤ 1) → names n (put r h) ≤ 1) × ((eq_bytes h.6 n ≡ false) → names n (put r h) ≡ names n r) × ((names n r ≡ 0) → names n (put r h) ≤ 1)
+          → ((names n (g ∷ r) ≤ 1) → names n (put (g ∷ r) h) ≤ 1) × ((eq_bytes h.6 n ≡ false) → names n (put (g ∷ r) h) ≡ names n (g ∷ r)) × ((names n (g ∷ r) ≡ 0) → names n (put (g ∷ r) h) ≤ 1)
+        go true e R = let S = same-name g.6 h.6 n e in (λ a. grind (e, S, a), λ d. grind (e, S, d), λ z. grind (e, S, z))
+        go false e R = two (eq_bytes g.6 n) (eq_bytes h.6 n) refl refl
+          where
+            two : (x y : Bool) → eq_bytes g.6 n ≡ x → eq_bytes h.6 n ≡ y
+              → ((names n (g ∷ r) ≤ 1) → names n (put (g ∷ r) h) ≤ 1) × ((eq_bytes h.6 n ≡ false) → names n (put (g ∷ r) h) ≡ names n (g ∷ r)) × ((names n (g ∷ r) ≡ 0) → names n (put (g ∷ r) h) ≤ 1)
+            two true true p q = absurd (true-false (sym (rw (eq-sound g.6 n p, eq-sound h.6 n q) (eq-self n)) ∙ e))
+            two true false p q = (λ a. grind only (e, p, q, a, R.1 q), λ d. grind only (e, p, q, R.1 q), λ z. grind only (p, z))
+            two false y p q = (λ a. grind only (e, p, R.0 (grind only (p, a))), λ d. grind only (e, p, R.1 d), λ z. grind only (e, p, R.2 (grind only (p, z))))
+
+-- one-line: a reply carries at most one line for each name.
+pub one-line : (hs : List Hd) (s : List (List ℕ)) (n : List ℕ) → names n (chosen hs s) ≤ 1
+one-line hs s n = run hs [] (omega)
+  where
+    run : (hs acc : List Hd) → names n acc ≤ 1 → names n (choose s acc hs) ≤ 1
+    run [] acc a = a
+    run (h ∷ hs) acc a = go (about s h) refl (λ x y. run hs x y)
+      where
+        go : (b : Bool) → about s h ≡ b → ((x : List Hd) → names n x ≤ 1 → names n (choose s x hs) ≤ 1) → names n (choose s acc (h ∷ hs)) ≤ 1
+        go true e R = rw (e) (R (put acc h) (put-names acc h n a))
+        go false e R = rw (e) (R acc a)
+
+-- The line of name h.6 after h was looked at: h, or the one before when h is not closer.
+put-line : (l : List Hd) (h : Hd) → line_for h.6 (put l h) ≡ elim (line_for h.6 l) [ None ↦ Some h | Some g ↦ Some (cond (closer g h) h g) ]
+put-line [] h = grind (eq-self h.6)
+put-line (g ∷ r) h = go (eq_bytes g.6 h.6) (closer g h) refl refl (put-line r h)
+  where
+    go : (b c : Bool) → eq_bytes g.6 h.6 ≡ b → closer g h ≡ c
+      → line_for h.6 (put r h) ≡ elim (line_for h.6 r) [ None ↦ Some h | Some x ↦ Some (cond (closer x h) h x) ]
+      → line_for h.6 (put (g ∷ r) h) ≡ elim (line_for h.6 (g ∷ r)) [ None ↦ Some h | Some x ↦ Some (cond (closer x h) h x) ]
+    go true true e k R = grind only (e, k, eq-self h.6)
+    go true false e k R = grind only (e, k)
+    go false c e k R = grind only (e, R)
+
+put-line-other : (l : List Hd) (h : Hd) (n : List ℕ) → eq_bytes h.6 n ≡ false → line_for n (put l h) ≡ line_for n l
+put-line-other [] h n d = grind (d)
+put-line-other (g ∷ r) h n d = go (eq_bytes g.6 h.6) (closer g h) refl refl (put-line-other r h n d)
+  where
+    go : (b c : Bool) → eq_bytes g.6 h.6 ≡ b → closer g h ≡ c → line_for n (put r h) ≡ line_for n r → line_for n (put (g ∷ r) h) ≡ line_for n (g ∷ r)
+    go true true e k R = grind only (e, k, d, same-name g.6 h.6 n e)
+    go true false e k R = grind only (e, k)
+    go false c e k R = grind only (e, R)
+
+pub data Among (h : Hd) : List Hd → Type 0 where
+  here : (l : List Hd) → Among h (h ∷ l)
+  there : (g : Hd) (l : List Hd) → Among h l → Among h (g ∷ l)
+
+-- closest-wins: when a line h is about the request, the reply's line for that name is one that no line about the request
+-- names more closely: none of an address over an extension, an extension over a folder, a longer path over a shorter one.
+pub closest-wins : (hs : List Hd) (s : List (List ℕ)) (h : Hd) → Among h hs → about s h ≡ true
+    → (c : Hd) × (line_for h.6 (chosen hs s) ≡ Some c) × (closer c h ≡ false)
+closest-wins hs s h m a = run hs [] m
+  where
+    Good : List Hd → Type 0
+    Good l = (c : Hd) × (line_for h.6 l ≡ Some c) × (closer c h ≡ false)
+    over : (c g : Hd) → closer c g ≡ true → closer c h ≡ false → closer g h ≡ false
+    over c g x y = grind (x, y)
+    irr : (g : Hd) → closer g g ≡ false
+    irr g = grind
+    keep : (l : List Hd) (g : Hd) → Good l → Good (put l g)
+    keep l g w = go (eq_bytes g.6 h.6) refl
+      where
+        go : (b : Bool) → eq_bytes g.6 h.6 ≡ b → Good (put l g)
+        go false q = (w.0, put-line-other l g h.6 q ∙ w.1, w.2)
+        go true q = two (closer w.0 g) refl
+          where
+            E : g.6 ≡ h.6
+            E = eq-sound g.6 h.6 q
+            L : line_for h.6 (put l g) ≡ Some (cond (closer w.0 g) g w.0)
+            L = subst (λ z. line_for z (put l g) ≡ elim (line_for z l) [ None ↦ Some g | Some x ↦ Some (cond (closer x g) g x) ]) E (put-line l g) ∙ rw (w.1) refl
+            two : (b : Bool) → closer w.0 g ≡ b → Good (put l g)
+            two true k = (g, L ∙ rw (k) refl, over w.0 g k w.2)
+            two false k = (w.0, L ∙ rw (k) refl, w.2)
+    rest : (hs acc : List Hd) → Good acc → Good (choose s acc hs)
+    rest [] acc w = w
+    rest (g ∷ hs) acc w = go (about s g) refl (λ x y. rest hs x y)
+      where
+        go : (b : Bool) → about s g ≡ b → ((x : List Hd) → Good x → Good (choose s x hs)) → Good (choose s acc (g ∷ hs))
+        go true e R = rw (e) (R (put acc g) (keep acc g w))
+        go false e R = rw (e) (R acc w)
+    first : (acc : List Hd) → Good (put acc h)
+    first acc = go (line_for h.6 acc) refl
+      where
+        go : (o : Option Hd) → line_for h.6 acc ≡ o → Good (put acc h)
+        go None e = (h, put-line acc h ∙ rw (e) refl, irr h)
+        go (Some g) e = two (closer g h) refl
+          where
+            two : (b : Bool) → closer g h ≡ b → Good (put acc h)
+            two true k = (h, put-line acc h ∙ rw (e, k) refl, irr h)
+            two false k = (g, put-line acc h ∙ rw (e, k) refl, k)
+    run : (hs acc : List Hd) → Among h hs → Good (choose s acc hs)
+    run _ acc (here l) = rw (a) (rest l (put acc h) (first acc))
+    run _ acc (there g l m) = go (about s g) refl (λ x. run l x m)
+      where
+        go : (b : Bool) → about s g ≡ b → ((x : List Hd) → Good (choose s x l)) → Good (choose s acc (g ∷ l))
+        go true e R = rw (e) (R (put acc g))
+        go false e R = rw (e) (R acc)
+
+-- field-value: a name the reply had no field for gets the value of its line.
+pub field-value : (page : Bool) (l : List Hd) (fs : List Fd) (n : List ℕ) → hds_ok l ≡ true → ruled n ≡ false → count_named fs n ≡ 0
+    → first_named (dress page l fs) n ≡ elim (line_for n l) [ None ↦ None | Some h ↦ Some h.4 ]
+field-value page [] fs n g r z = none fs z
+  where
+    none : (l : List Fd) → count_named l n ≡ 0 → first_named l n ≡ None
+    none [] z = refl
+    none (f ∷ l) z = grind (z, none l (grind (z)))
+field-value page (h ∷ l) fs n g r z = go (eq_bytes h.6 n) refl (field-value page l (wear page fs h) n (grind only (g)) r)
+  where
+    ruled-h : eq_bytes h.6 n ≡ true → ruled h.6 ≡ false
+    ruled-h q = ap ruled (eq-sound h.6 n q) ∙ r
+    G : wear page fs h ≡ fs ++ [ (h.3, h.4) ] → eq_bytes h.6 n ≡ true → (count_named (wear page fs h) n ≡ 1) × (first_named (wear page fs h) n ≡ Some h.4)
+    G e q = (rw (e, count-append n fs [ (h.3, h.4) ], one-count h n (grind only (g)), q, z) refl, rw (e, first-append n fs [ (h.3, h.4) ], one-first h n (grind only (g)), q, z) refl)
+    W : eq_bytes h.6 n ≡ true → (count_named (wear page fs h) n ≡ 1) × (first_named (wear page fs h) n ≡ Some h.4)
+    W q = pick (worn page fs h)
+      where
+        pick : Worn page fs h → (count_named (wear page fs h) n ≡ 1) × (first_named (wear page fs h) n ≡ Some h.4)
+        pick (kept _ (inl c)) = absurd (true-false (sym (grind only (c.0)) ∙ ruled-h q))
+        pick (kept _ (inr c)) = absurd (omega (c.0, ap (count_named fs) (eq-sound h.6 n q) ∙ z))
+        pick (changed _ u _) = absurd (true-false (sym u ∙ ruled-h q))
+        pick (added e _ _) = G e q
+    go : (b : Bool) → eq_bytes h.6 n ≡ b
+      → (count_named (wear page fs h) n ≡ 0 → first_named (dress page l (wear page fs h)) n ≡ elim (line_for n l) [ None ↦ None | Some h ↦ Some h.4 ])
+      → first_named (dress page l (wear page fs h)) n ≡ elim (line_for n (h ∷ l)) [ None ↦ None | Some h ↦ Some h.4 ]
+    go true q R = let w = W q in (php-wins page l (wear page fs h) n (grind only (g)) r (rw (w.0) (omega))).1 ∙ w.1 ∙ rw (q) refl
+    go false q R = let K = wear-other page fs h n (grind only (g)) q in R (K.0 ∙ z) ∙ rw (q) refl
+
+-- The lines a reply carries are lines of the file, so they are well formed.
+pub chosen-ok : (hs : List Hd) (s : List (List ℕ)) → hds_ok hs ≡ true → hds_ok (chosen hs s) ≡ true
+chosen-ok hs s g = run hs [] g refl
+  where
+    in-put : (l : List Hd) (h : Hd) → hds_ok l ≡ true → hd_ok h ≡ true → hds_ok (put l h) ≡ true
+    in-put [] h a b = grind only (b)
+    in-put (g ∷ l) h a b = go (eq_bytes g.6 h.6) (closer g h) refl refl (in-put l h (grind only (a)) b)
+      where
+        go : (x y : Bool) → eq_bytes g.6 h.6 ≡ x → closer g h ≡ y → hds_ok (put l h) ≡ true → hds_ok (put (g ∷ l) h) ≡ true
+        go true true e k R = grind only (e, k, a, b)
+        go true false e k R = grind only (e, k, a)
+        go false y e k R = grind only (e, a, R)
+    run : (hs acc : List Hd) → hds_ok hs ≡ true → hds_ok acc ≡ true → hds_ok (choose s acc hs) ≡ true
+    run [] acc a b = b
+    run (h ∷ hs) acc a b = go (about s h) refl (λ x y. run hs x (grind only (a)) y)
+      where
+        go : (z : Bool) → about s h ≡ z → ((x : List Hd) → hds_ok x ≡ true → hds_ok (choose s x hs) ≡ true) → hds_ok (choose s acc (h ∷ hs)) ≡ true
+        go true e R = rw (e) (R (put acc h) (in-put acc h b (grind only (a))))
+        go false e R = rw (e) (R acc b)

@@ -116,6 +116,8 @@ class Fpm:
         self.n, self.s = 0, socket.socket(socket.AF_UNIX); self.s.bind(path); os.chmod(path, 0o666); self.s.listen(64)
         threading.Thread(target=self.loop, daemon=True).start()
 
+    def out(self, p): return b"Content-Type: text/plain\r\n\r\nran " + p[b"SCRIPT_NAME"] + b" for " + p[b"REMOTE_ADDR"] + b"\n"
+
     def loop(self):
         while True:
             c, _ = self.s.accept(); self.n += 1
@@ -137,7 +139,7 @@ class Fpm:
             def size(i): return (ps[i], i + 1) if ps[i] < 128 else (int.from_bytes(ps[i:i + 4], "big") & 0x7fffffff, i + 4)
             while i < len(ps):
                 k, i = size(i); v, i = size(i); p[ps[i:i + k]] = ps[i + k:i + k + v]; i += k + v
-            out = b"Content-Type: text/plain\r\n\r\nran " + p[b"SCRIPT_NAME"] + b" for " + p[b"REMOTE_ADDR"] + b"\n"
+            out = self.out(p)
             c.sendall(rec(6, out) + rec(6, b"") + rec(3, bytes(8)))
         except OSError: pass
         finally: c.close()

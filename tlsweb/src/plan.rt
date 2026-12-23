@@ -3,9 +3,11 @@
 use http::php::{Pb, Dv};
 use http::plan::Brief;
 use http::site::Ht;
-use crate::php::{U, idle, begin, content};
+use crate::php::{U, Flags, idle, begin, content};
+use http::extra::Hd;
 
 ghost { use Rattle.tlsweb.specs.Plan as L };
+ghost { use Rattle.http.specs.Plan as HP };
 ghost { from native.List use get_or };
 
 // (kind, status, (keep, HEAD), path, the request for PHP): see L.Dec.
@@ -41,20 +43,28 @@ fn keeps(b: &Brief, f: (u8, usize), held: &[u8]) -> bool
 }
 
 #[total]
-fn start(ps: &[u8], held: Vec<u8>, n: usize, fl: (bool, bool, bool), pend: &[u8]) -> U
+fn start(ps: &[u8], held: Vec<u8>, n: usize, fl: Flags, pend: &[u8]) -> U
     ensures { result ≡ L.start ps.now held n fl pend.now }
 {
     let u = begin(ps, held, n, fl);
     if n == 0 { u } else { content(u, pend) }
 }
 
+// The header lines that the reply to b carries, k being its site's options (ACCESS-PLAN.md H2).
 #[total]
-fn flags(b: &Brief, n: usize, held: &[u8]) -> (bool, bool, bool)
-    ensures { result ≡ L.flags b.now n held.now }
+pub fn lines_of(k: &Pb, b: &Brief) -> Vec<Hd>
+    ensures { result ≡ L.lines_of k.now b.now }
+{
+    http::dress::chosen(k.10.as_slice(), b.6.as_slice())
+}
+
+#[total]
+fn flags(k: &Pb, b: &Brief, n: usize, held: &[u8]) -> Flags
+    ensures { result ≡ L.flags k.now b.now n held.now }
 {
     let rl = b.0.as_slice();
     let e = if n == 0 || held.len() != 0 { false } else { http::expects(rl, b.1.as_slice()) };
-    (http::head_m(rl), http::version1(rl), e)
+    (http::head_m(rl), http::version1(rl), e, lines_of(k, b))
 }
 
 #[total]
@@ -79,7 +89,7 @@ fn with_ps(k: &Pb, b: &Brief, f: (u8, usize), held: Vec<u8>, pend: &[u8], ps: &[
     ensures { result ≡ L.with_ps k.now b.now pend.now f held ps.now }
 {
     let n = owes(f, held.as_slice());
-    let fl = flags(b, n, held.as_slice());
+    let fl = flags(k, b, n, held.as_slice());
     let keep = keeps(b, f, held.as_slice());
     (1, 0, (keep, http::head_m(b.0.as_slice())), crate::copy(k.0.as_slice()), start(ps, held, n, fl, pend))
 }
@@ -128,6 +138,14 @@ pub fn decide(k: &Pb, locs: &[(Vec<Vec<u8>>, u32)], hs: &[Ht], port: usize, root
         return own(403, keeps(b, f, held.as_slice()), http::head_m(b.0.as_slice()));
     }
     settle(port, roots, peer, local, k, b, file, v, pend)
+}
+
+// The header lines that the reply to b carries, among the options ks of the sites.
+#[total]
+pub fn worn(ks: &Vec<Pb>, b: &Brief) -> Vec<Hd>
+    ensures { result ≡ L.lines_of (HP.block ks.now b.now.4) b.now }
+{
+    if b.4 < ks.len() { lines_of(&ks[b.4], b) } else { Vec::new() }
 }
 
 // ---- Without a lookup: redirects and refusals (REDIRECTS-PLAN.md R7, R10; ACCESS-PLAN.md A4, A5) ----

@@ -256,3 +256,13 @@ O1 to O10, each decided as recommended: (a) in all ten.
   - Tested, not proved: that a refused request with content still arriving gets no `100 (Continue)`.
   - `tests/tlsweb_access.py` (208 checks), `tests/h2_access.py` (223), `tests/tlsweb_access_lines.py` (98). All three are required in `release.sh`. 41 negative controls.
   - Three older controls no longer matched the code after a fix of the same day, so the full run on main failed on them (none survived). They are repaired, and `tools/controls-stale.py` now finds such lines on the branch.
+- 2026-12-23: phase 4 done: `header` lines take effect on every kind of reply over both protocols, PHP's included, and `docs/config.md` describes them.
+  - Which lines count and what they do to a reply is in `http/specs/Dress.antt`; the code (`http/src/dress.rt`) equals it. The site's lines are chosen once, from the address asked for, and stay with the request until its reply.
+  - `http/proofs/Dress.antt`: `closest-wins` and `one-line` (one line for each name, the most specific), `field-once` (no line makes a field appear twice), `php-wins` (a field PHP sent stays as it is), `cache-files` (a caching
+    line changes nothing but a file's 200, 206 and 304), `field-safe` (the reply stays well formed: names are tokens, values have no CR or LF), `lines-none` (without lines, today's reply).
+  - `tlsweb/proofs/Headers.antt`: `to-lines` and `reply-lines` over HTTP/1.1, `stream-lines` over HTTP/2: while PHP works, a request keeps the lines of its own address, so a 502 or PHP's head goes out with those.
+  - Accepted: a request refused before its site's lines are read (400, 421, a path with `..`) carries none. Over HTTP/2, a redirect to an address of some 7,000 bytes or more on a site with nearly 8192 bytes of lines does not fit
+    one HEADERS frame: that stream is reset with INTERNAL_ERROR, and the connection goes on.
+  - `tests/tlsweb_headers.py` (238 checks) and `tests/h2_headers.py` (85) compare each reply with the same site's without the lines, in two orders of the lines, with h2spec against a site that has them. `tests/tlsweb_access_lines.py`
+    now has the `header` lines too (202). 60 negative controls.
+  - Left for phase 5: what the longer road costs a site's files (K4).

@@ -2,7 +2,7 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
-    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr
+    ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, refl, inl, inr
 from native.List use get_or, length-append
 from std.List use append-nil, append_assoc
 from Rattle.http.specs.Site use all_ok, seg_ok, path_ok, pre_ok, words
@@ -23,8 +23,10 @@ from Rattle.http.specs.Preq use php_ok, php_req, pmeth
 from Rattle.http.specs.Plan use brief
 from Rattle.http.specs.Php use p_acc, p_hdr, p_rule, rules_ok
 from Rattle.http.specs.Access use Ac, ac_of, ac_err, ac_ok, acs_ok, one_key, has_key, ip_of, wh_ip, who_of, who_err, whos, whos_err, rg_ok, rgs_ok
-from Rattle.http.specs.Extra use Hd, hd_of, hd_err, hd_bad, hd_ok, hds_ok, hd_nodup, has_hd, room, fits, left, hd_max, where_of
-from std.Path use sym, ◌∙◌
+from Rattle.http.specs.Extra use Hd, hd_of, hd_err, hd_bad, hd_ok, hds_ok, hd_nodup, has_hd, room, fits, left, hd_max, where_of, val_ok, val_of, cut, past_ws, to_ws, after1, is_where
+from Rattle.http.specs use starts_vchar, ends_vchar, field_vchar, field_chars, field_value
+from Rattle.http.specs.Site use ws, low
+from std.Path use sym, ap, ◌∙◌
 from text.TextBytes use bytes
 
 -- ---- Lists ----
@@ -224,9 +226,79 @@ p_acc-ok k d n w g = go (ac_err k.9 d w) refl
 where-safe : (w : List ℕ) → (all_ok (where_of w).1 ≡ true) × (leb (where_of w).0 2 ≡ true)
 where-safe w = (grind (segs_of-safe (stem w)), grind)
 
-hd_bad-ok : (hs : List Hd) (h : Hd) → hd_bad hs h ≡ 0 → all_ok h.1 ≡ true → leb h.0 2 ≡ true
+-- A value starts and ends with a byte that is no space: its line's spaces around it are cut off.
+past-first : (l : List ℕ) → (length (past_ws l) ≡ 0) ⊎ (ws (get_or (past_ws l) 0 0) ≡ false)
+past-first [] = inl refl
+past-first (c ∷ r) = go (ws c) refl (past-first r)
+  where
+    go : (b : Bool) → ws c ≡ b → (length (past_ws r) ≡ 0) ⊎ (ws (get_or (past_ws r) 0 0) ≡ false)
+      → (length (past_ws (c ∷ r)) ≡ 0) ⊎ (ws (get_or (past_ws (c ∷ r)) 0 0) ≡ false)
+    go true e R = rw (e) R
+    go false e R = rw (e) (inr e)
+
+take-ends : (n : ℕ) (l : List ℕ) → n < length l → ends_vchar (take (suc n) l) ≡ field_vchar (get_or l n 0)
+take-ends n [] h = absurd (grind (h))
+take-ends zero (c ∷ r) h = grind
+take-ends (suc n) (c ∷ []) h = absurd (grind (h))
+take-ends (suc n) (c ∷ (d ∷ r)) h = grind (take-ends n (d ∷ r) (grind (h)))
+
+val-byte : (l : List ℕ) (i : ℕ) → val_ok l ≡ true → i < length l → ws (get_or l i 0) ≡ false → field_vchar (get_or l i 0) ≡ true
+val-byte [] i a b c = absurd (grind (b))
+val-byte (x ∷ r) zero a b c = grind (a, c)
+val-byte (x ∷ r) (suc i) a b c = grind (a, val-byte r i (grind (a)) (grind (b)) (grind (c)))
+
+take-byte : (n i : ℕ) (l : List ℕ) → i < n → get_or (take n l) i 0 ≡ get_or l i 0
+take-byte zero i l h = absurd (grind (h))
+take-byte (suc n) i [] h = grind
+take-byte (suc n) zero (x ∷ l) h = grind
+take-byte (suc n) (suc i) (x ∷ l) h = grind (take-byte n i l (grind (h)))
+
+starts-byte : (l : List ℕ) → 0 < length l → starts_vchar l ≡ field_vchar (get_or l 0 0)
+starts-byte [] h = absurd (grind (h))
+starts-byte (x ∷ l) h = grind
+
+take-len : (n : ℕ) (l : List ℕ) → n ≤ length l → length (take n l) ≡ n
+take-len zero l h = grind
+take-len (suc n) [] h = absurd (grind (h))
+take-len (suc n) (x ∷ l) h = grind (take-len n l (grind (h)))
+
+cut-ends : (n : ℕ) (l : List ℕ) → n ≤ length l → val_ok (cut n l) ≡ true → 0 < length (cut n l) → ws (get_or l 0 0) ≡ false
+    → (starts_vchar (cut n l) ≡ true) × (ends_vchar (cut n l) ≡ true)
+cut-ends zero l h v p s = absurd (grind (p))
+cut-ends (suc n) l h v p s = go (ws (get_or l n 0)) refl (cut-ends n l (omega (h)))
+  where
+    go : (b : Bool) → ws (get_or l n 0) ≡ b
+      → (val_ok (cut n l) ≡ true → 0 < length (cut n l) → ws (get_or l 0 0) ≡ false → (starts_vchar (cut n l) ≡ true) × (ends_vchar (cut n l) ≡ true))
+      → (starts_vchar (cut (suc n) l) ≡ true) × (ends_vchar (cut (suc n) l) ≡ true)
+    go true e R = rw (e) (R (rw (e) at v) (rw (e) at p) s)
+    go false e R =
+        let V : val_ok (take (suc n) l) ≡ true = rw (e) at v in
+        let L = take-len (suc n) l h in
+        let B = take-byte (suc n) n l (omega) in
+        let A = take-byte (suc n) 0 l (omega) in
+        rw (e) (starts-byte (take (suc n) l) (rw (L) (omega)) ∙ val-byte (take (suc n) l) 0 V (rw (L) (omega)) (rw (A) s),
+          take-ends n l (omega (h)) ∙ sym (ap field_vchar B) ∙ val-byte (take (suc n) l) n V (rw (L) (omega)) (rw (B) e))
+
+val-chars : (v : List ℕ) → val_ok v ≡ true → field_chars v ≡ true
+val-chars [] a = refl
+val-chars (c ∷ v) a = grind (a, val-chars v (grind (a)))
+
+-- The value of an accepted line is a field value of RFC 9110 5.5.
+val-value : (l : List ℕ) (p : Bool) → val_ok (val_of p l) ≡ true → 0 < length (val_of p l) → field_value (val_of p l) ≡ true
+val-value l p a b = go (past-first (to_ws (past_ws (after1 (cond p (after1 l) l)))))
+  where
+    go : (length (after1 (after1 (cond p (after1 l) l))) ≡ 0) ⊎ (ws (get_or (after1 (after1 (cond p (after1 l) l))) 0 0) ≡ false) → field_value (val_of p l) ≡ true
+    go (inl e) = absurd (grind (e, b))
+    go (inr e) = let C = cut-ends (length (after1 (after1 (cond p (after1 l) l)))) (after1 (after1 (cond p (after1 l) l))) (omega) a b e in
+        rw (val-chars (val_of p l) a, C.0, C.1) refl
+
+hd_bad-ok : (hs : List Hd) (h : Hd) → hd_bad hs h ≡ 0 → all_ok h.1 ≡ true → leb h.0 2 ≡ true → h.6 ≡ low h.3 → field_value h.4 ≡ true
     → (hd_ok h ≡ true) × (has_hd hs h ≡ false) × (fits (left hd_max hs) h ≡ true)
-hd_bad-ok hs h e a b = (grind (e, a, b), grind (e), grind (e))
+hd_bad-ok hs h e a b c d = (grind (e, a, b, c, d, same-bytes (low h.3)), grind (e), grind (e))
+  where
+    same-bytes : (x : List ℕ) → eq_bytes x x ≡ true
+    same-bytes [] = grind
+    same-bytes (y ∷ x) = grind (same-bytes x)
 
 hd_bad-line : (hs : List Hd) (w : List (List ℕ)) (l : List ℕ) (n m : ℕ) → hd_bad hs (hd_of w l n) ≡ hd_bad hs (hd_of w l m)
 hd_bad-line hs w l n m = grind (has_hd-line hs)
@@ -238,10 +310,18 @@ hd_bad-line hs w l n m = grind (has_hd-line hs)
 hd_of-safe : (w : List (List ℕ)) (l : List ℕ) (n : ℕ) → (all_ok (hd_of w l n).1 ≡ true) × (leb (hd_of w l n).0 2 ≡ true)
 hd_of-safe w l n = (grind (where-safe (get_or w 1 [])), grind (where-safe (get_or w 1 [])))
 
+hd-low : (w : List (List ℕ)) (l : List ℕ) (n : ℕ) → (hd_of w l n).6 ≡ low (hd_of w l n).3
+hd-low w l n = grind
+
 pub hd_err-ok : (hs : List Hd) (w : List (List ℕ)) (l : List ℕ) (n : ℕ) → hd_err hs w l ≡ 0
     → (hd_ok (hd_of w l n) ≡ true) × (has_hd hs (hd_of w l n) ≡ false) × (fits (left hd_max hs) (hd_of w l n) ≡ true)
 hd_err-ok hs w l n e = let S = hd_of-safe w l n in
-    hd_bad-ok hs (hd_of w l n) (hd_bad-line hs w l n 0 ∙ grind only (e)) S.0 S.1
+    let B = hd_bad-line hs w l n 0 ∙ grind only (e) in
+    hd_bad-ok hs (hd_of w l n) B S.0 S.1 (hd-low w l n) (hd-value (is_where (get_or w 1 [])) refl (grind (B)) (grind (B)))
+  where
+    hd-value : (p : Bool) → is_where (get_or w 1 []) ≡ p → val_ok (hd_of w l n).4 ≡ true → 0 < length (hd_of w l n).4 → field_value (hd_of w l n).4 ≡ true
+    hd-value true q a b = rw (q) (val-value l true (rw (q) at a) (rw (q) at b))
+    hd-value false q a b = rw (q) (val-value l false (rw (q) at a) (rw (q) at b))
 
 pub p_hdr-ok : (k : Pb) (n : ℕ) (w : List (List ℕ)) (l : List ℕ) → cur_ok k ≡ true → cur_ok (p_hdr k n w l).1 ≡ true
 p_hdr-ok k n w l g = go (hd_err k.10 w l) refl

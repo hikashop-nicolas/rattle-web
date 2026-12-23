@@ -1,0 +1,322 @@
+// The fields that a site's header lines add to its replies (ACCESS-PLAN.md H2, H3, H4). Pure; each function is
+// proved equal to its spec in specs/Dress.antt (D below).
+
+use crate::{ieq, count_named, rfind_byte, put_content, crange, dec2, range_first, range_last, imf, stamp, hsts};
+use crate::site::{segpre, low, last_seg, field, render, close_field, sh_close, site_resp};
+use crate::redir::bytes;
+use crate::extra::Hd;
+
+ghost { use Rattle.http.specs.Dress as D };
+ghost { use Rattle.http.specs.Extra as E };
+
+pub type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+
+// The last extension of the address asked for, in lower case.
+#[total]
+fn ext_of(s: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ D.ext_of s.now }
+{
+    let n = last_seg(s);
+    match rfind_byte(n.as_slice(), 46) { None => Vec::new(), Some(i) => low(n.as_slice().split_at(i + 1).1) }
+}
+
+#[total]
+fn about(s: &[Vec<u8>], x: &[u8], h: &Hd) -> bool
+    requires { x.now ≡ D.ext_of s.now }
+    ensures { result ≡ D.about s.now h.now }
+{
+    if h.0 == 2 { return h.2.as_slice() == x; }
+    segpre(h.1.as_slice(), s) && (h.0 == 0 || segpre(s, h.1.as_slice()))
+}
+
+#[total]
+fn rank(k: u8) -> u8
+    ensures { result ≡ D.rank k }
+{
+    if k == 1 { 2 } else if k == 2 { 1 } else { 0 }
+}
+
+#[total]
+fn closer(a: &Hd, b: &Hd) -> bool
+    ensures { result ≡ D.closer a.now b.now }
+{
+    rank(a.0) < rank(b.0) || (rank(a.0) == rank(b.0) && a.1.len() < b.1.len())
+}
+
+#[total]
+fn copies(l: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ l.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut rest = l;
+    while let Some((x, tail)) = rest.split_first() {
+        out.push(bytes(x.as_slice()));
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn same(h: &Hd) -> Hd
+    ensures { result ≡ h.now }
+{
+    (h.0, copies(h.1.as_slice()), bytes(h.2.as_slice()), bytes(h.3.as_slice()), bytes(h.4.as_slice()), h.5, bytes(h.6.as_slice()))
+}
+
+#[total]
+fn all(out: &mut Vec<Hd>, l: &[Hd])
+    ensures { out.new ≡ out.old ++ l.now }
+{
+    let mut rest = l;
+    while let Some((h, tail)) = rest.split_first() {
+        out.push(same(h));
+        rest = tail;
+    }
+}
+
+#[total]
+pub fn copy_all(l: &[Hd]) -> Vec<Hd>
+    ensures { result ≡ l.now }
+{
+    let mut out: Vec<Hd> = Vec::new();
+    all(&mut out, l);
+    out
+}
+
+// One line for each name, the one that names the request most closely.
+#[total]
+fn put(l: &[Hd], h: &Hd) -> Vec<Hd>
+    ensures { result ≡ D.put l.now h.now }
+{
+    let mut out: Vec<Hd> = Vec::new();
+    let mut rest = l;
+    while let Some((g, tail)) = rest.split_first() {
+        if g.6.as_slice() == h.6.as_slice() {
+            out.push(if closer(g, h) { same(h) } else { same(g) });
+            all(&mut out, tail);
+            return out;
+        }
+        out.push(same(g));
+        rest = tail;
+    }
+    out.push(same(h));
+    out
+}
+
+// The lines l of a site that the reply to a request for the segments s carries.
+#[total]
+pub fn chosen(l: &[Hd], s: &[Vec<u8>]) -> Vec<Hd>
+    ensures { result ≡ D.chosen l.now s.now }
+{
+    let mut out: Vec<Hd> = Vec::new();
+    if l.len() == 0 { return out; }
+    let x = ext_of(s);
+    let mut rest = l;
+    while let Some((h, tail)) = rest.split_first() {
+        if about(s, x.as_slice(), h) { out = put(out.as_slice(), h); }
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn swap(n: &[u8], v: &[u8], fs: Fields) -> Fields
+    ensures { result ≡ D.swap n.now v.now fs }
+{
+    let mut out: Fields = Vec::new();
+    let mut rest = fs.as_slice();
+    while let Some((f, tail)) = rest.split_first() {
+        field(&mut out, f.0.as_slice(), if ieq(f.0.as_slice(), n) { v } else { f.1.as_slice() });
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn wear(page: bool, fs: Fields, h: &Hd) -> Fields
+    ensures { result ≡ D.wear page fs h.now }
+{
+    let n = h.6.as_slice();
+    if n == b"cache-control" {
+        return if page { swap(n, h.4.as_slice(), fs) } else { fs };
+    }
+    if n == b"strict-transport-security" { return swap(n, h.4.as_slice(), fs); }
+    let mut fs = fs;
+    if count_named(fs.as_slice(), n) == 0 { field(&mut fs, h.3.as_slice(), h.4.as_slice()); }
+    fs
+}
+
+// The fields fs of a reply with the lines hs on it; page: it is a file's 200, 206 or 304.
+#[total]
+pub fn dress(page: bool, hs: &[Hd], fs: Fields) -> Fields
+    ensures { result ≡ D.dress page hs.now fs }
+{
+    let mut out = fs;
+    let mut rest = hs;
+    while let Some((h, tail)) = rest.split_first() {
+        out = wear(page, out, h);
+        rest = tail;
+    }
+    out
+}
+
+// ---- Replies with the lines ----
+
+pub type Resp = (Vec<u8>, Vec<u8>, Fields, Vec<u8>);
+
+#[total]
+fn text(k: u8) -> Vec<u8>
+    ensures { result ≡ (specs.base_resp k).3 }
+{
+    let mut t: Vec<u8> = Vec::new();
+    put_content(&mut t, k);
+    t
+}
+
+#[total]
+fn err(code: &[u8], reason: &[u8], n: &[u8], k: u8) -> Resp
+    ensures { result ≡ specs.err_resp code.now reason.now n.now (specs.base_resp k).3 }
+{
+    let mut fs: Fields = Vec::new();
+    field(&mut fs, b"Content-Type", b"text/plain");
+    field(&mut fs, b"Content-Length", n);
+    (bytes(code), bytes(reason), fs, text(k))
+}
+
+// Reply k of the http crate, as status, reason, fields and content.
+#[total]
+fn base(k: u8) -> Resp
+    ensures { result ≡ specs.base_resp k }
+{
+    let mut fs: Fields = Vec::new();
+    if k >= 16 {
+        field(&mut fs, b"Content-Type", b"text/html");
+        field(&mut fs, b"Content-Range", crange(k).as_slice());
+        field(&mut fs, b"Content-Length", dec2(range_last(k) + 1 - range_first(k)).as_slice());
+        field(&mut fs, b"ETag", b"\"rattle-1\"");
+        field(&mut fs, b"Last-Modified", b"Sun, 20 Dec 2026 00:00:00 GMT");
+        return (bytes(b"206"), bytes(b"Partial Content"), fs, text(k));
+    }
+    if k == 14 {
+        field(&mut fs, b"Content-Range", b"bytes */15");
+        field(&mut fs, b"Content-Type", b"text/plain");
+        field(&mut fs, b"Content-Length", b"64");
+        return (bytes(b"416"), bytes(b"Range Not Satisfiable"), fs, text(k));
+    }
+    if k == 0 || k == 1 {
+        field(&mut fs, b"Content-Type", b"text/html");
+        field(&mut fs, b"Content-Length", b"15");
+        field(&mut fs, b"ETag", b"\"rattle-1\"");
+        field(&mut fs, b"Last-Modified", b"Sun, 20 Dec 2026 00:00:00 GMT");
+        field(&mut fs, b"Accept-Ranges", b"bytes");
+        return (bytes(b"200"), bytes(b"OK"), fs, text(k));
+    }
+    if k == 2 {
+        field(&mut fs, b"Allow", b"GET, HEAD, OPTIONS");
+        return (bytes(b"204"), bytes(b"No Content"), fs, text(k));
+    }
+    if k == 5 {
+        field(&mut fs, b"Allow", b"GET, HEAD, OPTIONS");
+        field(&mut fs, b"Content-Type", b"text/plain");
+        field(&mut fs, b"Content-Length", b"63");
+        return (bytes(b"405"), bytes(b"Method Not Allowed"), fs, text(k));
+    }
+    if k == 12 {
+        field(&mut fs, b"ETag", b"\"rattle-1\"");
+        return (bytes(b"304"), bytes(b"Not Modified"), fs, text(k));
+    }
+    if k == 4 { return err(b"404", b"Not Found", b"47", k); }
+    if k == 6 { return err(b"501", b"Not Implemented", b"75", k); }
+    if k == 7 { return err(b"505", b"HTTP Version Not Supported", b"70", k); }
+    if k == 8 { return err(b"414", b"URI Too Long", b"63", k); }
+    if k == 9 { return err(b"431", b"Request Header Fields Too Large", b"63", k); }
+    if k == 10 { return err(b"413", b"Content Too Large", b"56", k); }
+    if k == 11 { return err(b"421", b"Misdirected Request", b"93", k); }
+    if k == 13 { return err(b"412", b"Precondition Failed", b"71", k); }
+    if k == 15 { return err(b"417", b"Expectation Failed", b"65", k); }
+    err(b"400", b"Bad Request", b"85", k)
+}
+
+#[total]
+fn add(out: &mut Fields, l: &[(Vec<u8>, Vec<u8>)])
+    ensures { out.new ≡ out.old ++ l.now }
+{
+    let mut rest = l;
+    while let Some((f, tail)) = rest.split_first() {
+        field(out, f.0.as_slice(), f.1.as_slice());
+        rest = tail;
+    }
+}
+
+// Reply k at time now over TLS, closing or not, for HEAD (hd) or not.
+#[total]
+pub fn out_resp(now: u64, k: u8, close: bool, hd: bool) -> Resp
+    ensures { result ≡ specs.out_resp true now k close hd }
+{
+    let (c, r, own, t) = base(k);
+    let mut fs: Fields = Vec::new();
+    field(&mut fs, b"Date", imf(stamp(now)).as_slice());
+    field(&mut fs, b"Cache-Control", if k == 0 || k == 1 || k == 12 || k >= 16 { b"no-cache" } else { b"no-store" });
+    field(&mut fs, b"Strict-Transport-Security", hsts());
+    add(&mut fs, own.as_slice());
+    if close { field(&mut fs, b"Connection", b"close"); }
+    (c, r, fs, if hd { Vec::new() } else { t })
+}
+
+#[total]
+pub fn dressed(page: bool, hs: &[Hd], r: Resp) -> Resp
+    ensures { result ≡ D.dressed page hs.now r }
+{
+    let (c, why, fs, t) = r;
+    (c, why, dress(page, hs, fs), t)
+}
+
+#[total]
+fn whole(r: &Resp) -> Vec<u8>
+    ensures { result ≡ specs.render r.now }
+{
+    render(r.0.as_slice(), r.1.as_slice(), r.2.as_slice(), r.3.as_slice())
+}
+
+#[total]
+fn paged(c: &[u8]) -> bool
+    ensures { result ≡ D.paged c.now }
+{
+    c == b"200" || c == b"206" || c == b"304"
+}
+
+// site_resp with the lines hs.
+#[total]
+pub fn worn_resp(hs: &[Hd], now: u64, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl: bool, name: &[u8],
+    kind: u8, n: u64, sec: u64, nsec: u64) -> (Resp, u64, u64)
+    ensures { result ≡ D.worn_resp hs.now now hd fields.now q.now sl name.now (kind, n, sec, nsec) }
+{
+    let (r, a, c) = site_resp(now, hd, fields, q, sl, name, kind, n, sec, nsec);
+    let p = paged(r.0.as_slice());
+    (dressed(p, hs, r), a, c)
+}
+
+// site_head with the lines hs.
+#[total]
+pub fn worn_head(hs: &[Hd], now: u64, keep: bool, hd: bool, fields: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl: bool, name: &[u8],
+    kind: u8, n: u64, sec: u64, nsec: u64) -> (Vec<u8>, u64, u64, bool)
+    ensures { result ≡ D.worn_head hs.now now keep hd fields.now q.now sl name.now (kind, n, sec, nsec) }
+{
+    let close = sh_close(keep, kind);
+    let (r, a, c) = site_resp(now, hd, fields, q, sl, name, kind, n, sec, nsec);
+    let p = paged(r.0.as_slice());
+    let (code, why, fs, t) = r;
+    let mut fs = fs;
+    close_field(&mut fs, close);
+    (whole(&dressed(p, hs, (code, why, fs, t))), a, c, !close)
+}
+
+// crate::reply with the lines hs.
+#[total]
+pub fn worn_reply(hs: &[Hd], ns: &[Vec<u8>], now: u64, xs: &[u8]) -> (Vec<u8>, bool)
+    ensures { (result.0 ≡ D.worn_served hs.now ns.now now xs.now) × (result.1 ≡ specs.keep ns.now xs.now) }
+{
+    if hs.len() == 0 { return crate::reply(ns, now, xs); }
+    let (k, close, hd, keep) = crate::reply_code(ns, now, xs);
+    (whole(&dressed(false, hs, out_resp(now, k, close, hd))), keep)
+}

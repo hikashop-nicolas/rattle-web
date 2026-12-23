@@ -1,0 +1,89 @@
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌++◌, ◌||◌, ◌∷◌
+from Rattle.http.specs use Resp, eq_bytes, ieq, count_named, rfind, render, served_resp
+from Rattle.http.specs.Site use Info, segpre, low, last_seg, site_resp, sh_close, close_field, c200, c206, c304
+from Rattle.http.specs.Extra use Hd, is_sts
+from text.TextBytes use bytes
+
+-- The fields that a site's header lines add to its replies (ACCESS-PLAN.md H2, H3, H4). Pure.
+
+abbrev pub Fd : Type 0
+Fd = List ℕ × List ℕ
+
+-- ---- Which lines are about a request (H1, H2) ----
+
+-- The last extension of the address asked for, in lower case.
+abbrev pub ext_of : List (List ℕ) → List ℕ
+ext_of s = elim (rfind 46 (last_seg s)) [ None ↦ [] | Some i ↦ low (drop (suc i) (last_seg s)) ]
+
+abbrev pub about : List (List ℕ) → Hd → Bool
+about s h = cond (eqb h.0 2) (eq_bytes h.2 (ext_of s)) (segpre h.1 s && (eqb h.0 0 || segpre s h.1))
+
+-- An address before an extension, an extension before a folder.
+abbrev pub rank : ℕ → ℕ
+rank k = cond (eqb k 1) 2 (cond (eqb k 2) 1 0)
+
+-- Of two lines about the same request, b names it more closely than a.
+abbrev pub closer : Hd → Hd → Bool
+closer a b = ltb (rank a.0) (rank b.0) || (eqb (rank a.0) (rank b.0) && ltb (length a.1) (length b.1))
+
+-- One line for each name.
+abbrev pub put : List Hd → Hd → List Hd
+put [] h = [ h ]
+put (g ∷ r) h = cond (eq_bytes g.6 h.6) (cond (closer g h) (h ∷ r) (g ∷ r)) (g ∷ put r h)
+
+abbrev pub choose : List (List ℕ) → List Hd → List Hd → List Hd
+choose s acc [] = acc
+choose s acc (h ∷ hs) = choose s (cond (about s h) (put acc h) acc) hs
+
+-- The lines hs of a site that the reply to a request for the segments s carries.
+abbrev pub chosen : List Hd → List (List ℕ) → List Hd
+chosen hs s = choose s [] hs
+
+-- ---- On a reply (H3, H4) ----
+
+abbrev pub is_cc : List ℕ → Bool
+is_cc n = eq_bytes n (bytes "cache-control")
+
+-- Every field named n gets the value v.
+abbrev pub swap : List ℕ → List ℕ → List Fd → List Fd
+swap n v [] = []
+swap n v (f ∷ fs) = cond (ieq f.0 n) (f.0, v) f ∷ swap n v fs
+
+-- page: the reply is a file's 200, 206 or 304. Only there does Cache-Control change ours. Strict-Transport-Security changes
+-- ours everywhere. Any other is added when the reply has no field of that name.
+abbrev pub wear : Bool → List Fd → Hd → List Fd
+wear page fs h = cond (is_cc h.6) (cond page (swap h.6 h.4 fs) fs) (cond (is_sts h.6) (swap h.6 h.4 fs)
+    (cond (eqb (count_named fs h.6) 0) (fs ++ [ (h.3, h.4) ]) fs))
+
+abbrev pub dress : Bool → List Hd → List Fd → List Fd
+dress page [] fs = fs
+dress page (h ∷ hs) fs = dress page hs (wear page fs h)
+
+abbrev pub dressed : Bool → List Hd → Resp → Resp
+dressed page hs r = (r.0, r.1, dress page hs r.2, r.3)
+
+-- ---- The replies of the site path and of the http crate, with the lines hs ----
+
+-- The status of a file's reply with its content or its validators: 200, 206 or 304.
+abbrev pub paged : List ℕ → Bool
+paged c = eq_bytes c c200 || eq_bytes c c206 || eq_bytes c c304
+
+abbrev pub worn_resp : List Hd → ℕ → Bool → List Fd → List ℕ → Bool → List ℕ → Info → Resp × ℕ × ℕ
+worn_resp hs now hd fs q sl name inf = (dressed (paged (site_resp now hd fs q sl name inf).0.0) hs (site_resp now hd fs q sl name inf).0,
+    (site_resp now hd fs q sl name inf).1, (site_resp now hd fs q sl name inf).2)
+
+-- r over HTTP/1.1, which says when it closes.
+abbrev pub ending : Bool → Resp → Resp
+ending close r = (r.0, r.1, r.2 ++ close_field close, r.3)
+
+-- As site_head (specs/Site.antt), with the lines hs.
+abbrev pub worn_head : List Hd → ℕ → Bool → Bool → List Fd → List ℕ → Bool → List ℕ → Info → List ℕ × ℕ × ℕ × Bool
+worn_head hs now keep hd fs q sl name inf =
+    (render (dressed (paged (site_resp now hd fs q sl name inf).0.0) hs (ending (sh_close keep inf.0) (site_resp now hd fs q sl name inf).0)),
+      (site_resp now hd fs q sl name inf).1, (site_resp now hd fs q sl name inf).2, not (sh_close keep inf.0))
+
+abbrev pub worn_served : List Hd → List (List ℕ) → ℕ → List ℕ → List ℕ
+worn_served hs ns now xs = render (dressed false hs (served_resp ns now xs))

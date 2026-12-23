@@ -4,6 +4,7 @@ use std::io;
 use std::os::linux;
 use crate::{Hold, Hup, Site};
 use h2::serve::Conn as G;
+use http::extra::Hd;
 
 ghost { use Rattle.tlsweb.specs.Php as P };
 
@@ -35,11 +36,11 @@ fn later(now: u64, until: u64, n: usize) -> u64
 
 // The server's own reply n on stream s, at clock reading t.
 #[total]
-fn own(g: G, s: usize, t: u64, hd: bool, n: usize) -> (Vec<u8>, G)
-    ensures { result ≡ specs.owned2 g s (specs.own_resp t hd n) specs.no_src }
+fn own(g: G, s: usize, t: u64, hd: bool, n: usize, hs: &[Hd]) -> (Vec<u8>, G)
+    ensures { result ≡ specs.owned2 g s (specs.own_resp t hd n hs.now) specs.no_src }
 {
     let (o, g1) = h2::serve::pdrop(g, s);
-    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::own_resp(t, hd, n), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::own_resp(t, hd, n, hs), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
     let mut out = o;
     out.extend_from_copies(o2.as_slice());
     (out, g2)
@@ -47,11 +48,11 @@ fn own(g: G, s: usize, t: u64, hd: bool, n: usize) -> (Vec<u8>, G)
 
 // The redirect m on stream s, at clock reading t (REDIRECTS-PLAN.md R13).
 #[total]
-fn told(g: G, s: usize, t: u64, hd: bool, m: &(usize, Vec<u8>)) -> (Vec<u8>, G)
-    ensures { result ≡ specs.owned2 g s (specs.early_resp t hd m.now.0 m.now.1) specs.no_src }
+fn told(g: G, s: usize, t: u64, hd: bool, m: &(usize, Vec<u8>), hs: &[Hd]) -> (Vec<u8>, G)
+    ensures { result ≡ specs.owned2 g s (specs.early_resp t hd m.now.0 m.now.1 hs.now) specs.no_src }
 {
     let (o, g1) = h2::serve::pdrop(g, s);
-    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::early_resp(t, hd, m.0, m.1.as_slice()), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::early_resp(t, hd, m.0, m.1.as_slice(), hs), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
     let mut out = o;
     out.extend_from_copies(o2.as_slice());
     (out, g2)
@@ -71,7 +72,7 @@ fn broke(g: G, h: Hup, n: usize) -> (Vec<u8>, G, Hup, bool)
         return (o, g2, (s, (f, hd, u), Vec::new(), true, x), true);
     }
     let t = crate::tick();
-    let (o, g2) = own(g, s, t, u.5.0, n);
+    let (o, g2) = own(g, s, t, u.5.0, n, u.5.3.as_slice());
     (o, g2, (s, (f, hd, u), Vec::new(), true, x), true)
 }
 
@@ -96,6 +97,7 @@ fn record(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
         let (o, g2) = if r.0 == 4 && r.2.len() == 0 { h2::serve::pfin(g, s) } else { h2::serve::pcut(g, s) };
         return (o, g2, (s, (f, hd, v), Vec::new(), true, x), true);
     }
+    let hs = http::dress::copy_all(v.5.3.as_slice());
     let t = crate::tick();
     let mut n: usize = 502;
     let mut v = v;
@@ -110,7 +112,7 @@ fn record(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
     } else if r.0 == 5 && r.1 > 0 {
         n = r.1;
     }
-    let (o, g2) = own(g, s, t, hq, n);
+    let (o, g2) = own(g, s, t, hq, n, hs.as_slice());
     (o, g2, (s, (f, hd, v), Vec::new(), true, x), true)
 }
 
@@ -200,7 +202,7 @@ fn listen(g: G, h: Hup, now: u64) -> (Vec<u8>, G, Hup, bool)
         return (o, g2, (s, (f, hd, u), Vec::new(), true, x), true);
     }
     let t = crate::tick();
-    let (o, g2) = own(g, s, t, u.5.0, 502);
+    let (o, g2) = own(g, s, t, u.5.0, 502, u.5.3.as_slice());
     (o, g2, (s, (f, hd, u), Vec::new(), true, x), true)
 }
 
@@ -350,6 +352,17 @@ pub fn brief_of(site: &Site, w: &Want) -> Option<http::plan::Brief>
     if http::plan::mine(site.4.0.as_slice(), &b) { b } else { None }
 }
 
+// The header lines its reply carries (ACCESS-PLAN.md H2).
+#[total]
+fn lines2(site: &Site, w: &Want) -> Vec<Hd>
+    ensures { result ≡ specs.worn2 site.now w.now }
+{
+    match http::plan::h2_brief(site.3.as_slice(), w.3.as_slice(), w.4.as_slice()) {
+        None => Vec::new(),
+        Some(b) => crate::plan::worn(&site.4.0, &b),
+    }
+}
+
 // The redirect its site has for it (REDIRECTS-PLAN.md R7), or the 403 of its allow and deny lines (ACCESS-PLAN.md A5).
 #[total]
 fn early_of(site: &Site, peer: &Vec<u8>, w: &Want) -> Option<(usize, Vec<u8>)>
@@ -387,17 +400,19 @@ fn file_reply(site: &Site, t: u64, w: Want, p: Vec<u8>, inf: (u8, u64, u64, u64)
         Some(x) => (x.2, crate::copy(x.1.as_slice())),
     };
     let fi = http::site::sinf(ex, inf.0, inf.1, inf.2, inf.3);
-    let r = http::site::site_resp(t, w.2, w.3.as_slice(), p.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
+    let hs = lines2(site, &w);
+    let r = http::dress::worn_resp(hs.as_slice(), t, w.2, w.3.as_slice(), p.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
     (r.0, (p, r.1, r.2, inf.1, inf.2, inf.3, w.4))
 }
 
 // The http crate's reply (204 to OPTIONS, else 405), as over HTTP/2 without PHP.
 #[total]
-fn plain(g: G, s: usize, t: u64, options: bool) -> (Vec<u8>, G)
-    ensures { result ≡ specs.owned2 g s (specs.h2_resp t (cond options 2 5) false) specs.no_src }
+fn plain(g: G, s: usize, t: u64, options: bool, hs: &[Hd]) -> (Vec<u8>, G)
+    ensures { result ≡ specs.owned2 g s (specs.dressed false hs.now (specs.h2_resp t (cond options 2 5) false)) specs.no_src }
 {
     let (o, g1) = h2::serve::pdrop(g, s);
-    let (o2, g2) = h2::serve::pserve(g1, s, t, if options { 2 } else { 5 }, false);
+    let r = http::dress::dressed(false, hs, http::dress::out_resp(t, if options { 2 } else { 5 }, false, false));
+    let (o2, g2) = h2::serve::fanswer(g1, s, r, (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
     let mut out = o;
     out.extend_from_copies(o2.as_slice());
     (out, g2)
@@ -415,7 +430,8 @@ fn moved(site: &Site, peer: &Vec<u8>, g: G, h: Hold, m: &(usize, Vec<u8>), room:
 {
     let (w, l) = h;
     let t = crate::tick();
-    let (o, g2) = told(g, w.0, t, w.2, m);
+    let hs = lines2(site, &w);
+    let (o, g2) = told(g, w.0, t, w.2, m, hs.as_slice());
     (o, g2, None, None)
 }
 
@@ -429,7 +445,8 @@ fn turned_down(site: &Site, peer: &Vec<u8>, g: G, h: Hold, k: usize, room: bool)
 {
     let (w, l) = h;
     let t = crate::tick();
-    let (o, g2) = own(g, w.0, t, w.2, k);
+    let hs = lines2(site, &w);
+    let (o, g2) = own(g, w.0, t, w.2, k, hs.as_slice());
     (o, g2, None, None)
 }
 
@@ -466,7 +483,8 @@ fn place(site: &Site, peer: &Vec<u8>, local: &[u8], g: G, h: Hold, now: u64, roo
         match crate::upstream::dial(path.as_slice()) {
             None => {
                 let t = crate::tick();
-                let (o, g2) = own(g, w.0, t, w.2, 502);
+                let hs = lines2(site, &w);
+                let (o, g2) = own(g, w.0, t, w.2, 502, hs.as_slice());
                 return (o, g2, None, None);
             }
             Some(f) => return (Vec::new(), g, Some((w.0, (f, false, u), Vec::new(), false, (crate::upstream::soon(now, 60), false, false, false))), None),
@@ -482,7 +500,8 @@ fn place(site: &Site, peer: &Vec<u8>, local: &[u8], g: G, h: Hold, now: u64, roo
         out.extend_from_copies(o2.as_slice());
         return (out, g2, None, None);
     }
-    let (o, g2) = if kind == 2 { plain(g, w.0, t, http::options_m(b.0.as_slice())) } else if kind == 3 { own(g, w.0, t, kh.1, st) } else { own(g, w.0, t, w.2, 500) };
+    let hs = lines2(site, &w);
+    let (o, g2) = if kind == 2 { plain(g, w.0, t, http::options_m(b.0.as_slice()), hs.as_slice()) } else if kind == 3 { own(g, w.0, t, kh.1, st, hs.as_slice()) } else { own(g, w.0, t, w.2, 500, hs.as_slice()) };
     (o, g2, None, None)
 }
 
