@@ -223,3 +223,13 @@ O1 to O10, each decided as recommended: (a) in all ten.
 ## Progress
 
 - 2026-12-23: plan drafted; O1 to O10 settled with the owner, all as recommended. Phase 1 started.
+- 2026-12-23: phase 1 done: `connections_per_address` (C1) and room for a new client (C2).
+  - The loop's specification carries the client's address beside each slot. A step sets it when a connection joins, from the bytes `accept4` wrote, and no other step changes a live slot's.
+  - `peer-kernel` (`tlsweb/proofs/Fair.antt`): a live slot's address is the one `accept4` gave with its descriptor, at a point of that very run. Left for phase 3: the same address in `Settled`,
+    so that the rules and `REMOTE_ADDR` start at the system call too (PHP-PLAN.md O15).
+  - `fair` (the same file): in every state of the loop, for every address, at most `N` live connections. A connection joins only below the limit, which is part of what a legal run is.
+  - `room`: the contract of `spare`. The connection it ends was idle and none was idle for longer, no other slot changes, and afterwards a slot is free or none was idle (the clock must have answered).
+  - The oldest idle connection ends before `accept4` is called, not after: an address at its limit then costs the others one idle connection, not one per try. An address whose own connection
+    is the oldest replaces it.
+  - Tested, not proved: that a PING does not make an HTTP/2 connection younger, and that the server makes room before it accepts.
+  - `tests/tlsweb_share.py`, 20 checks. `tests/tlsweb_cost.py` now connects from eight addresses. 19 negative controls.

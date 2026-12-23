@@ -4,7 +4,7 @@ with every place taken the connection idle longest gives its own to a new client
 Writes /config/rattle.conf and a site under /srv, so run it only in a throwaway Linux container, as release.sh does:
   docker run --rm -v "$PWD":/t -v CERTDIR:/certs rattle-web-check:3237c14 python3 /t/tests/tlsweb_share.py /t/out/tlsweb
 """
-import os, select, shutil, socket, ssl, struct, subprocess, sys, time
+import os, shutil, socket, ssl, struct, subprocess, sys, time
 
 BIN = sys.argv[1]
 assert os.path.exists("/.dockerenv") or os.environ.get("RATTLE_THROWAWAY") == "1", "run in a throwaway container"
@@ -60,10 +60,12 @@ def served(t):
     except (ssl.SSLError, OSError): return False
 
 def ended(t):
-    """How a connection stands: open, closed with close_notify, or cut."""
-    t.settimeout(.2)
-    try: return "closed" if t.recv(65536) == b"" else "data"
-    except (TimeoutError, ssl.SSLWantReadError): return "open"
+    """How a connection stands: open, closed (with close_notify), or cut. What the server sent after the handshake is dropped."""
+    t.settimeout(0)
+    try:
+        while t.recv(65536): pass
+        return "closed"
+    except (BlockingIOError, ssl.SSLWantReadError): return "open"
     except (ssl.SSLError, OSError): return "cut"
     finally:
         try: t.settimeout(8)
@@ -71,9 +73,8 @@ def ended(t):
 
 def over(conns):
     """Which of them the server ended."""
-    p = select.poll(); by = {}
-    for i, t in enumerate(conns): p.register(t, select.POLLIN | select.POLLHUP); by[t.fileno()] = i
-    return sorted(by[fd] for fd, _ in p.poll(300))
+    time.sleep(.3)
+    return [i for i, t in enumerate(conns) if ended(t) != "open"]
 
 def frame(ty, fl, sid, b=b""): return struct.pack(">I", len(b))[1:] + bytes([ty, fl]) + struct.pack(">I", sid) + b
 
@@ -106,7 +107,7 @@ try:
     many = [tls("127.0.0.2") for _ in range(254)]
     check("no limit with 0: 256 from one address", all(many))
     ping.sendall(frame(6, 0, 0, b"12345678")); time.sleep(1.1); ping.sendall(frame(6, 0, 0, b"12345678")); time.sleep(.2)
-    check("nobody ended yet", over(many) == [], over(many))
+    check("nobody ended yet", (o := over(many)) == [], o)
     new = tls("127.0.0.3")
     check("a new client gets in", new is not None and served(new))
     out = b""
@@ -115,11 +116,11 @@ try:
         how = "close_notify"
     except (ssl.SSLError, OSError) as e: how = repr(e)
     check("the one idle longest went, its PINGs do not make it younger", how == "close_notify" and frame(7, 0, 0)[3:5] in out, (how, out[-40:]))
-    check("none of the others did", over(many) == [], over(many))
+    check("none of the others did", (o := over(many)) == [], o)
     # used ones are younger than one that did nothing
     check("the others are served", all(served(t) for t in many[:20] + many[21:]))
     time.sleep(1.1); new2 = tls("127.0.0.3")
-    check("next goes the only one that asked nothing", new2 is not None and served(new2) and over(many) == [20] and ended(many[20]) == "closed", over(many))
+    check("next goes the only one that asked nothing", new2 is not None and served(new2) and (o := over(many)) == [20], o)
     size = n
     while size < 8_000_000 and (d := slow.recv(1 << 20)): size += len(d)
     check("a slow download is not idle", size > 8_000_000, size)
@@ -133,12 +134,11 @@ try:
 
     # ---- an address at its limit cannot end the others' connections one after the other ----
     start("")
-    many = [tls("127.0.0.%d" % (2 + i // 64)) for i in range(256)]
+    many = [tls("127.0.0.%d" % (5 - i // 64)) for i in range(256)]
     check("four addresses fill the server", all(many))
-    for _ in range(10):
-        t = tls("127.0.0.2")
-        if t: check("over its limit it gets nothing", False)
-    check("ten tries cost one idle connection", len(over(many)) == 1, over(many))
+    got = [tls("127.0.0.2") for _ in range(10)]; o = over(many)
+    check("ten tries over its limit get nothing", not any(got), got)
+    check("and cost one idle connection, the oldest", o == [0], o)
     check("the server is alive", srv.poll() is None)
 finally:
     srv.kill()

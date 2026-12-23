@@ -49,6 +49,19 @@ redirect /* 301 https://a.example.com/*
 | `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 | `redirect` | an old address, a code, a new address | Any number, in any order, in the default site or a `host` site: see [Redirects](#redirects). |
 
+One line is about the whole server, at most once and before the first `host` line:
+
+| Name | Value | Default |
+|---|---|---|
+| `connections_per_address` | how many connections one client address may have at once, 0 to 4096; `0` is no limit | 64 |
+
+A connection over the limit is closed at once, before the TLS handshake. The count is per process: four copies on one port allow an address up to four
+times the number. Everyone behind one address (an office, a mobile operator, a proxy in front of tlsweb) shares it, so raise it or write `0` there. Refusals,
+with exit code 27: `connections_per_address: one number, 0 (no limit) to 4096`, `given twice` and `before the first host line`.
+
+A process holds 256 connections. When all places are taken, a new client gets the place of the connection that has been idle longest: its handshake is over and
+no request is being sent or answered. It is told so (GOAWAY over HTTP/2, close_notify), and a browser opens another by itself. With none idle, the new one is closed.
+
 The lines before the first `host` line are the default site, which answers `localhost`,
 `rattle-web.example.com` and requests without a host name; it needs its `root` even when there are host
 sites. A file without a `host` line serves exactly as before.
@@ -116,7 +129,7 @@ tlsweb speaks TLS only. `port80`, a second small program, answers plain HTTP bes
 certificate client's HTTP-01 challenge. It never serves a site, and holds no key. It reads the same file, `/config/rattle.conf`, whose `host` lines say
 which names it redirects; another name gets 421. `server_port`, unless 443, is in the addresses it sends clients to.
 
-Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. Each at most once, before the first `host` line:
+Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. (`connections_per_address` is tlsweb's alone.) Each at most once, before the first `host` line:
 
 | Name | Value | Default |
 |---|---|---|

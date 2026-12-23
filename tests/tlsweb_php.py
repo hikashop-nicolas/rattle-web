@@ -159,13 +159,13 @@ ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname = False; ctx.v
 ctx.set_alpn_protocols(["http/1.1"])
 
 
-def dial(rcvbuf=None):
+def dial(rcvbuf=None, who="127.0.0.2"):
     for _ in range(200):
         s = socket.socket()
         s.settimeout(90)
         if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         try:
-            s.bind(("127.0.0.2", 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
+            s.bind((who, 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
             s.connect(("127.0.0.1", 8443))
             return ctx.wrap_socket(s, server_hostname=None)
         except (ConnectionRefusedError, ConnectionResetError):
@@ -582,7 +582,11 @@ def places(web):
     hang = []
 
     def hold():
-        t0 = time.time(); r = ask("/hang.php", host="stub.example.com"); hang.append((r.code, time.time() - t0))
+        # From another address: one has at most 64 connections (ACCESS-PLAN.md C1).
+        t0 = time.time()
+        with dial(who="127.0.0.3") as t:
+            t.sendall(req("/hang.php", host="stub.example.com")); r = Reply(t)
+        hang.append((r.code, time.time() - t0))
 
     ts = [threading.Thread(target=hold) for _ in range(64)]
     for t in ts: t.start()

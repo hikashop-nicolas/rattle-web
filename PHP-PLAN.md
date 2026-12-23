@@ -492,7 +492,8 @@ O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
 - **O15. REMOTE_ADDR from the socket.** The params carry the peer and local addresses the connection's state holds
   (`php-reads`), but no theorem says that these are the ones `accept4` and `getsockname` gave. Decided: tested now (the
   suites use a client address that differs from the server's), the proof later: both addresses in the contracts of `start` and
-  of the accept loop and in `Settled`, so that `php-reads` starts at the system call, with no change of code.
+  of the accept loop and in `Settled`, so that `php-reads` starts at the system call, with no change of code. Since 2026-12-23
+  the loop's state holds the client's address as `accept4` gave it (`peer-kernel`, ACCESS-PLAN.md phase 1); `Settled` is still to follow.
 - **O16. How long a client can stay, over a whole connection.** One number does not exist: a connection may ask
   again as long as it finishes its requests, and each one renews the 10 s of idle time. Decided: limits per step only. Each step
   proves that no deadline is set more than 60 s ahead while PHP works (`bound`), that a request past its deadline ends in that
