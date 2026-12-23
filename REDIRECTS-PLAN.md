@@ -4,7 +4,7 @@ A `redirect FROM CODE TO` line in `/config/rattle.conf` answers an old address w
 HTTP/1.1 and HTTP/2, held to the standard of STATIC-PLAN.md, MAPPINGS-PLAN.md and PHP-PLAN.md (spec,
 code proved equal to it, theorems about the spec, every system call in the order `tlsweb/specs/Lib.antt`
 allows). Access rules and extra headers are separate work. `.htaccess` is not read and will not be.
-No code is written yet: the owner answers the open decisions first.
+The owner settled O1 to O10 on 2026-12-23, each as recommended; phases 1 to 5 are built on this branch, phase 6 (port 80) is separate work.
 
 ## What sites need
 
@@ -52,8 +52,8 @@ What the others do (nginx.org and caddyserver.com, read 2026-12-23):
 
 ## Decisions taken by this branch
 
-The coordinator or the owner can overturn any of them. Those marked with an O number wait for the answer
-below and are written here as recommended.
+The coordinator or the owner can overturn any of them. Those marked with an O number were settled by the owner
+(2026-12-23) and are written here as decided.
 
 ### Configuration
 
@@ -261,7 +261,9 @@ same path from memory. The TLS-ALPN-01 challenge needs only port 443, so that la
 Phase 2 follows 1; 3 needs both; 5 needs 2. `location` lines, a comparable piece without the PHP road,
 were planned, built and tested within one day (MAPPINGS-PLAN.md).
 
-## Open decisions (for the owner)
+## Decisions settled with the owner (2026-12-23)
+
+O1 to O10, each decided as recommended: (a) in all ten.
 
 - **O1. How a whole folder is written.**
   - (a) `/old/*` for the folder and all under it, `/old` for that address alone. Like Caddy, except that `/old` itself is included and `/older` is not.
@@ -309,3 +311,4 @@ were planned, built and tested within one day (MAPPINGS-PLAN.md).
 ## Progress
 
 - 2026-12-23: plan drafted.
+- 2026-12-23: O1 to O10 settled with the owner, all as recommended; the coordinator agreed with R1 to R18.
