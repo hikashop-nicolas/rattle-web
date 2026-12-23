@@ -1,0 +1,40 @@
+//! gzprobe LEVEL PIECE [ROUNDS]: compresses standard input in pieces of PIECE bytes, as tlsweb will.
+//! With ROUNDS it does so that many times and prints the best time in nanoseconds, and the slowest piece's.
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+#[unconfined]
+fn main() {
+    let mut args = env::args().skip(1);
+    let level: u8 = args.next().unwrap().parse().unwrap();
+    let size: usize = args.next().unwrap().parse().unwrap();
+    let rounds: usize = match args.next() { Some(n) => n.parse().unwrap(), None => 0 };
+    let mut input: Vec<u8> = Vec::new();
+    io::stdin().read_to_end(&mut input).unwrap();
+    let (mut best, mut slowest) = (u128::MAX, 0u128);
+    for r in 0..rounds.max(1) {
+        let start = Instant::now();
+        let mut out = gzip::head();
+        let mut c: u32 = 0xFFFF_FFFF;
+        let mut at = 0;
+        while at < input.len() {
+            let n = size.clamp(1, 16_000).min(input.len() - at);
+            let part = &input[at..at + n];
+            let begun = Instant::now();
+            out.extend_from_slice(gzip::piece(part, level).as_slice());
+            c = gzip::crc(c, part);
+            slowest = slowest.max(begun.elapsed().as_nanos());
+            at += n;
+        }
+        out.extend_from_slice(gzip::tail(c, (input.len() & 0xFFFF_FFFF) as u32).as_slice());
+        best = best.min(start.elapsed().as_nanos());
+        if rounds == 0 {
+            io::stdout().write_all(out.as_slice()).unwrap();
+            return;
+        }
+        if r + 1 == rounds { println!("{} {} {}", best, slowest, out.len()); }
+    }
+}

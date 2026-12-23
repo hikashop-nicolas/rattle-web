@@ -42,7 +42,7 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers"
 # Run by their own steps below, just as necessary.
-others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py gzip_zlib.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -67,7 +67,7 @@ note "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 git archive "$rev" | tar -xf - -C "$work/snap"
 for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
 for t in $others; do [[ -f "$work/snap/tests/$t" ]] || bad "tests/$t missing at $rev"; done
-for d in h2 fcgi fcgiprobe port80; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
+for d in h2 fcgi fcgiprobe port80 gzip gzprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
 [[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
 
 # Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
@@ -76,13 +76,14 @@ tc_images "$work/snap"
 tc_volume
 flags=("${tc_flags[@]}")
 # fcgi: the FastCGI library, which tlsweb uses for PHP; fcgiprobe: its test tool, never released.
-pkgs=(http tls h2 fcgi fcgiprobe tlsweb port80)
+# gzip: the compressor (COMPRESSION-PLAN.md), not in tlsweb yet; gzprobe: its test tool, never released.
+pkgs=(http tls h2 fcgi fcgiprobe gzip gzprobe tlsweb port80)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
-targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe //port80:port80"
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe //gzip:gzip //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //port80:port80"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
@@ -112,13 +113,17 @@ done
 sha="$(shasum -a 256 "$dir/tlsweb" | cut -d' ' -f1)"
 docker run "${flags[@]}" "$image" cat bazel-bin/fcgiprobe/fcgiprobe > "$work/fcgiprobe"
 chmod 755 "$work/fcgiprobe"
+docker run "${flags[@]}" "$image" cat bazel-bin/gzprobe/gzprobe > "$work/gzprobe"
+chmod 755 "$work/gzprobe"
 
 # Each suite: its own container, no network, a fresh /certs, the exported bytes read-only.
 abs="$PWD"
 suite() { # name, binary, certs mode (cert|empty|none), image, docker flags (one a line), command...
-    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code pass failn x
+    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code pass failn x from
     shift 5
-    mounts=(-v "$abs/$dir/$bin:/rel/$bin:ro" -v "$abs/$work/snap:/t:ro")
+    # A test tool stays in the work folder.
+    [[ -f "$dir/$bin" ]] && from="$dir/$bin" || from="$work/$bin"
+    mounts=(-v "$abs/$from:/rel/$bin:ro" -v "$abs/$work/snap:/t:ro")
     while IFS= read -r x; do [[ -z "$x" ]] || mounts+=("$x"); done <<< "$extra"
     if [[ $mode != none ]]; then
         mkdir -p "$certs"; mounts+=(-v "$abs/$certs:/certs")
@@ -190,6 +195,8 @@ host_suite() { # name, what it tests, arguments...
 }
 # The fcgi crate alone (FCGI-PLAN.md F5), then PHP through tlsweb over HTTP/1.1 (PHP-PLAN.md P4) and HTTP/2 (P5, with h2spec).
 host_suite fcgi_fpm fcgiprobe "$work/fcgiprobe"
+# The compressor against zlib (COMPRESSION-PLAN.md phase 1).
+suite gzip_zlib gzprobe none "$image" "" python3 /t/tests/gzip_zlib.py /rel/gzprobe
 host_suite tlsweb_php tlsweb "$dir/tlsweb" "" "$image"
 host_suite h2_php tlsweb "$dir/tlsweb" "" "$h2image"
 # certbot and lego, webroot mode, against Pebble in a closed network; tlsweb then loads what they got.

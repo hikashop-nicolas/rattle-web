@@ -1,0 +1,104 @@
+-- The table gives the CRC of eight bits at once.
+from RattleGenerated.Prelude use ThisTarget
+mod Crc {𝓁} ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Some, None, eqb, bit_and, bit_xor, ◌<◌, ℕ, ◌≡◌, ◌/◌, ◌+◌, ◌*◌, ◌%◌, ◌≤◌, ◌^◌, refl, List, length, drop
+from Prim.Native.Nat use suc, zero
+from std.List use ◌∷◌
+from std.Path use ap, sym, ◌∙◌
+from native.Bits use digit_laws, eq_of_test_bit-eq, bit_xor-mod-two-pow, bit_xor-div-two-pow, zero-bit_xor, bit_xor-zero, bit_xor_self, test_bit_of_lt-two-pow, bit_and-two-pow-sub-one
+from native.Bool use all_below, of_all_below
+from native.List use get_or, get_elem?, get_elem?-eq-get_or
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.lemmas.specs.Base use drop_all
+from Rattle.gzip.crate.contracts {𝓁} use TABLE-value as TABLE
+from Rattle.gzip.specs use crc_bit, crc_bits, crc_byte, crc_run
+from Rattle.gzip.crate.needs {𝓁} use crc-loop-i-preserved-goal, crc-returns-goal, tail-returns-goal
+
+xor4 : (p q r t : ℕ) → bit_xor (bit_xor p q) (bit_xor r t) ≡ bit_xor (bit_xor p r) (bit_xor q t)
+xor4 p q r t = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+times_bit : (k p q : ℕ) → p ≤ 1 → q ≤ 1 → k * bit_xor p q ≡ bit_xor (k * p) (k * q)
+times_bit k zero q hp hq = grind (zero-bit_xor q, zero-bit_xor (k * q))
+times_bit k (suc zero) zero hp hq = grind (bit_xor-zero k, bit_xor-zero 1)
+times_bit k (suc zero) (suc zero) hp hq = grind (bit_xor_self (k * 1), bit_xor_self 1)
+times_bit k (suc zero) (suc (suc q)) hp hq = absurd (grind hq)
+times_bit k (suc (suc p)) q hp hq = absurd (grind hp)
+
+bit-lin : (a b : ℕ) → crc_bit (bit_xor a b) ≡ bit_xor (crc_bit a) (crc_bit b)
+bit-lin a b =
+  let k : ℕ = 3988292384 in
+  ap (λ x. bit_xor x (k * (bit_xor a b % 2))) (bit_xor-div-two-pow 1 a b)
+  ∙ ap (λ x. bit_xor (bit_xor (a / 2) (b / 2)) (k * x)) (bit_xor-mod-two-pow 1 a b)
+  ∙ ap (bit_xor (bit_xor (a / 2) (b / 2))) (times_bit k (a % 2) (b % 2) omega omega)
+  ∙ xor4 (a / 2) (b / 2) (k * (a % 2)) (k * (b % 2))
+
+bits-lin : (n a b : ℕ) → crc_bits n (bit_xor a b) ≡ bit_xor (crc_bits n a) (crc_bits n b)
+unfolding crc_bits
+bits-lin zero a b = refl
+bits-lin (suc n) a b = ap (crc_bits n) (bit-lin a b) ∙ bits-lin n (crc_bit a) (crc_bit b)
+
+-- Eight zero bits only move the rest down.
+high8 : (h : ℕ) → crc_bits 8 (h * 256) ≡ h
+unfolding crc_bits
+high8 h =
+  let one : (x : ℕ) → crc_bit (x * 2) ≡ x = λ x. ap (λ y. bit_xor y (3988292384 * (x * 2 % 2))) {y = x} omega
+      ∙ ap (λ y. bit_xor x (3988292384 * y)) {y = 0} omega ∙ bit_xor-zero x in
+  ap (λ x. crc_bits 7 (crc_bit x)) {y = h * 128 * 2} omega ∙ ap (crc_bits 7) (one (h * 128))
+  ∙ ap (λ x. crc_bits 6 (crc_bit x)) {y = h * 64 * 2} omega ∙ ap (crc_bits 6) (one (h * 64))
+  ∙ ap (λ x. crc_bits 5 (crc_bit x)) {y = h * 32 * 2} omega ∙ ap (crc_bits 5) (one (h * 32))
+  ∙ ap (λ x. crc_bits 4 (crc_bit x)) {y = h * 16 * 2} omega ∙ ap (crc_bits 4) (one (h * 16))
+  ∙ ap (λ x. crc_bits 3 (crc_bit x)) {y = h * 8 * 2} omega ∙ ap (crc_bits 3) (one (h * 8))
+  ∙ ap (λ x. crc_bits 2 (crc_bit x)) {y = h * 4 * 2} omega ∙ ap (crc_bits 2) (one (h * 4))
+  ∙ ap (λ x. crc_bits 1 (crc_bit x)) {y = h * 2 * 2} omega ∙ ap (crc_bits 1) (one (h * 2))
+  ∙ one h
+
+parts : (x : ℕ) → x ≡ bit_xor (x / 256 * 256) (x % 256)
+parts x = eq_of_test_bit-eq _ (bit_xor (x / 2 ^ 8 * 2 ^ 8) (x % 2 ^ 8)) λ i. simp digit_laws grind_qf
+
+table : (i : ℕ) → i < 256 → get_or TABLE i 0 ≡ crc_bits 8 i
+unfolding crc_bits
+table i h = grind (of_all_below 256 (λ i. eqb (get_or TABLE i 0) (crc_bits 8 i)) refl i h)
+
+pub byte-step : (c b : ℕ) → b < 256 → bit_xor (get_or TABLE (bit_xor c b % 256) 0) (c / 256) ≡ crc_byte c b
+byte-step c b h =
+  let x = bit_xor c b in
+  let low = x % 256 in
+  let high : x / 256 ≡ c / 256 = bit_xor-div-two-pow 8 c b ∙ ap (bit_xor (c / 256)) {y = 0} omega ∙ bit_xor-zero (c / 256) in
+  let whole : crc_bits 8 x ≡ bit_xor (c / 256) (crc_bits 8 low) =
+    ap (crc_bits 8) (parts x) ∙ bits-lin 8 (x / 256 * 256) low
+    ∙ ap (λ y. bit_xor y (crc_bits 8 low)) (high8 (x / 256) ∙ high) in
+  let swap : bit_xor (crc_bits 8 low) (c / 256) ≡ bit_xor (c / 256) (crc_bits 8 low) =
+    eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf in
+  ap (λ y. bit_xor y (c / 256)) (table low omega) ∙ swap ∙ sym whole
+
+entry_of : (l : List ℕ) (i v : ℕ) → i < length l → get_elem? l i ≡ Some v → v ≡ get_or l i 0
+entry_of l i v h e = grind (e, get_elem?-eq-get_or l 0 h)
+
+small : (x : ℕ) → x % 256 < length TABLE
+small x = omega
+
+pub crc-loop-i-preserved : crc-loop-i-preserved-goal
+unfolding crc_run
+crc-loop-i-preserved known =
+  let i = known.loop-i.i in
+  let m = known.args.m.now in
+  let b = known.element-m.value in
+  let x = bit_xor known.loop-i.c b in
+  let more : drop i m ≡ b ∷ drop (suc i) m = drop_at m i known.element-m.is in
+  let mask : bit_and x 255 ≡ x % 256 = bit_and-two-pow-sub-one 8 x in
+  let entry : known.element-value.value ≡ get_or TABLE (x % 256) 0 = entry_of TABLE (x % 256) _ (small x) (rw mask at known.element-value.is) in
+  let new : known.c.result ≡ crc_byte known.loop-i.c b =
+    known.c.is ∙ ap (λ t. bit_xor t (known.loop-i.c / 256)) entry ∙ byte-step known.loop-i.c b grind in
+  (grind, ap (λ c. crc_run c (drop known.i.result m)) new ∙ ap (λ j. crc_run (crc_byte known.loop-i.c b) (drop j m)) {y = suc i} (omega known.i.is)
+    ∙ sym (ap (crc_run known.loop-i.c) more) ∙ known.loop-i.invariant.1)
+
+pub crc-returns : crc-returns-goal
+unfolding crc_run
+crc-returns known = grind (known.loop-i.invariant, drop_all known.loop-i.i known.args.m.now grind)
+
+byte-of : (n k : ℕ) → bit_and (n / 2 ^ k) 255 ≡ n / 2 ^ k % 256
+byte-of n k = bit_and-two-pow-sub-one 8 (n / 2 ^ k)
+
+pub tail-returns : tail-returns-goal
+tail-returns known = grind (byte-of known.c.result 0, byte-of known.c.result 8, byte-of known.c.result 16,
+  byte-of known.args.n 0, byte-of known.args.n 8, byte-of known.args.n 16)

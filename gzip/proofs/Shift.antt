@@ -1,0 +1,111 @@
+-- What decodes by itself decodes after any earlier output: a match reaches back no further than its own piece.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.format.specs.Deflate use copy_back, fixed_distances, fixed_lengths
+from Rattle.format.specs.Tables use distance_base, distance_extra, length_base, length_extra
+from Rattle.lemmas.specs.Base use
+    Bool, List, Option, T, [], ap, append_assoc, drop, false, get_or, leb, leb_yes, length, lengths, ltb, none,
+    refl, some, sym, true, yes_leb, ◌++◌, ◌==◌, ◌^◌, ◌∙◌, ◌∷◌, ◌≡◌, no_leb
+from Rattle.lemmas.specs.Chained.Bits use bytes_of, pick, with_bits, with_number
+from Rattle.lemmas.specs.Chained.Deflate use
+    Decoded, block, blocks, coded_block, decode_one, dynamic, fixed_block, header, stored_block, under_header
+from Rattle.lemmas.specs.Chained.Huffman use words
+from Rattle.format.specs.Parser use and_then
+from Rattle.lemmas.specs.Readers use bits_both, code_both, number_both, pick_both
+from Rattle.lemmas.specs.Base use get_or-append_right
+
+mod _ (pre : List ℕ) where
+  abbrev pub Shifts : Decoded → Decoded → Type 0
+  Shifts a b = (o r : List ℕ) → a ≡ some (o, r) → b ≡ some (pre ++ o, r)
+
+  nothing : Shifts none none
+  nothing o r e = absurd grind_qf
+
+  ended : (o r : List ℕ) → Shifts (some (o, r)) (some (pre ++ o, r))
+  ended o r o2 r2 e = grind_qf
+
+  onto : (o o' r : List ℕ) → o' ≡ pre ++ o → Shifts (some (o, r)) (some (o', r))
+  onto o o' r is o2 r2 e = ap (λ l. some (l, r)) is ∙ ended o r o2 r2 e
+
+  -- A test that holds without the earlier output holds with it.
+  tested : (c c' : Bool) (x x' : Decoded) → (T c → T c') → (T c → Shifts x x')
+      → Shifts (pick c x none) (pick c' x' none)
+  unfolding pick
+  tested false c' x x' h s o r e = absurd grind_qf
+  tested true true x x' h s o r e = s tt o r e
+  tested true false x x' h s o r e = absurd (h tt)
+
+  pub back : (n d : ℕ) (out : List ℕ) → d ≤ length out → copy_back n d (pre ++ out) ≡ pre ++ copy_back n d out
+  unfolding copy_back
+  back zero d out h = refl
+  back (suc n) d out h =
+      let byte : get_or (pre ++ out) (length (pre ++ out) - d) 0 ≡ get_or out (length out - d) 0 =
+        get_or-append_right pre out (length pre) (length (pre ++ out) - d) 0 refl (omega lengths)
+        ∙ ap (λ i. get_or out i 0) (omega lengths) in
+      ap (λ b. copy_back n d ((pre ++ out) ++ [ b ])) byte
+      ∙ ap (copy_back n d) (append_assoc pre out [ get_or out (length out - d) 0 ])
+      ∙ back n d (out ++ [ get_or out (length out - d) 0 ]) (omega lengths)
+
+  copied : (out : List ℕ) (n d : ℕ) → d ≤ length out → (a : Decoded) (K : List ℕ → Decoded)
+      → Shifts a (K (pre ++ copy_back n d out)) → Shifts a (K (copy_back n d (pre ++ out)))
+  copied out n d h a K s = rw (back n d out h) s
+
+  mod _ (ws ds : List (List ℕ)) where
+    coded : (f : ℕ) (bs out : List ℕ) → Shifts (coded_block ws ds f bs out) (coded_block ws ds f bs (pre ++ out))
+    unfolding coded_block decode_one
+    coded zero bs out = nothing
+    coded (suc f) bs out = code_both Shifts nothing ws bs _ _ λ v r₁ l₁.
+        pick_both Shifts (ltb v 256)
+          (rw (append_assoc pre out [ v ]) (coded f r₁ (out ++ [ v ]))) (
+          pick_both Shifts (v == 256) (ended out r₁) (
+            pick_both Shifts (leb (v - 257) 28)
+              (number_both Shifts nothing (length_extra (v - 257)) r₁ _ _ λ e r₂ l₂.
+                code_both Shifts nothing ds r₂ _ _ λ k r₃ l₃.
+                  pick_both Shifts (leb k 29)
+                    (number_both Shifts nothing (distance_extra k) r₃ _ _ λ e' r₄ l₄.
+                      let d = distance_base k + e' in
+                      let n = length_base (v - 257) + e in
+                      tested (leb d (length out)) (leb d (length (pre ++ out))) _ _
+                        (λ t. yes_leb (omega (lengths, leb_yes t)))
+                        λ t. copied out n d (leb_yes t) _ (λ o. coded_block ws ds f r₄ o) (coded f r₄ (copy_back n d out)))
+                    nothing)
+              nothing))
+
+  stored : (bs out : List ℕ) → Shifts (stored_block bs out) (stored_block bs (pre ++ out))
+  unfolding stored_block
+  stored bs out = number_both Shifts nothing 16 (drop (length bs % 8) bs) _ _ λ len r l.
+      number_both Shifts nothing 16 r _ _ λ nlen r' l'.
+        pick_both Shifts (len + nlen == 2 ^ 16 - 1)
+          (bits_both Shifts nothing (len * 8) r' _ _ λ xs r'' l''.
+            onto (out ++ bytes_of len xs) ((pre ++ out) ++ bytes_of len xs) r'' (append_assoc pre out (bytes_of len xs)))
+          nothing
+
+  headed : (h : Option (List ℕ × List ℕ × List ℕ)) (out : List ℕ) → Shifts (under_header h out) (under_header h (pre ++ out))
+  unfolding under_header
+  headed none out = nothing
+  headed (some h) out = coded (words h.0) (words h.1) (suc (length h.2)) h.2 out
+
+  one : (k : ℕ) (bs out : List ℕ) → Shifts (block k bs out) (block k bs (pre ++ out))
+  unfolding block fixed_block dynamic
+  one zero bs out = stored bs out
+  one (suc zero) bs out = coded (words fixed_lengths) (words fixed_distances) (suc (length bs)) bs out
+  one (suc (suc zero)) bs out = headed (header bs) out
+  one (suc (suc (suc k))) bs out = nothing
+
+  after : (d d' : Decoded) (K K' : List ℕ → List ℕ → Decoded) → Shifts d d'
+      → ((o r : List ℕ) → Shifts (K o r) (K' (pre ++ o) r)) → Shifts (and_then d K) (and_then d' K')
+  unfolding and_then
+  after none d' K K' s h o r e = absurd grind_qf
+  after (some p) d' K K' s h o r e = rw (s p.0 p.1 refl) (h p.0 p.1 o r e)
+
+  pub shifted : (f : ℕ) (bs out : List ℕ) → Shifts (blocks f bs out) (blocks f bs (pre ++ out))
+  unfolding blocks
+  shifted zero bs out = nothing
+  shifted (suc f) bs out =
+      let K : ℕ → List ℕ → List ℕ → Decoded = λ final o r. pick (final == 1) (some (o, r)) (blocks f r o) in
+      let kinds : List ℕ → ℕ → List ℕ → Decoded = λ out final r.
+        with_number 2 r λ kind r'. and_then (block kind r' out) (K final) in
+      number_both Shifts nothing 1 bs (kinds out) (kinds (pre ++ out)) λ final r₁ l₁.
+        number_both Shifts nothing 2 r₁ (λ kind r. and_then (block kind r out) (K final))
+          (λ kind r. and_then (block kind r (pre ++ out)) (K final)) λ kind r₂ l₂.
+          after (block kind r₂ out) (block kind r₂ (pre ++ out)) (K final) (K final) (one kind r₂ out) λ o r₃.
+            pick_both Shifts (final == 1) (ended o r₃) (shifted f r₃ o)

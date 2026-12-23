@@ -134,11 +134,13 @@ Rows to write again, because there is now more than one representation: S-197 an
 
 | Phase | What | Size | Done when |
 |---|---|---|---|
-| 1 | The compressor in our build: copies, pieces, CRC-32, wrapping | large, in proofs; the risk of this plan | `piece`, `joined`; speed measured again |
+| 1 (done 2026-12-23) | The compressor in our build: copies, pieces, CRC-32, wrapping | large, in proofs; the risk of this plan | `piece`, `joined`; speed measured again |
 | 2 | Config line, `Accept-Encoding`, the choice, the fields, the cookie rule | medium | the pure part equals its spec, `only-asked`, `no-guess` |
 | 3 | Files over both protocols | medium | `unzips-file`, `vary-said` |
 | 4 | PHP's replies over both protocols | medium | `unzips-php`, `never-twice`, `off-same` |
 | 5 | Controls, conformance, the rig, documentation, benchmark, release check, four green workflows | medium | every control refused, the cost known |
+
+Phase 1 is in [gzip/](gzip): `piece` is the contract of `piece` in [gzip/src/lib.rt](gzip/src/lib.rt), and `joined` is `unpacks` in [gzip/proofs/Joined.antt](gzip/proofs/Joined.antt). No piece needs to know that it is the last: the end is an empty last block, then the CRC-32 and the length. [tests/gzip_zlib.py](tests/gzip_zlib.py) unpacks the results with zlib. Measured again on the same machine at level 2 with everything included, best of 40 runs: the WordPress post page 115,188 bytes to 22.2 % in 0.9 ms, the Joomla stylesheet 253,151 to 20.6 % in 2.1 ms, components.min.js 1,805,380 to 31.4 % in 18.0 ms.
 
 Phases 1 and 2 touch different files and can run at the same time. If `joined` turns out much harder than it looks, phase 1 stops and says so before anything is built on it.
 

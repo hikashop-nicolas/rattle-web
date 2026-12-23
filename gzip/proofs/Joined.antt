@@ -1,0 +1,68 @@
+-- Pieces one after the other, then the end, are a gzip member of the whole content (COMPRESSION-PLAN.md `joined`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌<◌, bit_xor
+from Rattle.format.specs.Bits use bits
+from Rattle.format.specs.Bytes use little_endian
+from Rattle.format.specs.Deflate use inflate, fixed_lengths, fixed_distances
+from Rattle.format.specs.Parser use
+    all_of, and_then, expect, next, pure, require, times, if◌then◌else◌, ◌>>=◌, ◌>>◌
+from Rattle.blocks.specs.Sink use Decodes
+from Rattle.lemmas.specs.Base use
+    List, Option, [], ap, append-nil, append_assoc, false, length, lengths, none, refl, some, subst, sym, true, ◌++◌, ◌∙◌, ◌∷◌, ◌≡◌, ◌==◌
+from Rattle.lemmas.specs.BitLaws use bits-append, length-bits
+from Rattle.lemmas.specs.Chained.Bits use pick, with_bits, with_number
+from Rattle.lemmas.specs.Chained.Deflate use Decoded, block, blocks, fixed_block, coded_block, decode_one, value_of
+from Rattle.lemmas.specs.Steps use deflates, stream
+from Rattle.gzip.crate.proofs.Shift use shifted
+from Rattle.gzip.specs use Opens, Packs, crc_byte, crc_run, crc_start, crc32, gunzip, head, member, tail, trailer
+
+-- One piece before a stream that decodes to m.
+before : (d y ys m r : List ℕ) → Opens d y → length ys % 8 ≡ 0 → stream ys [] ≡ some (m, r)
+    → stream (bits y ++ ys) [] ≡ some (d ++ m, r)
+unfolding Decodes pick
+before d y ys m r o whole e =
+    o ys (omega (lengths, length-bits y))
+    ∙ ap (stream ys) (sym (append-nil d))
+    ∙ shifted d (suc (length ys)) ys [] m r e
+
+pub all_before : (m z : List ℕ) → Packs m z → (ys n r : List ℕ) → length ys % 8 ≡ 0 → stream ys [] ≡ some (n, r)
+    → stream (bits z ++ ys) [] ≡ some (m ++ n, r)
+all_before _ _ Packs.pnil ys n r whole e = e
+all_before _ _ (Packs.pmore m z d y p o) ys n r whole e =
+    ap (λ l. stream l []) (ap (λ l. l ++ ys) (bits-append z y) ∙ append_assoc (bits z) (bits y) ys)
+    ∙ all_before m z p (bits y ++ ys) (d ++ n) r (omega (lengths, length-bits y)) (before d y ys n r o whole e)
+    ∙ ap (λ l. some (l, r)) (sym (append_assoc m d n))
+
+-- The last block is empty: the head 011, then the code of 256, seven zeros. Six zeros fill the byte.
+last : (r : List ℕ) → stream (bits [ 3, 0 ] ++ r) [] ≡ some ([], 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ r)
+unfolding blocks Rattle.lemmas.specs.Base.replicate
+last r = refl
+
+pub closed : (m z : List ℕ) → Packs m z → (rest : List ℕ) → inflate ((z ++ [ 3, 0 ]) ++ rest) ≡ some (m, rest)
+closed m z p =
+    let pad = [ 0, 0, 0, 0, 0, 0 ] in
+    deflates m (z ++ [ 3, 0 ]) (bits z ++ [ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 ]) pad
+      (bits-append z [ 3, 0 ] ∙ sym (append_assoc (bits z) [ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 ] pad)) omega λ rest.
+        ap (λ l. stream l []) (append_assoc (bits z) [ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 ] (pad ++ bits rest))
+        ∙ all_before m z p (bits [ 3, 0 ] ++ bits rest) [] (pad ++ bits rest) (omega (lengths, length-bits rest)) (last (bits rest))
+        ∙ ap (λ l. some (l, pad ++ bits rest)) (append-nil m)
+
+expected : (w rest : List ℕ) → expect w (w ++ rest) ≡ some (tt, rest)
+unfolding expect next and_then if◌then◌else◌
+expected [] rest = refl
+expected (x ∷ w) rest =
+    let same : (x == x) ≡ true = grind_qf in rw same (expected w rest)
+
+read : (s m : List ℕ) → inflate s ≡ some (m, trailer m) → gunzip (head ++ s) ≡ some m
+unfolding gunzip next times and_then if◌then◌else◌
+read s m e =
+    rw e (rw (sym (append-nil (trailer m)) ∙ refl) (rw (expected (trailer m) []) refl))
+
+-- The register after one piece goes on through the next.
+pub crc_run-append : (c : ℕ) (m d : List ℕ) → crc_run c (m ++ d) ≡ crc_run (crc_run c m) d
+unfolding crc_run
+crc_run-append c [] d = refl
+crc_run-append c (b ∷ m) d = crc_run-append (crc_byte c b) m d
+
+pub unpacks : (m z : List ℕ) → Packs m z
+    → gunzip (head ++ (z ++ tail (crc_run crc_start m) (length m % 2 ^ 32))) ≡ some m
+unpacks m z p = read _ m (ap inflate (sym (append_assoc z [ 3, 0 ] (trailer m))) ∙ closed m z p (trailer m))

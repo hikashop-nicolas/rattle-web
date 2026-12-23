@@ -1,0 +1,66 @@
+-- gzip (RFC 1952): what a reader gets from a member, and how one is written in pieces.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.format.specs.Bytes use ByteParser, little_endian
+from Rattle.format.specs.Deflate use inflate
+from Rattle.format.specs.Parser use all_of, expect, next, pure, require, skip, if◌then◌else◌, ◌==◌, ◌>>=◌, ◌>>◌
+from native.List use length
+from std.Bool use ◌&&◌
+from std.List use List, [], foldl, ◌++◌, ◌∷◌
+from std.Option use Option
+pub from Rattle.blocks.specs.Sink use Opens
+
+-- ---- CRC-32 (section 8): each bit in turn, the lowest first.
+
+abbrev pub crc_bit : ℕ → ℕ
+crc_bit c = bit_xor (c / 2) (3988292384 * (c % 2))
+
+unfoldable pub crc_bits : ℕ → ℕ → ℕ
+crc_bits zero c = c
+crc_bits (suc n) c = crc_bits n (crc_bit c)
+
+abbrev pub crc_byte : ℕ → ℕ → ℕ
+crc_byte c b = crc_bits 8 (bit_xor c b)
+
+unfoldable pub crc_run : ℕ → List ℕ → ℕ
+crc_run c [] = c
+crc_run c (b ∷ m) = crc_run (crc_byte c b) m
+
+abbrev pub crc_start : ℕ
+crc_start = 4294967295
+
+abbrev pub crc32 : List ℕ → ℕ
+crc32 m = bit_xor (crc_run crc_start m) 4294967295
+
+-- ---- The reader (section 2.3): one member without optional fields, and nothing after it.
+
+abbrev pub trailer : List ℕ → List ℕ
+trailer m = little_endian 4 (crc32 m) ++ little_endian 4 (length m % 2 ^ 32)
+
+abbrev pub member : ByteParser (List ℕ)
+member = do
+  id1 ← next
+  id2 ← next
+  cm ← next
+  flg ← next
+  require (id1 == 31 && id2 == 139 && cm == 8 && flg == 0)
+  skip 6
+  out ← inflate
+  expect (trailer out)
+  pure out
+
+unfoldable pub gunzip : List ℕ → Option (List ℕ)
+gunzip = all_of member
+
+-- ---- The writer
+
+abbrev pub head : List ℕ
+head = [ 31, 139, 8, 0, 0, 0, 0, 0, 0, 255 ]
+
+-- An empty last block, then the trailer, for the register c and the length n.
+abbrev pub tail : ℕ → ℕ → List ℕ
+tail c n = 3 ∷ 0 ∷ (little_endian 4 (bit_xor c 4294967295) ++ little_endian 4 n)
+
+-- z is what the pieces of m came to, one after the other.
+pub data Packs : List ℕ → List ℕ → Type 0 where
+  pnil : Packs [] []
+  pmore : (m z d y : List ℕ) → Packs m z → Opens d y → Packs (m ++ d) (z ++ y)
