@@ -1,11 +1,11 @@
-# Port 80 plan · draft of 23 December 2026 (branch http/port80)
+# Port 80 plan · 23 December 2026 (branch http/port80)
 
 Plain HTTP on port 80 does two things: it sends every visitor to the same address on `https://`, and it answers the
 HTTP-01 challenge with which certbot, lego and others prove that a name is ours. Nothing else is ever served without TLS.
 Same standard as REDIRECTS-PLAN.md: a spec, code proved equal to it, theorems about the spec, every system call in an allowed order.
 
 This is phase 6 of REDIRECTS-PLAN.md (O10 there). R and O numbers below are this plan's own; "redirects R12" means that plan's.
-**Nothing is built. The owner answers O1 to O8 first.**
+**O1 to O8 are settled (23 December 2026). What is built is under "Progress".**
 
 **In short.** A second small program, `port80`, in this repository, with its own proofs. It reads the same `rattle.conf` as tlsweb,
 never opens a certificate or a key, and cannot take a connection place, memory or a system call of the HTTPS server. tlsweb's code, trace and
@@ -57,7 +57,7 @@ gives no wildcard certificate this way.
 
 ## Decisions taken by this branch
 
-The coordinator or the owner can overturn any of them. Those marked with an O number wait for the owner and are written as recommended.
+The coordinator or the owner can overturn any of them. Those marked with an O number were answered by the owner.
 
 ### Which requests, which replies
 
@@ -318,9 +318,10 @@ restated loop of tlsweb, with the risk in the server that is live.
 | Redirects per second and CPU per redirect, beside nginx's `return 308` | the same order as nginx; every request is a new connection |
 | Memory at 512 idle connections and with 512 long replies waiting | within R24 |
 
-## Open decisions for the owner
+## Decisions of the owner (settled on 2026-12-23)
 
-Nothing is built before these are answered.
+All eight as recommended: O1 (a), O2 (a), O3 (a), O4 (a), O5 (c), which today is one folder for all sites, O6 (a), O7 (a) for this plan with (b) as
+later work, O8 (a).
 
 - **O1. One program or two?**
   - (a) A second small program for port 80. A crash or an attack there cannot touch the HTTPS site, and it never sees the private keys. One more thing to start.
@@ -363,4 +364,5 @@ Nothing is built before these are answered.
 
 ## Progress
 
-- 2026-12-23: plan drafted.
+- 2026-12-23: plan drafted; the owner settled O1 to O8, all as recommended.
+- 2026-12-23: phase 1. The three lines are read by `pconf` into one new last field; `p80-conf-ok` and `p80-conf-none` proved. No file of `tlsweb/` changed.

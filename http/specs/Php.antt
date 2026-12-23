@@ -154,7 +154,9 @@ pb0 = ([], false, [], [], [], false, 0, 0, [])
 -- 50 bad static prefix, 51 static prefix twice, 52 17th static, 53 bad index names, 54 index twice,
 -- 55 front, static or body_max without php, 56 bad server_port, 57 server_port twice, 58 server_port
 -- after a host line, 59 bad body_max, 60 body_max twice, 61 to 67 a redirect line (specs/Redir.antt, rd_err),
--- 68 a loop of redirects, 69 a host site without root nor a redirect for the whole site (specs/Loops.antt).
+-- 68 a loop of redirects, 69 a host site without root nor a redirect for the whole site (specs/Loops.antt),
+-- 70 bad http_port, 71 twice, 72 after a host line, 73 to 75 the same for acme_webroot, 76 to 78 for
+-- http_connections, 79 http_port 8443, 80 acme_webroot's folder cannot be opened (said by port80 alone).
 
 -- php SOCKET
 abbrev pub p_php : Pb → List (List ℕ) → ℕ × Pb
@@ -192,27 +194,70 @@ p_bmax k n w = cond (not (eqb (length w) 2)) (59, k) (cond (ltb 0 k.7) (60, k)
 abbrev pub p_redir : Pb → ℕ → List (List ℕ) → ℕ × Pb
 p_redir k n w = cond (eqb (rd_err k.8 w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8 ++ [ rd_of w n ])) (rd_err k.8 w, k)
 
--- (lines read, error, line of the error, blocks closed, current block, server_port, its line or 0).
+-- What plain HTTP needs (PORT80-PLAN.md R16): (http_port, its line or 0, acme_webroot or empty, its line,
+-- http_connections, its line). tlsweb does not look at it.
+abbrev pub Px : Type 0
+Px = ℕ × ℕ × List ℕ × ℕ × ℕ × ℕ
+
+abbrev pub px0 : Px
+px0 = (8080, 0, [], 0, 512, 0)
+
+-- (lines read, error, line of the error, blocks closed, current block, server_port, its line or 0, plain HTTP's).
 -- Block 0 is the default site, block i the site of the i-th host line.
 abbrev pub Pc : Type 0
-Pc = ℕ × ℕ × ℕ × List Pb × Pb × ℕ × ℕ
+Pc = ℕ × ℕ × ℕ × List Pb × Pb × ℕ × ℕ × Px
 
 abbrev pub pc0 : Pc
-pc0 = (0, 0, 0, [], pb0, 443, 0)
+pc0 = (0, 0, 0, [], pb0, 443, 0, px0)
 
 abbrev pub pbump : Pc → Pc
-pbump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6)
+pbump s = (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7)
 
 abbrev pub p_set : Pc → ℕ × Pb → Pc
-p_set s r = cond (eqb r.0 0) (s.0, s.1, s.2, s.3, r.1, s.5, s.6) (s.0, r.0, s.0, s.3, r.1, s.5, s.6)
+p_set s r = cond (eqb r.0 0) (s.0, s.1, s.2, s.3, r.1, s.5, s.6, s.7) (s.0, r.0, s.0, s.3, r.1, s.5, s.6, s.7)
 
 -- server_port PORT, once, before the first host line (D30).
 abbrev pub p_port : Pc → List (List ℕ) → Pc
-p_port s w = cond (not (eqb (length w) 2)) (s.0, 56, s.0, s.3, s.4, s.5, s.6)
-    (cond (ltb 0 s.6) (s.0, 57, s.0, s.3, s.4, s.5, s.6)
-      (cond (ltb 0 (length s.3)) (s.0, 58, s.0, s.3, s.4, s.5, s.6)
-        (cond (eqb (port_of (get_or w 1 [])) 0) (s.0, 56, s.0, s.3, s.4, s.5, s.6)
-          (s.0, s.1, s.2, s.3, s.4, port_of (get_or w 1 []), s.0))))
+p_port s w = cond (not (eqb (length w) 2)) (s.0, 56, s.0, s.3, s.4, s.5, s.6, s.7)
+    (cond (ltb 0 s.6) (s.0, 57, s.0, s.3, s.4, s.5, s.6, s.7)
+      (cond (ltb 0 (length s.3)) (s.0, 58, s.0, s.3, s.4, s.5, s.6, s.7)
+        (cond (eqb (port_of (get_or w 1 [])) 0) (s.0, 56, s.0, s.3, s.4, s.5, s.6, s.7)
+          (s.0, s.1, s.2, s.3, s.4, port_of (get_or w 1 []), s.0, s.7))))
+
+-- http_port, acme_webroot, http_connections: each once, before the first host line. xset gives the error or the value.
+abbrev pub xset : Pc → ℕ → Px → Pc
+xset s e x = cond (eqb e 0) (s.0, s.1, s.2, s.3, s.4, s.5, s.6, x) (s.0, e, s.0, s.3, s.4, s.5, s.6, s.7)
+
+-- The checks shared by the three: a is the error for a bad value, a + 1 for given twice (its line is l), a + 2 for after a host line.
+abbrev pub xerr : Pc → List (List ℕ) → ℕ → ℕ → ℕ → ℕ
+xerr s w a l e = cond (not (eqb (length w) 2)) a (cond (ltb 0 l) (a + 1) (cond (ltb 0 (length s.3)) (a + 2) e))
+
+-- tlsweb listens on 8443, and both programs share ports on purpose (R17, R18).
+abbrev pub hport_err : List ℕ → ℕ
+hport_err v = cond (eqb (port_of v) 0) 70 (cond (eqb (port_of v) 8443) 79 0)
+
+abbrev pub conns_ok : ℕ → Bool
+conns_ok n = leb 16 n && leb n 4096
+
+abbrev pub conns_of : List ℕ → ℕ
+conns_of v = cond ((drun (true, 0) v).0 && conns_ok (drun (true, 0) v).1) (drun (true, 0) v).1 0
+
+abbrev pub p_hport : Pc → List (List ℕ) → Pc
+p_hport s w = xset s (xerr s w 70 s.7.1 (hport_err (get_or w 1 [])))
+    (port_of (get_or w 1 []), s.0, s.7.2, s.7.3, s.7.4, s.7.5)
+
+abbrev pub p_acme : Pc → List (List ℕ) → Pc
+p_acme s w = xset s (xerr s w 73 s.7.3 (cond (path_ok (get_or w 1 [])) 0 73))
+    (s.7.0, s.7.1, get_or w 1 [], s.0, s.7.4, s.7.5)
+
+abbrev pub p_conns : Pc → List (List ℕ) → Pc
+p_conns s w = xset s (xerr s w 76 s.7.5 (cond (eqb (conns_of (get_or w 1 [])) 0) 76 0))
+    (s.7.0, s.7.1, s.7.2, s.7.3, conns_of (get_or w 1 []), s.0)
+
+abbrev pub p_x : Pc → List (List ℕ) → Pc
+p_x s w = cond (eq_bytes (get_or w 0 []) (bytes "http_port")) (p_hport s w)
+    (cond (eq_bytes (get_or w 0 []) (bytes "acme_webroot")) (p_acme s w)
+      (cond (eq_bytes (get_or w 0 []) (bytes "http_connections")) (p_conns s w) s))
 
 -- A front, static or body_max line without php in its block.
 abbrev pub need_php : Pb → Bool
@@ -228,7 +273,7 @@ dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [
 
 -- The current block, closed.
 abbrev pub p_close : Pc → Pc
-p_close s = cond (need_php s.4) (s.0, 55, first_line s.4, s.3, s.4, s.5, s.6) (s.0, s.1, s.2, s.3 ++ [ dix s.4 ], pb0, s.5, s.6)
+p_close s = cond (need_php s.4) (s.0, 55, first_line s.4, s.3, s.4, s.5, s.6, s.7) (s.0, s.1, s.2, s.3 ++ [ dix s.4 ], pb0, s.5, s.6, s.7)
 
 -- Other lines (root, location, comments, ...) are the site parser's (specs/Site.antt).
 abbrev pub p_dir : Pc → List (List ℕ) → Pc
@@ -239,7 +284,7 @@ p_dir s w = cond (eq_bytes (get_or w 0 []) w_host) (p_close s)
           (cond (eq_bytes (get_or w 0 []) w_index) (p_set s (p_index s.4 w))
             (cond (eq_bytes (get_or w 0 []) w_body_max) (p_set s (p_bmax s.4 s.0 w))
               (cond (eq_bytes (get_or w 0 []) w_server_port) (p_port s w)
-                (cond (eq_bytes (get_or w 0 []) w_redirect) (p_set s (p_redir s.4 s.0 w)) s)))))))
+                (cond (eq_bytes (get_or w 0 []) w_redirect) (p_set s (p_redir s.4 s.0 w)) (p_x s w))))))))
 
 abbrev pub p_line : Pc → List ℕ → Pc
 p_line s l = cond (not (eqb s.1 0)) s (p_dir (pbump s) (words l))
@@ -285,7 +330,18 @@ p_reason e = cond (eqb e 41) [ 112, 104, 112, 58, 32, 101, 120, 112, 101, 99, 11
     (cond (eqb e 67) (bytes "redirect: address given twice in a site")
     (cond (eqb e 68) (bytes "redirect: more than 10 redirects in a row, a loop")
     (cond (eqb e 69) (bytes "host: the site has no root, nor a redirect for /*")
-    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))))))))))))))))
+    (cond (eqb e 70) (bytes "http_port: one port, 1 to 65535")
+    (cond (eqb e 71) (bytes "http_port: given twice")
+    (cond (eqb e 72) (bytes "http_port: before the first host line")
+    (cond (eqb e 73) (bytes "acme_webroot: the folder is an absolute path of plain names")
+    (cond (eqb e 74) (bytes "acme_webroot: given twice")
+    (cond (eqb e 75) (bytes "acme_webroot: before the first host line")
+    (cond (eqb e 76) (bytes "http_connections: one number, 16 to 4096")
+    (cond (eqb e 77) (bytes "http_connections: given twice")
+    (cond (eqb e 78) (bytes "http_connections: before the first host line")
+    (cond (eqb e 79) (bytes "http_port: 8443 is the port tlsweb listens on")
+    (cond (eqb e 80) (bytes "acme_webroot: the folder cannot be opened")
+    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ]))))))))))))))))))))))))))))))))))))))
 
 -- A block served without PHP: no php line, one index name and no redirect.
 abbrev pub plain : Pb → Bool
@@ -337,6 +393,10 @@ blocks_ok (k ∷ ks) = block_ok k && blocks_ok ks
 -- D30: the port clients use.
 abbrev pub port_ok : ℕ → Bool
 port_ok n = ltb 0 n && leb n 65535
+
+-- PORT80-PLAN.md: port80's port is one tlsweb does not use, its connections are bounded, its folder is one the kernel takes.
+abbrev pub px_ok : Px → Bool
+px_ok x = port_ok x.0 && not (eqb x.0 8443) && (eqb (length x.2) 0 || path_ok x.2) && conns_ok x.4
 
 abbrev pub pgood : Pc → Bool
 pgood s = blocks_ok s.3 && cur_ok s.4

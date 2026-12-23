@@ -14,8 +14,10 @@ pub type Fr = (Vec<u8>, Vec<u8>, usize);
 pub type Sp = (Vec<u8>, usize);
 // A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects).
 pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>);
-// (lines read, error, line of the error, blocks closed, current block, server_port, its line).
-pub type Pc = (usize, u8, usize, Vec<Pb>, Pb, usize, usize);
+// What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line).
+pub type Px = (usize, usize, Vec<u8>, usize, usize, usize);
+// (lines read, error, line of the error, blocks closed, current block, server_port, its line, plain HTTP's).
+pub type Pc = (usize, u8, usize, Vec<Pb>, Pb, usize, usize, Px);
 // What serves a request: (how, segments, PATH_INFO or index name, step).
 pub type Dv = (u8, Vec<Vec<u8>>, Vec<u8>, u8);
 
@@ -335,6 +337,81 @@ fn p_port(s: &mut Pc, w: &[Vec<u8>])
     s.6 = s.0;
 }
 
+// ---- http_port, acme_webroot, http_connections (PORT80-PLAN.md R16, R17) ----
+
+#[total]
+fn p_fail(s: &mut Pc, e: u8)
+    ensures { s.new ≡ (s.old.0, e, s.old.0, s.old.3, s.old.4, s.old.5, s.old.6, s.old.7) }
+{
+    s.1 = e;
+    s.2 = s.0;
+}
+
+// The checks shared by the three lines: a a bad value, a + 1 twice (l the line it was on), a + 2 after a host line.
+#[total]
+fn xerr(s: &Pc, w: &[Vec<u8>], a: u8, l: usize, e: u8) -> u8
+    requires { a ≤ 200 }
+    ensures { result ≡ P.xerr s.now w.now a l e }
+{
+    if w.len() != 2 { a } else if l > 0 { a + 1 } else if s.3.len() > 0 { a + 2 } else { e }
+}
+
+#[total]
+fn hport_err(v: &[u8]) -> u8
+    ensures { result ≡ P.hport_err v.now }
+{
+    let p = port_of(v);
+    if p == 0 { 70 } else if p == 8443 { 79 } else { 0 }
+}
+
+#[total]
+fn conns_of(v: &[u8]) -> usize
+    ensures { result ≡ P.conns_of v.now }
+{
+    let d = dval(v);
+    if d.0 && d.1 >= 16 && d.1 <= 4096 { d.1 } else { 0 }
+}
+
+#[total]
+fn p_hport(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_hport s.old w.now }
+{
+    let e = xerr(s, w, 70, s.7.1, hport_err(word(w, 1)));
+    if e != 0 { return p_fail(s, e); }
+    s.7.0 = port_of(word(w, 1));
+    s.7.1 = s.0;
+}
+
+#[total]
+fn p_acme(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_acme s.old w.now }
+{
+    let e = xerr(s, w, 73, s.7.3, if path_ok(word(w, 1)) { 0 } else { 73 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.2 = bytes(word(w, 1));
+    s.7.3 = s.0;
+}
+
+#[total]
+fn p_conns(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_conns s.old w.now }
+{
+    let e = xerr(s, w, 76, s.7.5, if conns_of(word(w, 1)) == 0 { 76 } else { 0 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.4 = conns_of(word(w, 1));
+    s.7.5 = s.0;
+}
+
+#[total]
+fn p_x(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_x s.old w.now }
+{
+    let d = word(w, 0);
+    if d == b"http_port" { return p_hport(s, w); }
+    if d == b"acme_webroot" { return p_acme(s, w); }
+    if d == b"http_connections" { return p_conns(s, w); }
+}
+
 #[total]
 fn need_php(k: &Pb) -> bool
     ensures { result ≡ P.need_php k.now }
@@ -393,7 +470,7 @@ fn p_dir(s: &mut Pc, w: &[Vec<u8>])
         else if d == b"body_max" { p_bmax(&mut s.4, line, w) }
         else if d == b"server_port" { return p_port(s, w); }
         else if d == b"redirect" { p_redir(&mut s.4, line, w) }
-        else { 0 };
+        else { return p_x(s, w); };
     if e != 0 {
         s.1 = e;
         s.2 = s.0;
@@ -414,7 +491,8 @@ fn p_line(s: &mut Pc, l: &[u8])
 fn pconf_all(b: &[u8]) -> Pc
     ensures { result ≡ P.pconf b.now }
 {
-    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()), 443, 0);
+    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()), 443, 0,
+        (8080, 0, Vec::new(), 0, 512, 0));
     let mut cur: Vec<u8> = Vec::new();
     let mut rest = b;
     while let Some((&c, tail)) = rest.split_first() {
@@ -436,7 +514,7 @@ fn pconf_all(b: &[u8]) -> Pc
 #[total]
 pub fn pconf(b: &[u8]) -> Pc
     ensures value { result ≡ P.pconf b.now }
-    ensures ok { (eqb result.1 0 ≡ true) → (P.blocks_ok result.3 ≡ true) × (P.nophps_ok result.3 ≡ true) }
+    ensures ok { (eqb result.1 0 ≡ true) → (P.blocks_ok result.3 ≡ true) × (P.nophps_ok result.3 ≡ true) × (P.px_ok result.7 ≡ true) }
 {
     pconf_all(b)
 }
@@ -510,6 +588,17 @@ fn p_reason(e: u8) -> &'static [u8]
     else if e == 67 { b"redirect: address given twice in a site" }
     else if e == 68 { b"redirect: more than 10 redirects in a row, a loop" }
     else if e == 69 { b"host: the site has no root, nor a redirect for /*" }
+    else if e == 70 { b"http_port: one port, 1 to 65535" }
+    else if e == 71 { b"http_port: given twice" }
+    else if e == 72 { b"http_port: before the first host line" }
+    else if e == 73 { b"acme_webroot: the folder is an absolute path of plain names" }
+    else if e == 74 { b"acme_webroot: given twice" }
+    else if e == 75 { b"acme_webroot: before the first host line" }
+    else if e == 76 { b"http_connections: one number, 16 to 4096" }
+    else if e == 77 { b"http_connections: given twice" }
+    else if e == 78 { b"http_connections: before the first host line" }
+    else if e == 79 { b"http_port: 8443 is the port tlsweb listens on" }
+    else if e == 80 { b"acme_webroot: the folder cannot be opened" }
     else { b"front, static and body_max need a php line in the same site" }
 }
 

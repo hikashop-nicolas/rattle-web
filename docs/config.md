@@ -116,6 +116,20 @@ server {
 }
 ```
 
+## Plain HTTP (PORT80-PLAN.md)
+
+Three lines for the program that answers plain HTTP. tlsweb reads them, refuses a mistake in them, and does nothing else with them. Each at
+most once, before the first `host` line:
+
+| Name | Value | Default |
+|---|---|---|
+| `http_port` | the port for plain HTTP, 1 to 65535 except 8443, which is tlsweb's | 8080 |
+| `acme_webroot` | the folder a certificate client writes its HTTP-01 challenges beneath, an absolute path of safe segments as `root`'s. Outside every site. | none |
+| `http_connections` | how many plain HTTP connections may be open at once, 16 to 4096 | 512 |
+
+Refusals, with exit code 27: `http_port: one port, 1 to 65535`, `http_port: 8443 is the port tlsweb listens on`, `acme_webroot: the folder is an
+absolute path of plain names`, `http_connections: one number, 16 to 4096`, and for each name `given twice` and `before the first host line`.
+
 ## PHP sites (PHP-PLAN.md)
 
 Served over HTTP/1.1 and HTTP/2, scripts and static files alike.
