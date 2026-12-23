@@ -26,6 +26,22 @@ write(ROOT + "/data.json", b"{}\n")
 write(ROOT + "/pic.PNG", b"\x89PNG....")
 write(ROOT + "/blob.bin", b"\x00\x01\x02")
 for e in ("htm", "mjs", "JPEG", "wasm"): write(ROOT + "/t." + e, b"t")
+# Extensions and their types (PHP-PLAN.md O21); the last ones stay downloads: a browser would run them.
+TYPES = [
+    ("avif", "image/avif"), ("bmp", "image/bmp"), ("heic", "image/heic"), ("woff", "font/woff"),
+    ("ttf", "font/ttf"), ("otf", "font/otf"), ("eot", "application/vnd.ms-fontobject"), ("mp4", "video/mp4"),
+    ("m4v", "video/mp4"), ("webm", "video/webm"), ("ogv", "video/ogg"), ("mov", "video/quicktime"),
+    ("mpg", "video/mpeg"), ("mpeg", "video/mpeg"), ("mp3", "audio/mpeg"), ("m4a", "audio/mp4"),
+    ("aac", "audio/aac"), ("ogg", "audio/ogg"), ("oga", "audio/ogg"), ("opus", "audio/ogg"),
+    ("wav", "audio/wav"), ("flac", "audio/flac"), ("zip", "application/zip"), ("gz", "application/gzip"),
+    ("tar", "application/x-tar"), ("7z", "application/x-7z-compressed"), ("rar", "application/vnd.rar"), ("xml", "text/xml"),
+    ("csv", "text/csv; charset=utf-8"), ("vtt", "text/vtt; charset=utf-8"), ("map", "application/json"), ("webmanifest", "application/manifest+json"),
+    ("doc", "application/msword"), ("xls", "application/vnd.ms-excel"), ("ppt", "application/vnd.ms-powerpoint"), ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("odt", "application/vnd.oasis.opendocument.text"), ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+    ("svg", "image/svg+xml"), ("woff2", "font/woff2"), ("WOFF", "font/woff"),
+    ("xhtml", "application/octet-stream"), ("xht", "application/octet-stream"), ("xsl", "application/octet-stream"), ("shtml", "application/octet-stream"), ("swf", "application/octet-stream")]
+for x, _ in TYPES: write(ROOT + "/types/t." + x, b"x\n")
 write(ROOT + "/docs/index.html", b"<p>docs</p>\n")
 write(ROOT + "/empty/keep.txt", b"k")
 write(ROOT + "/.env", b"SECRET=1\n")
@@ -93,6 +109,9 @@ try:
                   (b"/t.mjs", b"text/javascript; charset=utf-8"), (b"/t.JPEG", b"image/jpeg"), (b"/t.wasm", b"application/wasm")]:
         r = ask(get(p))
         check("type " + p.decode(), code(r) == b"200" and field(r, b"Content-Type") == ct, head_of(r))
+    for x, ct in TYPES:
+        r = ask(get(b"/types/t." + x.encode()))
+        check("type of ." + x, code(r) == b"200" and field(r, b"Content-Type") == ct.encode() and field(r, b"X-Content-Type-Options") == b"nosniff", head_of(r))
     r = ask(get(b"/docs/"))
     check("index of a folder", code(r) == b"200" and body_of(r) == b"<p>docs</p>\n", head_of(r))
     r = ask(get(b"/docs?x=1"))
@@ -150,6 +169,24 @@ try:
                 whole += body_of(r) == b"n" * n; took.append(time.monotonic() - at)
         ms = sorted(took)[20] * 1000
         check("%d bytes, 40 times on one connection, none waits" % n, whole == 40 and ms < 20, "median %.1f ms" % ms)
+    # Browsers send these eight raw in a query (PHP-PLAN.md O20): accepted after the first '?', refused before it.
+    for c in b"[]|\\^`{}":
+        q, hx = bytes([c]), "%02x" % c
+        for name, target in [("in a query", b"/style.css?a" + q + b"=1&b=" + q), ("after a second '?'", b"/style.css??" + q),
+                             ("in an absolute-form query", b"https://localhost/style.css?" + q)]:
+            r = ask(get(target))
+            check("raw 0x%s %s" % (hx, name), code(r) == b"200" and body_of(r) == b"body{}\n", head_of(r))
+        for name, target in [("in a path", b"/style.css" + q), ("in a path, before a query", b"/" + q + b"?x"),
+                             ("in an absolute-form path", b"https://localhost/" + q + b"?x"), ("in an escape", b"/style.css?%4" + q)]:
+            r = ask(get(target))
+            check("raw 0x%s %s: 400" % (hx, name), code(r) == b"400", head_of(r))
+    for c in b"\"#<>\t\x01\x7f\x80\xe9\xff":
+        r = ask(get(b"/style.css?a[" + bytes([c]) + b"]"))
+        check("0x%02x in a query: 400" % c, code(r) == b"400", head_of(r))
+    r = ask(get(b"/style.css?a[ ]"))
+    check("space in a query: 400", code(r) == b"400", head_of(r))
+    r = ask(get(b"/docs?a[]=1|2"))
+    check("301 with raw brackets: Location is the path alone", code(r) == b"301" and field(r, b"Location") == b"/docs/", head_of(r))
     # A file that changes while it is sent: the reply stops (close_notify) without the rest.
     write(ROOT + "/grow.bin", b"x" * 40_000_000)
     s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)

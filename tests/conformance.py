@@ -99,6 +99,9 @@ case("whitespace after start-line", b"GET / HTTP/1.1\r\n " + host + b"\r\n", 400
 case("long method", request.replace(b"GET", b"GET" * 20), 501)
 case("8000-octet target", b"GET /" + b"a" * 7999 + b" HTTP/1.1\r\n" + host + b"\r\n", 404)
 case("higher minor version", request.replace(b"HTTP/1.1", b"HTTP/1.9"), 200)
+case("raw characters in a query", request.replace(b"/ ", b"/?a[]=1|2\\3^4`{5} ", 1), 200)
+case("raw bracket in a path", request.replace(b"/ ", b"/[?x ", 1), 400)
+case("'#' in a query", request.replace(b"/ ", b"/?a#b ", 1), 400)
 case("userinfo in absolute-form", request.replace(b"/ ", b"http://user@example.org/ ", 1), 400)
 case("connect empty port", b"CONNECT example.org: HTTP/1.1\r\nHost: example.org:\r\n\r\n", 405)
 chunked = request[:-2] + b"Transfer-Encoding: chunked\r\n\r\n"

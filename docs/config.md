@@ -137,11 +137,16 @@ without a default `root`.
 - `GET` and `HEAD` of a path under the root. The path is percent-decoded segment by segment; a segment
   that is empty (`//`), starts with `.` (`..`, `.env`, `.git`), or holds `/`, `\`, NUL or a control byte
   after decoding answers 404, and so does a symbolic link anywhere on the way.
+- In the query, the part after the first `?`, `[ ] | \ ^ { }` and the backtick may come as they are, as browsers send them,
+  beside what RFC 3986 allows; in the path they are a 400 unless percent-encoded. A space, a control byte, `"`, `<`, `>`, `#` and
+  bytes from 0x80 on are refused in both. PHP gets the query as it came; the `Location` of a folder's 301 has the path alone.
 - A folder: its index file with a trailing slash, a 301 to the slashed path without one, 404 without
   an index (no listings).
 - Missing: 404. Not a regular file (a FIFO, a device): 403. Unreadable: 403.
 - Content-Type by extension (html, htm, css, js, mjs, json, svg, png, jpg, jpeg, gif, webp, ico, txt,
-  pdf, woff2, wasm; anything else application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
+  pdf, woff2, wasm; images avif, bmp, heic; fonts woff, ttf, otf, eot; video mp4, m4v, webm, ogv, mov, mpg, mpeg; audio mp3,
+  m4a, aac, ogg, oga, opus, wav, flac; archives zip, gz, tar, 7z, rar; documents doc, xls, ppt, docx, xlsx, pptx, odt, ods, odp;
+  xml, csv, vtt, map, webmanifest; anything else, xhtml and xsl included, application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
   size and modification time, so 304, 206 and 416 work per file; HSTS on every reply.
 - Locations: the request's path is decoded and split into segments first (the rules above), then the
   location whose prefix is made of the path's first whole segments, with the most segments, serves the

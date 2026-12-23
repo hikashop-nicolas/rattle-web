@@ -74,7 +74,7 @@ front / /index.php
 static /uploads
 ```
 
-PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 158 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads. One difference is still open: a raw `[` or `]` in a query is refused, which breaks one link in each application.
+PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 158 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
 **Not supported today:** configurable redirects, access rules and extra headers, `.htaccess` files, compression, plain HTTP on port 80, reverse proxying and automatic certificates.
 
@@ -103,7 +103,7 @@ The [requirements matrix](conformance/requirements.md) tracks **769 requirements
 
 | Proved | Not applicable | Excluded |
 | ---: | ---: | ---: |
-| 421 | 310 | 38 |
+| 420 | 310 | 39 |
 
 Proofs only help if they notice mistakes. The project keeps [more than 1,100 deliberate bugs](controls.txt), and checks that each one makes the build fail.
 

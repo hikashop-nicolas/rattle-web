@@ -1,0 +1,86 @@
+-- The target's two grammars (PHP-PLAN.md O20): RFC 3986 up to the first '?', and after it also the eight
+-- characters of query_raw. Nothing the RFC allows is refused.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ,
+    leb, ◌&&◌, ◌++◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from std.List use append-nil
+from Rattle.http.crate.proofs.Head use target_chars-avoid'
+from Rattle.http.specs use find, HEXDIG, target_char, target_chars, uri_chars, query_raw, query_chars, origin_form, before_query
+
+-- What RFC 3986 allows in a query is allowed.
+pub uri-query : (t : List ℕ) (h : ℕ) → uri_chars t h ≡ true → query_chars t h ≡ true
+uri-query [] h e = e
+uri-query (c ∷ t) zero e = grind (e, uri-query t 0, uri-query t 2)
+uri-query (c ∷ t) (suc h) e = grind (e, uri-query t h)
+
+-- And in a target.
+pub uri-target : (t : List ℕ) (h : ℕ) → uri_chars t h ≡ true → target_chars t h ≡ true
+uri-target [] h e = e
+uri-target (c ∷ t) zero e = grind (e, uri-target t 0, uri-target t 2, uri-query t 0)
+uri-target (c ∷ t) (suc h) e = grind (e, uri-target t h)
+
+-- A target splits at its first '?': RFC 3986 before it, a query after it.
+pub target-split : (p q : List ℕ) (h : ℕ) → find 63 p ≡ None
+    → target_chars (p ++ (63 ∷ q)) h ≡ (uri_chars p h && query_chars q 0)
+target-split [] q zero n = refl
+target-split [] q (suc h) n = grind
+target-split (c ∷ p) q zero n = grind (n, target-split p q 0, target-split p q 2)
+target-split (c ∷ p) q (suc h) n = grind (n, target-split p q h)
+
+-- Without a '?' it is RFC 3986's.
+pub target-path : (p : List ℕ) (h : ℕ) → find 63 p ≡ None → target_chars p h ≡ uri_chars p h
+target-path [] h n = refl
+target-path (c ∷ p) zero n = grind (n, target-path p 0, target-path p 2)
+target-path (c ∷ p) (suc h) n = grind (n, target-path p h)
+
+-- The eight are outside RFC 3986's grammar, wherever they stand.
+raw-strict : (c : ℕ) → query_raw c ≡ true → (target_char c ≡ false) × (HEXDIG c ≡ false) × (eqb c 37 ≡ false) × (eqb c 63 ≡ false)
+raw-strict c r = (grind (r), grind (r), grind (r), grind (r))
+
+pub raw-no-uri : (c : ℕ) → query_raw c ≡ true → (a b : List ℕ) (h : ℕ) → uri_chars (a ++ (c ∷ b)) h ≡ false
+raw-no-uri c r [] b zero = grind (raw-strict c r)
+raw-no-uri c r [] b (suc h) = grind (raw-strict c r)
+raw-no-uri c r (x ∷ a) b zero = grind (raw-no-uri c r a b 0, raw-no-uri c r a b 2)
+raw-no-uri c r (x ∷ a) b (suc h) = grind (raw-no-uri c r a b h)
+
+-- So each is refused before the first '?', with a query after it or without one,
+pub raw-path-refused : (c : ℕ) → query_raw c ≡ true → (a b q : List ℕ) → find 63 (a ++ (c ∷ b)) ≡ None
+    → target_chars ((a ++ (c ∷ b)) ++ (63 ∷ q)) 0 ≡ false
+raw-path-refused c r a b q n = grind (target-split (a ++ (c ∷ b)) q 0 n, raw-no-uri c r a b 0)
+
+pub raw-bare-refused : (c : ℕ) → query_raw c ≡ true → (a b : List ℕ) → find 63 (a ++ (c ∷ b)) ≡ None
+    → target_chars (a ++ (c ∷ b)) 0 ≡ false
+raw-bare-refused c r a b n = grind (target-path (a ++ (c ∷ b)) 0 n, raw-no-uri c r a b 0)
+
+-- and accepted after it, between any two parts of a query.
+pub raw-query : (c : ℕ) → query_raw c ≡ true → (a b : List ℕ) (h : ℕ) → query_chars a h ≡ true → query_chars b 0 ≡ true
+    → query_chars (a ++ (c ∷ b)) h ≡ true
+raw-query c r [] b zero ha hb = grind (r, hb, raw-strict c r)
+raw-query c r [] b (suc h) ha hb = absurd (grind (ha))
+raw-query c r (x ∷ a) b zero ha hb = grind (ha, raw-query c r a b 0, raw-query c r a b 2, hb)
+raw-query c r (x ∷ a) b (suc h) ha hb = grind (ha, raw-query c r a b h, hb)
+
+pub raw-accepted : (c : ℕ) → query_raw c ≡ true → (p a b : List ℕ) → find 63 p ≡ None → uri_chars p 0 ≡ true
+    → query_chars a 0 ≡ true → query_chars b 0 ≡ true → origin_form (47 ∷ (p ++ (63 ∷ (a ++ (c ∷ b))))) ≡ true
+raw-accepted c r p a b n hp ha hb = grind (target-split p (a ++ (c ∷ b)) 0 n, hp, raw-query c r a b 0 ha hb)
+
+-- The path of an accepted origin-form target is RFC 3986's, so a Location made of it (the 301 of a folder) is a valid URI.
+path-go : (t : List ℕ) (h : ℕ) (o : Option ℕ) → find 63 t ≡ o → target_chars t h ≡ true → uri_chars (before_query t) h ≡ true
+path-go t h None n e = grind (n, e, target-path t h n)
+path-go [] h (Some i) n e = absurd (grind (n))
+path-go (c ∷ t) zero (Some zero) n e = grind (n)
+path-go (c ∷ t) (suc h) (Some zero) n e = absurd (grind (n, e))
+path-go (c ∷ t) zero (Some (suc i)) n e = grind (n, e, path-go t 0 (Some i), path-go t 2 (Some i))
+path-go (c ∷ t) (suc h) (Some (suc i)) n e = grind (n, e, path-go t h (Some i))
+
+pub origin-path : (t : List ℕ) → origin_form t ≡ true → uri_chars (before_query t) 0 ≡ true
+origin-path [] e = absurd (grind (e))
+origin-path (c ∷ t) e = path-go (c ∷ t) 0 (find 63 (c ∷ t)) refl (grind (e))
+
+-- Refused everywhere, in a query too: space, controls, '"', '#', '<', '>', DEL and every byte from 0x80 on.
+abbrev pub never : ℕ → Bool
+never c = leb c 32 || eqb c 34 || eqb c 35 || eqb c 60 || eqb c 62 || leb 127 c
+
+pub never-in : (c : ℕ) → never c ≡ true → (t : List ℕ) → target_chars t 0 ≡ true → find c t ≡ None
+never-in c n t e = grind (target_chars-avoid' c (grind (n)) (grind (n)) (grind (n)) (grind (n)) t 0, e)

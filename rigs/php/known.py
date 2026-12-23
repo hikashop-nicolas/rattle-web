@@ -40,13 +40,6 @@ KNOWN = [
      "a missing file under a static prefix is the server's own 404, never the front controller (D5)"),
     ("server-software", ["wp/admin-permalinks"], {"body": "permalinks"},
      "WordPress shows other advice when SERVER_SOFTWARE is not one it knows (D11 sends rattle-web)"),
-    ("brackets-in-query", ["joomla/api-articles-pretty"],
-     {"status": (200, 400), "cache-control": ("*", "no-store"),
-      "content-type": ("application/vnd.api+json; charset=utf-8", "text/plain"),
-      "cross-origin-opener-policy": ("*", None), "expires": ("*", None), "last-modified": ("*", None),
-      "pragma": ("*", None), "referrer-policy": ("*", None), "x-frame-options": ("*", None),
-      "x-powered-by": ("*", None), "body": "*"},
-     "OPEN, O20: a raw [ or ] in the query is a 400 (RFC 3986 3.4 wants it encoded); browsers send it raw"),
 ]
 
 
