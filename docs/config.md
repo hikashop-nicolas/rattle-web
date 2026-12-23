@@ -137,6 +137,9 @@ without a default `root`.
 - `GET` and `HEAD` of a path under the root. The path is percent-decoded segment by segment; a segment
   that is empty (`//`), starts with `.` (`..`, `.env`, `.git`), or holds `/`, `\`, NUL or a control byte
   after decoding answers 404, and so does a symbolic link anywhere on the way.
+- In the query, the part after the first `?`, `[ ] | \ ^ { }` and the backtick may come as they are, as browsers send them,
+  beside what RFC 3986 allows; in the path they are a 400 unless percent-encoded. A space, a control byte, `"`, `<`, `>`, `#` and
+  bytes from 0x80 on are refused in both. PHP gets the query as it came; the `Location` of a folder's 301 has the path alone.
 - A folder: its index file with a trailing slash, a 301 to the slashed path without one, 404 without
   an index (no listings).
 - Missing: 404. Not a regular file (a FIFO, a device): 403. Unreadable: 403.

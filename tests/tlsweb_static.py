@@ -150,6 +150,24 @@ try:
                 whole += body_of(r) == b"n" * n; took.append(time.monotonic() - at)
         ms = sorted(took)[20] * 1000
         check("%d bytes, 40 times on one connection, none waits" % n, whole == 40 and ms < 20, "median %.1f ms" % ms)
+    # Browsers send these eight raw in a query (PHP-PLAN.md O20): accepted after the first '?', refused before it.
+    for c in b"[]|\\^`{}":
+        q, hx = bytes([c]), "%02x" % c
+        for name, target in [("in a query", b"/style.css?a" + q + b"=1&b=" + q), ("after a second '?'", b"/style.css??" + q),
+                             ("in an absolute-form query", b"https://localhost/style.css?" + q)]:
+            r = ask(get(target))
+            check("raw 0x%s %s" % (hx, name), code(r) == b"200" and body_of(r) == b"body{}\n", head_of(r))
+        for name, target in [("in a path", b"/style.css" + q), ("in a path, before a query", b"/" + q + b"?x"),
+                             ("in an absolute-form path", b"https://localhost/" + q + b"?x"), ("in an escape", b"/style.css?%4" + q)]:
+            r = ask(get(target))
+            check("raw 0x%s %s: 400" % (hx, name), code(r) == b"400", head_of(r))
+    for c in b"\"#<>\t\x01\x7f\x80\xe9\xff":
+        r = ask(get(b"/style.css?a[" + bytes([c]) + b"]"))
+        check("0x%02x in a query: 400" % c, code(r) == b"400", head_of(r))
+    r = ask(get(b"/style.css?a[ ]"))
+    check("space in a query: 400", code(r) == b"400", head_of(r))
+    r = ask(get(b"/docs?a[]=1|2"))
+    check("301 with raw brackets: Location is the path alone", code(r) == b"301" and field(r, b"Location") == b"/docs/", head_of(r))
     # A file that changes while it is sent: the reply stops (close_notify) without the rest.
     write(ROOT + "/grow.bin", b"x" * 40_000_000)
     s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)

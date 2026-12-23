@@ -126,6 +126,23 @@ try:
         a.get(s, path, *extra)
         h, b, end = a.reply(s)
         check(name + " whole with no further frame", h == 1 and len(b) > 0 and end, (h, b, end))
+    # Raw in a query (PHP-PLAN.md O20): 0x88 is :status 200, 0x8c is 400 (RFC 7541 Appendix A).
+    a, s = Alone(), 1
+    def status(target):
+        global s
+        a.get(s, target)
+        fs = [f for f in a.read(lambda f: f[2] == s and f[1] & 1) if f[2] == s]
+        s += 2
+        return fs[0][3][:1] if fs and fs[0][0] == 1 else b""
+    for c in b"[]|\\^`{}":
+        q = bytes([c])
+        check("raw 0x%02x in a query" % c, status(b"/style.css?a" + q + b"=1") == b"\x88")
+        check("raw 0x%02x in a path: 400" % c, status(b"/" + q + b"?x") == b"\x8c")
+    for c in b" \"#<>\x01\x7f\x80\xff":
+        got = status(b"/style.css?a" + bytes([c]))
+        check("0x%02x in a query: refused" % c, got != b"\x88", got)
+    st, hd, b = curl("/docs?a[]=1", "-g")
+    check("301 with raw brackets: location is the path alone", st == "301" and hd.get("location") == "/docs/", (st, hd))
     a = Alone(window=5)
     a.get(1, b"/missing")
     fs = a.read(lambda f: f[0] == 0)
