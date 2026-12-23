@@ -6,6 +6,8 @@ from native.List use get_or
 from Rattle.http.specs use eq_bytes, ieq, site_host, named_host, host_name, split_head, parse_head, after_on
 from Rattle.http.specs.Site use decs, seg_ok, all_ok, path_ok, pre_ok, words, w_index, w_index_html, Loc, segpre, psplit, site_req,
     site_k
+from Rattle.http.specs.Redir use Rd, rd_of, rd_err, rds_ok, rd_nodup
+from text.TextBytes use bytes
 
 -- PHP sites (PHP-PLAN.md): the config's PHP lines (P2) and the dispatch of a request (P3). Pure.
 
@@ -68,6 +70,8 @@ abbrev pub w_host : List ℕ
 w_host = [ 104, 111, 115, 116 ]
 abbrev pub w_server_port : List ℕ
 w_server_port = [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116 ]
+abbrev pub w_redirect : List ℕ
+w_redirect = [ 114, 101, 100, 105, 114, 101, 99, 116 ]
 abbrev pub w_body_max : List ℕ
 w_body_max = [ 98, 111, 100, 121, 95, 109, 97, 120 ]
 
@@ -138,23 +142,24 @@ abbrev pub max_fs : ℕ
 max_fs = 16
 
 -- A site block's PHP options: (socket, php given, fronts, statics, index names, index given,
--- body_max in bytes, the line of body_max or 0).
+-- body_max in bytes, the line of body_max or 0, redirects).
 abbrev pub Pb : Type 0
-Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool × ℕ × ℕ
+Pb = List ℕ × Bool × List Fr × List Sp × List (List ℕ) × Bool × ℕ × ℕ × List Rd
 
 abbrev pub pb0 : Pb
-pb0 = ([], false, [], [], [], false, 0, 0)
+pb0 = ([], false, [], [], [], false, 0, 0, [])
 
 -- Each directive gives (error, block). Errors: 41 not one path, 42 php twice, 43 bad socket, 44 not two
 -- values, 45 bad front prefix, 46 bad front script, 47 front prefix twice, 48 17th front, 49 not one prefix,
 -- 50 bad static prefix, 51 static prefix twice, 52 17th static, 53 bad index names, 54 index twice,
 -- 55 front, static or body_max without php, 56 bad server_port, 57 server_port twice, 58 server_port
--- after a host line, 59 bad body_max, 60 body_max twice.
+-- after a host line, 59 bad body_max, 60 body_max twice, 61 to 67 a redirect line (specs/Redir.antt, rd_err),
+-- 68 a loop of redirects, 69 a host site without root nor a redirect for the whole site (specs/Loops.antt).
 
 -- php SOCKET
 abbrev pub p_php : Pb → List (List ℕ) → ℕ × Pb
 p_php k w = cond (not (eqb (length w) 2)) (41, k) (cond k.1 (42, k)
-    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5, k.6, k.7))))
+    (cond (not (sock_ok (get_or w 1 []))) (43, k) (0, (get_or w 1 [], true, k.2, k.3, k.4, k.5, k.6, k.7, k.8))))
 
 -- front PREFIX SCRIPT on line n
 abbrev pub p_front : Pb → ℕ → List (List ℕ) → ℕ × Pb
@@ -163,7 +168,7 @@ p_front k n w = cond (not (eqb (length w) 3)) (44, k)
       (cond (not (fscript_ok (get_or w 2 []))) (46, k)
         (cond (has_fp k.2 (get_or w 1 [])) (47, k)
           (cond (leb max_fs (length k.2)) (48, k)
-            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5, k.6, k.7))))))
+            (0, (k.0, k.1, k.2 ++ [ (get_or w 1 [], get_or w 2 [], n) ], k.3, k.4, k.5, k.6, k.7, k.8))))))
 
 -- static PREFIX on line n
 abbrev pub p_static : Pb → ℕ → List (List ℕ) → ℕ × Pb
@@ -171,17 +176,21 @@ p_static k n w = cond (not (eqb (length w) 2)) (49, k)
     (cond (not (pre_ok (get_or w 1 []))) (50, k)
       (cond (has_sp k.3 (get_or w 1 [])) (51, k)
         (cond (leb max_fs (length k.3)) (52, k)
-          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5, k.6, k.7)))))
+          (0, (k.0, k.1, k.2, k.3 ++ [ (get_or w 1 [], n) ], k.4, k.5, k.6, k.7, k.8)))))
 
 -- index NAME... (one to four)
 abbrev pub p_index : Pb → List (List ℕ) → ℕ × Pb
 p_index k w = cond (ltb (length w) 2 || ltb 5 (length w)) (53, k) (cond k.5 (54, k)
-    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true, k.6, k.7))))
+    (cond (not (all_ok (drop 1 w))) (53, k) (0, (k.0, k.1, k.2, k.3, drop 1 w, true, k.6, k.7, k.8))))
 
 -- body_max SIZE on line n
 abbrev pub p_bmax : Pb → ℕ → List (List ℕ) → ℕ × Pb
 p_bmax k n w = cond (not (eqb (length w) 2)) (59, k) (cond (ltb 0 k.7) (60, k)
-    (cond (not (size_of (get_or w 1 [])).0) (59, k) (0, (k.0, k.1, k.2, k.3, k.4, k.5, (size_of (get_or w 1 [])).1, n))))
+    (cond (not (size_of (get_or w 1 [])).0) (59, k) (0, (k.0, k.1, k.2, k.3, k.4, k.5, (size_of (get_or w 1 [])).1, n, k.8))))
+
+-- redirect FROM CODE TO on line n
+abbrev pub p_redir : Pb → ℕ → List (List ℕ) → ℕ × Pb
+p_redir k n w = cond (eqb (rd_err k.8 w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8 ++ [ rd_of w n ])) (rd_err k.8 w, k)
 
 -- (lines read, error, line of the error, blocks closed, current block, server_port, its line or 0).
 -- Block 0 is the default site, block i the site of the i-th host line.
@@ -215,7 +224,7 @@ first_line k = cond (ltb 0 (length k.2)) (get_or k.2 0 ([], [], 0)).2 (cond (ltb
 
 -- D6: without index, "index.php index.html" in a PHP site, else "index.html".
 abbrev pub dix : Pb → Pb
-dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5, k.6, k.7)
+dix k = cond k.5 k (k.0, k.1, k.2, k.3, cond k.1 [ w_index_php, w_index_html ] [ w_index_html ], k.5, k.6, k.7, k.8)
 
 -- The current block, closed.
 abbrev pub p_close : Pc → Pc
@@ -229,7 +238,8 @@ p_dir s w = cond (eq_bytes (get_or w 0 []) w_host) (p_close s)
         (cond (eq_bytes (get_or w 0 []) w_static) (p_set s (p_static s.4 s.0 w))
           (cond (eq_bytes (get_or w 0 []) w_index) (p_set s (p_index s.4 w))
             (cond (eq_bytes (get_or w 0 []) w_body_max) (p_set s (p_bmax s.4 s.0 w))
-              (cond (eq_bytes (get_or w 0 []) w_server_port) (p_port s w) s))))))
+              (cond (eq_bytes (get_or w 0 []) w_server_port) (p_port s w)
+                (cond (eq_bytes (get_or w 0 []) w_redirect) (p_set s (p_redir s.4 s.0 w)) s)))))))
 
 abbrev pub p_line : Pc → List ℕ → Pc
 p_line s l = cond (not (eqb s.1 0)) s (p_dir (pbump s) (words l))
@@ -266,11 +276,20 @@ p_reason e = cond (eqb e 41) [ 112, 104, 112, 58, 32, 101, 120, 112, 101, 99, 11
     (cond (eqb e 58) [ 115, 101, 114, 118, 101, 114, 95, 112, 111, 114, 116, 58, 32, 98, 101, 102, 111, 114, 101, 32, 116, 104, 101, 32, 102, 105, 114, 115, 116, 32, 104, 111, 115, 116, 32, 108, 105, 110, 101 ]
     (cond (eqb e 59) [ 98, 111, 100, 121, 95, 109, 97, 120, 58, 32, 111, 110, 101, 32, 115, 105, 122, 101, 32, 111, 102, 32, 97, 116, 32, 108, 101, 97, 115, 116, 32, 49, 32, 98, 121, 116, 101, 44, 32, 100, 105, 103, 105, 116, 115, 32, 119, 105, 116, 104, 32, 97, 110, 32, 111, 112, 116, 105, 111, 110, 97, 108, 32, 107, 44, 32, 109, 32, 111, 114, 32, 103 ]
     (cond (eqb e 60) [ 98, 111, 100, 121, 95, 109, 97, 120, 58, 32, 103, 105, 118, 101, 110, 32, 116, 119, 105, 99, 101, 32, 105, 110, 32, 97, 32, 115, 105, 116, 101 ]
-    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ]))))))))))))))))))
+    (cond (eqb e 61) (bytes "redirect: expected an address, a code and a new address")
+    (cond (eqb e 62) (bytes "redirect: the address is an absolute path without a query, /* only at its end")
+    (cond (eqb e 63) (bytes "redirect: the code is 301, 302, 303, 307 or 308")
+    (cond (eqb e 64) (bytes "redirect: the new address is /path or http(s)://NAME[:PORT][/path], with an optional ?query")
+    (cond (eqb e 65) (bytes "redirect: the new address has a character outside ASCII: percent-encode it")
+    (cond (eqb e 66) (bytes "redirect: /* in the new address needs /* in the old one")
+    (cond (eqb e 67) (bytes "redirect: address given twice in a site")
+    (cond (eqb e 68) (bytes "redirect: more than 10 redirects in a row, a loop")
+    (cond (eqb e 69) (bytes "host: the site has no root, nor a redirect for /*")
+    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))))))))))))))))
 
--- A block served without PHP: no php line and one index name.
+-- A block served without PHP: no php line, one index name and no redirect.
 abbrev pub plain : Pb → Bool
-plain k = not k.1 && eqb (length k.4) 1
+plain k = not k.1 && eqb (length k.4) 1 && eqb (length k.8) 0
 
 abbrev pub plains : List Pb → Bool
 plains [] = true
@@ -302,13 +321,14 @@ statics_ok (f ∷ fs) = pre_ok f.0 && statics_ok fs
 abbrev pub cur_ok : Pb → Bool
 cur_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
     && leb (length k.3) max_fs && (not k.5 || (all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4))
-    && (eqb k.7 0 || ltb 0 k.6)
+    && (eqb k.7 0 || ltb 0 k.6) && rds_ok k.8 && rd_nodup [] k.8
 
 -- A closed block: front and static lines only with php, one to four safe index names.
 abbrev pub block_ok : Pb → Bool
 block_ok k = (not k.1 || sock_ok k.0) && fronts_ok k.2 && statics_ok k.3 && leb (length k.2) max_fs
     && leb (length k.3) max_fs && all_ok k.4 && ltb 0 (length k.4) && leb (length k.4) 4
     && (k.1 || (eqb (length k.2) 0 && eqb (length k.3) 0 && eqb k.7 0)) && (eqb k.7 0 || ltb 0 k.6)
+    && rds_ok k.8 && rd_nodup [] k.8
 
 abbrev pub blocks_ok : List Pb → Bool
 blocks_ok [] = true

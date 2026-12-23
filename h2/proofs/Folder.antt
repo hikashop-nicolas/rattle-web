@@ -1,0 +1,86 @@
+-- The query a folder's 301 keeps (REDIRECTS-PLAN.md O9), over HTTP/2: the fields a waiting request keeps give the
+-- query of the very target its path comes from.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, eqb, cond, not, drop, ℕ,
+    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.Path use ap, sym, ◌∙◌
+from Rattle.h2.specs.Serve use Fld, Ps, walk, pseudo, is_pseudo, regulars, regular_ok, name_ok, w_path, w_method, w_scheme, w_authority,
+    w_CONNECT, build, req_h2, pv
+from Rattle.http.specs use Req, eq_bytes, first_named
+from Rattle.http.specs.Site use asked_query, query_sent
+from Rattle.h2.crate.proofs.ServeTheorems use bool-cases, opt-ps, opt-w
+
+-- A regular field is neither ":path" nor nameless.
+reg-name : (n : List ℕ) → name_ok n ≡ true → (v : List ℕ) (fs : List Fld)
+    → (first_named ((n, v) ∷ fs) [] ≡ first_named fs []) × (first_named ((n, v) ∷ fs) w_path ≡ first_named fs w_path)
+reg-name [] e v fs = absurd (grind (e))
+reg-name (c ∷ n) e v fs = (grind, grind (e))
+
+regs : (fs : List Fld) → regulars fs ≡ true → (first_named fs [] ≡ None) × (first_named fs w_path ≡ None)
+regs [] e = (refl, refl)
+regs (f ∷ fs) e = let I = regs fs (grind (e)) in let R = reg-name f.0 (grind (e)) f.1 fs in (R.0 ∙ I.0, R.1 ∙ I.1)
+
+-- Where walk says :path is, when it had none before.
+abbrev Found : Ps → ℕ → List Fld → Ps × ℕ → Type 0
+Found ps i fs w = (first_named fs [] ≡ None)
+    × (((w.0.2 ≡ ps.2) × (first_named fs w_path ≡ None))
+      ⊎ ((ps.2 ≡ 0) × (i < w.0.2) × (first_named fs w_path ≡ Some (get_or fs (w.0.2 - 1 - i) ([], [])).1)))
+
+at-path : (ps : Ps) (i : ℕ) (v : List ℕ) (q : Ps) → pseudo ps i (w_path, v) ≡ Some q → (ps.2 ≡ 0) × (q.2 ≡ i + 1)
+at-path ps i v q e = elim (bool-cases (eqb ps.2 0)) [ inl z ↦ (grind (z), grind (e, z)) | inr z ↦ absurd (grind (e, z)) ]
+
+pseudo-name : (ps : Ps) (i : ℕ) (f : Fld) (q : Ps) → pseudo ps i f ≡ Some q
+    → ((f.0 ≡ w_path) × (ps.2 ≡ 0) × (q.2 ≡ i + 1)) ⊎ (((f.0 ≡ w_method) ⊎ (f.0 ≡ w_scheme) ⊎ (f.0 ≡ w_authority)) × (q.2 ≡ ps.2))
+pseudo-name ps i f q e = elim (bool-cases (eq_bytes f.0 w_path)) [
+    inl p ↦ inl (let P : f.0 ≡ w_path = grind (p) in let X = at-path ps i f.1 q (rw (P) at e) in (P, X.0, X.1))
+  | inr n ↦ elim (bool-cases (eq_bytes f.0 w_method)) [
+        inl m ↦ inr (inl (grind (m)), grind (e, m))
+      | inr m ↦ elim (bool-cases (eq_bytes f.0 w_scheme)) [
+            inl s ↦ inr (inr (inl (grind (s))), grind (e, m, s))
+          | inr s ↦ elim (bool-cases (eq_bytes f.0 w_authority)) [
+                inl a ↦ inr (inr (inr (grind (a))), grind (e, n, m, s, a))
+              | inr a ↦ absurd (grind (e, n, m, s, a)) ] ] ] ]
+
+other : (n v : List ℕ) (fs : List Fld) → (n ≡ w_method) ⊎ (n ≡ w_scheme) ⊎ (n ≡ w_authority)
+    → (first_named ((n, v) ∷ fs) [] ≡ first_named fs []) × (first_named ((n, v) ∷ fs) w_path ≡ first_named fs w_path)
+other n v fs e = elim e [
+    inl a ↦ rw (a) (refl, refl)
+  | inr b ↦ elim b [ inl a ↦ rw (a) (refl, refl) | inr a ↦ rw (a) (refl, refl) ] ]
+
+get-next : (f : Fld) (fs : List Fld) (a i : ℕ) → i + 1 < a → get_or (f ∷ fs) (a - 1 - i) ([], []) ≡ get_or fs (a - 1 - (i + 1)) ([], [])
+get-next f fs a i l = let E : a - 1 - i ≡ suc (a - 1 - (i + 1)) = grind (l) in rw (E) refl
+
+walk-path : (ps : Ps) (i : ℕ) (fs : List Fld) (w : Ps × ℕ) → walk ps i fs ≡ Some w → Found ps i fs w
+walk-path ps i [] w h = (refl, inl (grind (h), refl))
+walk-path ps i (f ∷ fs) w h = elim (bool-cases (is_pseudo f.0)) [
+    inr n ↦ let R = regs (f ∷ fs) (grind (h, n)) in (R.0, inl (grind (h, n), R.1))
+  | inl p ↦ elim (opt-ps (pseudo ps i f)) [
+        inl n ↦ absurd (grind (h, p, n))
+      | inr q ↦
+          let I = walk-path q.0 (i + 1) fs w (grind (h, p, q.1)) in
+          elim (pseudo-name ps i f q.0 q.1) [
+              inl a ↦
+                let W : w.0.2 ≡ i + 1 = elim I.1 [ inl x ↦ x.0 ∙ a.2 | inr y ↦ absurd (grind (y.0, a.2)) ] in
+                let Z : w.0.2 - 1 - i ≡ 0 = grind (W) in
+                (rw (a.0) I.0, inr (a.1, grind (W), rw (Z, a.0) refl))
+            | inr b ↦
+                let O = other f.0 f.1 fs b.0 in
+                (O.0 ∙ I.0, elim I.1 [
+                    inl x ↦ inl (x.0 ∙ b.1, O.1 ∙ x.1)
+                  | inr y ↦ inr (sym b.1 ∙ y.0, grind (y.1), O.1 ∙ y.2 ∙ ap Some (ap (λ z. z.1) (sym (get-next f fs w.0.2 i y.1)))) ]) ] ] ]
+
+-- For every request but CONNECT, which no site of files answers.
+pub folder-h2 : (fs : List Fld) (r : Req) → req_h2 fs ≡ Some r → eq_bytes r.0 w_CONNECT ≡ false → asked_query fs ≡ query_sent r.1
+folder-h2 fs r e m = elim (opt-w (walk (0, 0, 0, 0) 0 fs)) [
+    inl n ↦ absurd (grind (e, n))
+  | inr w ↦
+      let F = walk-path (0, 0, 0, 0) 0 fs w.0 w.1 in
+      let B : build fs w.0.0 w.0.1 ≡ Some r = grind (e, w.1) in
+      let P : (not (eqb w.0.0.2 0) ≡ true) × (r.1 ≡ pv fs w.0.0.2) = (grind (B, m), grind (B, m)) in
+      elim F.1 [
+          inl x ↦ absurd (grind (x.0, P.0))
+        | inr y ↦
+            let G : first_named fs w_path ≡ Some r.1 = y.2 ∙ grind (P.1) in
+            grind only (F.0, G) ] ]

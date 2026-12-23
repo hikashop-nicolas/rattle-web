@@ -213,6 +213,14 @@ whole = lambda r: r.end and r.rst is None
 
 
 def dispatch(web):
+    # ---- redirects in front of a PHP site (REDIRECTS-PLAN.md R7) ----
+    for p, code, to in P.MOVED:
+        for body in (None, b"x" * 20000):
+            r = ask(p, "POST" if body else "GET", host="moved.example.com", body=body)
+            check(f"{p} is redirected ({len(body or b'')} bytes of content)", (r.code, r.get(b"location")) == (code, to) and r.end, r)
+    check("PHP-FPM saw no connection for them", P.untouched())
+    with H2() as t:
+        t.head("/hello.php/x", host="moved.example.com"); t.rest(.3); check("a neighbour goes to PHP-FPM", not P.untouched())
     r = ask("/hello.php")
     check("a script answers", (r.code, bytes(r.body)) == (200, b"hello from php") and whole(r), r)
     check("no field of HTTP/1.1 framing", r.get(b"transfer-encoding") is None and r.get(b"connection") is None, r)
@@ -227,6 +235,7 @@ def dispatch(web):
         for p in paths:
             r, o = ask(p, host=host), P.ask(p, host=host)
             check(f"{host}{p}: no source, and as over HTTP/1.1", b"<?php" not in r.body and b"SOURCE" not in r.body and r.code == o.code and whole(r), (r, o.head))
+    r = ask("/dir?a[]=1&b=2"); check("a folder's 301 keeps the query", (r.code, r.get(b"location")) == (301, b"/dir/?a%5B%5D=1&b=2"), r)
     r = ask("/up/x.jpg"); check("a file of a static folder is only sent, never run", bytes(r.body) != b"ran", r)
     r = ask("/style.css", "POST", body=b"x"); check("POST to a file is 405", r.code == 405, r)
     for m in ("OPTIONS", "DELETE", "PUT", "PATCH", "PROPFIND"):

@@ -1,0 +1,56 @@
+-- The 301 that adds a folder's final '/' keeps the query (REDIRECTS-PLAN.md O9): its Location is the path asked for,
+-- '/', and the query as every other Location has it. Over HTTP/2: h2/proofs/Folder.antt.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, not, true, ℕ, length,
+    ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, refl
+from std.Path use sym, ◌∙◌, ap
+from Rattle.http.specs use uri_chars, first_named, token, Wire, wire_ok, wires_ok, named, split_head, parse_head, route_path, target_of
+from Rattle.http.specs.Site use site_req, folder_loc, asked_query, query_sent, site_k
+from Rattle.http.crate.proofs.Head use head-sound
+from Rattle.http.crate.proofs.Locate use uri-app
+from Rattle.http.crate.proofs.Moved use target-parts, query-sent
+
+-- A valid path with a valid query stays a valid URI.
+pub folder-uri : (fs : List (List ℕ × List ℕ)) (q : List ℕ) → uri_chars q 0 ≡ true → uri_chars (asked_query fs) 0 ≡ true
+    → uri_chars (folder_loc fs q) 0 ≡ true
+folder-uri fs q a b = uri-app q (47 ∷ cond (eqb (length (asked_query fs)) 0) [] (63 ∷ asked_query fs)) 0 a (go (eqb (length (asked_query fs)) 0) refl)
+  where
+    go : (z : Bool) → eqb (length (asked_query fs)) 0 ≡ z → uri_chars (47 ∷ cond (eqb (length (asked_query fs)) 0) [] (63 ∷ asked_query fs)) 0 ≡ true
+    go true e = grind (e)
+    go false e = grind (e, b)
+
+-- No field a client sends has an empty name, so the line is found.
+unnamed : (n : List ℕ) (v : List ℕ) (fs : List (List ℕ × List ℕ)) → token n ≡ true → first_named ((n, v) ∷ fs) [] ≡ first_named fs []
+unnamed [] v fs t = absurd (grind (t))
+unnamed (c ∷ n) v fs t = grind
+
+line-found : (ws : List Wire) (l : List ℕ) → wires_ok ws ≡ true → first_named (named ws ++ [ ([], l) ]) [] ≡ Some l
+line-found [] l w = grind
+line-found (f ∷ ws) l w = grind (w, unnamed f.0 f.2 (named ws ++ [ ([], l) ]) (grind (w)), line-found ws l (grind (w)))
+
+-- For every request over HTTP/1.1 that a site of files answers.
+pub folder-h1 : (ns : List (List ℕ)) (xs : List ℕ) (r : List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ) → site_req ns xs ≡ Some r
+    → (rl : List ℕ) × (route_path (target_of rl) ≡ Some r.0) × (asked_query r.3 ≡ query_sent (target_of rl)) × (uri_chars (folder_loc r.3 r.0) 0 ≡ true)
+folder-h1 ns xs r e = go (split_head xs) refl
+  where
+    Out : Type 0
+    Out = (rl : List ℕ) × (route_path (target_of rl) ≡ Some r.0) × (asked_query r.3 ≡ query_sent (target_of rl)) × (uri_chars (folder_loc r.3 r.0) 0 ≡ true)
+    go : (o : Option (List ℕ × List ℕ)) → split_head xs ≡ o → Out
+    go None f = absurd (grind (e, f))
+    go (Some hb) f = at (parse_head hb.0) refl
+      where
+        at : (o : Option (List ℕ × List (List ℕ × List ℕ))) → parse_head hb.0 ≡ o → Out
+        at None g = absurd (grind (e, f, g))
+        at (Some p) g = to (route_path (target_of p.0)) refl
+          where
+            to : (o : Option (List ℕ)) → route_path (target_of p.0) ≡ o → Out
+            to None h = absurd (grind (e, f, g, h))
+            to (Some q) h =
+                let Q : r.0 ≡ q = grind (e, f, g, h) in
+                let F : r.3 ≡ p.1 ++ [ ([], p.0) ] = grind (e, f, g, h) in
+                let W = head-sound hb.0 p.0 p.1 g in
+                let N : first_named r.3 [] ≡ Some p.0 = rw (F, W.5) (line-found W.1 p.0 W.4) in
+                let A : asked_query r.3 ≡ query_sent (target_of p.0) = grind only (N) in
+                let T = target-parts (target_of p.0) q h in
+                (p.0, rw (Q) h, A, folder-uri r.3 r.0 (rw (Q) T.0) (rw (A) (query-sent (target_of p.0) T.1)))

@@ -3,6 +3,9 @@ pub from Rattle.http.specs use Bs, bfeed, blive, stream_max, sink_head, sstart, 
 pub from Rattle.tlsweb.specs.Php use okay
 pub from RattleGenerated.Prelude use List, ℕ, not, pos, eqb
 pub from Rattle.http.specs.Php use Pb, pconf, p_msg, plain, php_flags
+pub from Rattle.http.specs.Loops use rcheck
+pub from Rattle.tlsweb.specs.Plan use moves_in, stays
+pub from Rattle.http.specs.Prep use moved_reply, moved_resp
 pub from Rattle.http.specs.Site use conf, Cf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info, route, sinf, Loc, Lc, psplit, locs_ok,
     Ht, Hs, hroute, ht_names, conf_good, hs_ok, site_ix, sview, cert_file, cert_ok
 from Prim.Native.Nat use suc
@@ -360,9 +363,17 @@ piece2 g s (Some b) = rb (give g s b)
 abbrev pub for_php : Site → List (List ℕ) → List ℕ → Bool
 for_php site ns h = not (eqb site.0 0) && mine site.4.0 (brief ns site.3 h)
 
--- Request head on a connection with ClientHello record rec is b, for a site with PHP or several index names.
+-- The status and the Location of b's redirect (REDIRECTS-PLAN.md R7).
+abbrev pub moves : Site → Brief → Option (ℕ × List ℕ)
+moves site b = moves_in site.4.0 b
+
+-- Request head on a connection with ClientHello record rec is b, for a site with PHP, several index names or redirects.
+abbrev pub Briefed : Site → List ℕ → List ℕ → Brief → Type 0
+Briefed site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
+
+-- The same, and no redirect is for it: only such a request is looked up, or goes to PHP.
 abbrev pub Mine : Site → List ℕ → List ℕ → Brief → Type 0
-Mine site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
+Mine site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (moves site b ≡ None)
 
 -- The next lookup of b, after those that found the kinds ks.
 abbrev pub asks : Site → Brief → List ℕ → Option (ℕ × Option (List ℕ × List ℕ × Bool))
@@ -499,8 +510,15 @@ sized g w = (w.0, w.1, w.2, cond (has_len w || eqb (waits_n g w) 0) w.3 (w.3 ++ 
 abbrev pub known : C → Wq → Bool
 known g w = has_len w || (not (eqb (sk_of w.0 g.1).3 1) && eqb (waits_n g w) 0)
 
+abbrev pub Briefed2 : Site → Wq → Brief → Type 0
+Briefed2 site w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
+
 abbrev pub Mine2 : Site → Wq → Brief → Type 0
-Mine2 site w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
+Mine2 site w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (moves site b ≡ None)
+
+-- No redirect is for it.
+abbrev pub Stays2 : Site → Wq → Type 0
+Stays2 site w = (b : Brief) → Briefed2 site w b → moves site b ≡ None
 
 abbrev pub goes2 : Site → List ℕ → List ℕ → Brief → List ℕ → Dec
 goes2 site peer loc b ks = decide (block site.4.0 b.4) site.2 site.3 (site.4.1, site.4.2, peer, loc) b (get_m b.0) ks []
@@ -587,6 +605,10 @@ pub data Pm (site : Site) (g : C) : List Exchange → Ph → List Exchange → A
   -- Its lookups say it needs PHP, which has no place for it: it waits as it is.
   mfull : (prev now : List Exchange) (w : Wq) (n n2 : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec)
     → Settled2 site w prev now inf e → e.0 ≡ 1 → Pm site g prev (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
+  -- A redirect of its site (REDIRECTS-PLAN.md R7): the clock is the only call.
+  mmoved : (prev now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t : ℕ) (b : Brief) (m : ℕ × List ℕ)
+    → Briefed2 site w b → moves site b ≡ Some m → Ticked prev now t
+    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (moved_resp t w.2 m.0 m.1) no_src) (r, q)
   -- After its lookups (D7, D8): a file,
   mfile : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
     → Settled2 site w prev mid inf e → e.0 ≡ 0 → Ticked mid now t
@@ -603,9 +625,9 @@ pub data Pm (site : Site) (g : C) : List Exchange → Ph → List Exchange → A
   -- 411 for content of unknown length past 16384 bytes (D14, O13).
   mdown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t k : ℕ)
     → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled2 site w prev m1 inf e × Socket m1 mid)
-      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled2 site w prev mid inf e) ⊎ ((k ≡ 500) × (mid ≡ prev) × ((b : Brief) → Mine2 site w b → ⊥))
+      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled2 site w prev mid inf e) ⊎ ((k ≡ 500) × (mid ≡ prev) × ((b : Brief) → Briefed2 site w b → ⊥))
       ⊎ ((k ≡ 411) × (mid ≡ prev) × (too_big g w ≡ true))
-    → Ticked mid now t
+    → Stays2 site w → Ticked mid now t
     → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t w.2 k) no_src) (r, q)
   -- Its stream was reset while it waited.
   mgone : (now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) → sends g w.0 ≡ false
@@ -784,6 +806,11 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
     → Move chain d site fd prev (reading (sink rec c s cs ss bs buf)) ib now (writing (rep rec c s cs ss (sink_out t bs) false [] no_src) []) ib
   sinknotify : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (bs : Bs) (buf ib ib2 : List ℕ)
     → Move chain d site fd now (reading (sink rec c s cs ss bs buf)) ib now (writing bye (ap_alert s ss)) ib2
+  -- A redirect of the request's site (REDIRECTS-PLAN.md R7): the clock is the only call.
+  pmoved : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (b : Brief) (m : ℕ × List ℕ)
+    → full head ≡ true → Briefed site rec head b → moves site b ≡ Some m → Ticked prev now t
+    → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib
+        now (writing (rep rec c s cs ss (moved_reply t (not (stays b)) (head_m b.0) m.0 m.1) (stays b) pend no_src) []) ib
   -- A request to a site with PHP (PHP-PLAN.md D7): after its lookups, a file as in fanswered,
   pfile : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (r : Req) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site rec head pend prev mid inf e → e.0 ≡ 0 → site_req (cview site rec) head ≡ Some r → Ticked mid now t
@@ -1301,30 +1328,44 @@ abbrev pub LFailed : List Lc → List Exchange → List Exchange → ℕ → Typ
 LFailed cs a now line = (done rest : List Lc) × (ls : List Loc) × (prev : List Exchange) × (c : Lc) × LOpen a prev done ls
     × (cs ≡ done ++ (c ∷ rest)) × RootOpen c.1 prev now × (line ≡ c.2)
 
--- The host sites hs opened in file order after the default site (HOSTS-PLAN.md H4): each one's root
--- folder with the root's call, then its locations' folders as LOpen. A host site is then its names, the
--- root's descriptor, its index, its locations, its cert folder and the line of its cert line.
+-- One host site opened (HOSTS-PLAN.md H4): its root folder with the root's call, then its locations' folders as
+-- LOpen. It is then its names, the root's descriptor, its index, its locations, its cert folder and the line of its
+-- cert line. One without root (REDIRECTS-PLAN.md R6) has no call for it, no descriptor, and no index.
+abbrev pub HOne : List Exchange → List Exchange → Hs → Ht → Type 0
+HOne a now h t =
+  ((f : ℕ) × (ls : List Loc) × (m1 : List Exchange) × (h.2.1 ≡ true) × (it : RootOpen h.2.0 a m1) × (it.call.result ≡ pos f) × (3 ≤ f)
+    × LOpen m1 now h.2.4 ls × (t ≡ (h.0, f, h.2.2, ls, h.3, h.4)))
+  ⊎ ((ls : List Loc) × (h.2.1 ≡ false) × LOpen a now h.2.4 ls × (t ≡ (h.0, 0, [], ls, h.3, h.4)))
+
+-- The host sites hs opened in file order after the default site.
 pub data HOpen (a : List Exchange) : List Exchange → List Hs → List Ht → Type 0 where
   hnone : HOpen a a [] []
-  hmore : (prev m1 next : List Exchange) (hs : List Hs) (ts : List Ht) (h : Hs) (f : ℕ) (ls : List Loc) → HOpen a prev hs ts
-    → (it : RootOpen h.2.0 prev m1) → it.call.result ≡ pos f → 3 ≤ f → LOpen m1 next h.2.4 ls
-    → HOpen a next (hs ++ [ h ]) (ts ++ [ (h.0, f, h.2.2, ls, h.3, h.4) ])
+  hmore : (prev next : List Exchange) (hs : List Hs) (ts : List Ht) (h : Hs) (t : Ht) → HOpen a prev hs ts → HOne prev next h t
+    → HOpen a next (hs ++ [ h ]) (ts ++ [ t ])
 
--- Partway: some opened, and maybe the next one's root call made, or its root opened and its locations partway.
+-- One partway: its root call made, or its root opened (or none) and its locations partway.
+abbrev pub HPart : Hs → List Exchange → List Exchange → Type 0
+HPart h a now = ((h.2.1 ≡ true) × RootOpen h.2.0 a now)
+  ⊎ ((f : ℕ) × (m1 : List Exchange) × (h.2.1 ≡ true) × (it : RootOpen h.2.0 a m1) × (it.call.result ≡ pos f) × (3 ≤ f) × LOpening h.2.4 m1 now)
+  ⊎ ((h.2.1 ≡ false) × LOpening h.2.4 a now)
+
+-- One did not open: msg says which, its root (the line of its host line) or a location's folder.
+abbrev pub HFail : Hs → List Exchange → List Exchange → List ℕ → Type 0
+HFail h a now msg = ((h.2.1 ≡ true) × RootOpen h.2.0 a now × (msg ≡ conf_msg 20 h.1))
+  ⊎ ((f line : ℕ) × (m1 : List Exchange) × (h.2.1 ≡ true) × (it : RootOpen h.2.0 a m1) × (it.call.result ≡ pos f) × (3 ≤ f)
+    × LFailed h.2.4 m1 now line × (msg ≡ conf_msg 14 line))
+  ⊎ ((line : ℕ) × (h.2.1 ≡ false) × LFailed h.2.4 a now line × (msg ≡ conf_msg 14 line))
+
+-- Partway: some opened, and maybe the next one partway.
 abbrev pub HOpening : List Hs → List Exchange → List Exchange → Type 0
 HOpening hs a now = (done rest : List Hs) × (ts : List Ht) × (prev : List Exchange) × HOpen a prev done ts
     × (((now ≡ prev) × (hs ≡ done ++ rest))
-      ⊎ ((h : Hs) × (hs ≡ done ++ (h ∷ rest)) × RootOpen h.2.0 prev now)
-      ⊎ ((h : Hs) × (f : ℕ) × (m1 : List Exchange) × (hs ≡ done ++ (h ∷ rest)) × (it : RootOpen h.2.0 prev m1)
-        × (it.call.result ≡ pos f) × (3 ≤ f) × LOpening h.2.4 m1 now))
+      ⊎ ((h : Hs) × (hs ≡ done ++ (h ∷ rest)) × HPart h prev now))
 
--- One did not open: msg says which, a host site's root (the line of its host line) or a location's folder.
+-- One of them did not open.
 abbrev pub HFailed : List Hs → List Exchange → List Exchange → List ℕ → Type 0
 HFailed hs a now msg = (done rest : List Hs) × (ts : List Ht) × (prev : List Exchange) × (h : Hs) × HOpen a prev done ts
-    × (hs ≡ done ++ (h ∷ rest))
-    × ((RootOpen h.2.0 prev now × (msg ≡ conf_msg 20 h.1))
-      ⊎ ((f line : ℕ) × (m1 : List Exchange) × (it : RootOpen h.2.0 prev m1) × (it.call.result ≡ pos f) × (3 ≤ f)
-        × LFailed h.2.4 m1 now line × (msg ≡ conf_msg 14 line)))
+    × (hs ≡ done ++ (h ∷ rest)) × HFail h prev now msg
 
 -- Every site's root folder as a path: the default site's, then the host sites'.
 abbrev pub roots_of : Cf → List (List ℕ)
@@ -1338,7 +1379,8 @@ Configured a now site =
   ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
     × (it : RootOpen (conf b).3.0 mid m2) × (it.call.result ≡ pos site.0) × (3 ≤ site.0) × (site.1 ≡ (conf b).3.2)
     × LOpen m2 m3 (conf b).3.4 site.2 × HOpen m3 now (conf b).4 site.3 × (conf_good (conf b) ≡ true)
-    × (eqb (pconf b).1 0 ≡ true) × (site.4 ≡ ((pconf b).3, (pconf b).5, roots_of (conf b))))
+    × (eqb (pconf b).1 0 ≡ true) × (site.4 ≡ ((pconf b).3, (pconf b).5, roots_of (conf b)))
+    × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ true))
 
 -- Why the server will not start: rattle.conf:LINE: REASON, or a root folder that does not open.
 abbrev pub root_msg : List ℕ
@@ -1355,6 +1397,8 @@ Refused a now msg =
     × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HFailed (conf b).4 m3 now msg)
   ⊎ ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ true) × (eqb (pconf b).1 0 ≡ false)
     × (msg ≡ p_msg (pconf b).1 (pconf b).2))
+  ⊎ ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ true) × (eqb (pconf b).1 0 ≡ true)
+    × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ false) × (msg ≡ p_msg (rcheck (conf b) (pconf b)).0 (rcheck (conf b) (pconf b)).1))
 
 -- The calls of reading the config: the file, the root folder, the locations' folders, the host sites'
 -- folders, or the message to stderr before exit code 27.
@@ -1650,6 +1694,7 @@ took (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (sinknotify _ _ _ _ _ _ _ _ _) = []
 took (pfile _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (pserved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (pmoved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (pown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (pdown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (pwait _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1710,6 +1755,7 @@ gave (sinkdone _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (sinknotify _ _ _ _ _ _ _ _ _) = []
 gave (pfile _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (pserved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (pmoved _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (pown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (pdown _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (pwait _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1770,6 +1816,7 @@ tick (sinkdone _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
 tick (sinknotify _ _ _ _ _ _ _ _ _) = []
 tick (pfile _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _ _) = [ t ]
 tick (pserved _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _) = [ t ]
+tick (pmoved _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _) = [ t ]
 tick (pown _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _) = [ t ]
 tick (pdown _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _) = [ t ]
 tick (pwait _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1835,12 +1882,14 @@ owed (writing st left) = owed_s st
 abbrev pub To : Site → List ℕ → List ℕ → Dec → Type 0
 To site rec h e = (b : Brief) × (peer loc ks pend : List ℕ) × Mine site rec h b × (asks site b ks ≡ None) × (e ≡ goes site rec h peer loc b ks pend)
 
--- With PHP: the http crate's reply (405), the server's own (404, 403, 500, 411, 413; 502, 503, 504), or
--- PHP's (D19 to D24), begun from the state its head gave.
+-- With PHP or redirects: the http crate's reply (405), the server's own (404, 403, 500, 411, 413; 502, 503, 504), or
+-- PHP's (D19 to D24), begun from the state its head gave; or the redirect its site has for it (REDIRECTS-PLAN.md R7),
+-- and then no other.
 abbrev pub PhpAns : Site → List ℕ → ℕ → List ℕ → List ℕ → Type 0
 PhpAns site rec t h a = ((e : Dec) × To site rec h e × (((e.0 ≡ 2) × (a ≡ served (cview site rec) t h)) ⊎ ((e.0 ≡ 3) × (a ≡ own_reply t (not e.2.0) e.2.1 e.1))
       ⊎ ((e.0 ≡ 1) × Given e.4 e.2.0 t a)))
   ⊎ ((b : Brief) × (hd : Bool) × (k : ℕ) × Mine site rec h b × (a ≡ own_reply t true hd k))
+  ⊎ ((b : Brief) × (m : ℕ × List ℕ) × Briefed site rec h b × (moves site b ≡ Some m) × (a ≡ moved_reply t (not (stays b)) (head_m b.0) m.0 m.1))
 
 -- A reply a to request h at clock reading t on a connection whose ClientHello record is rec, with n
 -- bytes of a file still to come: the http crate's (no site, or a request the site does not answer),

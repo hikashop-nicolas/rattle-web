@@ -1,0 +1,40 @@
+-- The query a Location carries (REDIRECTS-PLAN.md R12): the request's, its eight raw bytes percent-encoded.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, length, drop,
+    ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌-◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌/◌, ◌%◌, refl
+from Rattle.http.specs use find, HEXDIG, target_char, target_chars, uri_chars, query_raw, query_chars, origin_form
+from Rattle.http.specs.Site use updig, qenc, query_sent, hexv
+
+-- The two digits written for a raw byte are hexadecimal, and read back they are that byte.
+pub raw-digits : (c : ℕ) → query_raw c ≡ true
+    → (HEXDIG (updig (c / 16)) ≡ true) × (HEXDIG (updig (c % 16)) ≡ true) × (hexv (updig (c / 16)) * 16 + hexv (updig (c % 16)) ≡ c)
+raw-digits c r = (grind (r), grind (r), grind (r))
+
+-- Every query the server accepts is sent as RFC 3986 writes one.
+pub qenc-uri : (q : List ℕ) (h : ℕ) → query_chars q h ≡ true → uri_chars (qenc q) h ≡ true
+qenc-uri [] h e = e
+qenc-uri (c ∷ q) zero e = grind (e, raw-digits c, qenc-uri q 0, qenc-uri q 2)
+qenc-uri (c ∷ q) (suc h) e = grind (e, qenc-uri q h)
+
+-- Percent-decoding: st digits of an escape read (0 none open, 1 after '%', 2 after one digit, h).
+abbrev pub pdec : List ℕ → ℕ → ℕ → List ℕ
+pdec [] st h = []
+pdec (c ∷ r) st h = cond (eqb st 0) (cond (eqb c 37) (pdec r 1 0) (c ∷ pdec r 0 0))
+    (cond (eqb st 1) (pdec r 2 (hexv c)) ((h * 16 + hexv c) ∷ pdec r 0 0))
+
+-- loc-query-raw: decoded, the query sent and the request's are the same bytes.
+pub qenc-same : (q : List ℕ) (h : ℕ) → (query_chars q 0 ≡ true → pdec (qenc q) 0 h ≡ pdec q 0 h)
+    × (query_chars q 2 ≡ true → pdec (qenc q) 1 h ≡ pdec q 1 h) × (query_chars q 1 ≡ true → pdec (qenc q) 2 h ≡ pdec q 2 h)
+qenc-same [] h = (λ e. refl, λ e. refl, λ e. refl)
+qenc-same (c ∷ q) h =
+    let A = qenc-same q 0 in let B = qenc-same q (hexv c) in
+    (λ e. grind (e, raw-digits c, A), λ e. grind (e, B), λ e. grind (e, A))
+
+pub qenc-len : (q : List ℕ) → length (qenc q) ≤ 3 * length q
+qenc-len [] = grind
+qenc-len (c ∷ q) = grind (qenc-len q)
+
+-- A byte that is not one of the eight is copied: only they change.
+pub qenc-copy : (c : ℕ) (q : List ℕ) → query_raw c ≡ false → qenc (c ∷ q) ≡ (c ∷ qenc q)
+qenc-copy c q r = grind (r)

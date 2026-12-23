@@ -165,8 +165,45 @@ fn open_locs(cs: &[(Vec<u8>, Vec<u8>, usize)], bad: &mut usize) -> Option<Vec<(V
     Some(out)
 }
 
-// The host sites' folders, opened in file order after the default site's (HOSTS-PLAN.md H4). None: one
+// One host site's folders (HOSTS-PLAN.md H4); without root, only its locations' (REDIRECTS-PLAN.md R6). None: one
 // does not open, and msg says which.
+#[never_panics]
+fn open_host(h: &http::site::Hs, msg: &mut Vec<u8>) -> Option<http::site::Ht>
+    requires { specs.hs_ok (h.now ∷ []) ≡ true }
+    always io { specs.Own (specs.HPart h.now io.old) io.log }
+    ensures io { elim result [ Some t ↦ specs.HOne io.old io.new h.now t | None ↦ specs.HFail h.now io.old io.new msg.new ] }
+{
+    let mut ns: Vec<Vec<u8>> = Vec::new();
+    http::site::push_all(&mut ns, h.0.as_slice());
+    let mut bad: usize = 0;
+    if !h.2.1 {
+        let ls = match open_locs(h.2.4.as_slice(), &mut bad) {
+            None => {
+                *msg = http::site::conf_msg(14, bad);
+                return None;
+            }
+            Some(l) => l,
+        };
+        return Some((ns, 0, Vec::new(), ls, copy(h.3.as_slice()), h.4));
+    }
+    let p = http::site::cstr(h.2.0.as_slice());
+    let raw = linux::openat(0xffff_ff9c, p.as_slice(), 0x90100, 0);
+    if raw < 3 || raw > 0x7fff_ffff {
+        *msg = http::site::conf_msg(20, h.1);
+        return None;
+    }
+    let ls = match open_locs(h.2.4.as_slice(), &mut bad) {
+        None => {
+            *msg = http::site::conf_msg(14, bad);
+            return None;
+        }
+        Some(l) => l,
+    };
+    Some((ns, raw as u32, copy(h.2.2.as_slice()), ls, copy(h.3.as_slice()), h.4))
+}
+
+// The host sites' folders, opened in file order after the default site's. None: one does not open, and msg
+// says which.
 #[never_panics]
 fn open_hosts(hs: &[http::site::Hs], msg: &mut Vec<u8>) -> Option<Vec<http::site::Ht>>
     requires { specs.hs_ok hs.now ≡ true }
@@ -176,23 +213,10 @@ fn open_hosts(hs: &[http::site::Hs], msg: &mut Vec<u8>) -> Option<Vec<http::site
     let mut out: Vec<http::site::Ht> = Vec::new();
     let mut rest = hs;
     while let Some((h, tail)) = rest.split_first() {
-        let p = http::site::cstr(h.2.0.as_slice());
-        let raw = linux::openat(0xffff_ff9c, p.as_slice(), 0x90100, 0);
-        if raw < 3 || raw > 0x7fff_ffff {
-            *msg = http::site::conf_msg(20, h.1);
-            return None;
+        match open_host(h, msg) {
+            None => return None,
+            Some(t) => out.push(t),
         }
-        let mut bad: usize = 0;
-        let ls = match open_locs(h.2.4.as_slice(), &mut bad) {
-            None => {
-                *msg = http::site::conf_msg(14, bad);
-                return None;
-            }
-            Some(l) => l,
-        };
-        let mut ns: Vec<Vec<u8>> = Vec::new();
-        http::site::push_all(&mut ns, h.0.as_slice());
-        out.push((ns, raw as u32, copy(h.2.2.as_slice()), ls, copy(h.3.as_slice()), h.4));
         rest = tail;
     }
     Some(out)
@@ -314,6 +338,12 @@ fn configure() -> Option<Site>
     let q = http::php::pconf(b.as_slice());
     if q.1 != 0 {
         let m = http::php::p_msg(q.1, q.2);
+        let _ = io::write(2, m.as_slice());
+        return None;
+    }
+    let z = http::loops::rcheck(&c, &q);
+    if z.0 != 0 {
+        let m = http::php::p_msg(z.0, z.1);
         let _ = io::write(2, m.as_slice());
         return None;
     }
@@ -2253,7 +2283,7 @@ fn depart(conns: &mut Vec<Conn>, ep: u32, now: u64, chain: &[Vec<Vec<u8>>], d: &
         } else if conns[i].ph.1.len() > 0 {
             let at = links(conns.as_slice());
             let n = if at < 64 { 64 - at } else { 0 };
-            if h2php::due_now(&conns[i], now, n > 0) { send_waiting(conns, i, n, ep, now, chain, d, site, server); }
+            if h2php::due_now(&conns[i], site, now, n > 0) { send_waiting(conns, i, n, ep, now, chain, d, site, server); }
         }
         i += 1;
     }

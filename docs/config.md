@@ -23,6 +23,10 @@ index home.html
 # A wildcard: one label before .c.example.net (www.c.example.net, not a.b.c.example.net or c.example.net)
 host *.c.example.net
 root /srv/c
+
+# A site that only redirects: no root
+host old.example.com
+redirect /* 301 https://a.example.com/*
 ```
 
 ## Format
@@ -38,11 +42,12 @@ root /srv/c
 
 | Name | Value | Rule |
 |---|---|---|
-| `root` | the site's folder | Required, once. An absolute path of safe segments (see below), at most 1024 bytes. The folder must open when the server starts. |
+| `root` | the site's folder | Required, once (a `host` site with a `redirect /* ...` line may leave it out). An absolute path of safe segments (see below), at most 1024 bytes. The folder must open when the server starts. |
 | `index` | the file served for a folder | At most once; default `index.html`. One safe segment. |
 | `location` | a URL prefix, then a folder | Any number, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once in its site. The folder is a path as for `root`, and must open when the server starts. |
-| `host` | one or more host names | Starts a site; any number of sites and names. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above (its `root` is required). A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port. A wildcard is `*.` then such a name, and stands for exactly one label in its place. Names are compared without case, and each is given once in the file (a wildcard too). `localhost` and `rattle-web.example.com` belong to the default site unless a host site is given one: then that site serves it. |
+| `host` | one or more host names | Starts a site; any number of sites and names. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above. A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port. A wildcard is `*.` then such a name, and stands for exactly one label in its place. Names are compared without case, and each is given once in the file (a wildcard too). `localhost` and `rattle-web.example.com` belong to the default site unless a host site is given one: then that site serves it. |
 | `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
+| `redirect` | an old address, a code, a new address | Any number, in any order, in the default site or a `host` site: see [Redirects](#redirects). |
 
 The lines before the first `host` line are the default site, which answers `localhost`,
 `rattle-web.example.com` and requests without a host name; it needs its `root` even when there are host
@@ -51,12 +56,65 @@ sites. A file without a `host` line serves exactly as before.
 The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
 config. Certificates are read only at start: renew them outside (certbot, lego), then restart the server.
 
-Reserved for later, refused today with "not supported yet": `redirect`, `allow`, `deny`, `header`. They
-will take more values on one line (`redirect /from CODE /to`, `header NAME VALUE`), so today's files stay
-valid.
+Reserved for later, refused today with "not supported yet": `allow`, `deny`, `header`. They will take more values on
+one line (`header NAME VALUE`), so today's files stay valid.
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
+
+## Redirects
+
+`redirect OLD CODE NEW` answers a request for `OLD` with the code and `NEW` in `Location` (REDIRECTS-PLAN.md).
+
+```
+redirect /old-page.html 301 /new-page
+redirect /blog/* 301 /news/*
+redirect /shop/* 302 https://shop.example.com/*
+redirect /help 302 /contact?from=help
+```
+
+- **`OLD`** is an address of the site, from its first `/`, without a query, written plainly or percent-encoded (`/caf%C3%A9` and `/café` are
+  the same line). Alone, it is that one address: `/old` is not `/old/`. With `/*` at its end it is the folder and all that is in it:
+  `/blog/*` takes `/blog`, `/blog/` and `/blog/a/b`, never `/blogs`. `/*` is the whole site.
+- **`NEW`** is `/path` on the same site, or `http://` or `https://`, a host name, an optional port and an optional path. With `/*` at its end
+  (only when `OLD` has it) the rest of the address follows, as the client sent it; without, everything goes to that one address. Characters
+  outside ASCII must be percent-encoded, at most 2048 bytes.
+- **The query** of the request is kept: added after `?`, or after `&` when `NEW` has a query. A `?` alone at the end of `NEW` drops it.
+  `[ ] | \ ^ { }` and the backtick are percent-encoded in `Location`.
+- **Which line wins**: the one for exactly this address, else the longest folder. The order of the lines does not matter.
+- **Before anything else**: a redirect wins over a file, a `location`, a script and `front`, and nothing is looked up. A request refused
+  anyway (400, 404 for `..` or a dotfile, 421 for another site's name) is not redirected.
+- Every method is redirected, except `CONNECT`, `TRACE` and `OPTIONS *`.
+
+| Code | Meaning | Browsers remember it | A form's `POST` |
+|---|---|---|---|
+| 301 | moved for good | yes, for a long time | is sent again as `GET`, without its content |
+| 302 | elsewhere for now | no | is sent again as `GET`, without its content |
+| 303 | the answer is over there | no | is sent again as `GET`, without its content |
+| 307 | elsewhere for now | no | is sent again as it was |
+| 308 | moved for good | yes, for a long time | is sent again as it was |
+
+**Try a new line with 302 first.** Browsers keep a 301 and a 308 for months, and a wrong one cannot be taken back from the server. Search
+engines move a page's rank with 301 and 308.
+
+**Loops.** At start every line is followed inside the file; more than 10 redirects in a row stop the start with the line. Two kinds are not
+seen: a loop through another server (`/a` here to a site that sends back to `/a`), and one that depends on a longer address than the line's own
+(`redirect /a/* 302 /a/b/*` is refused, but not every such pair of lines is). Browsers stop those after about 20.
+
+**A site without `root`**: a `host` site with a `redirect /* ...` line needs no folder. A browser checks the certificate before it follows, so
+the old name must be in the default certificate, or the site needs its own `cert`.
+
+**A large upload** to a redirected address over HTTP/1.1 may end in a connection error instead of the redirect, as with a 413: the reply is
+sent at once and the connection closes while the client still writes. Over HTTP/2 the reply arrives.
+
+**From `http://` to `https://`**: tlsweb has no port without TLS. Until it does, a server in front of port 80 can answer:
+
+```
+server {
+    listen 80 default_server;
+    return 308 https://$host$request_uri;
+}
+```
 
 ## PHP sites (PHP-PLAN.md)
 
@@ -106,7 +164,7 @@ What serves a request in a PHP site, in this order:
 
 Anything else refuses to start: an unknown name, a missing or extra value, a second `root` or `index`
 in a site, a bad value, a prefix given twice in a site, a bad host name or one given twice (in two host
-sites), a `host` line without a name, a host site without `root`, or a folder that does not open. The server writes one
+sites), a `host` line without a name, a host site without `root` nor `redirect /* ...`, a bad redirect or a loop, or a folder that does not open. The server writes one
 line to stderr and exits with code 27 (28 for a `cert` folder whose files fail, below):
 
 ```
@@ -115,10 +173,18 @@ rattle.conf: root: the folder cannot be opened
 rattle.conf:4: location: prefix given twice
 rattle.conf:5: location: the folder cannot be opened
 rattle.conf:7: host: name given twice
-rattle.conf:9: host: the site has no root
+rattle.conf:9: host: the site has no root, nor a redirect for /*
 rattle.conf:12: host: the site's root cannot be opened
 rattle.conf:3: cert: only in a host site; the default site's is /certs
 rattle.conf:6: cert: the folder is an absolute path of plain names
+rattle.conf:14: redirect: expected an address, a code and a new address
+rattle.conf:14: redirect: the address is an absolute path without a query, /* only at its end
+rattle.conf:14: redirect: the code is 301, 302, 303, 307 or 308
+rattle.conf:14: redirect: the new address is /path or http(s)://NAME[:PORT][/path], with an optional ?query
+rattle.conf:14: redirect: the new address has a character outside ASCII: percent-encode it
+rattle.conf:14: redirect: /* in the new address needs /* in the old one
+rattle.conf:14: redirect: address given twice in a site
+rattle.conf:14: redirect: more than 10 redirects in a row, a loop
 ```
 
 Then every host site's pair is loaded and checked in file order; the first that fails stops the start with
@@ -134,13 +200,15 @@ without a default `root`.
 
 ## What is served
 
+The checks of the request come first (400, 421), then the site's redirects, then its files and scripts as below.
+
 - `GET` and `HEAD` of a path under the root. The path is percent-decoded segment by segment; a segment
   that is empty (`//`), starts with `.` (`..`, `.env`, `.git`), or holds `/`, `\`, NUL or a control byte
   after decoding answers 404, and so does a symbolic link anywhere on the way.
 - In the query, the part after the first `?`, `[ ] | \ ^ { }` and the backtick may come as they are, as browsers send them,
   beside what RFC 3986 allows; in the path they are a 400 unless percent-encoded. A space, a control byte, `"`, `<`, `>`, `#` and
-  bytes from 0x80 on are refused in both. PHP gets the query as it came; the `Location` of a folder's 301 has the path alone.
-- A folder: its index file with a trailing slash, a 301 to the slashed path without one, 404 without
+  bytes from 0x80 on are refused in both. PHP gets the query as it came; a `Location` has it with the eight percent-encoded.
+- A folder: its index file with a trailing slash, a 301 to the slashed path, with the query, without one, 404 without
   an index (no listings).
 - Missing: 404. Not a regular file (a FIFO, a device): 403. Unreadable: 403.
 - Content-Type by extension (html, htm, css, js, mjs, json, svg, png, jpg, jpeg, gif, webp, ico, txt,

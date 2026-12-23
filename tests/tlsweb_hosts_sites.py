@@ -207,8 +207,8 @@ refused("wildcard twice", base + "host *.w.example.com\nroot /srv/a\nhost *.W.Ex
 for bad in ["*", "*.", "**.example.com", "*example.com", "a.*.example.com", "*.*.example.com", "*.example.com.", "a_b.example.com", "a.example.com:8443", "a.example.com.", ".a.example.com", "a..example.com",
             "-a.example.com", "a-.example.com", "a" * 64 + ".example.com", "a/b.example.com"]:
     refused("bad name " + bad[:20], base + "host " + bad + "\nroot /srv/a\n", 2, "host: a name is letters, digits, '-' and '.'")
-refused("site without root, then another", base + "host a.example.com\nindex a.txt\n\nhost b.example.org\nroot /srv/b\n", 2, "host: the site has no root")
-refused("last site without root", base + "host a.example.com\nroot /srv/a\nhost b.example.org\n# none\n", 4, "host: the site has no root")
+refused("site without root, then another", base + "host a.example.com\nindex a.txt\n\nhost b.example.org\nroot /srv/b\n", 2, "host: the site has no root, nor a redirect for /*")
+refused("last site without root", base + "host a.example.com\nroot /srv/a\nhost b.example.org\n# none\n", 4, "host: the site has no root, nor a redirect for /*")
 refused("root does not open", base + "host a.example.com\nroot /srv/a\n\nhost b.example.org\nroot /srv/missing\n", 5, "host: the site's root cannot be opened")
 refused("root is a file", base + "host b.example.org\nroot /srv/outside.txt\n", 2, "host: the site's root cannot be opened")
 refused("location of a site does not open", base + "host a.example.com\nroot /srv/a\nlocation /docs /srv/missing\n", 4, "location: the folder cannot be opened")

@@ -1,0 +1,279 @@
+// Which redirect answers a request (REDIRECTS-PLAN.md R8), where it leads (R11, R12), and the checks of the whole
+// file (R6, R14). Pure; each function is proved equal to its spec in specs/Loops.antt (O below).
+
+use crate::{find_byte, put, trim_dot, site_host};
+use crate::site::{Ht, Hs, Cf, path_map, segpre, hfind};
+use crate::redir::{Rt, Rd, sch_len, port_in, whole};
+use crate::php::{Pb, Pc};
+
+ghost { use Rattle.http.specs.Loops as O };
+ghost { use Rattle.http.specs.Redir as R };
+ghost { use Rattle.http.specs.Site as S };
+ghost { from native.List use get_or };
+
+#[total]
+fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// ---- The redirect of a request (R8) ----
+
+#[total]
+fn hit(r: &Rd, s: &[Vec<u8>], sl: bool) -> bool
+    ensures { result ≡ O.hit r.now s.now sl }
+{
+    segpre(r.0.as_slice(), s) && (r.2 || (r.0.len() == s.len() && r.1 == sl))
+}
+
+// c is for as many segments as r, or more, an address counting more than a folder.
+#[total]
+fn beats(r: &Rd, c: &Rd) -> bool
+    ensures { result ≡ ltb (O.rank c.now) (O.rank r.now) }
+{
+    r.0.len() > c.0.len() || (r.0.len() == c.0.len() && c.2 && !r.2)
+}
+
+#[total]
+fn over(cur: Option<&Rd>, r: &Rd) -> bool
+    ensures { elim cur [ None ↦ result ≡ true | Some c ↦ result ≡ O.over (Some c.now) r.now ] }
+{
+    match cur { None => true, Some(c) => beats(r, c) }
+}
+
+#[total]
+pub fn rpick<'a>(rs: &'a [Rd], s: &[Vec<u8>], sl: bool) -> Option<&'a Rd>
+    ensures {
+        elim result [ None ↦ O.rpick rs.now s.now sl ≡ None
+          | Some r ↦ O.rpick rs.now s.now sl ≡ Some r.now ]
+    }
+{
+    let mut cur: Option<&'a Rd> = None;
+    let mut rest = rs;
+    while let Some((r, tail)) = rest.split_first() {
+        if hit(r, s, sl) && over(cur, r) { cur = Some(r); }
+        rest = tail;
+    }
+    cur
+}
+
+// ---- Location (R11, R12) ----
+
+#[total]
+fn to_slash(p: &[u8]) -> &[u8]
+    ensures { result.now ≡ O.to_slash p.now }
+{
+    let mut rest = p;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b'/' { return rest; }
+        rest = tail;
+    }
+    rest
+}
+
+// What follows the first n segments of a raw path.
+#[total]
+fn after(n: usize, p: &[u8]) -> &[u8]
+    ensures { result.now ≡ O.after n p.now }
+{
+    let mut k = n;
+    let mut rest = p;
+    while k > 0 {
+        rest = to_slash(if rest.len() > 0 { rest.split_at(1).1 } else { rest });
+        k = k - 1;
+    }
+    rest
+}
+
+#[total]
+fn new_path(r: &Rd, p: &[u8]) -> Vec<u8>
+    ensures { result ≡ O.new_path r.now p.now }
+{
+    let mut v = bytes(r.4.1.as_slice());
+    if r.4.2 { put(&mut v, after(r.0.len(), p)); }
+    if v.len() == 0 { v.push(b'/'); }
+    v
+}
+
+#[total]
+fn put_query(v: &mut Vec<u8>, t: &Rt, q: &[u8])
+    ensures { v.new ≡ v.old ++ O.new_query t.now q.now }
+{
+    if t.3 == 2 { return; }
+    if t.3 == 1 {
+        v.push(b'?');
+        put(v, t.4.as_slice());
+        if q.len() == 0 { return; }
+        v.push(b'&');
+        return put(v, q);
+    }
+    if q.len() == 0 { return; }
+    v.push(b'?');
+    put(v, q)
+}
+
+#[total]
+pub fn locate(r: &Rd, p: &[u8], q: &[u8]) -> Vec<u8>
+    ensures { result ≡ O.locate r.now p.now q.now }
+{
+    let mut v = bytes(r.4.0.as_slice());
+    put(&mut v, new_path(r, p).as_slice());
+    put_query(&mut v, &r.4, q);
+    v
+}
+
+// ---- Every redirect followed at start (R14) ----
+
+#[total]
+fn hlook(hs: &[Ht], h: &[u8]) -> Option<usize>
+    ensures { result ≡ S.hlook hs.now h.now }
+{
+    let t = trim_dot(h);
+    let e = hfind(false, hs, t);
+    if e > 0 { return Some(e); }
+    if site_host(t) { return Some(0); }
+    let w = hfind(true, hs, t);
+    if w > 0 { Some(w) } else { None }
+}
+
+// The site of this file an origin o names, from site ix; None: another server.
+#[total]
+fn land(port: usize, hs: &[Ht], ix: usize, o: &[u8]) -> Option<usize>
+    ensures { result ≡ O.land port hs.now ix o.now }
+{
+    if o.len() == 0 { return Some(ix); }
+    let n = sch_len(o);
+    let a = o.split_at(n).1;
+    match find_byte(a, b':') {
+        None => if n == 8 && port != 443 { None } else { hlook(hs, a) },
+        Some(i) => if port_in(a.split_at(i + 1).1) == port { hlook(hs, a.split_at(i).0) } else { None },
+    }
+}
+
+#[total]
+fn next_at(ks: &[Pb], hs: &[Ht], port: usize, ix: usize, p: &[u8]) -> Option<(usize, Vec<u8>)>
+    ensures { result ≡ O.next_at ks.now hs.now port ix p.now }
+{
+    if ix >= ks.len() { return None; }
+    match path_map(true, p) {
+        None => None,
+        Some((segs, sl)) => match rpick(ks[ix].8.as_slice(), segs.as_slice(), sl) {
+            None => None,
+            Some(r) => match land(port, hs, ix, r.4.0.as_slice()) {
+                None => None,
+                Some(j) => Some((j, new_path(r, p))),
+            },
+        },
+    }
+}
+
+#[total]
+fn settles(ks: &[Pb], hs: &[Ht], port: usize, hops: usize, ix: usize, p: &[u8]) -> bool
+    ensures { result ≡ O.settles ks.now hs.now port hops ix p.now }
+{
+    let mut n = hops;
+    let mut i = ix;
+    let mut q = bytes(p);
+    loop {
+        match next_at(ks, hs, port, i, q.as_slice()) {
+            None => return true,
+            Some((j, r)) => {
+                if n == 0 { return false; }
+                n = n - 1;
+                i = j;
+                q = r;
+            }
+        }
+    }
+}
+
+#[total]
+fn rd_settles(ks: &[Pb], hs: &[Ht], port: usize, ix: usize, r: &Rd) -> bool
+    ensures { result ≡ O.rd_settles ks.now hs.now port ix r.now }
+{
+    let mut a = bytes(r.6.as_slice());
+    let mut b = bytes(r.6.as_slice());
+    if a.len() == 0 { a.push(b'/'); }
+    b.push(b'/');
+    settles(ks, hs, port, 10, ix, a.as_slice()) && (!r.2 || settles(ks, hs, port, 10, ix, b.as_slice()))
+}
+
+#[total]
+fn loop_in(ks: &[Pb], hs: &[Ht], port: usize, ix: usize, rs: &[Rd]) -> (usize, bool)
+    ensures { result ≡ O.loop_in ks.now hs.now port ix rs.now }
+{
+    let mut rest = rs;
+    while let Some((r, tail)) = rest.split_first() {
+        if !rd_settles(ks, hs, port, ix, r) { return (r.5, false); }
+        rest = tail;
+    }
+    (0, true)
+}
+
+#[total]
+fn loops(ks: &[Pb], hs: &[Ht], port: usize) -> (usize, bool)
+    ensures { result ≡ O.loops ks.now hs.now port 0 ks.now }
+{
+    let mut i: usize = 0;
+    let mut rest = ks;
+    while let Some((b, tail)) = rest.split_first() {
+        let l = loop_in(ks, hs, port, i, b.8.as_slice());
+        if !l.1 { return l; }
+        i = i + 1;
+        rest = tail;
+    }
+    (0, true)
+}
+
+// ---- Sites without root (R6) ----
+
+#[total]
+fn first_whole(ks: &[Pb]) -> bool
+    ensures { result ≡ R.whole (O.rds_at ks.now 0) }
+{
+    if ks.len() > 0 { whole(ks[0].8.as_slice()) } else { false }
+}
+
+#[total]
+fn rootless(hs: &[Hs], ks: &[Pb]) -> (usize, bool)
+    ensures { result ≡ O.rootless hs.now ks.now }
+{
+    let mut rest = hs;
+    let mut kr = ks;
+    while let Some((h, tail)) = rest.split_first() {
+        if !h.2.1 && !first_whole(kr) { return (h.1, false); }
+        kr = if kr.len() > 0 { kr.split_at(1).1 } else { kr };
+        rest = tail;
+    }
+    (0, true)
+}
+
+#[total]
+fn named(hs: &[Hs]) -> Vec<Ht>
+    ensures { result ≡ O.named hs.now }
+{
+    let mut out: Vec<Ht> = Vec::new();
+    for h in hs {
+        let mut ns: Vec<Vec<u8>> = Vec::new();
+        crate::site::push_all(&mut ns, h.0.as_slice());
+        out.push((ns, 0, Vec::new(), Vec::new(), Vec::new(), 0));
+    }
+    out
+}
+
+// The checks of the whole file, once both passes accepted it: (error, line), (0, 0) when it is good.
+#[total]
+pub fn rcheck(c: &Cf, p: &Pc) -> (u8, usize)
+    ensures { result ≡ O.rcheck c.now p.now }
+{
+    let ks = p.3.as_slice();
+    let a = rootless(c.4.as_slice(), if ks.len() > 0 { ks.split_at(1).1 } else { ks });
+    if !a.1 { return (69, a.0); }
+    let hs = named(c.4.as_slice());
+    let l = loops(ks, hs.as_slice(), p.5);
+    if !l.1 { return (68, l.0); }
+    (0, 0)
+}

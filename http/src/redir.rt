@@ -1,0 +1,253 @@
+// redirect FROM CODE TO (REDIRECTS-PLAN.md): one line read (R1 to R4). Pure; each function is proved equal
+// to its spec in specs/Redir.antt (R below).
+
+use crate::{find_byte, is_hexdig, is_target_char, auth_end};
+use crate::site::{path_map, name_ok, segpre};
+
+ghost { use Rattle.http.specs.Redir as R };
+ghost { from native.List use get_or };
+
+// A new address: ("https://NAME[:PORT]" or empty, path without its "/*", "/*" given, query kind, query).
+pub type Rt = (Vec<u8>, Vec<u8>, bool, u8, Vec<u8>);
+// (FROM's segments, its final '/', folder, code, new address, line, FROM as written without "/*").
+pub type Rd = (Vec<Vec<u8>>, bool, bool, u16, Rt, usize, Vec<u8>);
+
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+#[total]
+fn starred(p: &[u8]) -> bool
+    ensures { result ≡ R.starred p.now }
+{
+    p.len() >= 2 && p.split_at(p.len() - 2).1 == b"/*"
+}
+
+#[total]
+fn stem(p: &[u8]) -> &[u8]
+    ensures { result.now ≡ R.stem p.now }
+{
+    if starred(p) { p.split_at(p.len() - 2).0 } else { p }
+}
+
+#[total]
+fn no_marks(p: &[u8]) -> bool
+    ensures { result ≡ R.no_marks p.now }
+{
+    let mut rest = p;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b'*' || c == b'?' || c == b'#' { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn segs_of(p: &[u8]) -> (Vec<Vec<u8>>, bool)
+    ensures { result ≡ R.segs_of p.now }
+{
+    match path_map(false, p) { None => (Vec::new(), false), Some(m) => m }
+}
+
+#[total]
+fn path_in(p: &[u8], f: bool) -> bool
+    ensures { result ≡ R.path_in p.now f }
+{
+    match path_map(false, p) { None => false, Some((_, sl)) => !f || !sl || p.len() == 0 }
+}
+
+#[total]
+fn from_ok(w: &[u8]) -> bool
+    ensures { result ≡ R.from_ok w.now }
+{
+    if w.len() == 0 || w.len() > 1024 { return false; }
+    w[0] == b'/' && no_marks(stem(w)) && path_in(stem(w), starred(w))
+}
+
+#[total]
+fn code_of(w: &[u8]) -> u16
+    ensures { result ≡ R.code_of w.now }
+{
+    if w == b"301" { 301 } else if w == b"302" { 302 } else if w == b"303" { 303 }
+        else if w == b"307" { 307 } else if w == b"308" { 308 } else { 0 }
+}
+
+// RFC 3986's characters, every '%' with its two digits.
+#[total]
+fn uri_ok(p: &[u8]) -> bool
+    ensures { result ≡ specs.uri_chars p.now 0 }
+{
+    let mut rest = p;
+    let mut owed: u8 = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if owed == 0 {
+            if c == b'%' { owed = 2; }
+            else if !is_target_char(c) { return false; }
+        } else {
+            if !is_hexdig(c) { return false; }
+            owed -= 1;
+        }
+    }
+    owed == 0
+}
+
+#[total]
+pub fn sch_len(w: &[u8]) -> usize
+    ensures value { result ≡ R.sch_len w.now }
+    ensures fits { result ≤ length w.now }
+{
+    if w.starts_with(b"https://") { 8 } else if w.starts_with(b"http://") { 7 } else { 0 }
+}
+
+#[total]
+fn orig_len(w: &[u8]) -> usize
+    ensures value { result ≡ R.orig_len w.now }
+    ensures fits { result ≤ length w.now }
+{
+    let n = sch_len(w);
+    if n == 0 { 0 } else { n + auth_end(w.split_at(n).1) }
+}
+
+// A port, 1 to 65535, else 0.
+#[total]
+pub fn port_in(v: &[u8]) -> usize
+    ensures { result ≡ R.port_in v.now }
+{
+    let mut n: usize = 0;
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !(c >= 48 && c <= 57 && n <= 6553) { return 0; }
+        n = n * 10 + (c as usize - 48);
+        rest = tail;
+    }
+    if n <= 65535 { n } else { 0 }
+}
+
+#[total]
+fn auth_ok(a: &[u8]) -> bool
+    ensures { result ≡ R.auth_ok a.now }
+{
+    match find_byte(a, b':') {
+        None => name_ok(a),
+        Some(i) => name_ok(a.split_at(i).0) && port_in(a.split_at(i + 1).1) > 0,
+    }
+}
+
+#[total]
+fn orig_ok(o: &[u8]) -> bool
+    ensures { result ≡ R.orig_ok o.now }
+{
+    if o.len() == 0 { return true; }
+    let n = sch_len(o);
+    n > 0 && auth_ok(o.split_at(n).1)
+}
+
+#[total]
+fn rt_ok(t: &Rt) -> bool
+    ensures { result ≡ R.rt_ok t.now }
+{
+    let p = t.1.as_slice();
+    orig_ok(t.0.as_slice()) && uri_ok(p) && no_marks(p) && path_in(p, t.2) && (t.2 || p.len() > 0 || t.0.len() > 0)
+        && uri_ok(t.4.as_slice())
+}
+
+#[total]
+fn rt_at(p: &[u8], k: u8, q: &[u8]) -> Rt
+    ensures { result ≡ R.rt_at (R.orig_len p.now) p.now k q.now }
+{
+    let (o, r) = p.split_at(orig_len(p));
+    (bytes(o), bytes(stem(r)), starred(r), k, bytes(q))
+}
+
+#[total]
+fn rt_of(w: &[u8]) -> Rt
+    ensures { result ≡ R.rt_of w.now }
+{
+    match find_byte(w, b'?') {
+        None => rt_at(w, 0, b""),
+        Some(i) => rt_at(w.split_at(i).0, if w.len() == i + 1 { 2 } else { 1 }, w.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn ascii(w: &[u8]) -> bool
+    ensures { result ≡ R.ascii w.now }
+{
+    let mut rest = w;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c >= 128 { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn same_from(r: &Rd, s: &Rd) -> bool
+    ensures { result ≡ R.same_from r.now s.now }
+{
+    segpre(r.0.as_slice(), s.0.as_slice()) && segpre(s.0.as_slice(), r.0.as_slice())
+        && (if r.2 { s.2 } else { !s.2 && r.1 == s.1 })
+}
+
+#[total]
+fn has_rd(rs: &[Rd], x: &Rd) -> bool
+    ensures { result ≡ R.has_rd rs.now x.now }
+{
+    let mut rest = rs;
+    while let Some((r, tail)) = rest.split_first() {
+        if same_from(r, x) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+pub fn rd_of(w: &[Vec<u8>], n: usize) -> Rd
+    ensures { result ≡ R.rd_of w.now n }
+{
+    let f = word(w, 1);
+    let m = segs_of(stem(f));
+    (m.0, m.1, starred(f), code_of(word(w, 2)), rt_of(word(w, 3)), n, bytes(stem(f)))
+}
+
+// Why a redirect line is refused, 0 when it is not (R5).
+#[total]
+pub fn rd_err(rs: &[Rd], w: &[Vec<u8>]) -> u8
+    ensures { result ≡ R.rd_err rs.now w.now }
+{
+    if w.len() != 4 { return 61; }
+    if !from_ok(word(w, 1)) { return 62; }
+    if code_of(word(w, 2)) == 0 { return 63; }
+    let to = word(w, 3);
+    if !ascii(to) { return 65; }
+    let t = rt_of(to);
+    if to.len() > 2048 || !rt_ok(&t) { return 64; }
+    if t.2 && !starred(word(w, 1)) { return 66; }
+    if has_rd(rs, &rd_of(w, 0)) { 67 } else { 0 }
+}
+
+// A redirect for the whole site ("/*").
+#[total]
+pub fn whole(rs: &[Rd]) -> bool
+    ensures { result ≡ R.whole rs.now }
+{
+    let mut rest = rs;
+    while let Some((r, tail)) = rest.split_first() {
+        if r.2 && r.0.len() == 0 { return true; }
+        rest = tail;
+    }
+    false
+}

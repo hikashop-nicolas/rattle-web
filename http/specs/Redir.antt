@@ -1,0 +1,146 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌-◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from Rattle.http.specs use eq_bytes, prefix, find, uri_chars, auth_end
+from Rattle.http.specs.Site use all_ok, path_map, name_ok, segpre
+
+-- redirect FROM CODE TO (REDIRECTS-PLAN.md): one line read (R1 to R4). Pure.
+
+-- A new address (R4): "https://NAME[:PORT]" or empty for the same site, its path without a final "/*", whether
+-- it had one, its query's kind (0 none, 1 given, 2 a lone '?'), its query.
+abbrev pub Rt : Type 0
+Rt = List ℕ × List ℕ × Bool × ℕ × List ℕ
+
+-- A redirect: FROM's segments, its final '/', whether it is a folder ("/*"), the code, the new address, the line,
+-- FROM as written without its "/*".
+abbrev pub Rd : Type 0
+Rd = List (List ℕ) × Bool × Bool × ℕ × Rt × ℕ × List ℕ
+
+-- ---- "/*" at the end ----
+
+abbrev pub starred : List ℕ → Bool
+starred p = leb 2 (length p) && eq_bytes (drop (length p - 2) p) [ 47, 42 ]
+
+abbrev pub stem : List ℕ → List ℕ
+stem p = cond (starred p) (take (length p - 2) p) p
+
+-- No '*', '?' or '#'.
+abbrev pub no_marks : List ℕ → Bool
+no_marks [] = true
+no_marks (c ∷ r) = not (eqb c 42) && not (eqb c 63) && not (eqb c 35) && no_marks r
+
+-- The segments of a path the request path filter takes, and its final '/'.
+abbrev pub segs_of : List ℕ → List (List ℕ) × Bool
+segs_of p = elim (path_map false p) [ None ↦ ([], false) | Some m ↦ m ]
+
+-- The filter takes path p, and before "/*" (f) no '/' is left.
+abbrev pub path_in : List ℕ → Bool → Bool
+path_in p f = elim (path_map false p) [ None ↦ false | Some m ↦ not f || not m.1 || eqb (length p) 0 ]
+
+-- ---- FROM (R2), CODE (R3) ----
+
+abbrev pub from_ok : List ℕ → Bool
+from_ok w = eqb (get_or w 0 0) 47 && leb (length w) 1024 && no_marks (stem w) && path_in (stem w) (starred w)
+
+abbrev pub code_of : List ℕ → ℕ
+code_of w = cond (eq_bytes w [ 51, 48, 49 ]) 301 (cond (eq_bytes w [ 51, 48, 50 ]) 302 (cond (eq_bytes w [ 51, 48, 51 ]) 303
+    (cond (eq_bytes w [ 51, 48, 55 ]) 307 (cond (eq_bytes w [ 51, 48, 56 ]) 308 0))))
+
+abbrev pub code_ok : ℕ → Bool
+code_ok n = eqb n 301 || eqb n 302 || eqb n 303 || eqb n 307 || eqb n 308
+
+-- ---- TO (R4) ----
+
+-- "https://" and "http://"
+abbrev pub w_https_ss : List ℕ
+w_https_ss = [ 104, 116, 116, 112, 115, 58, 47, 47 ]
+abbrev pub w_http_ss : List ℕ
+w_http_ss = [ 104, 116, 116, 112, 58, 47, 47 ]
+
+-- Length of the scheme and "//", 0 for a path.
+abbrev pub sch_len : List ℕ → ℕ
+sch_len w = cond (prefix w w_https_ss) 8 (cond (prefix w w_http_ss) 7 0)
+
+-- Length of "https://NAME[:PORT]", 0 for a path.
+abbrev pub orig_len : List ℕ → ℕ
+orig_len w = cond (eqb (sch_len w) 0) 0 (sch_len w + auth_end (drop (sch_len w) w))
+
+-- A port, 1 to 65535, else 0.
+abbrev pub pnum : ℕ → List ℕ → ℕ
+pnum n [] = n
+pnum n (c ∷ r) = cond (leb 48 c && leb c 57 && leb n 6553) (pnum (n * 10 + (c - 48)) r) 0
+
+abbrev pub port_in : List ℕ → ℕ
+port_in v = cond (leb (pnum 0 v) 65535) (pnum 0 v) 0
+
+-- NAME[:PORT], no userinfo and no address in brackets.
+abbrev pub auth_ok : List ℕ → Bool
+auth_ok a = elim (find 58 a) [ None ↦ name_ok a | Some i ↦ name_ok (take i a) && ltb 0 (port_in (drop (suc i) a)) ]
+
+abbrev pub orig_ok : List ℕ → Bool
+orig_ok o = eqb (length o) 0 || (ltb 0 (sch_len o) && auth_ok (drop (sch_len o) o))
+
+-- A path of an address whose origin is o; s: it had a final "/*". Only an absolute address may have none.
+abbrev pub tpath_ok : List ℕ → List ℕ → Bool → Bool
+tpath_ok o p s = uri_chars p 0 && no_marks p && path_in p s && (s || ltb 0 (length p) || ltb 0 (length o))
+
+abbrev pub rt_ok : Rt → Bool
+rt_ok t = orig_ok t.0 && tpath_ok t.0 t.1 t.2 && uri_chars t.4 0
+
+-- p split after its first n bytes, with the query k, q.
+abbrev pub rt_at : ℕ → List ℕ → ℕ → List ℕ → Rt
+rt_at n p k q = (take n p, stem (drop n p), starred (drop n p), k, q)
+
+abbrev pub rt_of : List ℕ → Rt
+rt_of w = elim (find 63 w) [
+    None ↦ rt_at (orig_len w) w 0 []
+  | Some i ↦ rt_at (orig_len (take i w)) (take i w) (cond (eqb (length w) (suc i)) 2 1) (drop (suc i) w) ]
+
+abbrev pub ascii : List ℕ → Bool
+ascii [] = true
+ascii (c ∷ r) = ltb c 128 && ascii r
+
+-- ---- The line ----
+
+-- Both name the same addresses.
+abbrev pub same_from : Rd → Rd → Bool
+same_from r s = segpre r.0 s.0 && segpre s.0 r.0 && cond r.2 s.2 (not s.2 && cond r.1 s.1 (not s.1))
+
+abbrev pub has_rd : List Rd → Rd → Bool
+has_rd [] x = false
+has_rd (r ∷ rs) x = same_from r x || has_rd rs x
+
+abbrev pub rd_of : List (List ℕ) → ℕ → Rd
+rd_of w n = ((segs_of (stem (get_or w 1 []))).0, (segs_of (stem (get_or w 1 []))).1, starred (get_or w 1 []), code_of (get_or w 2 []),
+    rt_of (get_or w 3 []), n, stem (get_or w 1 []))
+
+-- Why a redirect line is refused, 0 when it is not: 61 not three values, 62 bad FROM, 63 bad CODE, 64 bad TO, 65 a byte
+-- of TO outside ASCII, 66 "/*" in TO alone, 67 FROM given twice in the site (rs: its redirects so far).
+abbrev pub rd_err : List Rd → List (List ℕ) → ℕ
+rd_err rs w = cond (not (eqb (length w) 4)) 61
+    (cond (not (from_ok (get_or w 1 []))) 62
+      (cond (eqb (code_of (get_or w 2 [])) 0) 63
+        (cond (not (ascii (get_or w 3 []))) 65
+          (cond (not (leb (length (get_or w 3 [])) 2048 && rt_ok (rt_of (get_or w 3 [])))) 64
+            (cond (starred (get_or w 1 []) || not (rt_of (get_or w 3 [])).2)
+              (cond (has_rd rs (rd_of w 0)) 67 0) 66)))))
+
+-- What holds of every redirect of an accepted file (redir-conf-ok).
+abbrev pub rd_ok : Rd → Bool
+rd_ok r = all_ok r.0 && code_ok r.3 && rt_ok r.4 && (r.2 || not r.4.2)
+
+abbrev pub rds_ok : List Rd → Bool
+rds_ok [] = true
+rds_ok (r ∷ rs) = rd_ok r && rds_ok rs
+
+-- No two redirects of a site have the same FROM.
+abbrev pub rd_nodup : List Rd → List Rd → Bool
+rd_nodup seen [] = true
+rd_nodup seen (r ∷ rs) = not (has_rd seen r) && rd_nodup (seen ++ [ r ]) rs
+
+-- A redirect for the whole site ("/*").
+abbrev pub whole : List Rd → Bool
+whole [] = false
+whole (r ∷ rs) = (r.2 && eqb (length r.0) 0) || whole rs

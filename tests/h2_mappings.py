@@ -58,7 +58,7 @@ try:
                     ("/a/f.txt", b"a f\n"), ("/a/b/f.txt", b"ab f\n"), ("/do%63s/a.txt", b"docs a\n")]:
         st, hd, b = curl(p)
         check("serves " + p, st == "200" and b == want, (st, b[:30]))
-    for p, loc in [("/docs", "/docs/"), ("/a/b", "/a/b/"), ("/docsx", "/docsx/")]:
+    for p, loc in [("/docs", "/docs/"), ("/a/b", "/a/b/"), ("/docsx", "/docsx/"), ("/docs?x=1", "/docs/?x=1")]:
         st, hd, b = curl(p)
         check("301 at " + p, st == "301" and hd.get("location") == loc, (st, hd))
     st, hd, b = curl("/docs/shadow.txt")
