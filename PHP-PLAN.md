@@ -484,40 +484,51 @@ All as recommended (O13 during P5):
   waits for its end without `content-length` (O13) or for a place at PHP (at most 5 s, D28). Before, the deadline ran whatever FPM
   did: a script that read nothing for 47 s lost its upload (FPM's socket takes about 280 KB meanwhile). It takes a pool
   with `enable_post_data_reading` off, or every PHP worker busy: else PHP reads the content before the script runs.
-- **O15. REMOTE_ADDR from the socket** (P6, open). The params carry the peer and local addresses the connection's state holds
-  (`php-reads`), but no theorem says that these are the ones `accept4` and `getsockname` gave. The suites check it, with a
-  client address that differs from the server's. Options: (a) leave it tested; (b) keep both addresses in the contracts of
-  `start` and of the accept loop and in `Settled`, so that `php-reads` starts at the system call, with no change of
-  code; (c) also put the address in the trace. Recommended: (a) for going live, then (b).
-- **O16. How long a client can stay, over a whole connection** (P6, open). One number does not exist: a connection may ask
-  again as long as it finishes its requests, and each one renews the 10 s of idle time. What each step proves is
-  that no deadline is set more than 60 s ahead while PHP works (`bound`), that a request past its deadline ends in that
+
+## Decisions settled with the owner after P6 and P7 (2026-12-23)
+
+O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
+
+- **O15. REMOTE_ADDR from the socket.** The params carry the peer and local addresses the connection's state holds
+  (`php-reads`), but no theorem says that these are the ones `accept4` and `getsockname` gave. Decided: tested now (the
+  suites use a client address that differs from the server's), the proof later: both addresses in the contracts of `start` and
+  of the accept loop and in `Settled`, so that `php-reads` starts at the system call, with no change of code.
+- **O16. How long a client can stay, over a whole connection.** One number does not exist: a connection may ask
+  again as long as it finishes its requests, and each one renews the 10 s of idle time. Decided: limits per step only. Each step
+  proves that no deadline is set more than 60 s ahead while PHP works (`bound`), that a request past its deadline ends in that
   step (`late`), that the wait for a place is not renewed (`waits`), and that the sweep leaves no slot past its deadline
-  (`sweep-done`). A theorem over the connection would need the clock readings in the trace, which records no time
-  today, an invariant that only progress moves a deadline, and a measure of progress (bytes FPM took or gave,
-  bytes the client took). Options: (a) leave it at the contracts of each step; (b) prove "time at PHP is at most 60 s plus 60 s per
-  step of progress"; (c) add a limit to the code (requests or time per connection), which a proof could then
-  state as one number. Recommended: (a) now, and (c) if one number is wanted, as it also bounds a slow client in practice.
-- **O17. The Script-URI asked for again** (P6, open; RFC 3875 §3.3, FCGI-PLAN.md C-027). `SCRIPT_NAME`, `PATH_INFO` and
-  `QUERY_STRING` should name a URL that runs the same script with the same values. Options: (a) the test that asks
-  again, over HTTP/1.1 and HTTP/2, as now; (b) a theorem that `dispatch` of the script's segments followed by PATH_INFO's gives the same split.
-  Recommended: (a), and (b) if the owner wants the row proved.
+  (`sweep-done`).
+- **O17. The Script-URI asked for again** (RFC 3875 §3.3, FCGI-PLAN.md C-027). `SCRIPT_NAME`, `PATH_INFO` and
+  `QUERY_STRING` should name a URL that runs the same script with the same values. Decided: test only, over HTTP/1.1 and HTTP/2, no
+  theorem.
+- **O20. Raw `[ ] | \ ^ ` { }` in a query.** RFC 3986 allows these only percent-encoded; browsers send them raw in a query (WHATWG
+  URL, query percent-encode set), pages of WordPress and Joomla have such links, and nginx passes them on. Decided: accepted in the query
+  only, for every site, over HTTP/1.1 and HTTP/2, and passed to PHP as received. The path stays strict, and a space, controls, `"`, `<`,
+  `>`, `#` and bytes from 0x80 on stay refused everywhere. It is a stated step away from RFC 3986 (RFC 9112 3.2 says a server SHOULD
+  answer an invalid request-line with 400).
+  - Specs (`http/specs/Lib.antt`): `uri_chars` is RFC 3986's grammar, as `target_chars` was; `query_raw` the eight; `query_chars` a
+    query with them; `target_chars` is strict up to the first `?` and `query_chars` after it. Origin form and absolute form both use it.
+  - Proved (`http/proofs/Query.antt`): a target is an RFC 3986 path, then a query (`target-split`; without `?`, `target-path`); all that RFC 3986
+    allows is accepted (`uri-target`); each of the eight is refused before the first `?` (`raw-path-refused`, `raw-bare-refused`)
+    and accepted at any place between two parts of a query (`raw-accepted`); the bytes named above are in no accepted target (`never-in`).
+  - What takes the query further: `REQUEST_URI` and `QUERY_STRING` have it byte for byte (`uri-origin`, `from_q`). The `Location` we write, the
+    301 of a folder, is made of the path alone, never the query, so it stays a valid URI (`origin-path`). tlsweb logs no target.
+- **O21. More content types.** Decided: the common fonts, images, video, audio, archives and documents (`ctype_more`; the
+  list is in `docs/config.md`), still with `nosniff`; anything else stays `application/octet-stream`. What could run script:
+  - `svg` is `image/svg+xml` and `html` is `text/html`, as before.
+  - `xml` is `text/xml`, as nginx has it. **This is more permissive than before**: it was a download, and now a browser that opens
+    the file shows it as a document, where an element in the XHTML or SVG namespace can hold a script. It gives nobody more than the `svg` and
+    `html` files of the same folder already do, and feeds, sitemaps and other readers want the type. Without a charset, so that
+    the file's own XML declaration counts (RFC 7303). An upload folder open to strangers must refuse `xml` as it must `svg` and `html`;
+    WordPress and Joomla refuse `xml` and `svg` uploads by default.
+  - `xhtml`, `xht`, `xsl`, `shtml`, `mhtml` and `swf` stay downloads (`downloads` in `http/proofs/Site.antt`).
+- **O22. `SERVER_SOFTWARE`.** WordPress offers clean addresses among its ready-made permalink choices only for servers it knows
+  by name (nginx, Apache, Caddy, IIS). Decided: keep `rattle-web` (D11) rather than claim to be another server; the
+  README of the rig says what to do (a custom structure, or the filter `got_url_rewrite`).
 
 ## Open decisions from P7 (2026-12-22)
 
-- **O20. Raw `[ ] | \ ^ ` { }` in a query.** The target's grammar is RFC 3986's (`target_char`, http/specs/Lib.antt), where these are only
-  allowed percent-encoded, so `?filter[category_id]=2` is a 400 on every site, over both protocols, before dispatch. Browsers send
-  them raw in a query (WHATWG URL, query percent-encode set), and pages of both applications have such links: WordPress's media
-  list (`&media[]=15`, Detach), the counters of Joomla's category list, Joomla's API (`?page[limit]=2`). nginx passes them on.
-  Recommended: accept these eight in the query only, for every site, and pass them to PHP as received; the path stays strict, and
-  so do space, controls, `"`, `<`, `>` and `#` anywhere. It is a stated step away from RFC 3986 (RFC 9112 3.2 says a server
-  SHOULD answer an invalid request-line with 400), and changes what the live site answers for such a query.
-- **O21. More content types.** `woff`, `ttf`, `eot`, `avif`, `mp4`, `webm`, `mp3`, `xml`, `zip` and the like are
-  `application/octet-stream` with `nosniff`. Recommended: add the common media, font and archive types to `ctype_of`.
-- **O22. `SERVER_SOFTWARE`.** WordPress offers clean addresses among its ready-made permalink choices only for servers it knows
-  by name (nginx, Apache, Caddy, IIS). Recommended: keep `rattle-web` (D11) rather than claim to be another server; the
-  README of the rig says what to do (a custom structure, or the filter `got_url_rewrite`).
-- **O23. Many small flushed pieces.** Since TCP_NODELAY each piece PHP flushes leaves in its own packet over HTTP/1.1: a script
+- **O23. Many small flushed pieces** (left for later, 2026-12-23). Since TCP_NODELAY each piece PHP flushes leaves in its own packet over HTTP/1.1: a script
   that flushes 2,000 pieces of 100 bytes went from 51 to 53 replies a second to 34 to 35 (4 connections, demos box), at 37 ms of
   CPU a reply instead of 24; over HTTP/2 nothing changed. Pages that flush a few times do not notice. Idea for later: put
   the pieces already waiting on the FastCGI socket into one record and one write, never waiting for more. The head and the
@@ -742,3 +753,8 @@ All as recommended (O13 during P5):
     and 26.6, nginx 27.5 and 26.7. Static files over HTTP/2 against 21a9025, before O14, three alternating runs each: 1 KB 14922 req/s against
     15132, 59 KB 541 against 557, 1 % and 3 % less, runs of one build being up to 4 % apart.
   - What the applications need and tlsweb lacks is listed in the rig's README. Open: O20 to O23.
+- 2026-12-23: O15, O16, O17, O20, O21 and O22 decided by the owner, all as recommended (branch php/o20-o21); O23 stays for later.
+  - O20 and O21 are in the code; both change what a site without PHP answers. Theorems and types: see the decisions above.
+  - `target_chars` accepts more than before, which is O20 itself. No other contract changed and no assumption added.
+  - Row M-015 of `conformance/requirements.md` (400 for an invalid request-line, a SHOULD) goes from Proved to Excluded, for O20.
+  - `rigs/php/known.py` has no rule for O20 any more.
