@@ -1,0 +1,442 @@
+-- port80 (PORT80-PLAN.md): plain HTTP, redirected to https or answered as an HTTP-01 challenge. Every system call it may make, in
+-- order: Legal. It opens the configuration file, the challenge folder and tokens beneath it, and nothing else.
+pub from Rattle.http.specs use rstate, stop, secs_of, RState
+pub from Rattle.http.specs.Plain use Pn, pn_of, pick, plain_reply, head_in, tok_ok, chal_ok
+pub from Rattle.http.specs.Site use conf, Cf, conf_msg, stat_info
+pub from Rattle.http.specs.Php use Pc, pconf, p_msg
+pub from Rattle.http.specs.Loops use rcheck
+from Rattle.http.specs.Plain use w_chal
+pub from Rattle.std.specs.System.Linux use Appends, request as syscall
+pub from Rattle.std.specs.System.Linux use is_string
+pub from Rattle.std.specs.System.Io use Own, all_calls, Exchange, Reads, Writes, bytes_read, bytes_written, count_of
+pub from RattleGenerated.Prelude use List, ℕ, Bool, eqb, pos, ⊤
+from RattleGenerated.Prelude use true, false, length, ltb, leb, drop, cond, not, Option, Some, None, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌,
+    ◌⊎◌, ◌&&◌, ◌||◌
+from RattleIntegers.Integer use negsuc, ℤ
+from text.TextBytes use bytes
+pub from native.List use get_or, set, replicate
+pub from std.List use map
+pub mod Allows
+
+-- ---- The configuration file ----
+
+abbrev pub conf_path : List ℕ
+conf_path = bytes "/config/rattle.conf" ++ [ 0 ]
+
+-- openat(AT_FDCWD, path, O_RDONLY | O_NOCTTY | O_CLOEXEC, 0)
+abbrev pub Opened : List ℕ → ℕ → List Exchange → List Exchange → Type 0
+Opened path f a now = (it : Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now) × (it.call.result ≡ pos f)
+
+-- Reads of 4096 bytes until the end of the file; at most 1 MiB.
+pub data Slurp (f : ℕ) (a : List Exchange) : List Exchange → List ℕ → Type 0 where
+  begun : Slurp f a a []
+  got : (prev next : List Exchange) (xs : List ℕ) → Slurp f a prev xs → length xs < 1048576
+    → (r : Reads f 4096 prev next) → 0 < count_of r.call → Slurp f a next (xs ++ bytes_read r.call)
+
+abbrev pub Slurping : List ℕ → List Exchange → List Exchange → Type 0
+Slurping path a now =
+  Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now
+  ⊎ ((f : ℕ) × (o prev : List Exchange) × (xs : List ℕ) × Opened path f a o × Slurp f o prev xs
+    × (length xs < 1048576) × Reads f 4096 prev now)
+  ⊎ ((f : ℕ) × (o prev mid : List Exchange) × (xs : List ℕ) × Opened path f a o × Slurp f o prev xs
+    × (r : Reads f 4096 prev mid) × (r.call.result ≡ pos 0) × Appends (syscall "close" [ f ] []) mid now)
+
+abbrev pub Slurped : List ℕ → List Exchange → List Exchange → List ℕ → Type 0
+Slurped path a now xs =
+  (f : ℕ) × (o prev mid : List Exchange) × Opened path f a o × Slurp f o prev xs
+  × (r : Reads f 4096 prev mid) × (r.call.result ≡ pos 0)
+  × (it : Appends (syscall "close" [ f ] []) mid now) × (it.call.result ≡ pos 0)
+
+-- The open said ENOENT: there is no such file.
+abbrev pub Absent : List ℕ → List Exchange → List Exchange → Type 0
+Absent path a now = (it : Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now) × (it.call.result ≡ negsuc 1)
+
+-- What the program runs with: the names and server_port, http_port, http_connections, the challenge folder's descriptor (0: none).
+abbrev pub Set : Type 0
+Set = Pn × ℕ × ℕ × ℕ
+
+abbrev pub Fair : List ℕ → Type 0
+Fair b = (eqb (conf b).1 0 ≡ true) × (eqb (pconf b).1 0 ≡ true) × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ true)
+
+-- The challenge folder: O_RDONLY | O_NOCTTY | O_DIRECTORY | O_CLOEXEC.
+abbrev pub FolderOpen : List ℕ → List Exchange → List Exchange → Type 0
+FolderOpen p a now = Appends (syscall "openat" [ 4294967196,590080,0 ] [ p ++ [ 0 ] ]) a now
+
+abbrev pub bare : Set
+bare = (([], 443, false), 8080, 512, 0)
+
+abbrev pub Configured : List Exchange → List Exchange → Set → Type 0
+Configured a now c =
+  (Absent conf_path a now × (c ≡ bare))
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × Fair b × (c.0 ≡ pn_of (conf b) (pconf b))
+    × (c.1 ≡ (pconf b).7.0) × (c.2 ≡ (pconf b).7.4)
+    × (((length (pconf b).7.2 ≡ 0) × (now ≡ mid) × (c.3 ≡ 0))
+      ⊎ ((it : FolderOpen (pconf b).7.2 mid now) × (it.call.result ≡ pos c.3) × (3 ≤ c.3))))
+
+-- Why it will not start: rattle.conf:LINE: REASON.
+abbrev pub Refused : List Exchange → List Exchange → List ℕ → Type 0
+Refused a now msg =
+  ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ false) × (msg ≡ conf_msg (conf b).1 (conf b).2))
+  ⊎ ((b : List ℕ) × Slurped conf_path a now b × (eqb (pconf b).1 0 ≡ false) × (msg ≡ p_msg (pconf b).1 (pconf b).2))
+  ⊎ ((b : List ℕ) × Slurped conf_path a now b × (msg ≡ p_msg (rcheck (conf b) (pconf b)).0 (rcheck (conf b) (pconf b)).1))
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × Fair b × FolderOpen (pconf b).7.2 mid now × (msg ≡ p_msg 80 (pconf b).7.3))
+
+abbrev pub Configuring : List Exchange → List Exchange → Type 0
+Configuring a now =
+  Slurping conf_path a now
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × Fair b × FolderOpen (pconf b).7.2 mid now)
+  ⊎ ((mid : List Exchange) × (msg : List ℕ) × Refused a mid msg × Writes 2 msg mid now)
+
+-- ---- The clocks, the descriptor limit ----
+
+abbrev pub zeros16 : List ℕ
+zeros16 = [ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+-- What a call gave, over 16 zeros.
+abbrev pub over16 : Exchange → List ℕ
+over16 c = get_or c.received 0 [] ++ drop (length (get_or c.received 0 [])) zeros16
+
+-- Clock w: 0 the time of day, for Date; 1 the time since boot, for deadlines.
+abbrev pub Ticked : ℕ → List Exchange → List Exchange → ℕ → Type 0
+Ticked w a now t = (it : Appends (syscall "clock_gettime" [ w ] []) a now) × (t ≡ secs_of (over16 it.call))
+
+abbrev pub Limit : List Exchange → List Exchange → Type 0
+Limit a now = Appends (syscall "prlimit64" [ 0,7,0 ] []) a now
+
+-- How many connections: http_connections, or fewer when the limit on descriptors (0: none) leaves less than 16 for the rest.
+abbrev pub places : ℕ → ℕ → ℕ
+places cap lim = cond (eqb lim 0) cap (cond (leb lim 17) 1 (cond (ltb (lim - 16) cap) (lim - 16) cap))
+
+abbrev pub Roomed : ℕ → List Exchange → List Exchange → ℕ → Type 0
+Roomed cap a now n = (it : Limit a now) × (n ≡ places cap (secs_of (over16 it.call)))
+
+-- ---- The listening socket: http_port on any address ----
+
+abbrev pub addr : ℕ → List ℕ
+addr p = [ 2,0,p / 256 % 256,p % 256,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub Sock : ℕ → List Exchange → List Exchange → Type 0
+Sock s b now = (it : Appends (syscall "socket" [ 2,2049,0 ] []) b now) × (it.call.result ≡ pos s) × (3 ≤ s)
+
+abbrev pub Opted : ℕ → List Exchange → List Exchange → Type 0
+Opted s b now = (prev : List Exchange) × Sock s b prev
+  × (it : Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Reused : ℕ → List Exchange → List Exchange → Type 0
+Reused s b now = (prev : List Exchange) × Opted s b prev
+  × (it : Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Prompt : ℕ → List Exchange → List Exchange → Type 0
+Prompt s b now = (prev : List Exchange) × Reused s b prev
+  × (it : Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Binding : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Binding p s b now = (prev : List Exchange) × Prompt s b prev × Appends (syscall "bind" [ s,1,16 ] [ addr p ]) prev now
+
+abbrev pub Bound : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Bound p s b now = (it : Binding p s b now) × (it.2.call.result ≡ pos 0)
+
+abbrev pub Listening : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Listening p s b now = (prev : List Exchange) × Bound p s b prev
+  × (it : Appends (syscall "listen" [ s,511 ] []) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Created : ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Created p s ep b now = (prev : List Exchange) × Listening p s b prev
+  × (it : Appends (syscall "epoll_create1" [ 524288 ] []) prev now) × (it.call.result ≡ pos ep) × (3 ≤ ep) × (ep ≢ s)
+
+abbrev pub Polling : ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Polling p s ep b now = (prev : List Exchange) × (ev : List ℕ) × Created p s ep b prev
+  × (it : Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now) × (it.call.result ≡ pos 0)
+
+-- Any call of those, whatever it answered; after a bind, what stderr is told.
+abbrev pub Starting : ℕ → List Exchange → List Exchange → Type 0
+Starting p b now =
+  Appends (syscall "socket" [ 2,2049,0 ] []) b now
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Sock s b prev × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Opted s b prev × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Reused s b prev × Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((s : ℕ) × Binding p s b now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × (msg : List ℕ) × Binding p s b prev × Writes 2 msg prev now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Bound p s b prev × Appends (syscall "listen" [ s,511 ] []) prev now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Listening p s b prev × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
+  ⊎ ((s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created p s ep b prev × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
+
+-- ---- A challenge's file (R9 to R11) ----
+
+abbrev pub token_path : List ℕ → List ℕ
+token_path t = bytes ".well-known/acme-challenge/" ++ (t ++ [ 0 ])
+
+-- struct open_how: O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, mode 0, RESOLVE_NO_MAGICLINKS |
+-- RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH.
+abbrev pub how : List ℕ
+how = [ 0,9,10,0,0,0,0,0, 0,0,0,0,0,0,0,0, 14,0,0,0,0,0,0,0 ]
+
+abbrev pub TOpen : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+TOpen d t a now = Appends (syscall "openat2" [ d,1,24 ] [ token_path t, how ]) a now
+
+abbrev pub fd_of : ℤ → Option ℕ
+fd_of (pos n) = cond (leb n 2147483647) (Some n) None
+fd_of (negsuc n) = None
+
+abbrev pub over144 : Exchange → List ℕ
+over144 c = get_or c.received 0 [] ++ drop (length (get_or c.received 0 [])) (replicate 144 0)
+
+abbrev pub is_zero : ℤ → Bool
+is_zero (pos n) = eqb n 0
+is_zero (negsuc n) = false
+
+-- fstat said: a regular file.
+abbrev pub regular : Exchange → Bool
+regular c = is_zero c.result && eqb (stat_info (over144 c)).0 0
+
+abbrev pub FStat : ℕ → List Exchange → List Exchange → Type 0
+FStat f a now = Appends (syscall "fstat" [ f ] []) a now
+
+abbrev pub Close : ℕ → List Exchange → List Exchange → Type 0
+Close f a now = Appends (syscall "close" [ f ] []) a now
+
+-- The file of token t beneath d: opened anew, a regular one read once, at most 1025 bytes, closed.
+abbrev pub Looked : ℕ → List ℕ → List Exchange → List Exchange → Option (List ℕ) → Type 0
+Looked d t a now held =
+  ((o : TOpen d t a now) × (fd_of o.call.result ≡ None) × (held ≡ None))
+  ⊎ ((f : ℕ) × (m1 m2 : List Exchange) × (o : TOpen d t a m1) × (fd_of o.call.result ≡ Some f) × (st : FStat f m1 m2)
+    × (((regular st.call ≡ false) × Close f m2 now × (held ≡ None))
+      ⊎ ((regular st.call ≡ true) × (m3 : List Exchange) × (r : Reads f 1025 m2 m3) × Close f m3 now
+        × ((held ≡ None) ⊎ (held ≡ Some (bytes_read r.call))))))
+
+abbrev pub Looking : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Looking d t a now =
+  TOpen d t a now
+  ⊎ ((f : ℕ) × (m1 : List Exchange) × (o : TOpen d t a m1) × (fd_of o.call.result ≡ Some f)
+    × (FStat f m1 now
+      ⊎ ((m2 : List Exchange) × (st : FStat f m1 m2) × (((regular st.call ≡ true) × Reads f 1025 m2 now) ⊎ Close f m2 now
+        ⊎ ((m3 : List Exchange) × Reads f 1025 m2 m3 × Close f m3 now)))))
+
+-- ---- One connection ----
+
+-- head xs m: xs read so far, m whether bytes came after the head. reply m left: what is still to be sent, m whether to linger
+-- after it. drain n: the reply is out, n bytes dropped since (R5).
+pub data Phase : Type 0 where
+  head : List ℕ → Bool → Phase
+  reply : Bool → List ℕ → Phase
+  drain : ℕ → Phase
+
+-- The head after m more bytes: it ends as soon as a reply can be chosen; and whether any of them were too many.
+unfoldable pub eat : List ℕ → List ℕ → List ℕ
+eat xs [] = xs
+eat xs (x ∷ m) = cond (head_in xs) xs (eat (xs ++ [ x ]) m)
+
+unfoldable pub spilt : List ℕ → List ℕ → Bool
+spilt xs [] = false
+spilt xs (x ∷ m) = cond (head_in xs) true (spilt (xs ++ [ x ]) m)
+
+-- The reply for all that was read: the choice, its file if it is a token, the time of day.
+abbrev pub Chose : Pn → ℕ → List ℕ → List Exchange → List Exchange → Option (List ℕ) → Type 0
+Chose c d xs a now f = cond (eqb (pick c xs).0.0 2) ((tok_ok (pick c xs).0.2 ≡ true) × Looked d (pick c xs).0.2 a now f) ((now ≡ a) × (f ≡ None))
+
+-- k seconds after t (the reading of a clock is below 2^63).
+abbrev pub later : ℕ → ℕ → ℕ
+later t k = cond (ltb t 9223372036854775808) (t + k) t
+
+-- One step of a connection fd at time t: its deadline u and phase before and after. Only answering and the end of the reply set a
+-- new deadline (R22).
+pub data Move (c : Pn) (d t fd : ℕ) : List Exchange → ℕ → Phase → List Exchange → ℕ → Phase → Type 0 where
+  quiet : (a b : List Exchange) (u : ℕ) (xs : List ℕ) (m : Bool)
+    → (r : Reads fd 4096 a b) → count_of r.call ≡ 0 → Move c d t fd a u (head xs m) b u (head xs m)
+  heard : (a b : List Exchange) (u : ℕ) (xs : List ℕ) (m : Bool)
+    → head_in xs ≡ false → (r : Reads fd 4096 a b) → Move c d t fd a u (head xs m) b u (head (eat xs (bytes_read r.call)) (spilt xs (bytes_read r.call)))
+  answered : (a mid b : List Exchange) (u : ℕ) (xs : List ℕ) (m : Bool) (f : Option (List ℕ)) (now : ℕ)
+    → head_in xs ≡ true → Chose c d xs a mid f → Ticked 0 mid b now
+    → Move c d t fd a u (head xs m) b (later t 10) (reply (m || (pick c xs).2) (plain_reply now (pick c xs) f))
+  wrote : (a b : List Exchange) (u : ℕ) (m : Bool) (left : List ℕ)
+    → (w : Writes fd left a b) → Move c d t fd a u (reply m left) b u (reply m (drop (count_of w.call) left))
+  shut : (a b : List Exchange) (u : ℕ)
+    → Appends (syscall "shutdown" [ fd,1 ] []) a b → Move c d t fd a u (reply true []) b (later t 2) (drain 0)
+  dropped : (a b : List Exchange) (u n : ℕ)
+    → n < 65536 → (r : Reads fd 4096 a b) → Move c d t fd a u (drain n) b u (drain (n + count_of r.call))
+
+pub data Moves (c : Pn) (d t fd : ℕ) (a : List Exchange) (u : ℕ) (p : Phase) : List Exchange → ℕ → Phase → Type 0 where
+  still : Moves c d t fd a u p a u p
+  then : (b e : List Exchange) (u1 u2 : ℕ) (p1 p2 : Phase)
+    → Moves c d t fd a u p b u1 p1 → Move c d t fd b u1 p1 e u2 p2 → Moves c d t fd a u p e u2 p2
+
+-- When it may be closed: its deadline passed; the reply is out and nothing can follow it; 64 KiB were dropped; the client ended or
+-- reset the connection, or a write to it failed.
+abbrev pub Over : ℕ → ℕ → List Exchange → ℕ → Phase → List Exchange → Type 0
+Over t fd a u p now =
+  ((now ≡ a) × ((u ≤ t) ⊎ (p ≡ reply false []) ⊎ ((n : ℕ) × (p ≡ drain n) × (65536 ≤ n))))
+  ⊎ ((r : Reads fd 4096 a now) × (count_of r.call ≡ 0))
+  ⊎ ((m : Bool) × (left : List ℕ) × (p ≡ reply m left) × (w : Writes fd left a now) × (count_of w.call ≡ 0))
+
+-- The calls that find the reply for xs, whatever the last one answers.
+abbrev pub Answering : Pn → ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Answering c d xs a now =
+  ((eqb (pick c xs).0.0 2 ≡ true) × (tok_ok (pick c xs).0.2 ≡ true) × Looking d (pick c xs).0.2 a now)
+  ⊎ ((mid : List Exchange) × (f : Option (List ℕ)) × Chose c d xs a mid f × Appends (syscall "clock_gettime" [ 0 ] []) mid now)
+
+-- One more call of a connection in phase p, whatever it answers.
+abbrev pub Asks : Pn → ℕ → ℕ → List Exchange → Phase → List Exchange → Type 0
+Asks c d fd a (head xs m) now =
+  ((head_in xs ≡ false) × Reads fd 4096 a now) ⊎ ((head_in xs ≡ true) × Answering c d xs a now)
+Asks c d fd a (reply m left) now = Writes fd left a now ⊎ ((m ≡ true) × (left ≡ []) × Appends (syscall "shutdown" [ fd,1 ] []) a now)
+Asks c d fd a (drain n) now = (n < 65536) × Reads fd 4096 a now
+
+-- ---- What each function of one connection does ----
+
+-- The read: r is 0 at its end, 1 when more is needed or nothing came, 2 when a reply can be chosen.
+abbrev pub Hears : ℕ → List ℕ → Bool → List Exchange → List Exchange → List ℕ → Bool → ℕ → Type 0
+Hears fd h m a now h2 m2 r = (it : Reads fd 4096 a now)
+  × (((r ≡ 0) × (count_of it.call ≡ 0))
+    ⊎ ((r ≡ 1) × (count_of it.call ≡ 0) × (h2 ≡ h) × (m2 ≡ m))
+    ⊎ ((¬ (r ≡ 0)) × (h2 ≡ eat h (bytes_read it.call)) × (m2 ≡ spilt h (bytes_read it.call))))
+
+abbrev pub Answered : Pn → ℕ → List ℕ → List Exchange → List Exchange → Bool → List ℕ → Type 0
+Answered c d xs a now m r = (mid : List Exchange) × (f : Option (List ℕ)) × (t : ℕ) × Chose c d xs a mid f × Ticked 0 mid now t
+  × (m ≡ (pick c xs).2) × (r ≡ plain_reply t (pick c xs) f)
+
+abbrev pub Shuts : ℕ → List Exchange → List Exchange → Type 0
+Shuts fd a now = Appends (syscall "shutdown" [ fd,1 ] []) a now
+
+-- With the reply out: 0 when nothing can follow, 2 when the write side was shut.
+abbrev pub Finished : ℕ → Bool → List Exchange → List Exchange → ℕ → Type 0
+Finished fd m a now r = ((r ≡ 0) × (m ≡ false) × (now ≡ a)) ⊎ ((r ≡ 2) × (m ≡ true) × Shuts fd a now)
+
+abbrev pub Pushing : ℕ → Bool → List ℕ → List Exchange → List Exchange → Type 0
+Pushing fd m out a now =
+  Writes fd out a now
+  ⊎ ((m ≡ true) × (out ≡ []) × Shuts fd a now)
+  ⊎ ((mid : List Exchange) × (w : Writes fd out a mid) × (drop (count_of w.call) out ≡ []) × (m ≡ true) × Shuts fd mid now)
+
+abbrev pub Pushed : ℕ → Bool → List ℕ → List Exchange → List Exchange → List ℕ → ℕ → Type 0
+Pushed fd m out a now out2 r =
+  ((out ≡ []) × (out2 ≡ []) × Finished fd m a now r)
+  ⊎ ((r ≡ 0) × (w : Writes fd out a now) × (count_of w.call ≡ 0))
+  ⊎ ((r ≡ 1) × (w : Writes fd out a now) × (out2 ≡ drop (count_of w.call) out))
+  ⊎ ((mid : List Exchange) × (w : Writes fd out a mid) × (out2 ≡ drop (count_of w.call) out) × (out2 ≡ []) × Finished fd m mid now r)
+
+abbrev pub Dumping : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Dumping fd n a now = (n < 65536) × Reads fd 4096 a now
+
+abbrev pub Dumped : ℕ → ℕ → List Exchange → List Exchange → ℕ → Bool → Type 0
+Dumped fd n a now n2 r =
+  ((r ≡ false) × (now ≡ a) × (65536 ≤ n))
+  ⊎ ((n < 65536) × (it : Reads fd 4096 a now) × (((r ≡ false) × (count_of it.call ≡ 0)) ⊎ ((r ≡ true) × (n2 ≡ n + count_of it.call))))
+
+abbrev pub Turning : Pn → ℕ → ℕ → ℕ → List Exchange → ℕ → Phase → List Exchange → Type 0
+Turning c d t fd a u p now = (mid : List Exchange) × (u1 : ℕ) × (p1 : Phase) × Moves c d t fd a u p mid u1 p1 × Asks c d fd mid p1 now
+
+abbrev pub Ended : Pn → ℕ → ℕ → ℕ → List Exchange → ℕ → Phase → List Exchange → Type 0
+Ended c d t fd a u p now = (mid : List Exchange) × (u1 : ℕ) × (p1 : Phase) × Moves c d t fd a u p mid u1 p1 × Over t fd mid u1 p1 now
+
+abbrev pub Turned : Pn → ℕ → ℕ → ℕ → List Exchange → ℕ → Phase → List Exchange → ℕ → Phase → ℕ → Type 0
+Turned c d t fd a u p now u2 p2 r =
+  ((r ≡ 0) → Ended c d t fd a u p now) × ((¬ (r ≡ 0)) → Moves c d t fd a u p now u2 p2)
+
+-- While the head is being read, the reader's state is that of the bytes held, and they are not enough yet.
+abbrev pub Calm : ℕ → RState → List ℕ → Type 0
+Calm tag st h = (tag ≡ 1) → (st ≡ rstate h) × (head_in h ≡ false)
+
+-- ---- All of them, in one thread (epoll) ----
+
+-- A place in the table: a connection's descriptor, its deadline, its number in the order of arrival, its phase.
+pub data Live : Type 0 where
+  free : Live
+  live : ℕ → ℕ → ℕ → Phase → Live
+
+abbrev pub Unheld : ℕ → List Live → Type 0
+Unheld fd w = (j u b : ℕ) (p : Phase) → ¬ (get_or w j free ≡ live fd u b p)
+
+-- No connection came before number b (R23).
+abbrev pub Oldest : ℕ → List Live → Type 0
+Oldest b w = (j fd u b2 : ℕ) (p : Phase) → get_or w j free ≡ live fd u b2 p → b ≤ b2
+
+unfoldable pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every P [] = ⊤
+Every P (x ∷ xs) = P x × Every P xs
+
+-- accept4 with SOCK_NONBLOCK | SOCK_CLOEXEC, no address asked.
+abbrev pub AcceptCall : ℕ → List Exchange → List Exchange → Type 0
+AcceptCall s a now = Appends (syscall "accept4_no_address" [ s,0,0,526336 ] []) a now
+
+abbrev pub Accepted : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Accepted s fd a now = (it : AcceptCall s a now) × (it.call.result ≡ pos fd) × (3 ≤ fd) × (fd ≢ s)
+
+-- The next connection's number: it stops at 2^64 - 1.
+abbrev pub next : ℕ → ℕ
+next n = cond (ltb n 18446744073709551615) (n + 1) n
+
+-- One step of the loop, from the table w, the last reading t of the clock and the number n of the next connection.
+pub data Step (c : Pn) (d s ep : ℕ) : List Live → ℕ → ℕ → List Exchange → List Live → ℕ → ℕ → List Exchange → Type 0 where
+  waited : (w : List Live) (t n : ℕ) (a now : List Exchange)
+    → Appends (syscall "epoll_wait" [ ep,64,1000 ] []) a now → Step c d s ep w t n a w t n now
+  clocked : (w : List Live) (t n t2 : ℕ) (a now : List Exchange)
+    → Ticked 1 a now t2 → Step c d s ep w t n a w t2 n now
+  tried : (w : List Live) (t n : ℕ) (a now : List Exchange)
+    → AcceptCall s a now → Step c d s ep w t n a w t n now
+  -- A new connection takes a free place, with 10 s for its head. Its descriptor is in no other.
+  joined : (w : List Live) (t n i fd : ℕ) (a mid now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ free → i < length w → Unheld fd w → Accepted s fd a mid
+    → (it : Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now) → it.call.result ≡ pos 0
+    → Step c d s ep w t n a (set w i (live fd (later t 10) n (head [] false))) t (next n) now
+  -- Or epoll refused it.
+  ejected : (w : List Live) (t n fd : ℕ) (a mid tried now : List Exchange) (ev : List ℕ)
+    → Unheld fd w → Accepted s fd a mid → Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid tried → Close fd tried now
+    → Step c d s ep w t n a w t n now
+  moved : (w : List Live) (t n i fd u b u2 : ℕ) (p p2 : Phase) (a now : List Exchange)
+    → get_or w i free ≡ live fd u b p → Moves c d t fd a u p now u2 p2
+    → Step c d s ep w t n a (set w i (live fd u2 b p2)) t n now
+  watched : (w : List Live) (t n fd : ℕ) (a now : List Exchange) (ev : List ℕ)
+    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) a now → Step c d s ep w t n a w t n now
+  -- A connection that is over is closed.
+  closed : (w : List Live) (t n i fd u b : ℕ) (p : Phase) (a mid now : List Exchange)
+    → get_or w i free ≡ live fd u b p → Over t fd a u p mid → Close fd mid now
+    → Step c d s ep w t n a (set w i free) t n now
+  -- Every place is taken, or the system has no descriptor left: the oldest makes room.
+  evicted : (w : List Live) (t n i fd u b : ℕ) (p : Phase) (a now : List Exchange)
+    → get_or w i free ≡ live fd u b p → Oldest b w → Close fd a now
+    → Step c d s ep w t n a (set w i free) t n now
+
+pub data Run (c : Pn) (d s ep : ℕ) (w0 : List Live) (t0 n0 : ℕ) (a : List Exchange) : List Live → ℕ → ℕ → List Exchange → Type 0 where
+  origin : Run c d s ep w0 t0 n0 a w0 t0 n0 a
+  onward : (w : List Live) (t n : ℕ) (b : List Exchange) (w2 : List Live) (t2 n2 : ℕ) (now : List Exchange)
+    → Run c d s ep w0 t0 n0 a w t n b → Step c d s ep w t n b w2 t2 n2 now → Run c d s ep w0 t0 n0 a w2 t2 n2 now
+
+-- Inside a step of several calls.
+abbrev pub Partway : Pn → ℕ → ℕ → ℕ → List Live → ℕ → List Exchange → List Exchange → Type 0
+Partway c d s ep w t a now =
+  (now ≡ a)
+  ⊎ ((i fd u b : ℕ) × (p : Phase) × (get_or w i free ≡ live fd u b p) × Turning c d t fd a u p now)
+  ⊎ ((fd : ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × Accepted s fd a mid × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
+
+abbrev pub Within : Pn → ℕ → ℕ → ℕ → List Live → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Within c d s ep w t n a now = (w1 : List Live) × (t1 n1 : ℕ) × (b : List Exchange) × Run c d s ep w t n a w1 t1 n1 b × Partway c d s ep w1 t1 b now
+
+-- A predicate on every prefix ending at a modeled system call of the program.
+abbrev pub Legal : List Exchange → Type 0
+Legal now =
+  Configuring [] now
+  ⊎ ((c : Set) × (b : List Exchange) × Configured [] b c
+    × (Limit b now
+      ⊎ ((n : ℕ) × (b2 : List Exchange) × Roomed c.2 b b2 n
+        × (Starting c.1 b2 now
+          ⊎ ((s ep : ℕ) × (b3 : List Exchange) × Polling c.1 s ep b2 b3 × Within c.0 c.3 s ep (replicate n free) 0 0 b3 now)))))
+
+-- ---- What the program holds of a connection ----
+
+-- tag: 0 none, 1 reading the head, 2 sending the reply, 3 dropping what still comes.
+abbrev pub phase_of : ℕ → List ℕ → Bool → List ℕ → ℕ → Phase
+phase_of tag h m out n = cond (eqb tag 1) (head h m) (cond (eqb tag 2) (reply m out) (drain n))
+
+abbrev pub place : ℕ → ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → ℕ → Live
+place tag fd until born h m out n = cond (eqb tag 0) free (live fd until born (phase_of tag h m out n))
+
+-- Place i holds the oldest connection.
+abbrev pub Eldest : List Live → ℕ → Type 0
+Eldest w i = (fd u b : ℕ) × (p : Phase) × (get_or w i free ≡ live fd u b p) × Oldest b w
+
+-- The oldest connection is closed.
+abbrev pub Evicted : List Live → List Exchange → List Live → List Exchange → Type 0
+Evicted w a w2 now = (i fd u b : ℕ) × (p : Phase) × (get_or w i free ≡ live fd u b p) × Oldest b w × Close fd a now × (w2 ≡ set w i free)
+
+abbrev pub Evicting : List Live → List Exchange → List Exchange → Type 0
+Evicting w a now = (i fd u b : ℕ) × (p : Phase) × (get_or w i free ≡ live fd u b p) × Oldest b w × Close fd a now

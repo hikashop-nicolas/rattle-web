@@ -368,3 +368,7 @@ later work, O8 (a).
 - 2026-12-23: phase 1. The three lines are read by `pconf` into one new last field; `p80-conf-ok` and `p80-conf-none` proved. No file of `tlsweb/` changed.
 - 2026-12-23: phase 2, `http/src/plain.rt`: the choice of a reply, `Location`, the token's name and content, the replies. Headlines 1 to 3 proved for every byte a client
   can send (`up-safe`, `up-uri`, `chal-only`, `plain-fine`).
+- 2026-12-23: phase 3, `port80/`: start-up, the loop, slots, deadlines, challenge files. Headline 4 (`Legal`, no panic) and `never-keys`, `one-reply`, `p80-deadline`, `p80-slots`,
+  `p80-oldest`, `p80-closed` proved; `p80-swept` is the condition of the empty function `swept`, which every round of the loop ends with. Two details found on the way: when the
+  system cannot give a descriptor and there is no connection to close, the listener is ignored until the next second, so the loop does not spin; and a connection's
+  number stops growing at 2^64 - 1, so `p80-oldest` speaks of the runs before that. `tests/port80.py`: 177 checks.

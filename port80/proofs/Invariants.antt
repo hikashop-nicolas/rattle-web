@@ -1,0 +1,83 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.port80.crate.given use slurp-given, eat-given, holds-given, vacancy-given, oldest-given, sweep-given, table-given, serve-given
+from RattleGenerated.Prelude use List, ℕ, ⊤, length, true, false, ◌≡◌, ◌<◌, ◌≤◌, ◌++◌, ◌-◌, Some, None, Option
+from native.List use get_or, get_elem?, replicate
+from std.List use map
+from Rattle.http.specs use rstate
+from Rattle.port80.contracts use Conn-Value
+from Rattle.port80.specs use Exchange, Opened, Slurp, Live, Phase, free, live, place, Calm, Every, Pn, Run, eat as eats, spilt
+
+-- A place of the code's table, as the spec sees it.
+abbrev pub cm : Conn-Value → Live
+cm k = place k.tag k.fd k.until k.born k.head k.more k.out k.n
+
+abbrev pub Cool : List Conn-Value → Type 0
+Cool l = Every (λ k. Calm k.tag k.state k.head) l
+
+-- None of the first i is past its deadline.
+abbrev pub Swept : ℕ → List Conn-Value → ℕ → Type 0
+Swept i l t = (j : ℕ) (v : Conn-Value) → j < i → get_elem? l j ≡ Some v → v.until < t → v.tag ≡ 0
+
+abbrev pub Due : List Conn-Value → ℕ → Type 0
+Due l t = Every (λ k. (k.until < t) → k.tag ≡ 0) l
+
+abbrev pub slurp {𝓁} : slurp-given {𝓁, _}
+slurp = record {
+  loop-out = λ now. (o : List Exchange) × Opened now.args.path.now now.f now.io.old o × Slurp now.f o now.io.now now.out
+    × (length now.buf ≡ 4096);
+}
+
+abbrev pub eat {𝓁} : eat-given {𝓁, _}
+eat = record {
+  loop-rest = λ now. (now.state.old ≡ rstate now.head.old) × (eats now.args.head.old now.args.m.now ≡ eats now.head.old now.rest.now)
+    × (spilt now.args.head.old now.args.m.now ≡ spilt now.head.old now.rest.now);
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub holds {𝓁} : holds-given {𝓁, _}
+holds = record {
+  loop-i = λ now. (now.i ≤ length now.args.conns.now)
+    × ((j u b : ℕ) (p : Phase) → j < now.i → ¬ (get_or (map cm now.args.conns.now) j free ≡ live now.args.fd u b p));
+  loop-i-measure = λ now. length now.conns - now.i;
+}
+
+abbrev pub vacancy {𝓁} : vacancy-given {𝓁, _}
+vacancy = record {
+  loop-i = λ now. now.i ≤ length now.args.conns.now;
+  loop-i-measure = λ now. length now.conns - now.i;
+}
+
+-- The oldest of the first i, if any is live.
+abbrev pub Best : List Conn-Value → ℕ → Option ℕ → ℕ → Type 0
+Best l i best low = elim best [
+    None ↦ (j fd u b : ℕ) (p : Phase) → j < i → ¬ (get_or (map cm l) j free ≡ live fd u b p)
+  | Some o ↦ (fd u : ℕ) × (p : Phase) × (get_or (map cm l) o free ≡ live fd u low p)
+      × ((j fd2 u2 b2 : ℕ) (p2 : Phase) → j < i → get_or (map cm l) j free ≡ live fd2 u2 b2 p2 → low ≤ b2)
+  ]
+
+abbrev pub oldest {𝓁} : oldest-given {𝓁, _}
+oldest = record {
+  loop-i = λ now. (now.i ≤ length now.args.conns.now) × Best now.args.conns.now now.i now.best now.low;
+  loop-i-measure = λ now. length now.conns - now.i;
+}
+
+abbrev pub sweep {𝓁} : sweep-given {𝓁, _}
+sweep = record {
+  loop-i = λ now. ((c : Pn) → (d s ep n : ℕ) → Run c d s ep (map cm now.args.conns.old) now.t n now.io.old (map cm now.conns.old) now.t n now.io.now)
+    × Cool now.conns.old × (length now.conns.old ≡ length now.args.conns.old) × Swept now.i now.conns.old now.t;
+}
+
+abbrev pub table {𝓁} : table-given {𝓁, _}
+table = record {
+  loop-conns = λ now. (map cm now.conns ≡ replicate (length now.conns) free) × Cool now.conns × (length now.conns ≤ now.args.n);
+  loop-conns-measure = λ now. now.args.n - length now.conns;
+}
+
+abbrev pub serve {𝓁} : serve-given {𝓁, _}
+serve = record {
+  loop-events = λ now. Run now.c.now now.d now.server now.ep (replicate now.n free) 0 0 now.io.old (map cm now.conns) now.last now.count now.io.now
+    × Cool now.conns × Due now.conns now.last;
+  loop-j = λ now. Run now.c.now now.d now.server now.ep (replicate now.n free) 0 0 now.io.old (map cm now.conns) now.t now.count now.io.now
+    × Cool now.conns × ((now.t ≡ now.last) → Due now.conns now.t);
+}
