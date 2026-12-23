@@ -1,0 +1,76 @@
+-- ACCESS-PLAN.md C1 (fair): whatever arrives, no client address ever has more than connections_per_address connections.
+-- The address is the one accept4 gave (joined), and no other step changes a live slot's.
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌≡◌, refl, ℕ, ◌+◌, ◌≤◌, ◌<◌, Bool, true, false, length, ◌++◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_or, set, length-set, length-replicate, set-get_or, replicate, drop
+from Rattle.tlsweb.specs use Chains, Keys, Site, Live, free, live, Exchange, Step, Run, crowd, ours, same_host, waited, clocked, tried, joined, ejected, moved, watched, enrolled, enlisted, dropped, origin, onward, empty, nobody, fresh, Phase
+from RattleGenerated.Prelude use ◌⊎◌, inl, inr
+from std.Path use sym, ◌∙◌
+
+-- One slot changes: its share of the count does, and nothing else.
+pub crowd-set : (h : List ℕ) (w : List Live) (p : List (List ℕ)) (i : ℕ) (l : Live) (q : List ℕ) → length p ≡ length w → i < length w
+    → crowd h (set w i l) (set p i q) + ours h (get_or w i free) (get_or p i []) ≡ crowd h w p + ours h l q
+crowd-set h [] p i l q e b = absurd (grind (b))
+crowd-set h (x ∷ w) [] i l q e b = absurd (grind (e))
+crowd-set h (x ∷ w) (y ∷ p) zero l q e b = grind tt
+crowd-set h (x ∷ w) (y ∷ p) (suc i) l q e b = grind (crowd-set h w p i l q (grind (e)) (grind (b)))
+
+live-in : (w : List Live) (i fd : ℕ) {ph : Phase} {ib : List ℕ} → get_or w i free ≡ live fd ph ib → i < length w
+live-in [] i fd e = absurd (grind (e))
+live-in (x ∷ w) zero fd e = grind tt
+live-in (x ∷ w) (suc i) fd e = grind (live-in w i fd e)
+
+-- Two clients that are one count the same slots.
+same-ours : (h who : List ℕ) (l : Live) (q : List ℕ) → same_host h who ≡ true → ours h l q ≡ ours who l q
+same-ours h who free q e = refl
+same-ours h who (live f ph ib) q e = grind (e)
+
+same-crowd : (h who : List ℕ) (w : List Live) (p : List (List ℕ)) → same_host h who ≡ true → crowd h w p ≡ crowd who w p
+same-crowd h who [] p e = refl
+same-crowd h who (l ∷ w) p e = grind (same-ours h who l (get_or p 0 []) e, same-crowd h who w (drop 1 p) e)
+
+abbrev Fair : Site → List Live → List (List ℕ) → Type 0
+Fair site w p = (length p ≡ length w) × (¬ (site.4.3 ≡ 0) → (h : List ℕ) → crowd h w p ≤ site.4.3)
+
+-- The join: the client's own count was below the limit, and every other client's does not grow.
+joined-fair : (site : Site) (w : List Live) (p : List (List ℕ)) (i fd : ℕ) (who : List ℕ)
+    → get_or w i free ≡ free → i < length w → (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Fair site w p → ¬ (site.4.3 ≡ 0)
+    → (h : List ℕ) (z : Bool) → same_host h who ≡ z → crowd h (set w i (live fd fresh [])) (set p i who) ≤ site.4.3
+joined-fair site w p i fd who E L C F N h true e =
+    let S = rw (E) at (crowd-set h w p i (live fd fresh []) who F.0 L) in
+    elim C [ inl z ↦ absurd (N z) | inr z ↦ grind (S, e, z, same-crowd h who w p e) ]
+joined-fair site w p i fd who E L C F N h false e =
+    let S = rw (E) at (crowd-set h w p i (live fd fresh []) who F.0 L) in
+    grind (S, e, F.1 N h)
+
+step-fair : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w w2 : List Live} {p p2 : List (List ℕ)} {a b : List Exchange}
+    → Step ch d site s ep w p a w2 p2 b → Fair site w p → Fair site w2 p2
+step-fair (waited _ _ _ _ _ _) F = F
+step-fair (clocked _ _ _ _) F = F
+step-fair (tried _ _ _ _) F = F
+step-fair {site = site} (joined {p} {who} w i fd _ _ _ _ E L C _ _ _ _ _) F =
+    (length-set p i who ∙ F.0 ∙ sym (length-set w i _), λ N h. joined-fair site w p i fd who E L C F N h (same_host h who) refl)
+step-fair (ejected _ _ _ _ _ _ _ _ _ _ _) F = F
+step-fair (moved {p} w i fd ph ph2 ib ib2 _ _ E _) F =
+    (F.0 ∙ sym (length-set w i _), λ N h.
+      grind (rw (E, set-get_or p i []) at (crowd-set h w p i (live fd ph2 ib2) (get_or p i []) F.0 (live-in w i fd E)), F.1 N h))
+step-fair (watched _ _ _ _ _ _) F = F
+step-fair (enrolled _ _ _ _ _ _ _ _) F = F
+step-fair (enlisted _ _ _ _ _ _ _ _ _ _) F = F
+step-fair (dropped {p} q w i fd ph ib _ _ _ _ E _ _ _) F =
+    (length-set p i q ∙ F.0 ∙ sym (length-set w i _), λ N h. grind (crowd-set h w p i free q F.0 (live-in w i fd E), F.1 N h))
+
+pub fair-run : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w : List Live} {p : List (List ℕ)} {a : List Exchange} {w2 : List Live} {p2 : List (List ℕ)} {b : List Exchange}
+    → Run ch d site s ep w p a w2 p2 b → Fair site w p → Fair site w2 p2
+fair-run origin F = F
+fair-run (onward _ _ _ _ R st) F = step-fair st (fair-run R F)
+
+-- From the empty table, whatever the run.
+crowd-nobody : (h : List ℕ) (n : ℕ) → crowd h (replicate n free) (replicate n []) ≡ 0
+unfolding replicate
+crowd-nobody h zero = refl
+crowd-nobody h (suc n) = grind (crowd-nobody h n)
+
+pub fair : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w : List Live} {p : List (List ℕ)} {b0 now : List Exchange}
+    → Run ch d site s ep empty nobody b0 w p now → ¬ (site.4.3 ≡ 0) → (h : List ℕ) → crowd h w p ≤ site.4.3
+fair R N h = (fair-run R (length-replicate 256 [] ∙ sym (length-replicate 256 free), λ _ g. grind (crowd-nobody g 256))).1 N h

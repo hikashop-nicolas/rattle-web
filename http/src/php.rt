@@ -14,8 +14,9 @@ pub type Fr = (Vec<u8>, Vec<u8>, usize);
 pub type Sp = (Vec<u8>, usize);
 // A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects).
 pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>);
-// What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line).
-pub type Px = (usize, usize, Vec<u8>, usize, usize, usize);
+// What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line),
+// then connections_per_address and its line, which is tlsweb's (ACCESS-PLAN.md C1).
+pub type Px = (usize, usize, Vec<u8>, usize, usize, usize, usize, usize);
 // (lines read, error, line of the error, blocks closed, current block, server_port, its line, plain HTTP's).
 pub type Pc = (usize, u8, usize, Vec<Pb>, Pb, usize, usize, Px);
 // What serves a request: (how, segments, PATH_INFO or index name, step).
@@ -402,6 +403,25 @@ fn p_conns(s: &mut Pc, w: &[Vec<u8>])
     s.7.5 = s.0;
 }
 
+// connections_per_address: 0 is no limit, so a bad value is 4097.
+#[total]
+fn per_of(v: &[u8]) -> usize
+    ensures { result ≡ P.per_of v.now }
+{
+    let d = dval(v);
+    if d.0 && d.1 <= 4096 { d.1 } else { 4097 }
+}
+
+#[total]
+fn p_per(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_per s.old w.now }
+{
+    let e = xerr(s, w, 81, s.7.7, if per_of(word(w, 1)) > 4096 { 81 } else { 0 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.6 = per_of(word(w, 1));
+    s.7.7 = s.0;
+}
+
 #[total]
 fn p_x(s: &mut Pc, w: &[Vec<u8>])
     ensures { s.new ≡ P.p_x s.old w.now }
@@ -410,6 +430,7 @@ fn p_x(s: &mut Pc, w: &[Vec<u8>])
     if d == b"http_port" { return p_hport(s, w); }
     if d == b"acme_webroot" { return p_acme(s, w); }
     if d == b"http_connections" { return p_conns(s, w); }
+    if d == b"connections_per_address" { return p_per(s, w); }
 }
 
 #[total]
@@ -492,7 +513,7 @@ fn pconf_all(b: &[u8]) -> Pc
     ensures { result ≡ P.pconf b.now }
 {
     let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new()), 443, 0,
-        (8080, 0, Vec::new(), 0, 512, 0));
+        (8080, 0, Vec::new(), 0, 512, 0, 64, 0));
     let mut cur: Vec<u8> = Vec::new();
     let mut rest = b;
     while let Some((&c, tail)) = rest.split_first() {
@@ -599,6 +620,9 @@ fn p_reason(e: u8) -> &'static [u8]
     else if e == 78 { b"http_connections: before the first host line" }
     else if e == 79 { b"http_port: 8443 is the port tlsweb listens on" }
     else if e == 80 { b"acme_webroot: the folder cannot be opened" }
+    else if e == 81 { b"connections_per_address: one number, 0 (no limit) to 4096" }
+    else if e == 82 { b"connections_per_address: given twice" }
+    else if e == 83 { b"connections_per_address: before the first host line" }
     else { b"front, static and body_max need a php line in the same site" }
 }
 

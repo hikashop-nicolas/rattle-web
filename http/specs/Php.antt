@@ -156,7 +156,8 @@ pb0 = ([], false, [], [], [], false, 0, 0, [])
 -- after a host line, 59 bad body_max, 60 body_max twice, 61 to 67 a redirect line (specs/Redir.antt, rd_err),
 -- 68 a loop of redirects, 69 a host site without root nor a redirect for the whole site (specs/Loops.antt),
 -- 70 bad http_port, 71 twice, 72 after a host line, 73 to 75 the same for acme_webroot, 76 to 78 for
--- http_connections, 79 http_port 8443, 80 acme_webroot's folder cannot be opened (said by port80 alone).
+-- http_connections, 79 http_port 8443, 80 acme_webroot's folder cannot be opened (said by port80 alone), 81 to 83
+-- connections_per_address (ACCESS-PLAN.md C1).
 
 -- php SOCKET
 abbrev pub p_php : Pb → List (List ℕ) → ℕ × Pb
@@ -195,12 +196,12 @@ abbrev pub p_redir : Pb → ℕ → List (List ℕ) → ℕ × Pb
 p_redir k n w = cond (eqb (rd_err k.8 w) 0) (0, (k.0, k.1, k.2, k.3, k.4, k.5, k.6, k.7, k.8 ++ [ rd_of w n ])) (rd_err k.8 w, k)
 
 -- What plain HTTP needs (PORT80-PLAN.md R16): (http_port, its line or 0, acme_webroot or empty, its line,
--- http_connections, its line). tlsweb does not look at it.
+-- http_connections, its line, connections_per_address, its line). tlsweb looks at connections_per_address alone, port80 at the rest.
 abbrev pub Px : Type 0
-Px = ℕ × ℕ × List ℕ × ℕ × ℕ × ℕ
+Px = ℕ × ℕ × List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
 
 abbrev pub px0 : Px
-px0 = (8080, 0, [], 0, 512, 0)
+px0 = (8080, 0, [], 0, 512, 0, 64, 0)
 
 -- (lines read, error, line of the error, blocks closed, current block, server_port, its line or 0, plain HTTP's).
 -- Block 0 is the default site, block i the site of the i-th host line.
@@ -244,20 +245,29 @@ conns_of v = cond ((drun (true, 0) v).0 && conns_ok (drun (true, 0) v).1) (drun 
 
 abbrev pub p_hport : Pc → List (List ℕ) → Pc
 p_hport s w = xset s (xerr s w 70 s.7.1 (hport_err (get_or w 1 [])))
-    (port_of (get_or w 1 []), s.0, s.7.2, s.7.3, s.7.4, s.7.5)
+    (port_of (get_or w 1 []), s.0, s.7.2, s.7.3, s.7.4, s.7.5, s.7.6, s.7.7)
 
 abbrev pub p_acme : Pc → List (List ℕ) → Pc
 p_acme s w = xset s (xerr s w 73 s.7.3 (cond (path_ok (get_or w 1 [])) 0 73))
-    (s.7.0, s.7.1, get_or w 1 [], s.0, s.7.4, s.7.5)
+    (s.7.0, s.7.1, get_or w 1 [], s.0, s.7.4, s.7.5, s.7.6, s.7.7)
 
 abbrev pub p_conns : Pc → List (List ℕ) → Pc
 p_conns s w = xset s (xerr s w 76 s.7.5 (cond (eqb (conns_of (get_or w 1 [])) 0) 76 0))
-    (s.7.0, s.7.1, s.7.2, s.7.3, conns_of (get_or w 1 []), s.0)
+    (s.7.0, s.7.1, s.7.2, s.7.3, conns_of (get_or w 1 []), s.0, s.7.6, s.7.7)
+
+-- connections_per_address (ACCESS-PLAN.md C1): 0 to 4096, and 0 is no limit; 4097 stands for a bad value.
+abbrev pub per_of : List ℕ → ℕ
+per_of v = cond ((drun (true, 0) v).0 && leb (drun (true, 0) v).1 4096) (drun (true, 0) v).1 4097
+
+abbrev pub p_per : Pc → List (List ℕ) → Pc
+p_per s w = xset s (xerr s w 81 s.7.7 (cond (ltb 4096 (per_of (get_or w 1 []))) 81 0))
+    (s.7.0, s.7.1, s.7.2, s.7.3, s.7.4, s.7.5, per_of (get_or w 1 []), s.0)
 
 abbrev pub p_x : Pc → List (List ℕ) → Pc
 p_x s w = cond (eq_bytes (get_or w 0 []) (bytes "http_port")) (p_hport s w)
     (cond (eq_bytes (get_or w 0 []) (bytes "acme_webroot")) (p_acme s w)
-      (cond (eq_bytes (get_or w 0 []) (bytes "http_connections")) (p_conns s w) s))
+      (cond (eq_bytes (get_or w 0 []) (bytes "http_connections")) (p_conns s w)
+        (cond (eq_bytes (get_or w 0 []) (bytes "connections_per_address")) (p_per s w) s)))
 
 -- A front, static or body_max line without php in its block.
 abbrev pub need_php : Pb → Bool
@@ -341,7 +351,10 @@ p_reason e = cond (eqb e 41) [ 112, 104, 112, 58, 32, 101, 120, 112, 101, 99, 11
     (cond (eqb e 78) (bytes "http_connections: before the first host line")
     (cond (eqb e 79) (bytes "http_port: 8443 is the port tlsweb listens on")
     (cond (eqb e 80) (bytes "acme_webroot: the folder cannot be opened")
-    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ]))))))))))))))))))))))))))))))))))))))
+    (cond (eqb e 81) (bytes "connections_per_address: one number, 0 (no limit) to 4096")
+    (cond (eqb e 82) (bytes "connections_per_address: given twice")
+    (cond (eqb e 83) (bytes "connections_per_address: before the first host line")
+    [ 102, 114, 111, 110, 116, 44, 32, 115, 116, 97, 116, 105, 99, 32, 97, 110, 100, 32, 98, 111, 100, 121, 95, 109, 97, 120, 32, 110, 101, 101, 100, 32, 97, 32, 112, 104, 112, 32, 108, 105, 110, 101, 32, 105, 110, 32, 116, 104, 101, 32, 115, 97, 109, 101, 32, 115, 105, 116, 101 ])))))))))))))))))))))))))))))))))))))))))
 
 -- A block served without PHP: no php line, one index name and no redirect.
 abbrev pub plain : Pb → Bool
