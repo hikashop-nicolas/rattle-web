@@ -234,9 +234,9 @@ root: a site without a `php` line would send `.php` files as they are.
 
 ## What works, and what differs
 
-The state on 2026-12-22, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites work behind tlsweb over HTTP/1.1
-and HTTP/2, for visitors and in the admin, except for one thing: a link with a raw `[` or `]` in its query is a
-400** (O20 below), and both admins have a few.
+The state on 2026-12-23, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites work behind tlsweb over HTTP/1.1
+and HTTP/2, for visitors and in the admin.** Links with a raw `[` or `]` in their query, which both admins have,
+work since O20 (PHP-PLAN.md).
 
 `./rig.sh accept`: 158 requests over each protocol; 121 replies are the same as nginx's, 37 differ only
 as `known.py` allows, `slot@h1 vs slot@h2` is 0.
@@ -250,7 +250,6 @@ as `known.py` allows, `slot@h1 vs slot@h2` is 0.
 | `dot-segments` | 1 | `/wp-includes/../readme.html` is a 404 (settled; browsers resolve dot segments themselves) |
 | `static-prefix-404` | 1 | a missing file in an upload folder is the server's own short 404, not the theme's page (PHP-PLAN.md D5) |
 | `server-software` | 1 | WordPress's permalink settings page: see "Needed by the applications" |
-| `brackets-in-query` | 1 | **open, PHP-PLAN.md O20**: `?page[limit]=2` is a 400 |
 
 Not in the list of requests, seen by hand: a folder without an index is 404 (nginx 403), `//about/` is 404 (WordPress
 would redirect it; an empty segment is refused, STATIC-PLAN.md D3), and a request head over 8 KB
@@ -275,12 +274,10 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 
 | Need | WordPress | Joomla |
 |---|---|---|
-| Raw `[ ] \| \ ^ \` { }` in a query (O20) | media list, plugins | admin links, documented API calls |
 | Redirects: `www`, old addresses, and port 80 to HTTPS (tlsweb listens on one port, TLS only) | yes | yes |
 | Access rules: refuse `xmlrpc.php`, `readme.html`, `wp-content/debug.log`; limit the admin by address | usual advice | `htaccess.txt`, `cli/`, `administrator/logs/` |
 | Extra or other headers: a long `Cache-Control` for versioned files (`?ver=`), CSP | each file is asked again, and answered 304, on every page | the same |
 | Compression (gzip or br) of files and pages | the block editor's scripts and styles are large | the same |
-| More content types: `woff`, `ttf`, `eot`, `avif`, `mp4`, `webm`, `mp3`, `xml`, `zip` are `application/octet-stream` | media uploads | 599 `.xml`, 22 `.woff` in the package |
 | `.htaccess` | never read: rewrite rules and plugins' protections written there do nothing | the same |
 | `SERVER_SOFTWARE` it knows | with `rattle-web`, the ready-made choices of the permalink settings get an `/index.php/` prefix; a custom structure (`/%postname%/`) works, or the filter `got_url_rewrite` returning true | only shown in the system information |
 
