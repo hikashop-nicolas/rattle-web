@@ -387,7 +387,29 @@ MOVED = [
     dict(name="wp/not-moved-neighbour", site="wp", path="/blogs", expect=(301, 404)),
 ]
 
-CASES = WP + JO + MOVED
+def denied(name, site, path, **more):
+    return dict(name=f"{site}/denied-{name}", site=site, path=path, expect=403, body_cmp="ignore", **more)
+
+
+# The allow, deny and header lines of slot/php.conf and nginx/conf.d/.
+ACCESS = [
+    denied("file", "wp", "/license.txt"),
+    denied("encoded", "wp", "/licens%65.txt?x=1"),
+    denied("script", "wp", "/wp-trackback.php"),
+    denied("script-post", "wp", "/wp-trackback.php", method="POST", headers=FORM, body=b"url=x"),
+    denied("folder", "wp", "/wp-admin/maint/repair.php"),
+    denied("folder-missing", "wp", "/wp-admin/maint/none.php"),
+    denied("folder", "joomla", "/cli/joomla.php"),
+    denied("logs", "joomla", "/administrator/logs/error.php", method="HEAD"),
+    denied("file", "joomla", "/htaccess.txt"),
+    # Neighbours that the lines leave alone, and files with each kind of header line.
+    dict(name="wp/not-denied-login", site="wp", path="/wp-login.php", expect=200),
+    dict(name="wp/lines-svg", site="wp", path="/wp-admin/images/wordpress-logo.svg", expect=200),
+    dict(name="wp/lines-script", site="wp", path="/wp-includes/js/jquery/jquery.min.js?ver=3.7.1", expect=200),
+    dict(name="joomla/lines-svg", site="joomla", path="/media/templates/administrator/atum/images/joomla-pattern.svg", expect=200),
+]
+
+CASES = WP + JO + MOVED + ACCESS
 
 # Requests a front can answer from the WordPress docroot alone, without PHP: static files,
 # conditionals, ranges, a directory redirect, 404s. For a front that serves files only today

@@ -75,7 +75,7 @@ front / /index.php
 static /uploads
 ```
 
-PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 177 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
+PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 190 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
 **Not supported today:** `.htaccess` files, compression, reverse proxying, IPv6 and automatic certificates.
 

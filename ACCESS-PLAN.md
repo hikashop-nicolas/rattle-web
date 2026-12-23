@@ -118,6 +118,23 @@ valid request on each every few seconds, or an HTTP/2 PING, keeps them all, and 
 - **K4.** The caching line is what makes a site leave the short road for its files. Measured for redirects: 4% fewer requests per second for a 1 KB file over HTTP/1.1, 7% over HTTP/2
   (REDIRECTS-PLAN.md, "Cost"). A site without any of these lines pays nothing on its requests. The two new checks at accept are one walk over 256 slots per connection.
 
+  Measured on 2026-12-23 with `rigs/php/bench/access.sh`: a 4-core virtual server, one core for tlsweb, a 1 KB file, 10 connections (10 streams each over HTTP/2), TLS_AES_128_GCM_SHA256, three rounds of 3 s in turn.
+  "Before" is the build without these lines. The mean of the three rounds (the server's CPU per request beside it):
+
+  | | HTTP/1.1 requests per second | HTTP/2 requests per second |
+  |---|---|---|
+  | before | 9182 (141 us) | 14779 (89 us) |
+  | now, a site without lines | 9052 (144 us) | 14893 (89 us) |
+  | one caching line | 8219 (159 us), 9 % fewer | 14447 (92 us), 3 % fewer |
+  | six `header` and five access lines, as a WordPress site has | 7191 (185 us), 21 % fewer | 12818 (103 us), 14 % fewer |
+  | 1,000 `deny` lines, one round | 6799 (194 us) | 11350 (118 us) |
+  | a refused request on the site with eleven lines, one round | 17164 (74 us) | 41653 (31 us) |
+  | a file of a site without lines, beside the one with eleven, one round | 8761 (144 us) | 15767 (85 us) |
+
+  Without lines nothing changed that can be measured: rounds of the same build differ by up to 13 %. One of the three HTTP/1.1 rounds of the WordPress-like site was much slower than the other two; without it that site is 15 % below. So the cost is
+  above the 4 to 7 % of redirects. It is some 3 to 40 microseconds per request, against a round trip for each file that a browser with the caching line no longer asks for. Where the time goes was not looked at; the lines that
+  apply are copied for each request, which is the first place to look.
+
 ## What gets proved
 
 | Name | Statement |
@@ -266,3 +283,11 @@ O1 to O10, each decided as recommended: (a) in all ten.
   - `tests/tlsweb_headers.py` (238 checks) and `tests/h2_headers.py` (85) compare each reply with the same site's without the lines, in two orders of the lines, with h2spec against a site that has them. `tests/tlsweb_access_lines.py`
     now has the `header` lines too (202). 60 negative controls.
   - Left for phase 5: what the longer road costs a site's files (K4).
+- 2026-12-23: phase 5 done, and with it this plan.
+  - Conformance (`conformance/requirements.md`): no new row and no change of counts. The rows on repeated fields and on what a file's 206 and 304 say cite `field-once` and `cache-files`; those on the text of a value claim the server's own values only. M-094 was
+    reworded with phase 1.
+  - The rig has lines of all three kinds on both sites, and nginx the same rules (`rigs/php/slot/php.conf`, `rigs/php/nginx/conf.d/`): 190 requests
+    over each protocol differ only as `known.py` allows, HTTP/1.1 and HTTP/2 agree, and Chromium logs in, publishes and uploads on both sites, over both protocols.
+  - nginx's `add_header ... always` puts each field twice on its 416, the caching one included. It also needs a `map` for each field to leave PHP's own alone, and to cache files only.
+  - K4 measured, see above.
+  - Not done as planned: the HTTP Garden with these lines. It compares request parsers, on a server without a config file, so lines cannot be given to it. h2spec does run with them (`tests/h2_access.py`, `tests/h2_headers.py`).

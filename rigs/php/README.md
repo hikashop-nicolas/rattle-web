@@ -97,7 +97,7 @@ exist only for these local throwaway sites. Nothing prints them, and `compare.py
 
 ## The requests (cases.py)
 
-177 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
+190 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
 (one stream per connection, ALPN `h2` required), with a cookie jar per site (cookies sent to
 every path of the site):
 
@@ -108,6 +108,8 @@ every path of the site):
   for a directory such as `/wp-admin`), `/index.php` to `/` in Joomla, admin pages to login;
 - configured redirects, the same in `nginx/conf.d/` and `slot/php.conf`: `www` to the main name, a whole old name to one page, old posts,
   folders and scripts, with and without a query, POSTs at 303 and 308, and their neighbours, which go to the CMS;
+- access rules and extra fields, the same on both: files, a script and folders refused, by GET, HEAD and POST and percent-encoded, their neighbours, security fields on every reply,
+  a month of caching for the files of `/wp-content/`, `/wp-includes/`, `/media/` and `/images/`, a policy for `*.svg`;
 - 404s through the CMS (unknown pages, a missing upload) and from the front (a missing `.php`);
 - what must stay hidden: draft, scheduled and protected posts by URL, by id and by REST;
   the password form, then the form POST and the unlocked post;
@@ -228,6 +230,8 @@ The two nginx files in `nginx/conf.d/`, said in `rattle.conf` (docs/config.md):
 | `server_name`, `root`, `index`, `client_max_body_size 8m` | `host`, `root`, `index`, `body_max 8m` |
 | `location / { try_files $uri $uri/ /index.php?$args; }` | `front / /index.php` |
 | Joomla's `location /api/ { try_files ... /api/index.php?$args; }` | `front /api /api/index.php` |
+| `deny all`, `allow RANGE; deny all` in a `location` | `deny PATH`, `allow PATH RANGE` |
+| `add_header` with a `map` per field (`conf.d/access.conf`), so that PHP's own field stays and only files are cached | `header [WHERE] NAME VALUE` |
 | the `location ~ [^/]\.php(/\|$)` block | `php /run/fpm/php-fpm.sock` |
 | `location = /old { return 301 /new; }`, a `server` with one `return` | `redirect /old 301 /new`, a `host` without `root` and `redirect /* 301 https://NAME/*` |
 | nothing: nginx runs a `.php` wherever it lies | `static /wp-content/uploads`, `static /images`: never PHP in an upload folder |
@@ -241,12 +245,15 @@ The state on 2026-12-23, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites
 and HTTP/2, for visitors and in the admin.** Links with a raw `[` or `]` in their query, which both admins have,
 work since O20 (PHP-PLAN.md).
 
-`./rig.sh accept`: 177 requests over each protocol; 124 replies are the same as nginx's, 53 differ only
+`./rig.sh accept`: 190 requests over each protocol; 125 replies are the same as nginx's, 65 differ only
 as `known.py` allows, `slot@h1 vs slot@h2` is 0.
 
 | Rule | Cases | What differs, and why |
 |---|---|---|
-| `file-headers` | 23 | tlsweb's files have `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`; nginx sends neither (STATIC-PLAN.md D6) |
+| `file-headers` | 26 | tlsweb's files have `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache` where no `header` line says otherwise; nginx sends neither (STATIC-PLAN.md D6) |
+| `js-type` | 1 | `text/javascript; charset=utf-8`, where nginx says `application/javascript` |
+| `denied-pages` | 9 | each server's own short 403 (ACCESS-PLAN.md A5) |
+| `lines-416` | 2 | nginx sends every field of `add_header` twice on its 416, the caching one too; tlsweb sends its own once |
 | `css-charset`, `html-charset` | 17 | `; charset=utf-8` on text files (STATIC-PLAN.md D6) |
 | `not-modified` | 4 | a 304 has `Cache-Control` and no `Last-Modified`, which is optional there (RFC 9110 15.4.5) |
 | `own-pages` | 7 | the server's own 301, 404 and 416: `text/plain` and `no-store` |
@@ -280,8 +287,6 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 | Need | WordPress | Joomla |
 |---|---|---|
 | Port 80 to HTTPS (tlsweb listens on one port, TLS only; `www` and old addresses are `redirect` lines) | yes | yes |
-| Access rules: refuse `xmlrpc.php`, `readme.html`, `wp-content/debug.log`; limit the admin by address | usual advice | `htaccess.txt`, `cli/`, `administrator/logs/` |
-| Extra or other headers: a long `Cache-Control` for versioned files (`?ver=`), CSP | each file is asked again, and answered 304, on every page | the same |
 | Compression (gzip or br) of files and pages | the block editor's scripts and styles are large | the same |
 | `.htaccess` | never read: rewrite rules and plugins' protections written there do nothing | the same |
 | `SERVER_SOFTWARE` it knows | with `rattle-web`, the ready-made choices of the permalink settings get an `/index.php/` prefix; a custom structure (`/%postname%/`) works, or the filter `got_url_rewrite` returning true | only shown in the system information |
@@ -309,6 +314,7 @@ PHP decides the time of a WordPress page, so both fronts give the same within 3 
 to send it. The CPU figures include the warm-up's requests, so they are a little high, for both alike.
 
 `bench/redirects.sh OLD_TLSWEB NEW_TLSWEB` measures what `redirect` lines cost, in the same way; the results are in REDIRECTS-PLAN.md.
+`bench/access.sh OLD_TLSWEB NEW_TLSWEB` does the same for `allow`, `deny` and `header` lines (ACCESS-PLAN.md K4).
 
 ## Limits
 
