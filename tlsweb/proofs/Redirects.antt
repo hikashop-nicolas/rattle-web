@@ -1,0 +1,87 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Redirects ⦃this_target : ThisTarget⦄ where
+
+-- What tlsweb guarantees about configured redirects (REDIRECTS-PLAN.md): with one, no lookup;
+-- a site without root never opens a file.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, length, not, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.Path use sym, ◌∙◌, subst
+from Rattle.http.specs.Site use Ht, Hs, Loc, Cf, conf, route
+from Rattle.http.specs.Php use pconf
+from Rattle.http.specs.Plan use Brief, redir, block
+from Rattle.tlsweb.specs use Exchange, Site, Wq, cview, for_php, moves, Briefed, Briefed2, Mine, Mine2, Slurped, conf_path, HOpen, hnone, hmore, HOne
+
+-- ---- A redirect comes first (redir-first) ----
+
+-- Every lookup and every connection to FPM in the traces the specs allow needs Mine (Mine2 over HTTP/2) of its
+-- request. One that a line matches never has it, and the file road is closed to it (for_php).
+some-none : {A : Type 0} (o : Option A) (x : A) → o ≡ Some x → o ≡ None → ⊥
+some-none o x a b = absurd (grind (a, b))
+
+pub redir-first : (site : Site) (rec head : List ℕ) (b b2 : Brief) (m : ℕ × List ℕ) → Briefed site rec head b → moves site b ≡ Some m
+    → (Mine site rec head b2 → ⊥) × (for_php site (cview site rec) head ≡ true)
+redir-first site rec head b b2 m B E =
+    (λ M. let S : b2 ≡ b = grind (M.1, B.1) in some-none (moves site b) m E (rw (S) at M.3), rw (B.1) (grind (B.0, B.2)))
+
+pub redir-first-h2 : (site : Site) (w : Wq) (b b2 : Brief) (m : ℕ × List ℕ) → Briefed2 site w b → moves site b ≡ Some m → Mine2 site w b2 → ⊥
+redir-first-h2 site w b b2 m B E M = let S : b2 ≡ b = grind (M.1, B.1) in some-none (moves site b) m E (rw (S) at M.3)
+
+-- Its Location is safe (loc-uri, loc-host): moved-h1 and moved-h2 of http/proofs/Moved.antt, on the brief and the
+-- options that Briefed, Briefed2 and moves name.
+
+-- ---- A site without root (rootless-closed) ----
+
+at-app : {A : Type 0} (xs : List A) (y z : A) (i : ℕ) → i < length xs → get_or (xs ++ [ y ]) i z ≡ get_or xs i z
+at-app [] y z i l = absurd (grind (l))
+at-app (x ∷ xs) y z zero l = refl
+at-app (x ∷ xs) y z (suc i) l = at-app xs y z i (grind (l))
+
+at-end : {A : Type 0} (xs : List A) (y z : A) → get_or (xs ++ [ y ]) (length xs) z ≡ y
+at-end [] y z = refl
+at-end (x ∷ xs) y z = at-end xs y z
+
+len-snoc : {A : Type 0} (xs : List A) (y : A) → length (xs ++ [ y ]) ≡ suc (length xs)
+len-snoc [] y = refl
+len-snoc (x ∷ xs) y = grind (len-snoc xs y)
+
+below : (i n : ℕ) → i < suc n → (i < n) ⊎ (i ≡ n)
+below zero zero l = inr refl
+below zero (suc n) l = inl (grind)
+below (suc i) zero l = absurd (grind (l))
+below (suc i) (suc n) l = elim (below i n (grind (l))) [ inl a ↦ inl (grind (a)) | inr b ↦ inr (grind (b)) ]
+
+hopen-len : {a now : List Exchange} {hs : List Hs} {ts : List Ht} → HOpen a now hs ts → length ts ≡ length hs
+hopen-len hnone = refl
+hopen-len (hmore prev next hs ts h t H O) = len-snoc ts t ∙ grind (hopen-len H, len-snoc hs h)
+
+one-bare : {a now : List Exchange} (h : Hs) (t : Ht) → HOne a now h t → h.2.1 ≡ false → t.2 ≡ []
+one-bare h t O f = elim O [
+    inl x ↦ absurd (grind (x.3, f))
+  | inr y ↦ grind (y.3)
+  ]
+
+hopen-bare : {a now : List Exchange} {hs : List Hs} {ts : List Ht} (i : ℕ) (d : Hs) (e : Ht) → HOpen a now hs ts → i < length hs
+    → (get_or hs i d).2.1 ≡ false → (get_or ts i e).2 ≡ []
+hopen-bare i d e hnone l f = absurd (grind (l))
+hopen-bare i d e (hmore prev next hs ts h t H O) l f = elim (below i (length hs) (rw (len-snoc hs h) at l)) [
+    inl b ↦ rw (at-app ts t e i (rw (hopen-len H) b)) (hopen-bare i d e H b (rw (at-app hs h d i b) at f))
+  | inr n ↦
+      let N : i ≡ length ts = n ∙ sym (hopen-len H) in
+      rw (N, at-end ts t e) (one-bare h t O (rw (n, at-end hs h d) at f))
+  ]
+
+-- Host site i of the file has no root line; W is what the start check gives for it (rootless-moved in
+-- http/proofs/Moved.antt: Configured has that check's result). Its requests are redirected before any lookup, over both protocols;
+-- and what is asked of its folders otherwise (a refused path, another method) opens nothing.
+pub rootless-closed : (site : Site) (c : List ℕ) (a now : List Exchange) (i : ℕ) (d : Hs) (e : Ht) → HOpen a now (conf c).4 site.3
+    → site.4.0 ≡ (pconf c).3 → ((b : Brief) → redir (block (pconf c).3 (suc i)) b ≡ None → ⊥) → i < length (conf c).4 → (get_or (conf c).4 i d).2.1 ≡ false
+    → ((rec head : List ℕ) (b : Brief) → b.4 ≡ suc i → Mine site rec head b → ⊥)
+      × ((w : Wq) (b : Brief) → b.4 ≡ suc i → Mine2 site w b → ⊥)
+      × ((q : List ℕ) → (route (get_or site.3 i e).1 (get_or site.3 i e).3 q (get_or site.3 i e).2).1 ≡ None)
+rootless-closed site c a now i d e H S W l f =
+    (λ rec head b n M. W b (rw (S, n) at M.3),
+     λ w b n M. W b (rw (S, n) at M.3),
+     λ q. rw (hopen-bare i d e H l f) refl)
