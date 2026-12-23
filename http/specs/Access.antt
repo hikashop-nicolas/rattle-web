@@ -135,3 +135,51 @@ acs_ok (a ∷ ls) = ac_ok a && acs_ok ls
 abbrev pub one_key : List Ac → List Ac → Bool
 one_key seen [] = true
 one_key seen (a ∷ ls) = (a.2 || not (has_key seen a)) && one_key (seen ++ [ a ]) ls
+
+-- ---- Who may come in (A2, A3, A6) ----
+
+-- The client's address as a number: bytes 4 to 7 of the sockaddr_in that accept4 gave.
+abbrev pub ip4 : List ℕ → ℕ
+ip4 w = ((get_or w 4 0 * 256 + get_or w 5 0) * 256 + get_or w 6 0) * 256 + get_or w 7 0
+
+-- An address without its last k bits.
+abbrev pub top : ℕ → ℕ → ℕ
+top a zero = a
+top a (suc k) = top (a / 2) k
+
+-- Address v has the first bits of the range g.
+abbrev pub in_rg : ℕ → Rg → Bool
+in_rg v g = eqb (top v (32 - g.1)) (top g.0 (32 - g.1))
+
+abbrev pub in_rgs : ℕ → List Rg → Bool
+in_rgs v [] = false
+in_rgs v (g ∷ gs) = in_rg v g || in_rgs v gs
+
+-- The line is for the path of segments s: that address, or anything in its folder, the folder included.
+abbrev pub for_path : Ac → List (List ℕ) → Bool
+for_path a s = segpre a.0 s && (a.1 || eqb (length a.0) (length s))
+
+-- A block of the site lists the visitor, for this address or a folder above it.
+abbrev pub blocked : List Ac → ℕ → List (List ℕ) → Bool
+blocked [] v s = false
+blocked (a ∷ ls) v s = (a.2 && for_path a s && in_rgs v a.3) || blocked ls v s
+
+-- More segments win; an address wins over a folder of as many.
+abbrev pub weight : Ac → ℕ
+weight a = length a.0 * 2 + cond a.1 0 1
+
+abbrev pub beaten : Option Ac → Ac → Bool
+beaten None a = true
+beaten (Some c) a = ltb (weight c) (weight a)
+
+abbrev pub kscan : List Ac → List (List ℕ) → Option Ac → Option Ac
+kscan [] s cur = cur
+kscan (a ∷ ls) s cur = kscan ls s (cond (not a.2 && for_path a s && beaten cur a) (Some a) cur)
+
+-- The key that decides for the path of segments s.
+abbrev pub key_for : List Ac → List (List ℕ) → Option Ac
+key_for ls s = kscan ls s None
+
+-- The visitor with address v may have what the segments s name: no block lists v there, and the key, if there is one, does.
+abbrev pub admits : List Ac → ℕ → List (List ℕ) → Bool
+admits ls v s = not (blocked ls v s) && elim (key_for ls s) [ None ↦ true | Some a ↦ in_rgs v a.3 ]

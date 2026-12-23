@@ -83,12 +83,12 @@ class Reply:
 
 class H2:
     """A connection; credit: windows are given back as DATA comes."""
-    def __init__(self, window=65535, credit=True, conn=0, rcvbuf=None, wait=90):
+    def __init__(self, window=65535, credit=True, conn=0, rcvbuf=None, wait=90, who="127.0.0.2"):
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE; c.set_alpn_protocols(["h2"])
         for _ in range(200):
             s = socket.socket(); s.settimeout(wait)
             if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
-            s.bind(("127.0.0.2", 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
+            s.bind((who, 0))  # not the server's address: REMOTE_ADDR and SERVER_ADDR differ
             try: s.connect(("127.0.0.1", 8443)); break
             except (ConnectionRefusedError, ConnectionResetError): s.close(); time.sleep(.05)
         self.t = c.wrap_socket(s, server_hostname=None)

@@ -77,7 +77,7 @@ static /uploads
 
 PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 177 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** access rules and extra headers, `.htaccess` files, compression, reverse proxying, IPv6 and automatic certificates.
+**Not supported today:** extra headers, `.htaccess` files, compression, reverse proxying, IPv6 and automatic certificates.
 
 ## Read a proof
 
@@ -96,6 +96,7 @@ Together those bytes must match the replies to a prefix of the requests received
 | Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Lib.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
 | Can a PHP reply that was cut short look complete? | [Reply and upload proofs](tlsweb/proofs/Streams.antt) |
 | Where does one request body end and the next request begin? | [Framing rules and proofs](BODIES-PLAN.md#status) |
+| Can a visitor whom the rules refuse get a file, or reach PHP? | [Access proofs](tlsweb/proofs/Access.antt) · [Which rule decides](http/proofs/Access.antt) |
 | Can a plain HTTP request choose where it is redirected? | [Redirect and challenge proofs](http/proofs/Plain.antt) · [What the program opens and sends](port80/proofs/Order.antt) |
 | When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
@@ -128,7 +129,7 @@ flowchart TD
 
 The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process, at most 64 of them from one client address unless the [config](docs/config.md) says otherwise. When it is full, the connection idle longest makes room. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
-**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work, and [plain HTTP](PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules and extra headers](ACCESS-PLAN.md) come next. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work, and [plain HTTP](PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules](ACCESS-PLAN.md) work, and extra headers come next. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 

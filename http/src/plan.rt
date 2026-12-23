@@ -2,7 +2,8 @@
 // (PHP-PLAN.md D8). Pure; each function is proved equal to its spec in specs/Plan.antt (L below).
 use crate::{parts, route_path, named_host, host_name, rhost};
 use crate::site::{Ht, path_map, site_ix, pick, hroute, beneath};
-use crate::php::{Pb, Look, plain, look};
+use crate::php::{Pb, Dv, Look, plain, look, with_name};
+use crate::access::{admits, ip4};
 use crate::preq::{php_req, copies};
 use crate::site::query_sent;
 use crate::loops::{rpick, locate};
@@ -155,15 +156,48 @@ pub fn redir(k: &Pb, b: &Brief) -> Option<(usize, Vec<u8>)>
     }
 }
 
-// Whether any site has redirects.
+// Whether any site has redirects, or allow or deny lines.
 #[total]
 pub fn moving(ks: &[Pb]) -> bool
     ensures { result ≡ L.moving ks.now }
 {
     let mut rest = ks;
     while let Some((k, tail)) = rest.split_first() {
-        if k.8.len() > 0 { return true; }
+        if k.8.len() > 0 || k.9.len() > 0 { return true; }
         rest = tail;
     }
     false
+}
+
+// ---- Who may come in (ACCESS-PLAN.md A2, A3) ----
+
+// Whether the rules of a site with options k let the client at who (a sockaddr_in) have what the segments s name.
+#[total]
+pub fn lets(k: &Pb, who: &[u8], s: &[Vec<u8>]) -> bool
+    ensures { result ≡ L.lets k.now who.now s.now }
+{
+    admits(k.9.as_slice(), ip4(who), s)
+}
+
+// The same for what the reply to b comes from: the script, the index file, else the path itself.
+#[total]
+pub fn lets_source(k: &Pb, who: &[u8], b: &Brief, v: &Dv) -> bool
+    ensures { result ≡ L.lets k.now who.now (L.source b.now v.now) }
+{
+    if v.0 == 1 { return lets(k, who, v.1.as_slice()); }
+    if v.0 == 0 && b.7 {
+        return lets(k, who, with_name(b.6.as_slice(), v.2.as_slice()).as_slice());
+    }
+    lets(k, who, b.6.as_slice())
+}
+
+// The answer that needs no lookup: b's redirect, or 403.
+#[total]
+pub fn early(k: &Pb, who: &[u8], b: &Brief) -> Option<(usize, Vec<u8>)>
+    ensures { result ≡ L.early k.now who.now b.now }
+{
+    match redir(k, b) {
+        Some(m) => Some(m),
+        None => if lets(k, who, b.6.as_slice()) { None } else { Some((403, Vec::new())) },
+    }
 }

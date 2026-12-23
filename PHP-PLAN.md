@@ -760,3 +760,4 @@ O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
   - Row M-015 of `conformance/requirements.md` (400 for an invalid request-line, a SHOULD) goes from Proved to Excluded, for O20.
   - `rigs/php/known.py` has no rule for O20 any more: `./rig.sh accept` passes, 122 replies the same as nginx's and 36 with only listed
     differences, and `./rig.sh browser slot` has no failed step over either protocol. `./release.sh` passes.
+- 2026-12-23: O15 closed for the visitor's address: `REMOTE_ADDR` is the address `accept4` gave with the connection, carried through the specification (ACCESS-PLAN.md phase 3).

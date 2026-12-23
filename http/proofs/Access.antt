@@ -1,0 +1,243 @@
+-- Who may come in (ACCESS-PLAN.md A2): what the rules of a site say, whatever the order of its lines.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.Path use sym, subst, ap, ◌∙◌
+from Rattle.http.specs.Site use segpre
+from Rattle.http.specs.Access use Rg, Ac, top, in_rg, in_rgs, for_path, blocked, weight, beaten, kscan, key_for, admits, same_path, has_key, one_key
+from Rattle.http.crate.proofs.Redir use segpre-len, segpre-same, rank-half, le-both
+
+abbrev pub In : Ac → List Ac → Type 0
+In x [] = (true ≡ false)
+In x (y ∷ ys) = (x ≡ y) ⊎ In x ys
+
+abbrev pub Same_lines : List Ac → List Ac → Type 0
+Same_lines ls ts = ((x : Ac) → In x ls → In x ts) × ((x : Ac) → In x ts → In x ls)
+
+-- ---- Blocks (blocks-hold) ----
+
+-- blocks-hold: someone whom a deny line lists is refused that address and everything below it, whatever other lines there are.
+listed : (ls : List Ac) (a : Ac) (v : ℕ) (s : List (List ℕ)) → In a ls → a.2 ≡ true → for_path a s ≡ true → in_rgs v a.3 ≡ true → blocked ls v s ≡ true
+listed [] a v s m b f r = absurd (grind (m))
+listed (x ∷ ls) a v s m b f r = elim m [ inl e ↦ grind (e, b, f, r) | inr t ↦ grind (listed ls a v s t b f r) ]
+
+pub blocks-hold : (ls : List Ac) (a : Ac) (v : ℕ) (s : List (List ℕ)) → In a ls → a.2 ≡ true → for_path a s ≡ true → in_rgs v a.3 ≡ true → admits ls v s ≡ false
+blocks-hold ls a v s m b f r = rw (listed ls a v s m b f r) refl
+
+-- And nobody else is: a block that refuses is one of the site's lines and lists the visitor there.
+pub blocked-by : (ls : List Ac) (v : ℕ) (s : List (List ℕ)) → blocked ls v s ≡ true → (a : Ac) × In a ls × (a.2 ≡ true) × (for_path a s ≡ true) × (in_rgs v a.3 ≡ true)
+blocked-by [] v s h = absurd (grind (h))
+blocked-by (x ∷ ls) v s h = go (x.2 && for_path x s && in_rgs v x.3) refl (blocked-by ls v s)
+  where
+    go : (z : Bool) → (x.2 && for_path x s && in_rgs v x.3) ≡ z
+        → (blocked ls v s ≡ true → (a : Ac) × In a ls × (a.2 ≡ true) × (for_path a s ≡ true) × (in_rgs v a.3 ≡ true))
+        → (a : Ac) × In a (x ∷ ls) × (a.2 ≡ true) × (for_path a s ≡ true) × (in_rgs v a.3 ≡ true)
+    go true e f = (x, inl refl, grind (e), grind (e), grind (e))
+    go false e f = let R = f (grind (h, e)) in (R.0, inr R.1, R.2, R.3, R.4)
+
+-- ---- The key that decides (key-longest) ----
+
+abbrev pub Key : Ac → List (List ℕ) → Type 0
+Key a s = (a.2 ≡ false) × (for_path a s ≡ true)
+
+kscan-src : (ls : List Ac) (s : List (List ℕ)) (cur : Option Ac) (r : Ac) → kscan ls s cur ≡ Some r → (cur ≡ Some r) ⊎ (In r ls × Key r s)
+kscan-src [] s cur r e = inl e
+kscan-src (y ∷ ys) s cur r e = go (not y.2 && for_path y s && beaten cur y) refl (λ c. kscan-src ys s c r)
+  where
+    go : (z : Bool) → (not y.2 && for_path y s && beaten cur y) ≡ z
+        → ((c : Option Ac) → kscan ys s c ≡ Some r → (c ≡ Some r) ⊎ (In r ys × Key r s))
+        → (cur ≡ Some r) ⊎ (In r (y ∷ ys) × Key r s)
+    go true h f = elim (f (Some y) (grind (h, e))) [
+        inl a ↦ inr (inl (grind (a)), (grind (a, h), grind (a, h)))
+      | inr b ↦ inr (inr b.0, b.1) ]
+    go false h f = elim (f cur (grind (h, e))) [ inl a ↦ inl a | inr b ↦ inr (inr b.0, b.1) ]
+
+abbrev holds : Option Ac → Ac → Bool
+holds None x = false
+holds (Some c) x = leb (weight x) (weight c)
+
+holds-step : (cur : Option Ac) (y x : Ac) (h : Bool) → holds cur x ≡ true → holds (cond (h && beaten cur y) (Some y) cur) x ≡ true
+holds-step None y x h c = absurd (grind (c))
+holds-step (Some z) y x h c = go (h && beaten (Some z) y) refl
+  where
+    go : (b : Bool) → (h && beaten (Some z) y) ≡ b → holds (cond (h && beaten (Some z) y) (Some y) (Some z)) x ≡ true
+    go true e = grind (c, e)
+    go false e = grind (c, e)
+
+kscan-keep : (ls : List Ac) (s : List (List ℕ)) (cur : Option Ac) (x : Ac) → holds cur x ≡ true → holds (kscan ls s cur) x ≡ true
+kscan-keep [] s cur x c = c
+kscan-keep (y ∷ ys) s cur x c = kscan-keep ys s (cond (not y.2 && for_path y s && beaten cur y) (Some y) cur) x
+    (grind (holds-step cur y x (not y.2 && for_path y s) c))
+
+holds-here : (cur : Option Ac) (y : Ac) → holds (cond (beaten cur y) (Some y) cur) y ≡ true
+holds-here None y = grind
+holds-here (Some z) y = go (beaten (Some z) y) refl
+  where
+    go : (b : Bool) → beaten (Some z) y ≡ b → holds (cond (beaten (Some z) y) (Some y) (Some z)) y ≡ true
+    go true e = grind (e)
+    go false e = grind (e)
+
+kscan-top : (ls : List Ac) (s : List (List ℕ)) (cur : Option Ac) (x : Ac) → In x ls → Key x s → holds (kscan ls s cur) x ≡ true
+kscan-top [] s cur x m k = absurd (grind (m))
+kscan-top (y ∷ ys) s cur x m k = elim m [
+    inl e ↦ kscan-keep ys s (cond (not y.2 && for_path y s && beaten cur y) (Some y) cur) x (grind (e, k.0, k.1, holds-here cur x))
+  | inr t ↦ kscan-top ys s (cond (not y.2 && for_path y s && beaten cur y) (Some y) cur) x t k ]
+
+-- The key chosen is one of the site's, and it is for this address.
+pub key-only : (ls : List Ac) (s : List (List ℕ)) (r : Ac) → key_for ls s ≡ Some r → In r ls × Key r s
+key-only ls s r e = elim (kscan-src ls s None r e) [ inl a ↦ absurd (grind (a)) | inr b ↦ b ]
+
+-- None is chosen only when none is for it: then everybody whom no block lists may come in.
+pub key-none : (ls : List Ac) (s : List (List ℕ)) (x : Ac) → key_for ls s ≡ None → In x ls → Key x s → true ≡ false
+key-none ls s x e m k = absurd (grind (e, kscan-top ls s None x m k))
+
+pub key-top : (ls : List Ac) (s : List (List ℕ)) (r x : Ac) → key_for ls s ≡ Some r → In x ls → Key x s → weight x ≤ weight r
+key-top ls s r x e m k = grind (e, kscan-top ls s None x m k)
+
+-- key-longest: no other key for this address has more segments;
+pub key-longest : (ls : List Ac) (s : List (List ℕ)) (r x : Ac) → key_for ls s ≡ Some r → In x ls → Key x s → length x.0 ≤ length r.0
+key-longest ls s r x e m k = grind (key-top ls s r x e m k)
+
+-- and one for this very address wins over every folder.
+pub key-exact : (ls : List Ac) (s : List (List ℕ)) (r x : Ac) → key_for ls s ≡ Some r → In x ls → Key x s → x.1 ≡ false → r.1 ≡ false
+key-exact ls s r x e m k f =
+    let T = key-top ls s r x e m k in
+    let O = key-only ls s r e in
+    let L = segpre-len r.0 s (grind (O.1.1)) in
+    go r.1 refl T L
+  where
+    go : (z : Bool) → r.1 ≡ z → weight x ≤ weight r → length r.0 ≤ length s → r.1 ≡ false
+    go false g t l = g
+    go true g t l = absurd (grind (g, t, l, k.1, f))
+
+-- What it says is final for a visitor in no block.
+pub key-rules : (ls : List Ac) (v : ℕ) (s : List (List ℕ)) (r : Ac) → key_for ls s ≡ Some r → in_rgs v r.3 ≡ false → admits ls v s ≡ false
+key-rules ls v s r e h = go (blocked ls v s) refl
+  where
+    go : (z : Bool) → blocked ls v s ≡ z → admits ls v s ≡ false
+    go true b = rw (b) refl
+    go false b = rw (b, e) h
+
+-- ---- The order of the lines does not count (key-order) ----
+
+fold-same : (f g : Bool) → f ≡ g → cond f g (not g) ≡ true
+fold-same true true e = refl
+fold-same false false e = refl
+fold-same true false e = absurd (grind (e))
+fold-same false true e = absurd (grind (e))
+
+keys-same : (r x : Ac) (s : List (List ℕ)) → Key r s → Key x s → weight r ≡ weight x → same_path r x ≡ true
+keys-same r x s h k e =
+    let H = rank-half (length r.0) (length x.0) r.1 x.1 e in
+    let A = segpre-same r.0 x.0 s (grind (h.1)) (grind (k.1)) H.0 in
+    let B = segpre-same x.0 r.0 s (grind (k.1)) (grind (h.1)) (sym H.0) in
+    let C = fold-same r.1 x.1 H.1 in
+    grind only (A, B, C)
+
+has-in : (seen : List Ac) (x y : Ac) → In x seen → x.2 ≡ false → same_path x y ≡ true → has_key seen y ≡ true
+has-in [] x y m f e = absurd (grind (m))
+has-in (z ∷ zs) x y m f e = elim m [ inl a ↦ grind (a, f, e) | inr t ↦ grind (has-in zs x y t f e) ]
+
+in-left : (a b : List Ac) (x : Ac) → In x a → In x (a ++ b)
+in-left [] b x m = absurd (grind (m))
+in-left (z ∷ a) b x m = elim m [ inl e ↦ inl e | inr t ↦ inr (in-left a b x t) ]
+
+in-last : (a : List Ac) (x : Ac) → In x (a ++ [ x ])
+in-last [] x = inl refl
+in-last (y ∷ a) x = inr (in-last a x)
+
+key-seen : (ls seen : List Ac) (x y : Ac) → one_key seen ls ≡ true → In x seen → In y ls → x.2 ≡ false → y.2 ≡ false → same_path x y ≡ false
+key-seen [] seen x y n m k f g = absurd (grind (k))
+key-seen (r ∷ rs) seen x y n m k f g = elim k [
+    inl e ↦ go (same_path x y) refl e
+  | inr t ↦ key-seen rs (seen ++ [ r ]) x y (grind (n)) (in-left seen [ r ] x m) t f g ]
+  where
+    go : (z : Bool) → same_path x y ≡ z → y ≡ r → same_path x y ≡ false
+    go false q e = q
+    go true q e = absurd (grind (n, e, g, has-in seen x y m f q))
+
+path-sym : (x y : Ac) → same_path x y ≡ true → same_path y x ≡ true
+path-sym x y e = go x.1 y.1 refl refl
+  where
+    go : (a b : Bool) → x.1 ≡ a → y.1 ≡ b → same_path y x ≡ true
+    go true true p q = grind (e, p, q)
+    go false false p q = grind (e, p, q)
+    go true false p q = absurd (grind (e, p, q))
+    go false true p q = absurd (grind (e, p, q))
+
+-- In an accepted site (one_key), the keys of one path are one line.
+pub key-one : (ls seen : List Ac) (x y : Ac) → one_key seen ls ≡ true → In x ls → In y ls → x.2 ≡ false → y.2 ≡ false → same_path x y ≡ true → x ≡ y
+key-one [] seen x y n m k f g e = absurd (grind (m))
+key-one (r ∷ rs) seen x y n m k f g e = elim m [
+    inl a ↦ elim k [
+        inl b ↦ grind (a, b)
+      | inr t ↦ absurd (grind (e, key-seen rs (seen ++ [ r ]) x y (grind (n)) (subst (λ q. In x (seen ++ [ q ])) a (in-last seen x)) t f g)) ]
+  | inr u ↦ elim k [
+        inl b ↦ absurd (grind (path-sym x y e, key-seen rs (seen ++ [ r ]) y x (grind (n)) (subst (λ q. In y (seen ++ [ q ])) b (in-last seen y)) u g f))
+      | inr t ↦ key-one rs (seen ++ [ r ]) x y (grind (n)) u t f g e ] ]
+
+key-same : (ls ts : List Ac) (s : List (List ℕ)) → one_key [] ls ≡ true → Same_lines ls ts → key_for ls s ≡ key_for ts s
+key-same ls ts s n F = go (key_for ls s) (key_for ts s) refl refl
+  where
+    go : (a b : Option Ac) → key_for ls s ≡ a → key_for ts s ≡ b → key_for ls s ≡ key_for ts s
+    go None None p q = p ∙ sym q
+    go (Some r) None p q = let O = key-only ls s r p in absurd (grind (key-none ts s r q (F.0 r O.0) O.1))
+    go None (Some x) p q = let O = key-only ts s x q in absurd (grind (key-none ls s x p (F.1 x O.0) O.1))
+    go (Some r) (Some x) p q =
+        let O = key-only ls s r p in
+        let U = key-only ts s x q in
+        let E = le-both (weight r) (weight x) (key-top ts s x r q (F.0 r O.0) O.1) (key-top ls s r x p (F.1 x U.0) U.1) in
+        p ∙ ap Some (key-one ls [] r x n O.0 (F.1 x U.0) O.1.0 U.1.0 (keys-same r x s O.1 U.1 E)) ∙ sym q
+
+block-same : (ls ts : List Ac) (v : ℕ) (s : List (List ℕ)) → Same_lines ls ts → blocked ls v s ≡ blocked ts v s
+block-same ls ts v s F = go (blocked ls v s) (blocked ts v s) refl refl
+  where
+    go : (a b : Bool) → blocked ls v s ≡ a → blocked ts v s ≡ b → blocked ls v s ≡ blocked ts v s
+    go true true p q = p ∙ sym q
+    go false false p q = p ∙ sym q
+    go true false p q = let B = blocked-by ls v s p in absurd (grind (q, listed ts B.0 v s (F.0 B.0 B.1) B.2 B.3 B.4))
+    go false true p q = let B = blocked-by ts v s q in absurd (grind (p, listed ls B.0 v s (F.1 B.0 B.1) B.2 B.3 B.4))
+
+-- key-order: two sites with the same lines, in any order, admit the same visitors to the same addresses.
+pub key-order : (ls ts : List Ac) (v : ℕ) (s : List (List ℕ)) → one_key [] ls ≡ true → Same_lines ls ts → admits ls v s ≡ admits ts v s
+key-order ls ts v s n F = rw (block-same ls ts v s F, key-same ls ts s n F) refl
+
+-- ---- Ranges (range-ok) ----
+
+-- Bit i of a, from the right.
+abbrev pub bit : ℕ → ℕ → ℕ
+bit a zero = a % 2
+bit a (suc i) = bit (a / 2) i
+
+abbrev pub pow2 : ℕ → ℕ
+pow2 zero = 1
+pow2 (suc k) = 2 * pow2 k
+
+parts2 : (a b : ℕ) → a % 2 ≡ b % 2 → a / 2 ≡ b / 2 → a ≡ b
+parts2 a b m d = grind (m, d)
+
+-- Two numbers below 2^n with the same n bits are the same.
+bits-all : (n a b : ℕ) → a < pow2 n → b < pow2 n → ((i : ℕ) → i < n → bit a i ≡ bit b i) → a ≡ b
+bits-all zero a b p q h = grind (p, q)
+bits-all (suc n) a b p q h = parts2 a b (h 0 (grind)) (bits-all n (a / 2) (b / 2) (grind (p)) (grind (q)) (λ i l. h (suc i) (grind (l))))
+
+bit-top : (k a i : ℕ) → bit (top a k) i ≡ bit a (k + i)
+bit-top zero a i = grind
+bit-top (suc k) a i = bit-top k (a / 2) i ∙ grind
+
+top-small : (k n a : ℕ) → a < pow2 (k + n) → top a k < pow2 n
+top-small zero n a h = grind (h)
+top-small (suc k) n a h = top-small k n (a / 2) (grind (h))
+
+-- range-ok: an address is in a.b.c.d/n exactly when its first n bits (32 - n to 31 from the right) are those of the range.
+pub range-in : (v : ℕ) (g : Rg) → in_rg v g ≡ true → (i : ℕ) → bit v ((32 - g.1) + i) ≡ bit g.0 ((32 - g.1) + i)
+range-in v g h i = sym (bit-top (32 - g.1) v i) ∙ ap (λ x. bit x i) (grind (h)) ∙ bit-top (32 - g.1) g.0 i
+
+pub range-of : (v : ℕ) (g : Rg) (n : ℕ) → (32 - g.1) + n ≡ 32 → v < pow2 32 → g.0 < pow2 32
+    → ((i : ℕ) → i < n → bit v ((32 - g.1) + i) ≡ bit g.0 ((32 - g.1) + i)) → in_rg v g ≡ true
+range-of v g n e a b h =
+    let k = 32 - g.1 in
+    let T = bits-all n (top v k) (top g.0 k) (top-small k n v (rw (e) a)) (top-small k n g.0 (rw (e) b))
+        (λ i l. bit-top k v i ∙ h i l ∙ sym (bit-top k g.0 i)) in
+    rw (T) (grind)

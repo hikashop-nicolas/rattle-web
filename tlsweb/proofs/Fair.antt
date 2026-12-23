@@ -3,7 +3,7 @@
 from RattleGenerated.Prelude use List, [], ◌∷◌, ◌≡◌, refl, ℕ, ◌+◌, ◌≤◌, ◌<◌, Bool, true, false, length, ◌++◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_or, set, length-set, length-replicate, set-get_or, replicate, drop
-from Rattle.tlsweb.specs use Chains, Keys, Site, Live, free, live, Exchange, Step, Run, crowd, ours, same_host, Accepted, Polling, waited, clocked, tried, joined, ejected, moved, watched, enrolled, enlisted, dropped, origin, onward, empty, nobody, fresh, Phase
+from Rattle.tlsweb.specs use Fd, Chains, Keys, Site, Live, free, live, Exchange, Step, Run, crowd, ours, same_host, Accepted, Polling, waited, clocked, tried, joined, ejected, moved, watched, enrolled, enlisted, dropped, origin, onward, empty, nobody, fresh, Phase
 from RattleGenerated.Prelude use ◌⊎◌, inl, inr
 from std.Path use sym, ap, ◌∙◌
 
@@ -15,7 +15,7 @@ crowd-set h (x ∷ w) [] i l q e b = absurd (grind (e))
 crowd-set h (x ∷ w) (y ∷ p) zero l q e b = grind tt
 crowd-set h (x ∷ w) (y ∷ p) (suc i) l q e b = grind (crowd-set h w p i l q (grind (e)) (grind (b)))
 
-live-in : (w : List Live) (i fd : ℕ) {ph : Phase} {ib : List ℕ} → get_or w i free ≡ live fd ph ib → i < length w
+live-in : (w : List Live) (i : ℕ) (fd : Fd) {ph : Phase} {ib : List ℕ} → get_or w i free ≡ live fd ph ib → i < length w
 live-in [] i fd e = absurd (grind (e))
 live-in (x ∷ w) zero fd e = grind tt
 live-in (x ∷ w) (suc i) fd e = grind (live-in w i fd e)
@@ -35,12 +35,12 @@ Fair site w p = (length p ≡ length w) × (¬ (site.4.3 ≡ 0) → (h : List �
 -- The join: the client's own count was below the limit, and every other client's does not grow.
 joined-fair : (site : Site) (w : List Live) (p : List (List ℕ)) (i fd : ℕ) (who : List ℕ)
     → get_or w i free ≡ free → i < length w → (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Fair site w p → ¬ (site.4.3 ≡ 0)
-    → (h : List ℕ) (z : Bool) → same_host h who ≡ z → crowd h (set w i (live fd fresh [])) (set p i who) ≤ site.4.3
+    → (h : List ℕ) (z : Bool) → same_host h who ≡ z → crowd h (set w i (live (fd, who) fresh [])) (set p i who) ≤ site.4.3
 joined-fair site w p i fd who E L C F N h true e =
-    let S = rw (E) at (crowd-set h w p i (live fd fresh []) who F.0 L) in
+    let S = rw (E) at (crowd-set h w p i (live (fd, who) fresh []) who F.0 L) in
     elim C [ inl z ↦ absurd (N z) | inr z ↦ grind (S, e, z, same-crowd h who w p e) ]
 joined-fair site w p i fd who E L C F N h false e =
-    let S = rw (E) at (crowd-set h w p i (live fd fresh []) who F.0 L) in
+    let S = rw (E) at (crowd-set h w p i (live (fd, who) fresh []) who F.0 L) in
     grind (S, e, F.1 N h)
 
 step-fair : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w w2 : List Live} {p p2 : List (List ℕ)} {a b : List Exchange}
@@ -75,13 +75,15 @@ pub fair : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w : List Live} {
     → Run ch d site s ep empty nobody b0 w p now → ¬ (site.4.3 ≡ 0) → (h : List ℕ) → crowd h w p ≤ site.4.3
 fair R N h = (fair-run R (length-replicate 256 [] ∙ sym (length-replicate 256 free), λ _ g. grind (crowd-nobody g 256))).1 N h
 
--- peer-kernel: a live slot's address is the one accept4 gave with its descriptor, at a point of this very run.
-abbrev Came : Chains → Keys → Site → ℕ → ℕ → List Exchange → ℕ → List ℕ → Type 0
-Came ch d site s ep b0 fd who = (w0 : List Live) × (p0 : List (List ℕ)) × (a : List Exchange) × (m : List Exchange)
-    × Run ch d site s ep empty nobody b0 w0 p0 a × Accepted s fd who a m
+-- peer-kernel: a live connection's descriptor and address are what accept4 gave together, at a point of this very run, and
+-- the address beside its slot is the same one.
+abbrev Came : Chains → Keys → Site → ℕ → ℕ → List Exchange → Fd → Type 0
+Came ch d site s ep b0 fd = (w0 : List Live) × (p0 : List (List ℕ)) × (a : List Exchange) × (m : List Exchange)
+    × Run ch d site s ep empty nobody b0 w0 p0 a × Accepted s fd.0 fd.1 a m
 
 abbrev Known : Chains → Keys → Site → ℕ → ℕ → List Exchange → List Live → List (List ℕ) → Type 0
-Known ch d site s ep b0 w p = (i fd : ℕ) (ph : Phase) (ib : List ℕ) → get_or w i free ≡ live fd ph ib → Came ch d site s ep b0 fd (get_or p i [])
+Known ch d site s ep b0 w p = (i : ℕ) (fd : Fd) (ph : Phase) (ib : List ℕ) → get_or w i free ≡ live fd ph ib
+    → Came ch d site s ep b0 fd × (get_or p i [] ≡ fd.1)
 
 same-slot : {A : Type 0} (l : List A) (i : ℕ) (x e : A) → i < length l → get_or (set l i x) i e ≡ x
 same-slot [] i x e h = absurd (grind (h))
@@ -101,8 +103,8 @@ pick zero (suc j) = inr (λ e. absurd (grind (e)))
 pick (suc i) zero = inr (λ e. absurd (grind (e)))
 pick (suc i) (suc j) = elim (pick i j) [ inl e ↦ inl (grind (e)) | inr n ↦ inr (λ e. n (grind (e))) ]
 
-abbrev fd_of : Live → ℕ
-fd_of free = 0
+abbrev fd_of : Live → Fd
+fd_of free = (0, [])
 fd_of (live fd _ _) = fd
 
 known-step : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {b0 : List Exchange} {w w2 : List Live} {p p2 : List (List ℕ)} {a b : List Exchange}
@@ -113,8 +115,8 @@ known-step R L K (clocked _ _ _ _) = K
 known-step R L K (tried _ _ _ _) = K
 known-step {ch} {d} {site} {s} {ep} {b0} R L K (joined {p} {who} w i fd prev mid _ _ E B C _ _ AC _ _) = λ j f ph ib g. elim (pick i j) [
       inl e ↦
-        let G : live fd fresh [] ≡ live f ph ib = sym (same-slot w i _ free B) ∙ rw (e) at g in
-        rw (e, same-slot p i who [] (rw (L) B), sym (ap fd_of G)) (w, p, prev, mid, R, AC)
+        let G : live (fd, who) fresh [] ≡ live f ph ib = sym (same-slot w i _ free B) ∙ rw (e) at g in
+        rw (e, same-slot p i who [] (rw (L) B), sym (ap fd_of G)) ((w, p, prev, mid, R, AC), refl)
     | inr n ↦ rw (other-slot p i j who [] n) (K j f ph ib (sym (other-slot w i j _ free n) ∙ g)) ]
 known-step R L K (ejected _ _ _ _ _ _ _ _ _ _ _) = K
 known-step R L K (moved {p} w i fd ph ph2 ib ib2 _ _ E _) = λ j f phj ibj g. elim (pick i j) [
@@ -129,7 +131,7 @@ known-step R L K (dropped {p} q w i fd ph ib _ _ _ _ E _ _ _) = λ j f phj ibj g
       inl e ↦ absurd (grind (sym (same-slot w i free free (live-in w i fd E)) ∙ rw (e) at g))
     | inr n ↦ rw (other-slot p i j q [] n) (K j f phj ibj (sym (other-slot w i j _ free n) ∙ g)) ]
 
-none-live : (n i fd : ℕ) (ph : Phase) (ib : List ℕ) → ¬ (get_or (replicate n free) i free ≡ live fd ph ib)
+none-live : (n i : ℕ) (fd : Fd) (ph : Phase) (ib : List ℕ) → ¬ (get_or (replicate n free) i free ≡ live fd ph ib)
 unfolding replicate
 none-live zero i fd ph ib e = absurd (grind (e))
 none-live (suc n) zero fd ph ib e = absurd (grind (e))
@@ -140,7 +142,7 @@ even = length-replicate 256 [] ∙ sym (length-replicate 256 free)
 
 pub peer-kernel : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {b0 : List Exchange} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
     → Run ch d site s ep empty nobody b0 w p now
-    → (i fd : ℕ) (ph : Phase) (ib : List ℕ) → get_or w i free ≡ live fd ph ib → Came ch d site s ep b0 fd (get_or p i [])
+    → (i : ℕ) (fd : Fd) (ph : Phase) (ib : List ℕ) → get_or w i free ≡ live fd ph ib → Came ch d site s ep b0 fd × (get_or p i [] ≡ fd.1)
 peer-kernel origin i fd ph ib e = absurd (none-live 256 i fd ph ib e)
 peer-kernel (onward _ _ _ _ R st) i fd ph ib e =
     known-step R (fair-run R (even, λ _ g. grind (crowd-nobody g 256))).0 (peer-kernel R) st i fd ph ib e

@@ -245,3 +245,14 @@ O1 to O10, each decided as recommended: (a) in all ten.
     - an extension is letters and digits, and `*.svg` and `*.SVG` are the same;
     - each field counts 8 bytes more than its name and value towards H6's 8192, which is what it costs at most on the wire, so that many tiny fields cannot outgrow a frame.
   - `tests/access_lines.py`: 202 good and bad lines, run on a build that takes them; it joins the suites with phase 3. 28 negative controls.
+- 2026-12-23: phase 3 done: `allow` and `deny` lines take effect over both protocols, and `docs/config.md` describes them.
+  - The address `accept4` gave runs through the whole specification: a connection carries it beside its descriptor, and the decision, the 403 and `REMOTE_ADDR` all use that one. This closes PHP-PLAN.md O15 for the
+    visitor's address.
+  - `shut-out` (`tlsweb/proofs/Access.antt`): over HTTP/1.1, on a whole connection, the reply to each request that the lines refuse is exactly the server's 403 (`shut-out-h1`). Over HTTP/2, a step that ends such a
+    request gives that 403 after one reading of the clock, unless the client reset the stream (`shut-out-h2`).
+  - `no-lookup`: for such a request the model has no `openat2`, no file read and no connection to PHP-FPM. To state it, the ways to answer with a file now also need that no line is about the request, so they allow less than before.
+  - `source-open`: whatever is answered with a file, with PHP or with 405 and 204, the lines let the client have both the address it asked for and the script or index file behind it. `source-shut`: when they do not, it is the 403.
+  - `blocks-hold`, `key-longest`, `key-order` and the ranges (`range-in`, `range-of`) are in `http/proofs/Access.antt`. `key-order` needs that no path has two keys, which the parser checks.
+  - Tested, not proved: that a refused request with content still arriving gets no `100 (Continue)`.
+  - `tests/tlsweb_access.py` (208 checks), `tests/h2_access.py` (223), `tests/tlsweb_access_lines.py` (98). All three are required in `release.sh`. 41 negative controls.
+  - Three older controls no longer matched the code after a fix of the same day, so the full run on main failed on them (none survived). They are repaired, and `tools/controls-stale.py` now finds such lines on the branch.

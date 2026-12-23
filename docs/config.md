@@ -69,8 +69,7 @@ sites. A file without a `host` line serves exactly as before.
 The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
 config. Certificates are read only at start: renew them outside (certbot, lego), then restart the server.
 
-Reserved for later, refused today with "not supported yet": `allow`, `deny`, `header`. They will take more values on
-one line (`header NAME VALUE`), so today's files stay valid.
+Reserved for later, refused today with "not supported yet": `header` (`header NAME VALUE`).
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
@@ -122,6 +121,43 @@ sent at once and the connection closes while the client still writes. Over HTTP/
 
 **From `http://` to `https://`** is not a `redirect` line: `port80` does it for every name of the file (see "Plain HTTP"). `redirect` lines apply over
 HTTPS only, so `http://old.example.com/x` goes to `https://old.example.com/x` first, and from there where the line says.
+
+## Who may come in
+
+`allow` and `deny` say which visitors may have which addresses of a site (ACCESS-PLAN.md). Everybody else gets a 403.
+
+```
+allow /wp-admin/* 203.0.113.0/24
+allow /wp-login.php 203.0.113.0/24
+allow /wp-admin/admin-ajax.php all
+deny /xmlrpc.php
+deny /* 198.51.100.7 192.0.2.0/24
+```
+
+| Line | Meaning |
+|---|---|
+| `allow PATH WHO...` | only these visitors may have it |
+| `allow PATH all` | everybody may, even inside a folder that is closed to most |
+| `deny PATH` | nobody may |
+| `deny PATH WHO...` | these visitors may not, everybody else may |
+
+- **`PATH`** is written as `redirect`'s `OLD`: `/x` is that one address, `/x/*` the folder and all that is in it, `/*` the whole site. `/x` also covers `/x/`.
+- **`WHO`** is an IPv4 address or a range such as `203.0.113.0/24`, or several of them. The address after a `/` ends in zeros where the range leaves off.
+- **`deny PATH WHO...` always holds**, there and below, whatever another line allows.
+- **Of the other three, the most specific path decides**: the exact address, else the longest folder. Without any, everybody may come in.
+  The order of the lines does not matter, and each `host` block has its own.
+- **What the reply comes from is checked as well**: `deny /xmlrpc.php` also refuses `/xmlrpc.php/x`, which runs that script, and `deny /private/index.html` also refuses `/private/`.
+  So `deny /index.php` closes a whole WordPress or Joomla site, because every page without a file of its own runs `index.php`.
+- Two addresses that show the same file, through two `location` lines, need a line each.
+- **Redirects come first**: a `redirect` line answers a visitor who would be refused. The address it leads to has its own rules.
+- **The visitor's address is the one of the connection.** `X-Forwarded-For` and `Forwarded` are never read, because anyone can write them. Behind a proxy or a CDN every visitor has the
+  proxy's address, so these lines cannot tell them apart there.
+- The 403 is the same whether the file exists or not. When the address itself is refused, nothing is opened and PHP is not asked.
+- Plain HTTP (`port80`) does not read these lines: it holds nothing but redirects to `https://` and certificate challenges.
+
+Refusals at start: `allow and deny: the address is an absolute path without a query, /* only at its end`, `allow and deny: who is all, an IPv4 address or a range like 203.0.113.0/24`,
+`allow and deny: the range has bits set after its prefix`, `allow and deny: tlsweb listens on IPv4 only, so an IPv6 address never comes`, `allow: all stands alone`,
+`deny: to refuse everybody, give the address alone`, and `allow and deny: address given twice in a site` for two lines of the kind where the most specific one decides.
 
 ## Plain HTTP (PORT80-PLAN.md)
 

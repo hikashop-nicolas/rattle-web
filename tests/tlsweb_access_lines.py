@@ -1,6 +1,6 @@
 """allow, deny and header lines read at start (ACCESS-PLAN.md A1, A2, A8, H1, H2, H3, H5, H6): each good line starts tlsweb, each bad one
-stops it with exit code 27, its line and the reason. For a build that takes these lines: until they have an effect (phases 3 and 4)
-tlsweb refuses them all as not supported yet, and no suite runs this file.
+stops it with exit code 27, its line and the reason. Until `header` lines have an effect (phase 4) tlsweb refuses them all as not
+supported yet, and HEADERS leaves them out here.
 
 Writes /config/rattle.conf, so run it only in a throwaway Linux container: see tests/tlsweb_hosts_sites.py.
 """
@@ -10,6 +10,7 @@ BIN = sys.argv[1]
 assert os.path.exists("/.dockerenv") or os.environ.get("RATTLE_THROWAWAY") == "1", "run in a throwaway container"
 os.makedirs("/srv/site", exist_ok=True); os.makedirs("/srv/a", exist_ok=True); os.makedirs("/config", exist_ok=True)
 fail = 0
+HEADERS = False
 
 def start(conf):
     """(exit code or None while it runs, stderr)"""
@@ -24,6 +25,7 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f" {detail}"), flush=True)
 
 def good(*lines):
+    if not HEADERS: lines = [l for l in lines if not l.startswith("header")]
     r = start("root /srv/site\n" + "\n".join(lines) + "\n"); check("taken: " + " | ".join(l[:70] for l in lines), r[0] is None, r)
 
 def bad(why, *lines, at=None):
@@ -60,6 +62,8 @@ good("deny /x", "deny /x 1.2.3.4", "deny /x 5.6.7.8", "deny /x/*", "deny /X")
 good("deny /x", "host a.example.com", "root /srv/a", "allow /x all")
 
 # ---- fields ----
+if not HEADERS:
+    bad("not supported yet", "header X-Frame-Options SAMEORIGIN"); os.remove("/config/rattle.conf"); sys.exit(fail)
 need = "header: expected a name and a value, after an optional address or *.EXT"
 for l in ("header", "header X-A", "header /x X-A", "header *.svg X-A", "header /x"): bad(need, l)
 for p in ("*", "*.", "*svg", "*.tar.gz", "*.a/b", "/a*", "/a?b", "/.x", "*/x"):

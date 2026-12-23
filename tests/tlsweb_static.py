@@ -211,7 +211,7 @@ finally:
 conf("root /srv/site\nlisten 80\n")
 p = subprocess.run([BIN], capture_output=True, timeout=20)
 check("bad config refuses to start", p.returncode == 27 and b"rattle.conf:2:" in p.stderr, p.stderr)
-conf("root /srv/site\nallow / 192.0.2.1\n")
+conf("root /srv/site\nheader X-Frame-Options DENY\n")
 p = subprocess.run([BIN], capture_output=True, timeout=20)
 check("reserved directive: not supported yet", p.returncode == 27 and b"not supported yet" in p.stderr, p.stderr)
 conf("index index.html\n")

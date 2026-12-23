@@ -4,8 +4,8 @@ pub from Rattle.tlsweb.specs.Php use okay
 pub from RattleGenerated.Prelude use List, ℕ, not, pos, eqb
 pub from Rattle.http.specs.Php use Pb, pconf, p_msg, plain, php_flags
 pub from Rattle.http.specs.Loops use rcheck
-pub from Rattle.tlsweb.specs.Plan use moves_in, stays
-pub from Rattle.http.specs.Prep use moved_reply, moved_resp
+pub from Rattle.tlsweb.specs.Plan use early_in, stays
+pub from Rattle.http.specs.Prep use early_reply, early_resp
 pub from Rattle.http.specs.Site use conf, Cf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info, route, sinf, Loc, Lc, psplit, locs_ok,
     Ht, Hs, hroute, ht_names, conf_good, hs_ok, site_ix, sview, cert_file, cert_ok
 from native.List use get_elem?
@@ -365,17 +365,18 @@ piece2 g s (Some b) = rb (give g s b)
 abbrev pub for_php : Site → List (List ℕ) → List ℕ → Bool
 for_php site ns h = not (eqb site.0 0) && mine site.4.0 (brief ns site.3 h)
 
--- The status and the Location of b's redirect (REDIRECTS-PLAN.md R7).
-abbrev pub moves : Site → Brief → Option (ℕ × List ℕ)
-moves site b = moves_in site.4.0 b
+-- The answer to b that needs no lookup, for the client whose sockaddr_in is who: the status and the Location of its redirect
+-- (REDIRECTS-PLAN.md R7), or 403 when the allow and deny lines keep the client from the address asked for (ACCESS-PLAN.md A4, A5).
+abbrev pub early : Site → List ℕ → Brief → Option (ℕ × List ℕ)
+early site who b = early_in site.4.0 who b
 
--- Request head on a connection with ClientHello record rec is b, for a site with PHP, several index names or redirects.
+-- Request head on a connection with ClientHello record rec is b, for a site with PHP, several index names, redirects, or allow or deny lines.
 abbrev pub Briefed : Site → List ℕ → List ℕ → Brief → Type 0
 Briefed site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
 
--- The same, and no redirect is for it: only such a request is looked up, or goes to PHP.
-abbrev pub Mine : Site → List ℕ → List ℕ → Brief → Type 0
-Mine site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (moves site b ≡ None)
+-- The same, no redirect is for it, and its client may have what it asks for: only such a request is looked up, or goes to PHP.
+abbrev pub Mine : Site → List ℕ → List ℕ → List ℕ → Brief → Type 0
+Mine site who rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (early site who b ≡ None)
 
 -- The next lookup of b, after those that found the kinds ks.
 abbrev pub asks : Site → Brief → List ℕ → Option (ℕ × Option (List ℕ × List ℕ × Bool))
@@ -398,10 +399,10 @@ goes site rec head peer loc b ks pend = decide (block site.4.0 b.4) site.2 site.
 abbrev pub at_path : List ℕ → Req → Req
 at_path p r = (p, r.1, r.2, r.3, r.4)
 
--- All its lookups made, and the decision d.
-abbrev pub Settled : Site → List ℕ → List ℕ → List ℕ → List Exchange → List Exchange → Info → Dec → Type 0
-Settled site rec head pend a now inf d = (b : Brief) × (peer loc ks : List ℕ) × Mine site rec head b × Asked site b a now ks inf
-    × (asks site b ks ≡ None) × (d ≡ goes site rec head peer loc b ks pend)
+-- All its lookups made, and the decision d, for the client at who: its address goes to the rules and to PHP (REMOTE_ADDR).
+abbrev pub Settled : Site → List ℕ → List ℕ → List ℕ → List ℕ → List Exchange → List Exchange → Info → Dec → Type 0
+Settled site who rec head pend a now inf d = (b : Brief) × (loc ks : List ℕ) × Mine site who rec head b × Asked site b a now ks inf
+    × (asks site b ks ≡ None) × (d ≡ goes site rec head who loc b ks pend)
 
 -- What the serve layer was given on an HTTP/2 connection: opened bytes, a step at a clock reading,
 -- the idle deadline.
@@ -515,20 +516,20 @@ known g w = has_len w || (not (eqb (sk_of w.0 g.1).3 1) && eqb (waits_n g w) 0)
 abbrev pub Briefed2 : Site → Wq → Brief → Type 0
 Briefed2 site w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true)
 
-abbrev pub Mine2 : Site → Wq → Brief → Type 0
-Mine2 site w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (moves site b ≡ None)
+abbrev pub Mine2 : Site → List ℕ → Wq → Brief → Type 0
+Mine2 site who w b = (site.0 ≢ 0) × (h2_brief site.3 w.3 w.4 ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (early site who b ≡ None)
 
--- No redirect is for it.
-abbrev pub Stays2 : Site → Wq → Type 0
-Stays2 site w = (b : Brief) → Briefed2 site w b → moves site b ≡ None
+-- Nothing answers it without a lookup.
+abbrev pub Stays2 : Site → List ℕ → Wq → Type 0
+Stays2 site who w = (b : Brief) → Briefed2 site w b → early site who b ≡ None
 
 abbrev pub goes2 : Site → List ℕ → List ℕ → Brief → List ℕ → Dec
 goes2 site peer loc b ks = decide (block site.4.0 b.4) site.2 site.3 (site.4.1, site.4.2, peer, loc) b (get_m b.0) ks []
 
 -- As Settled: all its lookups made, and the decision d.
-abbrev pub Settled2 : Site → Wq → List Exchange → List Exchange → Info → Dec → Type 0
-Settled2 site w a now inf d = (b : Brief) × (peer loc ks : List ℕ) × Mine2 site w b × Asked site b a now ks inf
-    × (asks site b ks ≡ None) × (d ≡ goes2 site peer loc b ks)
+abbrev pub Settled2 : Site → List ℕ → Wq → List Exchange → List Exchange → Info → Dec → Type 0
+Settled2 site who w a now inf d = (b : Brief) × (loc ks : List ℕ) × Mine2 site who w b × Asked site b a now ks inf
+    × (asks site b ks ≡ None) × (d ≡ goes2 site who loc b ks)
 
 -- The reply with the file at p that the lookups chose, and the source of its pieces, as hresp and hsrc.
 abbrev pub presp : Site → ℕ → Wq → List ℕ → Info → Resp × ℕ × ℕ
@@ -591,57 +592,57 @@ pub data Hstep (g : C) : List Exchange → Hup → List Exchange → Act → Hup
     → Hstep g now (s, up, w, false, x) now (qleave s) (s, up, [], true, y)
 
 -- One step of the requests for PHP of a connection, on the first of those at PHP or the first of those that wait.
-pub data Pm (site : Site) (g : C) : List Exchange → Ph → List Exchange → Act → Ph → Type 0 where
+pub data Pm (site : Site) (who : List ℕ) (g : C) : List Exchange → Ph → List Exchange → Act → Ph → Type 0 where
   mstep : (prev now : List Exchange) (h h2 : Hup) (r : List Hup) (q : List Hold) (a : Act)
-    → Hstep g prev h now a h2 → Pm site g prev (h ∷ r, q) now a (h2 ∷ r, q)
+    → Hstep g prev h now a h2 → Pm site who g prev (h ∷ r, q) now a (h2 ∷ r, q)
   -- They take turns (D29); the notes are the code's own.
-  mturn : (now : List Exchange) (h : Hup) (r : List Hup) (q : List Hold) → Pm site g now (h ∷ r, q) now qnote (r ++ [ h ], q)
-  mnote : (now : List Exchange) (r r2 : List Hup) (q : List Hold) → bared r2 ≡ bared r → Pm site g now (r, q) now qnote (r2, q)
+  mturn : (now : List Exchange) (h : Hup) (r : List Hup) (q : List Hold) → Pm site who g now (h ∷ r, q) now qnote (r ++ [ h ], q)
+  mnote : (now : List Exchange) (r r2 : List Hup) (q : List Hold) → bared r2 ≡ bared r → Pm site who g now (r, q) now qnote (r2, q)
   -- Once its stream is over, its connection to FPM is closed: the only way out of the list.
   mhang : (prev now : List Exchange) (h : Hup) (r : List Hup) (q : List Hold) → h.3 ≡ true → FClose h.1.0 prev now
-    → Pm site g prev (h ∷ r, q) now qnote (r, q)
+    → Pm site who g prev (h ∷ r, q) now qnote (r, q)
   -- The next request of the serve layer's queue waits for its lookups.
   mpop : (now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) → (next_want g).0 ≡ Some w
-    → Pm site g now (r, q) now qpop (r, q ++ [ (w, n) ])
-  mwait : (now : List Exchange) (w : Wq) (n n2 : ℕ × Bool) (r : List Hup) (q : List Hold) → Pm site g now (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
+    → Pm site who g now (r, q) now qpop (r, q ++ [ (w, n) ])
+  mwait : (now : List Exchange) (w : Wq) (n n2 : ℕ × Bool) (r : List Hup) (q : List Hold) → Pm site who g now (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
   -- Its lookups say it needs PHP, which has no place for it: it waits as it is.
   mfull : (prev now : List Exchange) (w : Wq) (n n2 : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec)
-    → Settled2 site w prev now inf e → e.0 ≡ 1 → Pm site g prev (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
-  -- A redirect of its site (REDIRECTS-PLAN.md R7): the clock is the only call.
+    → Settled2 site who w prev now inf e → e.0 ≡ 1 → Pm site who g prev (r, (w, n) ∷ q) now qnote (r, q ++ [ (w, n2) ])
+  -- A redirect of its site (REDIRECTS-PLAN.md R7), or 403 (ACCESS-PLAN.md A5): the clock is the only call.
   mmoved : (prev now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t : ℕ) (b : Brief) (m : ℕ × List ℕ)
-    → Briefed2 site w b → moves site b ≡ Some m → Ticked prev now t
-    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (moved_resp t w.2 m.0 m.1) no_src) (r, q)
+    → Briefed2 site w b → early site who b ≡ Some m → Ticked prev now t
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (early_resp t w.2 m.0 m.1) no_src) (r, q)
   -- After its lookups (D7, D8): a file,
   mfile : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
-    → Settled2 site w prev mid inf e → e.0 ≡ 0 → Ticked mid now t
-    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (presp site t w e.3 inf).0 (psrc site t w e.3 inf)) (r, q)
+    → Settled2 site who w prev mid inf e → e.0 ≡ 0 → Ticked mid now t
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (presp site t w e.3 inf).0 (psrc site t w e.3 inf)) (r, q)
   -- or the http crate's reply (204 to OPTIONS, else 405),
   mserved : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ) (b : Brief)
-    → Settled2 site w prev mid inf e → e.0 ≡ 2 → Mine2 site w b → Ticked mid now t
-    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (h2_resp t (cond (options_m b.0) 2 5) false) no_src) (r, q)
+    → Settled2 site who w prev mid inf e → e.0 ≡ 2 → Mine2 site who w b → Ticked mid now t
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (h2_resp t (cond (options_m b.0) 2 5) false) no_src) (r, q)
   -- or the server's own (404, 403, 500, 411, 413),
   mown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
-    → Settled2 site w prev mid inf e → e.0 ≡ 3 → Ticked mid now t
-    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t e.2.1 e.1) no_src) (r, q)
+    → Settled2 site who w prev mid inf e → e.0 ≡ 3 → Ticked mid now t
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t e.2.1 e.1) no_src) (r, q)
   -- or 502 when no socket could be made, 503 when it waited too long (D28), 500 for a decision that is none of these,
   -- 411 for content of unknown length past 16384 bytes (D14, O13).
   mdown : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (t k : ℕ)
-    → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled2 site w prev m1 inf e × Socket m1 mid)
-      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled2 site w prev mid inf e) ⊎ ((k ≡ 500) × (mid ≡ prev) × ((b : Brief) → Briefed2 site w b → ⊥))
+    → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled2 site who w prev m1 inf e × Socket m1 mid)
+      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled2 site who w prev mid inf e) ⊎ ((k ≡ 500) × (mid ≡ prev) × ((b : Brief) → Briefed2 site w b → ⊥))
       ⊎ ((k ≡ 411) × (mid ≡ prev) × (too_big g w ≡ true))
-    → Stays2 site w → Ticked mid now t
-    → Pm site g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t w.2 k) no_src) (r, q)
+    → Stays2 site who w → Ticked mid now t
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (own_resp t w.2 k) no_src) (r, q)
   -- Its stream was reset while it waited.
   mgone : (now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) → sends g w.0 ≡ false
-    → Pm site g now (r, (w, n) ∷ q) now (qleave w.0) (r, q)
+    → Pm site who g now (r, (w, n) ∷ q) now (qleave w.0) (r, q)
   -- One whose content came whole without a content-length goes on with its length as one (O13).
   msized : (prev now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (x : Act) (p : Ph)
-    → coming g w ≡ false → too_big g w ≡ false → Pm site g prev (r, (sized g w, n) ∷ q) now x p → Pm site g prev (r, (w, n) ∷ q) now x p
+    → coming g w ≡ false → too_big g w ≡ false → Pm site who g prev (r, (sized g w, n) ∷ q) now x p → Pm site who g prev (r, (w, n) ∷ q) now x p
   -- Or PHP: a new connection to the socket its site names, at most four at once (D28).
   mgo : (prev m1 m2 now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (f : ℕ) (x : Note)
-    → Settled2 site w prev m1 inf e → e.0 ≡ 1 → length r < 4 → known g w ≡ true
+    → Settled2 site who w prev m1 inf e → e.0 ≡ 1 → length r < 4 → known g w ≡ true
     → (it : Socket m1 m2) → it.call.result ≡ pos f → 3 ≤ f → Dial f e.3 m2 now
-    → Pm site g prev (r, (w, n) ∷ q) now qnote (r ++ [ (w.0, (f, false, e.4), [], false, x) ], q)
+    → Pm site who g prev (r, (w, n) ∷ q) now qnote (r ++ [ (w.0, (f, false, e.4), [], false, x) ], q)
 
 -- One step of a request at PHP as the code gives it: what goes to the client, the serve state, the request.
 abbrev pub Hone : List Exchange → C → Hup → List Exchange → List ℕ → C → Hup → Type 0
@@ -669,16 +670,16 @@ one_of (Some a) = [ a ]
 
 -- One step on the first of those that wait, with those at PHP before it untouched: what goes to the client, the
 -- serve state, the request at PHP it became, and itself when it waits on.
-abbrev pub Placed : Site → List Exchange → C → Hold → Bool → List Exchange → List ℕ → C → Option Hup → Option Hold → Type 0
-Placed site a g h room now o g2 u k = (r : List Hup) (q : List Hold) → ((room ≡ true) → length r < 4)
-  → (x : Act) × Pm site g a (r, h ∷ q) now x (r ++ one_of u, q ++ one_of k) × (o ≡ (act g [] x).0) × (g2 ≡ (act g [] x).1)
+abbrev pub Placed : Site → List ℕ → List Exchange → C → Hold → Bool → List Exchange → List ℕ → C → Option Hup → Option Hold → Type 0
+Placed site who a g h room now o g2 u k = (r : List Hup) (q : List Hold) → ((room ≡ true) → length r < 4)
+  → (x : Act) × Pm site who g a (r, h ∷ q) now x (r ++ one_of u, q ++ one_of k) × (o ≡ (act g [] x).0) × (g2 ≡ (act g [] x).1)
 
 -- Such steps in a row, from (g0, p0) on, and what they gave the client.
-pub data Pms (site : Site) (a : List Exchange) (g0 : C) (p0 : Ph) : List Exchange → List ℕ → C → Ph → Type 0 where
-  mnil : Pms site a g0 p0 a [] g0 p0
+pub data Pms (site : Site) (who : List ℕ) (a : List Exchange) (g0 : C) (p0 : Ph) : List Exchange → List ℕ → C → Ph → Type 0 where
+  mnil : Pms site who a g0 p0 a [] g0 p0
   mthen : (prev now : List Exchange) (o : List ℕ) (g : C) (p p2 : Ph) (x : Act)
-    → Pms site a g0 p0 prev o g p → g.0.0 ≢ 3 → Pm site g prev p now x p2
-    → Pms site a g0 p0 now (o ++ (act g [] x).0) (act g [] x).1 p2
+    → Pms site who a g0 p0 prev o g p → g.0.0 ≢ 3 → Pm site who g prev p now x p2
+    → Pms site who a g0 p0 now (o ++ (act g [] x).0) (act g [] x).1 p2
 
 -- Why an HTTP/2 connection may end with close_notify (RFC 9113 5.4.1, 6.8): while the serve layer
 -- is open, at any time (the client gone or broken, the deadline before the preface); once it has
@@ -688,28 +689,32 @@ pub data Quit2 : C → ℕ → List ℕ → Type 0 where
   q_sent : (g : C) (ss : ℕ) (out : List ℕ) → out ≡ [] → Quit2 g ss out
   q_spent : (g : C) (ss : ℕ) (out : List ℕ) → seq_cap ≤ ss → Quit2 g ss out
 
+-- A connection: its descriptor, and the bytes of its client's address that accept4 gave with it.
+abbrev pub Fd : Type 0
+Fd = ℕ × List ℕ
+
 -- One step: a system call, or a decision on what the client sent.
-pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchange → Phase → List ℕ → List Exchange → Phase → List ℕ → Type 0 where
+pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchange → Phase → List ℕ → List Exchange → Phase → List ℕ → Type 0 where
   random : (prev next : List Exchange) (rr : List ℕ)
     → (it : Appends (syscall "getrandom" [ 64,0 ] []) prev next) → it.call.result ≡ pos 64
     → length rr ≡ 64 → take (length (get_or it.call.received 0 [])) rr ≡ get_or it.call.received 0 []
     → Move chain d site fd prev fresh [] next (reading (hello rr)) []
   more : (prev next : List Exchange) (st : Stage) (ib : List ℕ)
     → ready ib ≡ false → fits ib ≡ true
-    → (r : Reads fd 4096 prev next) → 0 < count_of r.call
+    → (r : Reads fd.0 4096 prev next) → 0 < count_of r.call
     → Move chain d site fd prev (reading st) ib next (reading st) (ib ++ bytes_read r.call)
   -- The socket does not block: a read may find nothing yet (EAGAIN).
   again : (prev next : List Exchange) (st : Stage) (ib : List ℕ)
     → ready ib ≡ false → fits ib ≡ true
-    → (r : Reads fd 4096 prev next) → r.call.result ≡ negsuc 10
+    → (r : Reads fd.0 4096 prev next) → r.call.result ≡ negsuc 10
     → Move chain d site fd prev (reading st) ib next (reading st) ib
   -- The client closed its side, or the read failed: no bytes (RFC 9112 9.8).
   hangup : (prev next : List Exchange) (st : Stage) (ib : List ℕ)
     → ready ib ≡ false → fits ib ≡ true
-    → (r : Reads fd 4096 prev next) → count_of r.call ≡ 0
+    → (r : Reads fd.0 4096 prev next) → count_of r.call ≡ 0
     → Move chain d site fd prev (reading st) ib next (reading st) ib
   sent : (prev next : List Exchange) (st : Stage) (left ib : List ℕ)
-    → (w : Writes fd left prev next)
+    → (w : Writes fd.0 left prev next)
     → Move chain d site fd prev (writing st left) ib next (writing st (drop (count_of w.call) left)) ib
   -- ServerHello, change_cipher_spec and the encrypted flight, for the first record (4.1.3, D.4).
   replied : (now : List Exchange) (rr ib out t4 kp : List ℕ) (t i : ℕ)
@@ -758,6 +763,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
   -- (no site, or a request the site does not answer).
   answered : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ)
     → full head ≡ true → Ticked prev now t → (site.0 ≡ 0) ⊎ (site_req (cview site rec) head ≡ None)
+    → for_php site (cview site rec) head ≡ false
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (served (cview site rec) t head) (keep (cview site rec) head) pend no_src) []) ib
   -- A site's reply: the lookup beneath the root after the clock reading, then the head (D6).
   fanswered : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (r : Req) (inf : Info)
@@ -784,7 +790,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
     → Move chain d site fd now (writing (rep rec c s cs ss [] false pend src) []) ib now (writing bye (ap_alert s ss)) ib
   -- What the client sends after close_notify is read and dropped (REDIRECTS-PLAN.md O11).
   deafened : (prev next : List Exchange) (ib : List ℕ)
-    → Reads fd 4096 prev next → Move chain d site fd prev (writing bye []) ib next (writing bye []) ib
+    → Reads fd.0 4096 prev next → Move chain d site fd prev (writing bye []) ib next (writing bye []) ib
   kept : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (pend ib : List ℕ) (src : Src)
     → src.2 ≡ 0
     → Move chain d site fd now (writing (rep rec c s cs ss [] true pend src) []) ib now (reading (req rec c s cs ss [] pend)) ib
@@ -811,40 +817,40 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
     → Move chain d site fd prev (reading (sink rec c s cs ss bs buf)) ib now (writing (rep rec c s cs ss (sink_out t bs) false [] no_src) []) ib
   sinknotify : {rec : List ℕ} (now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (bs : Bs) (buf ib ib2 : List ℕ)
     → Move chain d site fd now (reading (sink rec c s cs ss bs buf)) ib now (writing bye (ap_alert s ss)) ib2
-  -- A redirect of the request's site (REDIRECTS-PLAN.md R7): the clock is the only call.
+  -- A redirect of the request's site (REDIRECTS-PLAN.md R7), or 403 (ACCESS-PLAN.md A5): the clock is the only call.
   pmoved : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (b : Brief) (m : ℕ × List ℕ)
-    → full head ≡ true → Briefed site rec head b → moves site b ≡ Some m → Ticked prev now t
+    → full head ≡ true → Briefed site rec head b → early site fd.1 b ≡ Some m → Ticked prev now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib
-        now (writing (rep rec c s cs ss (moved_reply t (not (stays b)) (head_m b.0) m.0 m.1) (stays b) pend no_src) []) ib
+        now (writing (rep rec c s cs ss (early_reply t (not (stays b)) (head_m b.0) m.0 m.1) (stays b) pend no_src) []) ib
   -- A request to a site with PHP (PHP-PLAN.md D7): after its lookups, a file as in fanswered,
   pfile : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (r : Req) (inf : Info) (e : Dec)
-    → full head ≡ true → Settled site rec head pend prev mid inf e → e.0 ≡ 0 → site_req (cview site rec) head ≡ Some r → Ticked mid now t
+    → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 0 → site_req (cview site rec) head ≡ Some r → Ticked mid now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib
         now (writing (rep rec c s cs ss (fhead site t (at_path e.3 r) inf).0 (fhead site t (at_path e.3 r) inf).3 pend (fsrc site (at_path e.3 r) inf t)) []) ib
   -- or the http crate's reply (405),
   pserved : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (inf : Info) (e : Dec)
-    → full head ≡ true → Settled site rec head pend prev mid inf e → e.0 ≡ 2 → site_req (cview site rec) head ≡ None → Ticked mid now t
+    → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 2 → site_req (cview site rec) head ≡ None → Ticked mid now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (served (cview site rec) t head) (keep (cview site rec) head) pend no_src) []) ib
   -- or the server's own (404, 403, 500, 411, 413),
   pown : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (inf : Info) (e : Dec)
-    → full head ≡ true → Settled site rec head pend prev mid inf e → e.0 ≡ 3 → Ticked mid now t
+    → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 3 → Ticked mid now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (own_reply t (not e.2.0) e.2.1 e.1) e.2.0 pend no_src) []) ib
   -- or 502 when no socket could be made, 503 when it waited too long for its turn (D28); 500 for a decision
   -- that is none of these.
   pdown : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (b : Brief) (k : ℕ)
-    → full head ≡ true → Mine site rec head b
-    → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled site rec head pend prev m1 inf e × Socket m1 mid)
-      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled site rec head pend prev mid inf e)
+    → full head ≡ true → Mine site fd.1 rec head b
+    → ((k ≡ 503) × (mid ≡ prev)) ⊎ ((k ≡ 502) × (m1 : List Exchange) × (inf : Info) × (e : Dec) × Settled site fd.1 rec head pend prev m1 inf e × Socket m1 mid)
+      ⊎ ((k ≡ 500) × (inf : Info) × (e : Dec) × Settled site fd.1 rec head pend prev mid inf e)
     → Ticked mid now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (writing (rep rec c s cs ss (own_reply t true (head_m b.0) k) false pend no_src) []) ib
   -- Or it needs PHP, which has no place for it: it waits as it is.
   pwait : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (inf : Info) (e : Dec)
-    → full head ≡ true → Settled site rec head pend prev now inf e → e.0 ≡ 1
+    → full head ≡ true → Settled site fd.1 rec head pend prev now inf e → e.0 ≡ 1
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (reading (req rec c s cs ss head pend)) ib
   -- Or PHP: a new connection to the socket its site names. What came after the head belongs to its
   -- content, or waits when the connection stays open.
   pgo : {rec : List ℕ} (prev m1 m2 now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (inf : Info) (e : Dec) (f : ℕ)
-    → full head ≡ true → Settled site rec head pend prev m1 inf e → e.0 ≡ 1
+    → full head ≡ true → Settled site fd.1 rec head pend prev m1 inf e → e.0 ≡ 1
     → (it : Socket m1 m2) → it.call.result ≡ pos f → 3 ≤ f → Dial f e.3 m2 now
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib now (reading (php rec c s cs ss [] e.2.0 (cond e.2.0 pend []) (f, false, e.4))) ib
   pact : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (out out2 : List ℕ) (k : Bool) (pend ib : List ℕ) (f : ℕ) (hd hd2 : Bool) (u u2 : Slot) (ts : List ℕ)
@@ -909,7 +915,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
   -- A site's request over HTTP/2 (D7): the lookup beneath the root after the clock reading, then the
   -- reply as the serve layer gives it.
   h2filed : {ph : Ph} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t : ℕ) (w : Wq) (inf : Info)
-    → g.0.0 ≢ 3 → site.0 ≢ 0 → (next_want g).0 ≡ Some w → Ticked prev mid t
+    → g.0.0 ≢ 3 → site.0 ≢ 0 → (next_want g).0 ≡ Some w → ((b : Brief) → Briefed2 site w b → ⊥) → Ticked prev mid t
     → Probe (hway site w.4 w.1).0 (hway site w.4 w.1).1 mid now inf
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out ph)) ib
         now (reading (h2s c s cs ss (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).1 buf
@@ -926,7 +932,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
         now (reading (h2s c s cs ss (took2 g t w k).1 buf (out ++ (took2 g t w k).0) ph)) ib
   -- One step of its requests for PHP (Pm).
   h2php : (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (p p2 : Ph) (a : Act)
-    → g.0.0 ≢ 3 → Pm site g prev p now a p2
+    → g.0.0 ≢ 3 → Pm site fd.1 g prev p now a p2
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out p)) ib
         now (reading (h2s c s cs ss (act g buf a).1 (act g buf a).2 (out ++ (act g buf a).0) p2)) ib
   -- Every end of an HTTP/2 connection starts with close_notify (RFC 8446 6.1), for a reason above.
@@ -935,7 +941,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) : List Exchan
     → Move chain d site fd now (reading (h2s c s cs ss g buf out ph)) ib now (writing (h2bye (fds ph.0)) (ap_alert s ss)) ib2
   -- A write that took nothing ends the connection with no close_notify, its connections to PHP-FPM closed first.
   h2cut : {ph : Ph} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out wb ib : List ℕ)
-    → (w : Writes fd wb prev now) → count_of w.call ≡ 0
+    → (w : Writes fd.0 wb prev now) → count_of w.call ≡ 0
     → Move chain d site fd prev (writing (h2s c s cs ss g buf out ph) wb) ib now (writing (h2bye (fds ph.0)) []) ib
   -- Each connection to PHP-FPM is closed before the connection ends.
   h2hung : (prev now : List Exchange) (f : ℕ) (fs left ib : List ℕ) → FClose f prev now
@@ -1007,7 +1013,7 @@ Calm tag c s cs head ib wb K ok = (eqb tag 0 ≡ true) ⊎ (Sound tag c s cs hea
 
 
 -- Steps from one state to another.
-pub data Seg (chain : Chains) (d : Keys) (site : Site) (fd : ℕ) (a : List Exchange) (ph : Phase) (ib : List ℕ)
+pub data Seg (chain : Chains) (d : Keys) (site : Site) (fd : Fd) (a : List Exchange) (ph : Phase) (ib : List ℕ)
     : List Exchange → Phase → List ℕ → Type 0 where
   stay : Seg chain d site fd a ph ib a ph ib
   step : (b c : List Exchange) (ph1 ph2 : Phase) (ib1 ib2 : List ℕ)
@@ -1047,50 +1053,52 @@ Looking site b a now = (m : List Exchange) × (ks : List ℕ) × (inf : Info) ×
     × ((now ≡ m) ⊎ ((w : ℕ × Option (List ℕ × List ℕ × Bool)) × (asks site b ks ≡ Some w) × ProbePart w.0 w.1 m now))
 
 -- Inside a step of several calls: the lookups of a request, or the socket for it.
-abbrev pub Amid : Site → List Exchange → List Exchange → Type 0
-Amid site prev now = (w : Wq) × (b : Brief) × Mine2 site w b
+abbrev pub Amid : Site → List ℕ → List Exchange → List Exchange → Type 0
+Amid site who prev now = (w : Wq) × (b : Brief) × Mine2 site who w b
   × Asking site b prev now
 
-abbrev pub PlacedPart : Site → List Exchange → C → Hold → Bool → List Exchange → Type 0
-PlacedPart site a g h room now = (now ≡ a) ⊎ Amid site a now ⊎ ((r : List Hup) (q : List Hold) → ((room ≡ true) → length r < 4) → (x : Act) × (p : Ph) × Pm site g a (r, h ∷ q) now x p)
+abbrev pub PlacedPart : Site → List ℕ → List Exchange → C → Hold → Bool → List Exchange → Type 0
+PlacedPart site who a g h room now = (now ≡ a) ⊎ Amid site who a now ⊎ ((r : List Hup) (q : List Hold) → ((room ≡ true) → length r < 4) → (x : Act) × (p : Ph) × Pm site who g a (r, h ∷ q) now x p)
 
-abbrev pub PmsPart : Site → List Exchange → C → Ph → List Exchange → Type 0
-PmsPart site a g0 p0 now = ((o : List ℕ) × (g : C) × (p : Ph) × Pms site a g0 p0 now o g p)
-  ⊎ ((prev : List Exchange) × (o : List ℕ) × (g : C) × (p : Ph) × Pms site a g0 p0 prev o g p × (g.0.0 ≢ 3) × Amid site prev now)
+abbrev pub PmsPart : Site → List ℕ → List Exchange → C → Ph → List Exchange → Type 0
+PmsPart site who a g0 p0 now = ((o : List ℕ) × (g : C) × (p : Ph) × Pms site who a g0 p0 now o g p)
+  ⊎ ((prev : List Exchange) × (o : List ℕ) × (g : C) × (p : Ph) × Pms site who a g0 p0 prev o g p × (g.0.0 ≢ 3) × Amid site who prev now)
 
-unfoldable pub RMid : Site → Stage → List Exchange → List Exchange → Type 0
-RMid site (hello rr) prev now = (true ≡ false)
-RMid site (flight rr rec t4) prev now = (true ≡ false)
-RMid site (fin rr rec t4 x) prev now = (true ≡ false)
-RMid site (req rec c s cs ss head pend) prev now = ((r : Req) × (t : ℕ) × (full head ≡ true) × (site.0 ≢ 0) × (site_req (cview site rec) head ≡ Some r)
+unfoldable pub RMid : Site → List ℕ → Stage → List Exchange → List Exchange → Type 0
+RMid site who (hello rr) prev now = (true ≡ false)
+RMid site who (flight rr rec t4) prev now = (true ≡ false)
+RMid site who (fin rr rec t4 x) prev now = (true ≡ false)
+RMid site who (req rec c s cs ss head pend) prev now = ((r : Req) × (t : ℕ) × (full head ≡ true) × (site.0 ≢ 0) × (site_req (cview site rec) head ≡ Some r)
+    × (for_php site (cview site rec) head ≡ false)
     × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (sway site r.4 r.0).0 (sway site r.4 r.0).1 mid now)))
-    ⊎ ((b : Brief) × (full head ≡ true) × Mine site rec head b × Asking site b prev now)
-RMid site (rep rec c s cs ss rest k pend src) prev now = (true ≡ false)
-RMid site (sink rec c s cs ss bs buf) prev now = (true ≡ false)
-RMid site (php rec c s cs ss out k pend up) prev now = (t : ℕ) × Ticked prev now t
-RMid site bye prev now = (true ≡ false)
-RMid site (h2s c s cs ss g buf out p) prev now = (g.0.0 ≢ 3)
+    ⊎ ((b : Brief) × (full head ≡ true) × Mine site who rec head b × Asking site b prev now)
+RMid site who (rep rec c s cs ss rest k pend src) prev now = (true ≡ false)
+RMid site who (sink rec c s cs ss bs buf) prev now = (true ≡ false)
+RMid site who (php rec c s cs ss out k pend up) prev now = (t : ℕ) × Ticked prev now t
+RMid site who bye prev now = (true ≡ false)
+RMid site who (h2s c s cs ss g buf out p) prev now = (g.0.0 ≢ 3)
     × (((w : Wq) × (t : ℕ) × (site.0 ≢ 0) × ((next_want g).0 ≡ Some w)
+        × ((b : Brief) → Briefed2 site w b → ⊥)
         × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (hway site w.4 w.1).0 (hway site w.4 w.1).1 mid now)))
       ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × PiecePart site p.1 prev now)
-      ⊎ Amid site prev now)
-RMid site (h2bye fs) prev now = (true ≡ false)
+      ⊎ Amid site who prev now)
+RMid site who (h2bye fs) prev now = (true ≡ false)
 
-unfoldable pub Midway : Site → Phase → List Exchange → List Exchange → Type 0
-Midway site fresh prev now = (true ≡ false)
-Midway site (reading st) prev now = RMid site st prev now
-Midway site (writing st left) prev now = (left ≡ []) × WMid site st prev now
+unfoldable pub Midway : Site → List ℕ → Phase → List Exchange → List Exchange → Type 0
+Midway site who fresh prev now = (true ≡ false)
+Midway site who (reading st) prev now = RMid site who st prev now
+Midway site who (writing st left) prev now = (left ≡ []) × WMid site st prev now
 
 -- One such read, or none.
 abbrev pub Dumped : ℕ → List Exchange → List Exchange → Type 0
 Dumped fd a now = (now ≡ a) ⊎ Reads fd 4096 a now
 
 -- Where a connection may be: in some state, just after a call that state allows, or partway through a move.
-abbrev pub Stopped : Chains → Keys → Site → ℕ → List Exchange → Phase → List ℕ → List Exchange → Type 0
+abbrev pub Stopped : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → List Exchange → Type 0
 Stopped chain d site fd a ph ib now =
   ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2)
-  ⊎ (((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd ph2 ib2 prev now)
-    ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Midway site ph2 prev now))
+  ⊎ (((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd.0 ph2 ib2 prev now)
+    ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Midway site fd.1 ph2 prev now))
 
 -- ---- Graceful close (RFC 9112 9.8) ----
 
@@ -1148,12 +1156,12 @@ bare (writing st left) = false
 -- or right after a write that failed. So a connection with keys ends after close_notify,
 -- unless a write failed or the record numbers ran out; and never while its
 -- connection to PHP-FPM is open.
-abbrev pub Shut : Chains → Keys → Site → ℕ → List Exchange → Phase → List ℕ → List Exchange → Type 0
+abbrev pub Shut : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → List Exchange → Type 0
 Shut chain d site fd a ph ib now =
   ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2 × (closable ph2 ≡ true))
-  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd ph2 ib2 prev now × (bare ph2 ≡ true))
+  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd.0 ph2 ib2 prev now × (bare ph2 ≡ true))
   ⊎ ((prev : List Exchange) × (st : Stage) × (left ib2 : List ℕ) × Seg chain d site fd a ph ib prev (writing st left) ib2
-    × (w : Writes fd left prev now) × (count_of w.call ≡ 0) × (at_php st ≡ false))
+    × (w : Writes fd.0 left prev now) × (count_of w.call ≡ 0) × (at_php st ≡ false))
 
 -- With connections to PHP-FPM that nothing closes before the end.
 abbrev pub loose : Stage → Bool
@@ -1169,7 +1177,7 @@ loose (h2bye fs) = not (none_of fs)
 loose (h2s c s cs ss g buf out p) = false
 
 -- A connection whose last write took nothing may end there; over HTTP/2 its connections to PHP-FPM are closed first.
-abbrev pub Broke : Chains → Keys → Site → ℕ → List Exchange → Phase → List ℕ → List Exchange → List ℕ → Stage → Type 0
+abbrev pub Broke : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → List Exchange → List ℕ → Stage → Type 0
 Broke chain d site fd a ph ib now ib2 (hello rr) = Shut chain d site fd a ph ib now
 Broke chain d site fd a ph ib now ib2 (flight rr rec t4) = Shut chain d site fd a ph ib now
 Broke chain d site fd a ph ib now ib2 (fin rr rec t4 x) = Shut chain d site fd a ph ib now
@@ -1182,13 +1190,13 @@ Broke chain d site fd a ph ib now ib2 (h2bye fs) = Shut chain d site fd a ph ib 
 Broke chain d site fd a ph ib now ib2 (h2s c s cs ss g buf out p) = Seg chain d site fd a ph ib now (writing (h2bye (fds p.0)) []) ib2
 
 -- As Stepped below; a connection that waits for the socket with a request at PHP may not end there.
-abbrev pub Moved : Chains → Keys → Site → ℕ → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
+abbrev pub Moved : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
 Moved chain d site fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d site fd a ph ib now)
   (cond (eqb r 3) (Seg chain d site fd a ph ib now (writing st wb) ib2) (Seg chain d site fd a ph ib now (reading st) ib2))
 
 -- One step of the code on a connection: 0 when it ended; 3 when the socket took nothing of the record
 -- being written (wb is what is left; the connection may wait there, or end); else reading at st.
-abbrev pub Stepped : Chains → Keys → Site → ℕ → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
+abbrev pub Stepped : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
 Stepped chain d site fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d site fd a ph ib now)
   (cond (eqb r 3) (Seg chain d site fd a ph ib now (writing st wb) ib2 × Broke chain d site fd a ph ib now ib2 st) (Seg chain d site fd a ph ib now (reading st) ib2))
 
@@ -1520,16 +1528,16 @@ Accepted s fd who prev now = (mid : List Exchange)
 -- A slot of the connection table.
 pub data Live : Type 0 where
   free : Live
-  live : ℕ → Phase → List ℕ → Live
+  live : Fd → Phase → List ℕ → Live
 
 -- No live connection holds this descriptor.
 abbrev pub Unheld : ℕ → List Live → Type 0
-Unheld fd w = (j : ℕ) (ph : Phase) (ib : List ℕ) → ¬ (get_or w j free ≡ live fd ph ib)
+Unheld fd w = (j : ℕ) (who : List ℕ) (ph : Phase) (ib : List ℕ) → ¬ (get_or w j free ≡ live (fd, who) ph ib)
 
-abbrev pub slot_of : ℕ → ℕ → Stage → List ℕ → Live
+abbrev pub slot_of : ℕ → Fd → Stage → List ℕ → Live
 slot_of tag fd st ib = cond (eqb tag 0) free (live fd (reading st) ib)
 
-abbrev pub model : ℕ → ℕ → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Bs → Up → Ph → List ℕ → List ℕ → Live
+abbrev pub model : ℕ → Fd → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Bs → Up → Ph → List ℕ → List ℕ → Live
 model tag fd x rr rec t4 c s cs ss head pend g src bs up ph ib wb = cond (eqb tag 0) free (live fd (phase_of tag x rr rec t4 c s cs ss head pend g src bs up ph wb) ib)
 
 -- A property of every item of a list.
@@ -1549,13 +1557,13 @@ abbrev pub Turn : Chains → Keys → Site → Live → List Exchange → Live �
 Turn chain d site free a l2 now = (l2 ≡ free) × (now ≡ a)
 Turn chain d site (live fd ph ib) a l2 now =
   ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2 × (l2 ≡ live fd ph2 ib2))
-  ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ended fd sent now × (l2 ≡ free))
+  ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ended fd.0 sent now × (l2 ≡ free))
 
 -- The same, at any call on the way.
 abbrev pub TurnPart : Chains → Keys → Site → Live → List Exchange → List Exchange → Type 0
 TurnPart chain d site free a now = now ≡ a
 TurnPart chain d site (live fd ph ib) a now =
-  Stopped chain d site fd a ph ib now ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ending fd sent now)
+  Stopped chain d site fd a ph ib now ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ending fd.0 sent now)
 
 abbrev pub slots : ℕ
 slots = 256
@@ -1623,14 +1631,14 @@ pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live
   joined : {p : List (List ℕ)} {who : List ℕ} (w : List Live) (i fd : ℕ) (prev mid now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ free → i < length w → (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Unheld fd w → fd ≢ ep → Accepted s fd who prev mid
     → (it : Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now) → it.call.result ≡ pos 0
-    → Step chain d site s ep w p prev (set w i (live fd fresh [])) (set p i who) now
+    → Step chain d site s ep w p prev (set w i (live (fd, who) fresh [])) (set p i who) now
   -- Or it is closed at once: no free slot, too many from its address, or epoll refused it.
   ejected : {p : List (List ℕ)} {who : List ℕ} (w : List Live) (fd : ℕ) (prev mid added now : List Exchange)
     → Unheld fd w → fd ≢ ep → Accepted s fd who prev mid
     → ((mid ≡ added) ⊎ ((ev : List ℕ) × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid added))
     → Appends (syscall "close" [ fd ] []) added now
     → Step chain d site s ep w p prev w p now
-  moved : {p : List (List ℕ)} (w : List Live) (i fd : ℕ) (ph ph2 : Phase) (ib ib2 : List ℕ) (prev now : List Exchange)
+  moved : {p : List (List ℕ)} (w : List Live) (i : ℕ) (fd : Fd) (ph ph2 : Phase) (ib ib2 : List ℕ) (prev now : List Exchange)
     → get_or w i free ≡ live fd ph ib
     → Seg chain d site fd prev ph ib now ph2 ib2
     → Step chain d site s ep w p prev (set w i (live fd ph2 ib2)) p now
@@ -1638,19 +1646,19 @@ pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live
   watched : {p : List (List ℕ)} (w : List Live) (fd : ℕ) (prev now : List Exchange) (ev : List ℕ)
     → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
   -- epoll watches a slot's connection to PHP-FPM.
-  enrolled : {p : List (List ℕ)} {rec ck sk : List ℕ} {cs ss : ℕ} {out pend ib : List ℕ} {k : Bool} {up : Up} (w : List Live) (i fd : ℕ) (prev now : List Exchange) (ev : List ℕ)
+  enrolled : {p : List (List ℕ)} {rec ck sk : List ℕ} {cs ss : ℕ} {out pend ib : List ℕ} {k : Bool} {up : Up} (w : List Live) (i : ℕ) (fd : Fd) (prev now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ live fd (reading (php rec ck sk cs ss out k pend up)) ib
     → Appends (syscall "epoll_ctl_add" [ ep,1,up.0,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
   -- And one of an HTTP/2 connection's.
-  enlisted : {p : List (List ℕ)} {ph : Phase} {ib : List ℕ} (w : List Live) (i fd f : ℕ) (prev now : List Exchange) (ev : List ℕ)
+  enlisted : {p : List (List ℕ)} {ph : Phase} {ib : List ℕ} (w : List Live) (i : ℕ) (fd : Fd) (f : ℕ) (prev now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ live fd ph ib → has_fd f (links2 ph) ≡ true
     → Appends (syscall "epoll_ctl_add" [ ep,1,f,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
   -- A connection ends where it may (Shut): shut the write side, then close. The address q beside a free slot means nothing.
-  dropped : {p : List (List ℕ)} (q : List ℕ) (w : List Live) (i fd : ℕ) (ph : Phase) (ib : List ℕ) (prev sent shut now : List Exchange)
+  dropped : {p : List (List ℕ)} (q : List ℕ) (w : List Live) (i : ℕ) (fd : Fd) (ph : Phase) (ib : List ℕ) (prev sent shut now : List Exchange)
     → get_or w i free ≡ live fd ph ib
     → Shut chain d site fd prev ph ib sent
-    → Appends (syscall "shutdown" [ fd,1 ] []) sent shut
-    → Appends (syscall "close" [ fd ] []) shut now
+    → Appends (syscall "shutdown" [ fd.0,1 ] []) sent shut
+    → Appends (syscall "close" [ fd.0 ] []) shut now
     → Step chain d site s ep w p prev (set w i free) (set p i q) now
 
 pub data Run (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) (w0 : List Live) (p0 : List (List ℕ)) (a : List Exchange) : List Live → List (List ℕ) → List Exchange → Type 0 where
@@ -1662,9 +1670,9 @@ pub data Run (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) (w0 : List L
 abbrev pub Partway : Chains → Keys → Site → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
 Partway chain d site s ep w prev now =
   (prev ≡ now)
-  ⊎ ((i fd : ℕ) × (ph : Phase) × (ib : List ℕ) × (get_or w i free ≡ live fd ph ib) × Stopped chain d site fd prev ph ib now)
-  ⊎ ((i fd : ℕ) × (ph : Phase) × (ib : List ℕ) × (sent : List Exchange) × (get_or w i free ≡ live fd ph ib)
-    × Shut chain d site fd prev ph ib sent × Appends (syscall "shutdown" [ fd,1 ] []) sent now)
+  ⊎ ((i : ℕ) × (fd : Fd) × (ph : Phase) × (ib : List ℕ) × (get_or w i free ≡ live fd ph ib) × Stopped chain d site fd prev ph ib now)
+  ⊎ ((i : ℕ) × (fd : Fd) × (ph : Phase) × (ib : List ℕ) × (sent : List Exchange) × (get_or w i free ≡ live fd ph ib)
+    × Shut chain d site fd prev ph ib sent × Appends (syscall "shutdown" [ fd.0,1 ] []) sent now)
   ⊎ ((fd : ℕ) × (who : List ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd who prev mid
     × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
   ⊎ ((fd : ℕ) × (who : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd who prev now)
@@ -1725,7 +1733,7 @@ cut h (x ∷ xs) = cond (full (h ++ [ x ])) ((h ++ [ x ]) ∷ (cut [] xs).0, (cu
 
 
 -- What a step opened from the client's records.
-unfoldable pub took : {chain : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+unfoldable pub took : {chain : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
     → Move chain d site fd a p i b p2 i2 → List ℕ
 took (random _ _ _ _ _ _ _) = []
 took (more _ _ _ _ _ _ _ _) = []
@@ -1742,7 +1750,7 @@ took (opened _ _ _ _ _ _ _ m _ _ _ _) = m
 took (fed _ _ _ _ _ _ _ _ _ _) = []
 took (continued _ _ _ _ _ _ _ _ _ _ _) = []
 took (resumed _ _ _ _ _ _ _ _) = []
-took (answered _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (answered _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (chunk _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1778,7 +1786,7 @@ took (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2back _ _ _ _ _ _ _ _ _) = []
 took (h2idle _ _ _ _ _ _ _ _ _) = []
-took (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1787,7 +1795,7 @@ took (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2hung _ _ _ _ _ _ _) = []
 
 -- What a step put in the server's records as a response (not the 100, not close_notify).
-unfoldable pub gave : {chain : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+unfoldable pub gave : {chain : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
     → Move chain d site fd a p i b p2 i2 → List ℕ
 gave (random _ _ _ _ _ _ _) = []
 gave (more _ _ _ _ _ _ _ _) = []
@@ -1804,7 +1812,7 @@ gave (opened _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (fed _ _ _ _ _ _ _ _ _ _) = []
 gave (continued _ _ _ _ _ _ _ _ _ _ _) = []
 gave (resumed _ _ _ _ _ _ _ _) = []
-gave (answered _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (answered _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (chunk _ _ _ _ _ rest _ _ _ _ _ _) = take 16384 rest
 gave (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1840,7 +1848,7 @@ gave (h2fed _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2sent _ _ _ _ _ _ _ out _ _ _) = take 16384 out
 gave (h2back _ _ _ _ _ _ _ _ _) = []
 gave (h2idle _ _ _ _ _ _ _ _ _) = []
-gave (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1849,7 +1857,7 @@ gave (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2hung _ _ _ _ _ _ _) = []
 
 -- The clock reading a step took, if any.
-unfoldable pub tick : {chain : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+unfoldable pub tick : {chain : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
     → Move chain d site fd a p i b p2 i2 → List ℕ
 tick (random _ _ _ _ _ _ _) = []
 tick (more _ _ _ _ _ _ _ _) = []
@@ -1866,7 +1874,7 @@ tick (opened _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (fed _ _ _ _ _ _ _ _ _ _) = []
 tick (continued _ _ _ _ _ _ _ _ _ _ _) = []
 tick (resumed _ _ _ _ _ _ _ _) = []
-tick (answered _ _ _ _ _ _ _ _ _ t _ _ _) = [ t ]
+tick (answered _ _ _ _ _ _ _ _ _ t _ _ _ _) = [ t ]
 tick (fanswered _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _ _) = [ t ]
 tick (chunk _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1902,7 +1910,7 @@ tick (h2fed _ _ _ _ _ _ _ _ _ _ t _ _) = [ t ]
 tick (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2back _ _ _ _ _ _ _ _ _) = []
 tick (h2idle _ _ _ _ _ _ _ _ _) = []
-tick (h2filed _ _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _) = [ t ]
+tick (h2filed _ _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _ _) = [ t ]
 tick (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2took _ _ _ _ _ _ _ _ _ _ t _ _ _ _) = [ t ]
 tick (h2php _ _ _ _ _ _ _ _ _ _ _ _ a _ _) = clocks (a ∷ [])
@@ -1911,17 +1919,17 @@ tick (h2cut _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2hung _ _ _ _ _ _ _) = []
 
 -- All the client's request bytes a run of steps opened, and all the response bytes it sent.
-unfoldable pub heard : {chain : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+unfoldable pub heard : {chain : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
     → Seg chain d site fd a p i b p2 i2 → List ℕ
 heard stay = []
 heard (step _ _ _ _ _ _ g m) = heard g ++ took m
 
-unfoldable pub ticks : {chain : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+unfoldable pub ticks : {chain : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
     → Seg chain d site fd a p i b p2 i2 → List ℕ
 ticks stay = []
 ticks (step _ _ _ _ _ _ g m) = ticks g ++ tick m
 
-unfoldable pub said : {chain : Chains} {d : Keys} {site : Site} {fd : ℕ} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
+unfoldable pub said : {chain : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p2 : Phase} {i2 : List ℕ}
     → Seg chain d site fd a p i b p2 i2 → List ℕ
 said stay = []
 said (step _ _ _ _ _ _ g m) = said g ++ gave m
@@ -1944,45 +1952,45 @@ owed fresh = []
 owed (reading st) = owed_s st
 owed (writing st left) = owed_s st
 
--- Request h goes where e says, for some lookups of its files (PHP-PLAN.md D7, D8).
-abbrev pub To : Site → List ℕ → List ℕ → Dec → Type 0
-To site rec h e = (b : Brief) × (peer loc ks pend : List ℕ) × Mine site rec h b × (asks site b ks ≡ None) × (e ≡ goes site rec h peer loc b ks pend)
+-- Request h of the client at who goes where e says, for some lookups of its files (PHP-PLAN.md D7, D8).
+abbrev pub To : Site → List ℕ → List ℕ → List ℕ → Dec → Type 0
+To site who rec h e = (b : Brief) × (loc ks pend : List ℕ) × Mine site who rec h b × (asks site b ks ≡ None) × (e ≡ goes site rec h who loc b ks pend)
 
 -- With PHP or redirects: the http crate's reply (405), the server's own (404, 403, 500, 411, 413; 502, 503, 504), or
 -- PHP's (D19 to D24), begun from the state its head gave; or the redirect its site has for it (REDIRECTS-PLAN.md R7),
--- and then no other.
-abbrev pub PhpAns : Site → List ℕ → ℕ → List ℕ → List ℕ → Type 0
-PhpAns site rec t h a = ((e : Dec) × To site rec h e × (((e.0 ≡ 2) × (a ≡ served (cview site rec) t h)) ⊎ ((e.0 ≡ 3) × (a ≡ own_reply t (not e.2.0) e.2.1 e.1))
+-- or the 403 of its allow and deny lines (ACCESS-PLAN.md A5), and then no other.
+abbrev pub PhpAns : Site → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Type 0
+PhpAns site who rec t h a = ((e : Dec) × To site who rec h e × (((e.0 ≡ 2) × (a ≡ served (cview site rec) t h)) ⊎ ((e.0 ≡ 3) × (a ≡ own_reply t (not e.2.0) e.2.1 e.1))
       ⊎ ((e.0 ≡ 1) × Given e.4 e.2.0 t a)))
-  ⊎ ((b : Brief) × (hd : Bool) × (k : ℕ) × Mine site rec h b × (a ≡ own_reply t true hd k))
-  ⊎ ((b : Brief) × (m : ℕ × List ℕ) × Briefed site rec h b × (moves site b ≡ Some m) × (a ≡ moved_reply t (not (stays b)) (head_m b.0) m.0 m.1))
+  ⊎ ((b : Brief) × (hd : Bool) × (k : ℕ) × Mine site who rec h b × (a ≡ own_reply t true hd k))
+  ⊎ ((b : Brief) × (m : ℕ × List ℕ) × Briefed site rec h b × (early site who b ≡ Some m) × (a ≡ early_reply t (not (stays b)) (head_m b.0) m.0 m.1))
 
 -- A reply a to request h at clock reading t on a connection whose ClientHello record is rec, with n
 -- bytes of a file still to come: the http crate's (no site, or a request the site does not answer),
 -- or a site's head after a lookup, then at most the file's bytes the head counts (fewer when the file
 -- can no longer be read: the connection then ends), or without a site the test sink's (D16), after which
 -- the connection ends, or on a site with PHP one of PhpAns's or a file its lookups chose. The hosts it may name are rec's (HOSTS-PLAN.md H12).
-abbrev pub Ans : Site → List ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
-Ans site rec t h a n = ((a ≡ served (cview site rec) t h) × (n ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req (cview site rec) h ≡ None)))
-  ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (site.0 ≢ 0) × (site_req (cview site rec) h ≡ Some r)
+abbrev pub Ans : Site → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
+Ans site who rec t h a n = ((a ≡ served (cview site rec) t h) × (n ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req (cview site rec) h ≡ None)) × (for_php site (cview site rec) h ≡ false))
+  ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (site.0 ≢ 0) × (site_req (cview site rec) h ≡ Some r) × (for_php site (cview site rec) h ≡ false)
     × (a ≡ (fhead site t r inf).0 ++ body) × (length body + n ≤ (fhead site t r inf).2))
   ⊎ ((bs : Bs) × (p : (ℕ × ℕ) × List ℕ) × (a ≡ sink_out t bs) × (n ≡ 0) × (site.0 ≡ 0) × (sink_head h ≡ Some p))
-  ⊎ ((n ≡ 0) × PhpAns site rec t h a)
-  ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (e : Dec) × To site rec h e × (e.0 ≡ 0) × (site_req (cview site rec) h ≡ Some r)
+  ⊎ ((n ≡ 0) × PhpAns site who rec t h a)
+  ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (e : Dec) × To site who rec h e × (e.0 ≡ 0) × (site_req (cview site rec) h ≡ Some r)
     × (a ≡ (fhead site t (at_path e.3 r) inf).0 ++ body) × (length body + n ≤ (fhead site t (at_path e.3 r) inf).2))
 
 -- Replies ys, one to each request of hs, the i-th at the i-th clock reading of ts.
-unfoldable pub Fits : Site → List ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Type 0
-Fits site rec ts [] ys = (ys ≡ [])
-Fits site rec ts (h ∷ hs) ys = (a : List ℕ) × (rest : List (List ℕ)) × (ys ≡ a ∷ rest) × Ans site rec (get_or ts 0 0) h a 0
-    × Fits site rec (drop 1 ts) hs rest
+unfoldable pub Fits : Site → List ℕ → List ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Type 0
+Fits site who rec ts [] ys = (ys ≡ [])
+Fits site who rec ts (h ∷ hs) ys = (a : List ℕ) × (rest : List (List ℕ)) × (ys ≡ a ∷ rest) × Ans site who rec (get_or ts 0 0) h a 0
+    × Fits site who rec (drop 1 ts) hs rest
 
 -- RFC 9112 9.3.2: what the server sent on a connection, with the rest of the response it is
 -- sending, is the responses to the first n requests in what the client sent, one each, in order,
 -- each dated by the clock reading taken for it (ts, in order). Without a site each is the http
 -- crate's (served). rec is the connection's ClientHello record (any record before the handshake).
-abbrev pub InOrder : Site → List ℕ → List ℕ → List ℕ → Type 0
-InOrder site i ts o = (rec : List ℕ) × (n : ℕ) × (ys : List (List ℕ)) × Fits site rec ts (take n (cut [] i).0) ys × (o ≡ cat ys)
+abbrev pub InOrder : Site → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+InOrder site who i ts o = (rec : List ℕ) × (n : ℕ) × (ys : List (List ℕ)) × Fits site who rec ts (take n (cut [] i).0) ys × (o ≡ cat ys)
 
 -- ---- HTTP/2 in order (RFC 9113 over the records) ----
 
