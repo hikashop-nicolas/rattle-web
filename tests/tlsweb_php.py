@@ -410,6 +410,7 @@ def dispatch(web):
     check("the longest front prefix wins", text("/api/items/3") == b"api:/api/items/3")
     check("the root's index is index.php", text("/") == b"front:/:/index.php:", text("/"))
     check("a folder's index is index.php", text("/dir/") == b"dir index")
+    r = ask("/dir?a[]=1&b=2"); check("a folder's 301 keeps the query", (r.code, r.get(b"location")) == (301, b"/dir/?a%5B%5D=1&b=2"), r.head)
     for p in ("/x.PHP", "/wp-config.php.bak", "/x.phtml", "/a.inc", "/link.php", "/up/evil.php", "/up/x.jpg/y.php", "/files/s.php"):
         r = ask(p); check(f"{p} is 404 without source", r.code == 404 and b"SOURCE" not in r.body and b"ran" != r.body, (r.code, r.body))
     r = ask("/up/x.jpg"); check("a file under static is sent, not run", (r.code, r.body) == (200, SCRIPTS["up/x.jpg"].encode()), r.head)

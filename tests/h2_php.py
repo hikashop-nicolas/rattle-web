@@ -235,6 +235,7 @@ def dispatch(web):
         for p in paths:
             r, o = ask(p, host=host), P.ask(p, host=host)
             check(f"{host}{p}: no source, and as over HTTP/1.1", b"<?php" not in r.body and b"SOURCE" not in r.body and r.code == o.code and whole(r), (r, o.head))
+    r = ask("/dir?a[]=1&b=2"); check("a folder's 301 keeps the query", (r.code, r.get(b"location")) == (301, b"/dir/?a%5B%5D=1&b=2"), r)
     r = ask("/up/x.jpg"); check("a file of a static folder is only sent, never run", bytes(r.body) != b"ran", r)
     r = ask("/style.css", "POST", body=b"x"); check("POST to a file is 405", r.code == 405, r)
     for m in ("OPTIONS", "DELETE", "PUT", "PATCH", "PROPFIND"):
