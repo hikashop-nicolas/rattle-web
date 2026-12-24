@@ -12,6 +12,7 @@ use http1::{parked, req_step, sink_step, share, respond, for_php, answer};
 use http2::{after, has_record, h2_step, h2_turn, h2_start, h2_wake, h2_end};
 use table::{swept, holds, vacancy, place, slot_of, event, enroll, enlist, links, hung, watch, rewatch, resting, oldest, data_fd};
 use turns::{welcome, touch, nap, depart};
+use records::{absorb, take_record, fits, grow, drain, dump};
 
 // A request at PHP-FPM (PHP-PLAN.md).
 mod php;
@@ -37,6 +38,8 @@ mod http2;
 mod table;
 // The table's turns after the events: new connections, the sweep, and what waits.
 mod turns;
+// Records: from the socket into whole TLS records, and what waits to go out.
+mod records;
 
 // The site of static files: the default site's root folder descriptor (0: none, the built-in page), index
 // name, and locations as (prefix segments, folder descriptor) (MAPPINGS-PLAN.md M5), then the host sites
@@ -63,95 +66,6 @@ fn copy(v: &[u8]) -> Vec<u8>
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_copies(v);
     out
-}
-
-#[total]
-fn feed(head: &mut Vec<u8>, state: &mut http::RState, byte: u8, limit: usize) -> bool
-    requires { (length head.old < limit) × (state.old ≡ specs.rstate head.old) }
-    ensures {
-        (head.new ≡ head.old ++ [ byte ]) × (length head.new ≤ limit)
-        × (state.new ≡ specs.rstate head.new) × (result ≡ specs.stop head.new)
-    }
-{
-    head.push(byte);
-    http::step(state, head.as_slice())
-}
-
-// Opened bytes fed to the request head until it is full. Gives whether it is, and the bytes it did not take.
-#[total]
-fn absorb(head: &mut Vec<u8>, state: &mut http::RState, m: &[u8]) -> (bool, Vec<u8>)
-    requires { (state.old ≡ specs.rstate head.old) × (specs.full head.old ≡ false) }
-    ensures {
-        (head.new ≡ specs.absorb head.old m.now) × (state.new ≡ specs.rstate head.new)
-        × (result.0 ≡ specs.full head.new) × (result.1 ≡ specs.left head.old m.now)
-    }
-{
-    let mut full = false;
-    let mut rest = m;
-    while let Some((&x, tail)) = rest.split_first() {
-        if full {
-            break;
-        }
-        let stop = feed(head, state, x, 24576);
-        full = stop || head.len() >= 24576;
-        rest = tail;
-    }
-    (full, copy(rest))
-}
-
-// The first record of the inbox, once whole (5.1), taken out of it.
-#[total]
-fn take_record(inbox: &mut Vec<u8>) -> Option<Vec<u8>>
-    ensures {
-        elim result [
-          Some r ↦ (specs.ready inbox.old ≡ true) × (r ≡ specs.rec_of inbox.old) × (inbox.new ≡ specs.rest_of inbox.old)
-        | None ↦ (specs.ready inbox.old ≡ false) × (inbox.new ≡ inbox.old) ]
-    }
-{
-    let n = inbox.len();
-    if n < 5 {
-        return None;
-    }
-    let len = (at(inbox.as_slice(), 3) as usize) * 256 + (at(inbox.as_slice(), 4) as usize);
-    if n < 5 + len {
-        return None;
-    }
-    let (rec, rest) = inbox.as_slice().split_at(5 + len);
-    let r = copy(rec);
-    let t = copy(rest);
-    *inbox = t;
-    Some(r)
-}
-
-// A record body is at most 2^14 + 256 bytes (5.2).
-#[total]
-fn fits(inbox: &[u8]) -> bool
-    ensures { result ≡ specs.fits inbox.now }
-{
-    inbox.len() < 5 || (at(inbox, 3) as usize) * 256 + (at(inbox, 4) as usize) <= 16640
-}
-
-// One read of up to 4096 bytes. Some(false): nothing yet (EAGAIN). None: end of input or an error.
-#[never_panics]
-fn grow(fd: u32, inbox: &mut Vec<u8>) -> Option<bool>
-    requires { (specs.ready inbox.old ≡ false) × (specs.fits inbox.old ≡ true) }
-    always io { specs.Own (specs.Filling fd io.old inbox.old) io.log }
-    ensures io { specs.Fill fd io.old inbox.old io.new inbox.new }
-    ensures { elim result [ Some b ↦ b ≡ false → inbox.new ≡ inbox.old | None ↦ inbox.new ≡ inbox.old ] }
-{
-    let mut buf = [0u8; 4096];
-    match io::read(fd, &mut buf) {
-        Err(e) => {
-            if e.0 == 11 { Some(false) } else { None }
-        }
-        Ok(k) => {
-            if k == 0 {
-                return None;
-            }
-            inbox.extend_from_copies(buf.as_slice().split_at(k).0);
-            Some(true)
-        }
-    }
 }
 
 // A request over HTTP/2 at PHP-FPM (specs.Hup): stream, connection to FPM, body bytes that wait for the windows,
@@ -276,34 +190,6 @@ fn more(turn: &mut usize) -> bool
     true
 }
 
-// Writes the bytes in wb until the socket would block. 1: all sent; 3: the last write took nothing and
-// the rest waits in wb (at most specs.wcap bytes); 0: a write failed, or too much would wait.
-#[never_panics]
-fn drain(fd: u32, wb: &mut Vec<u8>) -> u8
-    always io { specs.Own (λ calls. (left : List ℕ) × specs.WritesOn fd wb.old io.old calls left) io.log }
-    ensures io { specs.Drained fd wb.old io.old io.new wb.new result }
-    ensures { ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3)) × ((result ≡ 3) → (0 < length wb.new) × (length wb.new ≤ specs.wcap)) × ((result ≡ 1) → wb.new ≡ []) }
-{
-    while wb.len() > 0 {
-        match io::write(fd, wb.as_slice()) {
-            Err(e) => {
-                if e.0 == 11 && wb.len() <= 16640 {
-                    return 3;
-                }
-                return 0;
-            }
-            Ok(n) => {
-                if n == 0 {
-                    return 0;
-                }
-                let rest = after(wb.as_slice(), n);
-                *wb = rest;
-            }
-        }
-    }
-    1
-}
-
 // close_notify under the server's key (RFC 8446 6.1), before a connection with keys ends.
 #[never_panics]
 fn notify(fd: u32, who: &Vec<u8>, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, s: &[Secret8], ks: &tls::Keys, ss: u64)
@@ -382,25 +268,6 @@ fn writing(k: &Conn) -> bool
     ensures { result ≡ ltb 4 (specs.side k.now.tag k.now.wb) }
 {
     k.tag >= 5 && !lingers(k)
-}
-
-// One read of such bytes. 3: more may come; 0: the client closed, or it sent 64 MiB.
-#[never_panics]
-fn dump(fd: u32, n: &mut u64) -> u8
-    always io { specs.Own (specs.Dumped fd io.old) io.log }
-    ensures io { specs.Dumped fd io.old io.new }
-    ensures { (result ≡ 0) ⊎ (result ≡ 3) }
-{
-    if *n >= 67108864 { return 0; }
-    let mut buf = [0u8; 4096];
-    match io::read(fd, &mut buf) {
-        Err(e) => if e.0 == 11 { 3 } else { 0 },
-        Ok(m) => {
-            if m == 0 { return 0; }
-            *n = *n + m as u64;
-            3
-        }
-    }
 }
 
 // One move of a live connection, by its stage.
