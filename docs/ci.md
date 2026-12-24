@@ -54,8 +54,11 @@ gh run download RUN_ID -n controls-summary -D logs/controls-ci-RUN_ID
 ./release.sh --controls logs/controls-ci-RUN_ID/summary.txt
 ```
 
-Without `--controls`, `release.sh` keeps its old behaviour and takes the newest
-`logs/controls-*/summary.txt` by mtime.
+Without `--controls`, `release.sh` takes the newest `logs/controls-*/summary.txt`, and fails if there is
+none. A summary counts only if it is of the very revision being released, holds every control of its
+`controls.txt` and has them all refused; `none` has to be asked for. A suite counts only with at least
+the passes that `tests/suite-counts.txt` asks of it. The rules are in `tools/evidence.sh`, and
+`tests/evidence_test.sh` tests them.
 
 ## How a session uses it
 
@@ -79,14 +82,15 @@ Without `--controls`, `release.sh` keeps its old behaviour and takes the newest
 
    The script prints each run and job with its result and duration. For each failed job it also
    prints the end of the job's log. For the controls workflow it prints the merged summary, which
-   names any survivor, `elsewhere` or harness error by id (`L<line>-<hash>`). It exits 0 only if every run
-   passed. For a single shard's full logs, run `gh run download RUN_ID -n controls-shard-K`.
+   names any survivor, `elsewhere` or harness error by id (`L<line>-<hash>`). It exits 0 only if each of the
+   four workflows has a run on that commit and every run succeeded; 1 if one failed, was cancelled or
+   skipped; 3 while one is missing or still going; 2 when GitHub did not answer. For a single shard's full logs, run `gh run download RUN_ID -n controls-shard-K`.
 
 4. Run controls other than the changed ones on demand. This works on any ref that contains this CI:
 
    ```sh
    gh workflow run controls.yml --ref BRANCH -f lines=120-180     # some lines
-   gh workflow run controls.yml --ref BRANCH                      # all 828, about 20 shards
+   gh workflow run controls.yml --ref BRANCH                      # all, about 20 shards
    gh workflow run controls.yml --ref main -f ref=SHA -f shards=10
    ```
 

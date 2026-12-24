@@ -4,7 +4,9 @@
 #   ./release.sh REV      any commit (the working tree is not read)
 #   --controls FILE       the negative-control summary to cite (controls.sh's summary.txt)
 #   --controls none       cite none (CI: the controls workflow runs them and gates on its own)
-#   (no --controls)       the newest logs/controls-*/summary.txt of this checkout, as before
+#   (no --controls)       the newest logs/controls-*/summary.txt of this checkout
+# A summary counts only if it is of this very revision and has every control of its controls.txt; a suite only with
+# as many passing checks as tests/suite-counts.txt asks (tools/evidence.sh).
 # Output: out/release/<rev>/tlsweb, web, port80, logs/ and evidence.txt (written only when everything passed).
 # The same script runs on the Mac (one Docker host, behind lock.sh) and on a GitHub runner.
 # Toolchain: toolchain/pin.env through tools/toolchain.sh; RW_JOBS sets Bazel's --jobs (default 6).
@@ -34,13 +36,14 @@ set -- "$rev"
 source ./lock.sh
 
 source tools/toolchain.sh
+source tools/evidence.sh
 toolchain=$RATTLE_REV
 image=$CHECK_IMAGE
 # Suites that need /certs empty and writable (they make their own keys); the others get a fresh cert.
 empty_certs=" tlsweb_ticketkey "
 # Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
 # need a running server and are run by another script (not_alone).
-required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip"
+required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip tlsweb_turns"
 # Run by their own steps below, just as necessary.
 others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
@@ -67,6 +70,7 @@ note "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 git archive "$rev" | tar -xf - -C "$work/snap"
 for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
 for t in $others; do [[ -f "$work/snap/tests/$t" ]] || bad "tests/$t missing at $rev"; done
+[[ -f "$work/snap/tests/suite-counts.txt" ]] || bad "tests/suite-counts.txt missing at $rev"
 for d in h2 fcgi fcgiprobe port80 gzip gzprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
 [[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
 
@@ -118,8 +122,9 @@ chmod 755 "$work/gzprobe"
 
 # Each suite: its own container, no network, a fresh /certs, the exported bytes read-only.
 abs="$PWD"
+counts="$work/snap/tests/suite-counts.txt"
 suite() { # name, binary, certs mode (cert|empty|none), image, docker flags (one a line), command...
-    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code pass failn x from
+    local name=$1 bin=$2 mode=$3 img=$4 extra=$5 certs="$work/certs-$1" log="$dir/logs/$1.log" mounts code said x from
     shift 5
     # A test tool stays in the work folder.
     [[ -f "$dir/$bin" ]] && from="$dir/$bin" || from="$work/$bin"
@@ -137,12 +142,11 @@ suite() { # name, binary, certs mode (cert|empty|none), image, docker flags (one
     docker run --rm --network none "${mounts[@]}" -w /tmp "$img" timeout 900 "$@" > "$log" 2>&1
     code=$?
     set -e
-    pass=$(grep -c '^PASS' "$log" || true); failn=$(grep -c '^FAIL' "$log" || true)
     rm -rf "$certs"
-    if [[ $code -eq 0 && $failn -eq 0 && $pass -gt 0 ]]; then
-        note "suite $name: pass ($pass passed, 0 failed) on $bin, logs/$name.log"
+    if said="$(suite_verdict "$name" "$code" "$log" "$counts")"; then
+        note "suite $name: pass ($said) on $bin, logs/$name.log"
     else
-        bad "suite $name: exit $code, $pass passed, $failn failed on $bin, logs/$name.log"
+        bad "suite $name: $said on $bin, logs/$name.log"
         grep -E '^FAIL|Error|Traceback' "$log" | head -5 || true
     fi
 }
@@ -184,14 +188,13 @@ suite h2_gzip tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384
 suite tlsweb_sni_certs tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/tlsweb_sni_certs.py /rel/tlsweb
 # A suite that runs on the host and starts its own containers, with a real PHP-FPM pinned by digest in the test.
 host_suite() { # name, what it tests, arguments...
-    local name=$1 on=$2 log="$dir/logs/$1.log" code pass failn
+    local name=$1 on=$2 log="$dir/logs/$1.log" code said
     shift 2
     set +e; python3 "$work/snap/tests/$name.py" "$@" > "$log" 2>&1; code=$?; set -e
-    pass=$(grep -c '^PASS' "$log" || true); failn=$(grep -c '^FAIL' "$log" || true)
-    if [[ $code -eq 0 && $failn -eq 0 && $pass -gt 0 ]]; then
-        note "suite $name: pass ($pass passed, 0 failed) on $on, logs/$name.log"
+    if said="$(suite_verdict "$name" "$code" "$log" "$counts")"; then
+        note "suite $name: pass ($said) on $on, logs/$name.log"
     else
-        bad "suite $name: exit $code, $pass passed, $failn failed on $on, logs/$name.log"
+        bad "suite $name: $said on $on, logs/$name.log"
         grep -E '^FAIL|Error|Traceback' "$log" | head -5 || true
     fi
 }
@@ -214,13 +217,14 @@ elif [[ -n "$RW_CONTROLS" ]]; then
     ctl="$RW_CONTROLS"
 else
     ctl="$(ls -t logs/controls-*/summary.txt 2>/dev/null | head -1 || true)"
-    [[ -n "$ctl" ]] || note "controls_summary: none found (logs/controls-*/summary.txt)"
+    [[ -n "$ctl" ]] || bad "controls: no logs/controls-*/summary.txt; name one with --controls, or --controls none"
 fi
 if [[ -n "$ctl" ]]; then
-    r=$(sed -n 's/^refused: //p' "$ctl"); s=$(sed -n 's/^survived: //p' "$ctl"); e=$(sed -n 's/^elsewhere: \([0-9]*\)$/\1/p' "$ctl"); h=$(sed -n 's/^harness: \([0-9]*\)$/\1/p' "$ctl")
-    at=$(sed -n '1s/.* at \([0-9a-f+dirty]*\)$/\1/p' "$ctl")
-    note "controls_summary: $ctl (${r:-?} refused, ${s:-?} survived, ${e:-?} elsewhere, ${h:-?} harness errors, at ${at:-?}, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
-    [[ "${s:-x}" == 0 && "${e:-x}" == 0 && "${h:-x}" == 0 ]] || bad "controls in $ctl: ${s:-?} survived, ${e:-?} elsewhere, ${h:-?} harness errors"
+    if said="$(controls_verdict "$ctl" "$rev" "$work/snap/controls.txt")"; then
+        note "controls_summary: $ctl ($said, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
+    else
+        bad "controls in $ctl: $said"
+    fi
 fi
 
 # Every field must be there before the evidence counts.

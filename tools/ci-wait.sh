@@ -1,22 +1,27 @@
 #!/bin/bash
 # Wait for the GitHub Actions runs on a pushed branch's head commit and report them.
-# Usage: tools/ci-wait.sh [--no-wait] [--timeout MIN] BRANCH|SHA
+# Usage: tools/ci-wait.sh [--no-wait] [--timeout MIN] [--expect NAMES] BRANCH|SHA
 #   Prints one line per run and per job, then for each failed job the end of its log, and the
-#   merged negative-control summary (or each failed shard's). Exit 0 if every run succeeded,
-#   1 if any failed or was cancelled, 2 on a usage error, 3 on timeout.
+#   merged negative-control summary (or each failed shard's). Exit 0 only if every expected
+#   workflow has a run on that commit and every run succeeded; 1 if any failed, was cancelled or
+#   skipped; 2 on a usage error or when GitHub did not answer; 3 while a run is missing or still
+#   going (with --no-wait, or at the timeout). NAMES: workflow names, comma-separated; the
+#   default is the four that every push starts.
 # Needs gh (authenticated) and the origin remote pointing at the GitHub repository.
 set -uo pipefail
-wait=1; timeout=360
+usage() { sed -n '2,11p' "$0"; }
+wait=1; timeout=360; expect="Release check,Negative controls,Source and runner checks,HTTP Garden"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-wait) wait=0; shift ;;
-        --timeout) timeout="$2"; shift 2 ;;
-        -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+        --timeout) [[ "${2:-}" =~ ^[0-9]+$ ]] || { usage >&2; exit 2; }; timeout="$2"; shift 2 ;;
+        --expect) [[ -n "${2:-}" ]] || { usage >&2; exit 2; }; expect="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
         *) break ;;
     esac
 done
-[[ $# -eq 1 ]] || { sed -n '2,8p' "$0" >&2; exit 2; }
-repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)" || { echo "ci-wait: gh cannot see the repository" >&2; exit 2; }
+[[ $# -eq 1 ]] || { usage >&2; exit 2; }
+repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)" && [[ -n "$repo" ]] || { echo "ci-wait: gh cannot see the repository" >&2; exit 2; }
 if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then sha="$1"
 else
     sha="$(git ls-remote origin "refs/heads/$1" | cut -f1)"
@@ -24,18 +29,24 @@ else
 fi
 echo "ci-wait: $repo at ${sha:0:12} ($1)"
 deadline=$(( $(date +%s) + timeout * 60 ))
-runs() { gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=50" \
+runs() { gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" \
     --jq '.workflow_runs[] | [.id, .name, .event, .status, (.conclusion // "-"), .html_url, .run_started_at] | @tsv'; }
-# Runs appear a few seconds after the push; then wait until none is queued or in progress.
-seen=0
+# The expected workflows that have no run in $list.
+absent() { local IFS=, w; for w in $expect; do awk -F'\t' -v w="$w" '$2 == w { f = 1 } END { exit !f }' <<<"$list" || printf '%s, ' "$w"; done; }
+# One answer decides everything below. Runs appear a few seconds after the push, not all at once.
+status=0; silent=0
 while :; do
-    list="$(runs)"
-    n=$(grep -c . <<<"$list"); open=$(awk -F'\t' '$4 != "completed"' <<<"$list" | grep -c .)
-    [[ $n -gt 0 ]] && seen=1
-    if [[ $seen -eq 1 && $open -eq 0 ]] || [[ $wait -eq 0 ]]; then break; fi
-    if [[ $(date +%s) -ge $deadline ]]; then echo "ci-wait: timeout after $timeout min" >&2; status=3; break; fi
-    [[ $seen -eq 1 ]] && printf '\rci-wait: %d of %d runs still going (%s)   ' "$open" "$n" "$(date +%H:%M)"
-    sleep $(( seen ? 60 : 10 ))
+    if list="$(runs)"; then
+        silent=0
+        n=$(grep -c . <<<"$list"); open=$(awk -F'\t' 'NF && $4 != "completed"' <<<"$list" | grep -c .); gone="$(absent)"; gone="${gone%, }"
+        [[ $open -eq 0 && -z "$gone" ]] && break
+        if [[ $wait -eq 0 || $(date +%s) -ge $deadline ]]; then status=3; break; fi
+        printf '\rci-wait: %d of %d runs still going%s (%s)   ' "$open" "$n" "${gone:+, not there: $gone}" "$(date +%H:%M)"
+    else
+        silent=$((silent + 1))
+        if [[ $wait -eq 0 || $silent -ge 5 || $(date +%s) -ge $deadline ]]; then echo "ci-wait: GitHub did not answer" >&2; exit 2; fi
+    fi
+    sleep "${CI_WAIT_SLEEP:-$(( ${n:-0} ? 60 : 10 ))}"
 done
 echo
 fail=0
@@ -50,7 +61,7 @@ while IFS=$'\t' read -r id name event st concl url started; do
             mins=$(python3 -c 'import sys,datetime as d; f=lambda x: d.datetime.fromisoformat(x.replace("Z","+00:00")); print(f"{(f(sys.argv[2])-f(sys.argv[1])).total_seconds()/60:.0f} min")' "$s" "$e"); fi
         printf '   %-40s %s %s\n' "$jname" "${jc/-/$jst}" "$mins"
     done <<<"$jobs"
-    if [[ "$st" == completed && "$concl" != success && "$concl" != skipped ]]; then
+    if [[ "$st" == completed && "$concl" != success ]]; then
         fail=1
         while IFS=$'\t' read -r jid jname jst jc _; do
             [[ "$jc" == failure || "$jc" == timed_out ]] || continue
@@ -68,9 +79,9 @@ while IFS=$'\t' read -r id name event st concl url started; do
         fi
         rm -rf "$tmp"
     fi
-    [[ "$st" == completed ]] || fail=1
-done <<<"$(runs)"
-[[ -n "${status:-}" ]] && exit "$status"
-[[ $wait -eq 0 && -n "$(runs | awk -F'\t' '$4 != "completed"')" ]] && { echo "ci-wait: still running"; exit 3; }
-[[ $fail -eq 0 ]] && echo "ci-wait: all runs passed" || echo "ci-wait: FAILED"
-exit $fail
+done <<<"$list"
+if [[ $fail -ne 0 ]]; then echo "ci-wait: FAILED"; exit 1; fi
+if [[ $status -ne 0 ]]; then
+    echo "ci-wait: not finished: $open of $n runs still going${gone:+; no run of: $gone}"; exit "$status"
+fi
+echo "ci-wait: all $n runs passed"

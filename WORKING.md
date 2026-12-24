@@ -55,7 +55,7 @@ from a `git archive` snapshot, never from the working tree. Under the build queu
   `tlsweb`, `web` and `port80` are byte-identical to their `.verdict` outputs (same `rattle_binary` rule);
 - exports them through a temp file and a rename to `out/release/<rev>/` after checking the copy's SHA-256;
 - runs `smoke.py` and `tests/conformance.py` on that `web`, and every `tests/tlsweb_*.py` of the revision
-  (the nine known ones must exist) on that `tlsweb`: one container each, no network, the binary mounted
+  (those of its `required` list must exist) on that `tlsweb`: one container each, no network, the binary mounted
   read-only, a fresh throwaway P-256 certificate in /certs (an empty writable /certs for
   `tlsweb_ticketkey`). Real certificates are never mounted;
 - runs the HTTP/2 checks (`tests/tlsweb_h2_run.sh`: curl, idle GOAWAY, `tests/tlsweb_h2cases.py`,
@@ -66,8 +66,19 @@ from a `git archive` snapshot, never from the working tree. Under the build queu
   from Pebble, a test certificate authority, in a network with no way out, and tlsweb serves them;
 - writes `out/release/<rev>/evidence.txt` only if every suite passed and every field is there: git
   revision, toolchain revision, compiler and image ids, both SHA-256s, each suite's result and counts,
-  and the newest `logs/controls-*/summary.txt` with its counts (a survivor or harness error fails the release).
+  and the negative controls: the summary given with `--controls`, or the newest `logs/controls-*/summary.txt`. It must be
+  of this very revision and complete (docs/ci.md); `--controls none` leaves them out, and then the revision is not ready.
+  A suite that passes fewer checks than `tests/suite-counts.txt` asks for fails: raise its number there when you add checks.
   Otherwise it writes `evidence.failed.txt` and exits 1. Suite logs are in `out/release/<rev>/logs/`.
+
+Before a revision is released or deployed, `tools/ready.sh REV` must exit 0. It asks for:
+1. GitHub's four workflows on it, all green (`tools/ci-wait.sh`), and a full run of the negative controls there:
+   `gh workflow run controls.yml --ref BRANCH`, then `gh run download RUN_ID -n controls-summary -D logs/controls-ci-RUN_ID`;
+2. `./release.sh --controls logs/controls-ci-RUN_ID/summary.txt REV`;
+3. `tools/site-test.sh REV`: WordPress and Joomla on the binary of step 2, compared with nginx and used by a real browser
+   (`rigs/php`). It writes `site.txt` beside `evidence.txt`.
+All of them must be about the same revision, and 2 and 3 about the same binary. `--no-ci` leaves out GitHub, for a fix that
+is deployed before it is published.
 
 New socket tests: a `tests/tlsweb_*.py` that starts the binary it is given runs on its own with a
 fresh certificate (add it to `empty_certs` in `release.sh` if it makes its own, and to `required` once

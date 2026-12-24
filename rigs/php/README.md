@@ -8,7 +8,8 @@ body, after normalising what legitimately changes between runs.
 Two fronts are nginx, a third is nginx broken on purpose, and the slot runs tlsweb, the server of this
 repository. `./rig.sh accept` is the acceptance test of PHP-PLAN.md (phase P7): both CMSs must behave the
 same through tlsweb as through nginx, except for the differences listed in `known.py`. It is not part of
-`release.sh`.
+`release.sh`, but `../../tools/site-test.sh` runs it on the binary that `release.sh` built, and no release or deploy goes out
+without it (`../../tools/ready.sh`, WORKING.md).
 
 ## Needs
 
