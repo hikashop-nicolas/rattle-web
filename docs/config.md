@@ -91,7 +91,7 @@ docker kill -s USR1 NAME
 ```
 
 ```
-tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over the limit per address 12, no place 0, idle ones ended to make room 0, timed out 310
+tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over the limit per address 12, no place 0, idle ones ended to make room 0, timed out 310, requests 412877, PHP failed 3
 ```
 
 | Number | What it is | When it is high |
@@ -104,6 +104,8 @@ tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over
 | `no place` | closed at once because all 256 places were busy, so nobody could make room | Run more copies |
 | `idle ones ended to make room` | idle connections closed for a new client | Harmless; often, run more copies |
 | `timed out` | connections closed in the middle of something because the client was too slow | Scanners do this all day. A jump with real visitors is a network problem |
+| `requests` | requests that got a reply, whatever its status: files, PHP pages, redirects, refusals | Its growth between two lines is your traffic |
+| `PHP failed` | requests for which PHP could not be reached, died, took too long, or had no free place in time: the visitor got a 502, 503 or 504, or half a page. An error page that PHP itself writes is not one | Any growth: read the log of PHP-FPM, which has the reason |
 
 The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. Something has to read stderr, as Docker and systemd do: if nobody
 empties a full pipe, the server waits there. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.

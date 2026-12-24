@@ -3,6 +3,7 @@
 // Assumes: the contracts of the h2 crate. Proofs: proofs/H2steps.antt, proofs/Wake.antt.
 use std::io;
 use tls::secret::Secret8;
+use crate::tally;
 use crate::{Conn, SINK_RATE, Site, at, copy, drain, finish, hang_all, later, more, notify, notify2, piece, probe,
     pump, settle, share, take_record, tick};
 
@@ -101,6 +102,7 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
     k.head.extend_from_copies(o1.as_slice());
     k.head.extend_from_copies(o2.as_slice());
     k.pend = after(k.pend.as_slice(), n);
+    k.sums.0 = tally::more(k.sums.0, tally::heads(o1.as_slice()));
     if n == 0 && k.h2.0.0 != 3 {
         // whole guessed wrong: never loop on it (closed, the next move sends what waits).
         notify2(k.fd, &k.peer, chain, d, site, k.s.as_slice(), &k.ks, k.ss, &k.ph.0);
@@ -162,6 +164,7 @@ fn h2_file(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
     let (o, g2) = h2::serve::fanswer(g1, w.0, r.0, (w.1, r.1, r.2, inf.1, inf.2, inf.3, w.4, (0, 0)));
     k.h2 = g2;
     k.head.extend_from_copies(o.as_slice());
+    k.sums.0 = tally::more(k.sums.0, tally::heads(o.as_slice()));
     1
 }
 
@@ -196,6 +199,7 @@ fn h2_piece(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
     };
     k.h2 = g2;
     k.head.extend_from_copies(o.as_slice());
+    k.sums.0 = tally::more(k.sums.0, tally::heads(o.as_slice()));
     1
 }
 
@@ -327,10 +331,12 @@ pub fn h2_turn(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &
         }
         let g = core::mem::replace(&mut k.h2, h2::serve::start());
         let ph = core::mem::replace(&mut k.ph, (Vec::new(), Vec::new()));
-        let (o, g2, ph2, n, more) = crate::h2php::work(site, &k.peer, g, ph, now, left);
+        let (o, g2, ph2, n, more, bad) = crate::h2php::work(site, &k.peer, g, ph, now, left);
         k.h2 = g2;
         k.ph = ph2;
+        k.sums.1 = tally::more(k.sums.1, bad);
         k.head.extend_from_copies(o.as_slice());
+        k.sums.0 = tally::more(k.sums.0, tally::heads(o.as_slice()));
         // A piece of a file may go before their next turn (h2_step).
         k.wait = true;
         left = n;
@@ -363,10 +369,12 @@ pub fn h2_start(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: 
     }
     let g = core::mem::replace(&mut k.h2, h2::serve::start());
     let ph = core::mem::replace(&mut k.ph, (Vec::new(), Vec::new()));
-    let (o, g2, ph2) = crate::h2php::places(site, &k.peer, k.local.as_slice(), g, ph, now, n);
+    let (o, g2, ph2, bad) = crate::h2php::places(site, &k.peer, k.local.as_slice(), g, ph, now, n);
     k.h2 = g2;
     k.ph = ph2;
+    k.sums.1 = tally::more(k.sums.1, bad);
     k.head.extend_from_copies(o.as_slice());
+    k.sums.0 = tally::more(k.sums.0, tally::heads(o.as_slice()));
     if k.ph.0.len() > k.most { k.most = k.ph.0.len(); }
     let r = pump(k, chain, d, site, now);
     if r == 0 {
@@ -402,6 +410,7 @@ pub fn h2_wake(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &
     k.head.extend_from_copies(o1.as_slice());
     k.head.extend_from_copies(o2.as_slice());
     k.pend = after(k.pend.as_slice(), n);
+    k.sums.0 = tally::more(k.sums.0, tally::heads(o1.as_slice()));
     // Only the test sink: on a site, what a stream holds is for PHP.
     if k.h2.0.0 != 3 && site.0 == 0 {
         let ss = h2::serve::sinks(&k.h2);
@@ -436,6 +445,7 @@ pub fn h2_end(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &S
     let (o, g2) = h2::serve::idle(g);
     k.h2 = g2;
     k.head.extend_from_copies(o.as_slice());
+    k.sums.0 = tally::more(k.sums.0, tally::heads(o.as_slice()));
     let p = pump(k, chain, d, site, now);
     let r = if p == 3 { settle(k, chain, d, site, now) } else { p };
     if r == 1 {

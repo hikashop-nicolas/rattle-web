@@ -1496,7 +1496,7 @@ Its comment in the source: p80-shut: behind a shut door the count of connections
 
 **Claimed.** A line of counters holds fixed words and numbers, nothing a client sent. "open" is the number of connections being served at that moment. "accepted", "over the limit per address" and "no place" are how many connections the record of the server's own calls has since the start, up to the largest number a counter holds.
 
-**Not claimed.** The other numbers (at PHP, waiting for PHP, idle ones ended, timed out), which the program counts and tests check, how often a line comes, or that whoever reads the log gets it.
+**Not claimed.** The other numbers (at PHP, waiting for PHP, idle ones ended, timed out, requests, PHP failed), which the program counts and tests check, how often a line comes, or that whoever reads the log gets it.
 
 **Assumes** [A1](#what-is-assumed), [A2](#what-is-assumed), [A3](#what-is-assumed), [A4](#what-is-assumed), [A6](#what-is-assumed).
 
@@ -1511,13 +1511,13 @@ pub tally-line-returns {𝓁} : needs.tally-line-returns-goal {𝓁}
   It makes this very theorem fail. In [tlsweb/specs/Tally.antt](../tlsweb/specs/Tally.antt), this line
 
   ```text
-  bytes ", at PHP " ++ (decs n.1
+  bytes ", requests "
   ```
 
   is changed to
 
   ```text
-  bytes ", at PHP " ++ (decs n.2
+  bytes ", replies "
   ```
 
 </details>

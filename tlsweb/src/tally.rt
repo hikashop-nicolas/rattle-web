@@ -10,7 +10,7 @@ use crate::stop::Door;
 // New connections, those over the limit of their address, those that found no place (specs.Tally).
 pub type Arrivals = (u64, u64, u64);
 // What a line says (specs.Nums).
-type Nums = (u64, u64, u64, u64, u64, u64, u64, u64);
+type Nums = (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
 
 // One more, or b more; the largest number stays.
 #[total]
@@ -68,6 +68,21 @@ fn at_php(conns: &[Conn]) -> (u64, u64)
     (at, waits)
 }
 
+// Requests answered and PHP failures: what every slot counted, taken or not.
+#[total]
+fn served(conns: &[Conn]) -> (u64, u64)
+{
+    let mut all: u64 = 0;
+    let mut bad: u64 = 0;
+    let mut rest = conns;
+    while let Some((k, tail)) = rest.split_first() {
+        all = more(all, k.sums.0);
+        bad = more(bad, k.sums.1);
+        rest = tail;
+    }
+    (all, bad)
+}
+
 #[total]
 fn put(out: &mut Vec<u8>, words: &[u8], n: u64)
     ensures { out.new ≡ out.old ++ (words.now ++ S.decs n) }
@@ -90,6 +105,8 @@ fn line(n: Nums) -> Vec<u8>
     put(&mut out, b", no place ", n.5);
     put(&mut out, b", idle ones ended to make room ", n.6);
     put(&mut out, b", timed out ", n.7);
+    put(&mut out, b", requests ", n.8);
+    put(&mut out, b", PHP failed ", n.9);
     out.push(10);
     out
 }
@@ -103,8 +120,25 @@ pub fn report(conns: &[Conn], seen: Arrivals, made: u64, slow: u64, door: Door, 
     if say {
         if let Some(_) = door.1 {
             let p = at_php(conns);
-            let l = line((open(conns), p.0, p.1, seen.0, seen.1, seen.2, made, slow));
+            let r = served(conns);
+            let l = line((open(conns), p.0, p.1, seen.0, seen.1, seen.2, made, slow, r.0, r.1));
             let _ = io::write(2, l.as_slice());
         }
     }
+}
+
+// Reply heads in whole HTTP/2 frames b (RFC 9113 4.1): HEADERS (type 1). A 1xx is never sent.
+#[total]
+pub fn heads(b: &[u8]) -> u64
+{
+    let mut n: u64 = 0;
+    let mut rest = b;
+    while rest.len() >= 9 {
+        if rest[3] == 1 { n = more(n, 1); }
+        let len = (rest[0] as usize) * 65536 + (rest[1] as usize) * 256 + rest[2] as usize;
+        let after = rest.split_at(9).1;
+        if len > after.len() { return n; }
+        rest = after.split_at(len).1;
+    }
+    n
 }

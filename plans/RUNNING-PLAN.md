@@ -95,3 +95,6 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
 - Phase 2, the counters of the table: built 24 December 2026. `tests/counters.py` runs them, `docs/config.md` explains each number. Decided on the way: a number
   of its own for connections that found no place, so that every one closed at once is explained; "timed out" leaves out idle connections that reach their normal
   end, which would hide the slow ones; a line at a clean stop too. "Requests" and "PHP failed" come with phase 3.
+- Phase 3, the counters of requests: built 24 December 2026. Each place of the table keeps its own two totals, which go on from one connection to the next, and the
+  line adds them up, so the loop and its proofs did not change. Over HTTP/2 a reply is counted by its HEADERS frame. "PHP failed" is a 502, 503 or 504 of
+  the server's own, or a page cut in the middle; an error page that PHP writes is not one. What the two numbers say is tested, not proved.

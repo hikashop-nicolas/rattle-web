@@ -1,13 +1,14 @@
-"""The counters (RUNNING-PLAN.md, phase 2): the line that USR1 asks for, the one every so often and the one at the end. What it says of
-open connections, PHP, clients over their limit, a full table, idle ones ended to make room and those too slow; and that it holds nothing else.
+"""The counters (RUNNING-PLAN.md, phases 2 and 3): the line that USR1 asks for, the one every so often and the one at the end. What it says of
+open connections, requests, PHP and its failures, clients over their limit, a full table, idle ones ended to make room and those too slow; and that it holds nothing else.
 
 Writes /config/rattle.conf and folders under /srv, so run it only in a throwaway container, as release.sh does:
   docker run --rm --init --network none --sysctl=net.ipv4.ip_unprivileged_port_start=1024 -v "$PWD":/t:ro -v CERTDIR:/certs rattle-web-check:3237c14 \
     python3 /t/tests/counters.py /t/out/tlsweb
 """
-import os, re, signal, socket, ssl, subprocess, sys, threading, time
+import os, re, signal, socket, ssl, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import access_cases as C
+from h2_php import H2
 
 BIN = sys.argv[1]
 fail, T0 = 0, time.monotonic()
@@ -17,8 +18,8 @@ def check(name, ok, info=""):
     fail |= not ok
 
 LINE = re.compile(rb"tlsweb: open (\d+), at PHP (\d+), waiting for PHP (\d+) \| since start: accepted (\d+), over the limit per address (\d+), "
-                  rb"no place (\d+), idle ones ended to make room (\d+), timed out (\d+)\n")
-NAMES = "open php waiting accepted over noplace room late".split()
+                  rb"no place (\d+), idle ones ended to make room (\d+), timed out (\d+), requests (\d+), PHP failed (\d+)\n")
+NAMES = "open php waiting accepted over noplace room late requests failed".split()
 
 class Server:
     def __init__(self, conf):
@@ -58,8 +59,16 @@ def gone(s):
 def has(a, **w): return isinstance(a, dict) and all(a[k] == v for k, v in w.items())
 
 class Slow(C.Fpm):
-    """PHP that takes 3 seconds."""
-    def out(self, p): time.sleep(3); return super().out(p)
+    """PHP that takes 3 seconds; fast: none. gone: it dies before a reply; cut: in the middle of one; ill: its page is a 503."""
+    def one(self, c): self.at.c = c; super().one(c)
+    at = threading.local()
+    def out(self, p):
+        q = p[b"QUERY_STRING"]
+        if not q: time.sleep(3)
+        if q == b"cut":
+            x = b"Content-Type: text/plain\r\n\r\nhalf"; self.at.c.sendall(struct.pack(">BBHHBB", 1, 6, 1, len(x), 0, 0) + x); time.sleep(.5)
+        if q in (b"gone", b"cut"): raise OSError
+        return (b"Status: 503 Down\r\n" if q == b"ill" else b"") + super().out(p)
 C.setup(); fpm = Slow()
 
 # ---- one client, its limit ----
@@ -81,6 +90,37 @@ s = Server("counters 2\n"); time.sleep(7); k = s.out.count(b"\n"); check("counte
 t = tls(); get(t); rc = s.stop(); m = LINE.findall(s.out); check("the last one at the end: nothing open, two accepted", rc == 0 and m[-1][0] == b"0" and m[-1][3] == b"2", (rc, m[-1:]))
 s = Server("counters 300\n"); time.sleep(3); check("the first line comes after the time, not at the start", s.out == b"", s.out); rc = s.stop()
 check("a stop writes one", rc == 0 and len(LINE.findall(s.out)) == 1, s.out)
+
+# ---- requests, and PHP's failures, over HTTP/1.1 and HTTP/2 ----
+s = Server("connections_per_address 0\ncounters off\n"); a = s.ask(); check("no request yet", has(a, requests=0, failed=0), a)
+def one(path, host="localhost", head=False):
+    t = tls(); t.sendall(("%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % ("HEAD" if head else "GET", path, host)).encode()); b = b""
+    while True:
+        try: d = t.recv(65536)
+        except OSError: break
+        if not d: break
+        b += d
+    t.close(); return int(b[9:12] or 0)
+def two(path, host="localhost", head=False):
+    with H2() as t: return t.ask(path, "HEAD" if head else "GET", host=host).code
+def step(name, got, want, r, f):
+    global a
+    time.sleep(.2); b = s.ask(); check(name, got == want and has(b, requests=a["requests"] + r, failed=a["failed"] + f, php=0), (got, a, b)); a = b
+for v, ask in (("HTTP/1.1", one), ("HTTP/2", two)):
+    step(v + ": a file", ask("/hello.txt"), 200, 1, 0)
+    step(v + ": a file of a site without PHP", ask("/mine.txt", "files.example.com") in (200, 403, 404, 421), True, 1, 0)
+    step(v + ": its head only", ask("/hello.txt", head=True), 200, 1, 0)
+    step(v + ": PHP answers", ask("/index.php?fast"), 200, 1, 0)
+    step(v + ": a 503 that PHP wrote is no failure of it", ask("/index.php?ill"), 503, 1, 0)
+    step(v + ": PHP dies before its reply", ask("/index.php?gone"), 502, 1, 1)
+    step(v + ": PHP dies in the middle of one", ask("/index.php?cut"), 200, 1, 1)
+    os.rename("/run/fpm.sock", "/run/away"); step(v + ": PHP is not there", ask("/index.php?fast"), 502, 1, 1); os.rename("/run/away", "/run/fpm.sock")
+t = tls(); [get(t) for _ in range(5)]; step("HTTP/1.1: five on one connection", 0, 0, 5, 0); t.sendall(b"nonsense\r\n\r\n"); t.recv(100); step("one refused counts", 0, 0, 1, 0); t.close()
+with H2() as t:
+    k = [t.head("/hello.txt") for _ in range(40)]; t.run(lambda: all(t.st[x].over() for x in k)); step("HTTP/2: forty at once", all(t.st[x].code == 200 for x in k), True, 40, 0)
+    k = t.head("/index.php"); time.sleep(.5); t.reset(k); time.sleep(3.2); step("HTTP/2: one that the client gave up is neither", 0, 0, 0, 0)
+t = tls(); t.sendall(b"GET /index.php HTTP/1.1\r\nHost: localhost\r\n\r\n"); time.sleep(.5); t.close(); time.sleep(3.2); step("HTTP/1.1: nor is it there", 0, 0, 0, 0)
+check("status 0", s.stop() == 0)
 
 # ---- a full table, PHP's 64 places ----
 s = Server("connections_per_address 0\n"); c = [tls() for _ in range(256)]; [get(t) for t in c]; a = s.ask(); check("256 are open", has(a, open=256, accepted=257, room=0, noplace=0), a)
