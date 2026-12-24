@@ -16,6 +16,9 @@ TYPES = [("html", 1), ("css", 1), ("js", 1), ("mjs", 1), ("json", 1), ("xml", 1)
          ("png", 0), ("jpg", 0), ("gif", 0), ("webp", 0), ("woff", 0), ("woff2", 0), ("mp4", 0), ("pdf", 0), ("zip", 0), ("gz", 0), ("nothing", 0)]
 for e, _ in TYPES: FILES["t." + e] = text(2000)
 
+# Packed to some 200 KB: no socket is ever full on the way (the turns' limit).
+TURNS = b"a line of a log, the same as the last\n" * 1200000
+
 ON, OFF, L1, L9 = "localhost", "off.example.com", "one.example.com", "nine.example.com"
 CONF = "root /srv/site\ncompress on\n\nhost %s\nroot /srv/site\n\nhost %s\nroot /srv/site\ncompress 1\n\nhost %s\nroot /srv/site\ncompress 9\nheader X-Site nine\n" % (OFF, L1, L9)
 

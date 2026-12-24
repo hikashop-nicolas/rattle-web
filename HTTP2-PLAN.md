@@ -302,7 +302,7 @@ Same method as `conformance/requirements.md`: every keyword sentence of RFC 9113
 
 - **HPACK Huffman decoding** bit by bit is slow; the table-driven decoder (proved by computation over its states) is planned from the start.
 - **Copies**: frames inside records inside reads; a byte may be copied three times. Measure before optimizing.
-- **Many streams in one slot**: one busy HTTP/2 connection with 100 streams does the work of 100 HTTP/1.1 connections in one slot; the loop must not let it starve others (a per-turn budget, tested, not proved).
+- **Many streams in one slot**: one busy HTTP/2 connection with 100 streams does the work of 100 HTTP/1.1 connections in one slot; the loop must not let it starve others (a per-turn budget, tested, not proved; since 2026-12-24 a turn also ends after two full records, `TURN`).
 - **Small writes**: HEADERS and DATA of several streams should share TLS records; one record per frame would cost an AES-GCM tag and a write each.
 - **Proof size**: the connection engine is the largest state machine of the project. Split it like tlsweb's (`Step`, `Partway`) and keep each transition's lemma small; the checker time of tlsweb is the reference.
 - **Gain**: with a 15-byte page and keep-alive already fast, HTTP/2 will not be faster on h2load; its value is conformance and browsers using one connection. The target is "no worse than our HTTP/1.1 per request".

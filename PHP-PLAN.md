@@ -656,7 +656,7 @@ O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
 
   So 2.9 us for a one-byte record. The same copying with nothing sent, 30000 one-byte STDERR records, costs at most
   0.25 us a record, parsing included: the copying is at most 9 %, and the rest is mostly one TLS record sealed and
-  written for each. The code stays. A turn of 256 steps is 128 such records, about 0.4 ms. Another
+  written for each. The code stays. A turn of 256 steps (32 since the hardening round of 2026-12-24) is 128 such records, about 0.4 ms. Another
   connection's request beside that load took 0.8 ms at the median and 3.2 ms at worst, against 1.0 and 3.5 ms beside
   16000-byte records. `tests/tlsweb_php.py` bounds both ratios (161 checks). Not done: records already read could share one
   TLS record, which would cut most of this cost; it would also lift a limit, since a reply of more than 1048576 small
@@ -689,7 +689,7 @@ O15 to O17 came from P6, O20 to O22 from P7; each decided as recommended.
 - 2026-12-22: P5, the tlsweb half. Requests to a site with PHP that come over HTTP/2 go through the same lookups and
   the same description as over HTTP/1.1, its static files too, and reach PHP-FPM.
   - How: a connection (tag 4) keeps two lists, the requests at PHP (at most 4) and those that wait. Each at PHP has its
-    own connection to FPM and moves one step at a time, in turn, at most 256 steps per turn of the connection. A request
+    own connection to FPM and moves one step at a time, in turn, at most 32 steps per turn of the connection (256 until 2026-12-24). A request
     waits at most 5 s for a place, then gets 503; the 64 places are shared with HTTP/1.1. A body without
     `content-length` waits for its end first (O13).
   - The 404 of O11 is gone. One line of it stays on purpose: on a site with PHP, only paths the dispatch refuses reach

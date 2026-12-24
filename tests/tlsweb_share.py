@@ -107,6 +107,7 @@ try:
     many = [tls("127.0.0.2") for _ in range(254)]
     check("no limit with 0: 256 from one address", all(many))
     ping.sendall(frame(6, 0, 0, b"12345678")); time.sleep(1.1); ping.sendall(frame(6, 0, 0, b"12345678")); time.sleep(.2)
+    for _ in range(10): ping.sendall(frame(6, 0, 0, b"12345678")); time.sleep(.02)
     check("nobody ended yet", (o := over(many)) == [], o)
     new = tls("127.0.0.3")
     check("a new client gets in", new is not None and served(new))

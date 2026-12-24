@@ -486,6 +486,8 @@ struct Conn {
     ph: (Vec<Hup>, Vec<Hold>),
     // Tags 4, 8: how many of them it may have at PHP-FPM; only depart gives it more (D28).
     most: usize,
+    // How many more records it may send before the others have their turn (more).
+    turn: usize,
 }
 
 #[total]
@@ -500,6 +502,7 @@ fn vacant() -> Conn
         up: (0, false, php::idle()),
         ph: (Vec::new(), Vec::new()),
         most: 0,
+        turn: TURN,
     }
 }
 
@@ -530,6 +533,23 @@ fn start(fd: u32, until: u64, peer: &[u8], local: &[u8], chain: &[Vec<Vec<u8>>],
     k.peer = copy(peer);
     k.local = copy(local);
     Some(k)
+}
+
+// One turn sends at most this many records (128 KiB), however fast the client takes them: the other connections wait.
+const TURN: usize = 2;
+
+// Whether the turn goes on after a record. If not, the next one starts afresh.
+#[total]
+fn more(turn: &mut usize) -> bool
+    ensures { (result ≡ true) → (turn.new + 1 ≡ turn.old) }
+    ensures again { (result ≡ false) → (turn.new ≡ 2) }
+{
+    if *turn <= 1 {
+        *turn = TURN;
+        return false;
+    }
+    *turn = *turn - 1;
+    true
 }
 
 // Writes the bytes in wb until the socket would block. 1: all sent; 3: the last write took nothing and
@@ -966,6 +986,10 @@ fn h2_flush(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         k.tag = 8;
     } else if r == 0 {
         hang_all(&k.ph.0);
+    } else if n == 16384 && !more(&mut k.turn) {
+        // Only after a full record: a smaller one is all there was, and an idle connection stays one.
+        k.tag = 8;
+        return 3;
     }
     r
 }
@@ -1427,6 +1451,10 @@ fn respond(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
         if r != 1 {
             return r;
         }
+        // Still a slot that waits for the socket: its next turn comes at once, after the others'.
+        if !more(&mut k.turn) {
+            return 3;
+        }
     }
 }
 
@@ -1658,6 +1686,7 @@ fn resume(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site,
         × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0 × specs.Ups k.new.ph.0 k.new.most) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
         × ((result ≡ 1) → specs.fits k.new.inbox ≡ true)
         × ((result ≡ 1) → (k.new.tag ≡ 4) → specs.whole k.new.h2.0.0 k.new.pend ≡ false)
+        × ((result ≡ 1) → (k.new.tag ≡ 4) → k.new.h2.0.0 ≢ 3)
     }
 {
     if lingers(k) { return dump(k.fd, &mut k.sunk); }
@@ -1678,6 +1707,29 @@ fn resume(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site,
         }
     }
     pump(k, chain, d, site, now)
+}
+
+// The last turn of a slot at its deadline: as resume, but one turn follows another until the socket takes nothing.
+#[never_panics]
+fn settle(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, now: u64) -> u8
+    requires { specs.Waits k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0 × specs.Ups k.old.ph.0 k.old.most) }
+    always io { specs.Own (specs.Stopped chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (k.old.fd, k.old.peer) io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph) k.old.wb) k.old.inbox) io.log }
+    ensures io { specs.Stopping chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (k.old.fd, k.old.peer) io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph) k.old.wb) k.old.inbox result io.new (specs.stage_of k.new.tag k.new.x k.new.rr k.new.rec k.new.t4 (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.ss k.new.head k.new.pend k.new.h2 k.new.src k.new.bs k.new.up k.new.ph) k.new.wb k.new.inbox }
+    ensures {
+        (specs.Same k.new.fd k.new.most k.new.peer k.old.fd k.old.most k.old.peer)
+        × ((result ≡ 0) ⊎ (result ≡ 1) ⊎ (result ≡ 3))
+        × ((result ≢ 0) → specs.Sound3 result k.new.tag (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.s) k.new.cs k.new.head k.new.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.new.c) (specs.vals (λ y. y.field-0) k.new.kc.0) k.new.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.kc.2) k.new.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.new.s) (specs.vals (λ y. y.field-0) k.new.ks.0) k.new.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.new.ks.2) k.new.ks.3.field-0 × specs.Ups k.new.ph.0 k.new.most) × ((k.new.tag ≡ 3) → k.new.state ≡ specs.rstate k.new.head))
+        × ((result ≡ 1) → specs.fits k.new.inbox ≡ true)
+        × ((result ≡ 1) → (k.new.tag ≡ 4) → specs.whole k.new.h2.0.0 k.new.pend ≡ false)
+        × ((result ≡ 1) → (k.new.tag ≡ 4) → k.new.h2.0.0 ≢ 3)
+    }
+{
+    loop {
+        let r = resume(k, chain, d, site, now);
+        if r != 3 || k.tag == 6 || k.wb.len() > 0 {
+            return r;
+        }
+    }
 }
 
 // The end of a live connection: shut the write side, close, free the slot.
@@ -1849,7 +1901,7 @@ fn h2_turn(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
     }
     let us = core::mem::replace(&mut k.ph.0, Vec::new());
     k.ph.0 = h2php::rouse(us);
-    let mut left: usize = 256;
+    let mut left: usize = upstream::STEPS;
     loop {
         if k.tag != 4 || k.h2.0.0 == 3 || k.ph.0.len() == 0 {
             return 1;
@@ -2013,7 +2065,8 @@ fn h2_end(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site,
     let (o, g2) = h2::serve::idle(g);
     k.h2 = g2;
     k.head.extend_from_copies(o.as_slice());
-    let r = pump(k, chain, d, site, now);
+    let p = pump(k, chain, d, site, now);
+    let r = if p == 3 { settle(k, chain, d, site, now) } else { p };
     if r == 1 {
         if k.tag == 3 {
             notify(k.fd, &k.peer, chain, d, site, k.s.as_slice(), &k.ks, k.ss);
@@ -2040,6 +2093,23 @@ fn close_out(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Si
     }
 }
 
+// A slot that waits for the socket, with no request at PHP-FPM, at its deadline: it tries once more, and ends there
+// unless that finished its record.
+#[never_panics]
+fn wind_up(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, now: u64)
+    requires { specs.Waits k.old.tag (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.wb (specs.Keyed (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.kc.0) k.old.kc.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.kc.2) k.old.kc.3.field-0 × specs.Keyed (specs.vals (λ y. y.field-0) k.old.s) (specs.vals (λ y. y.field-0) k.old.ks.0) k.old.ks.1 (specs.map (specs.s4 (λ y. y.field-0)) k.old.ks.2) k.old.ks.3.field-0 × specs.Ups k.old.ph.0 k.old.most) }
+    always io { specs.Own (specs.Stopped chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (k.old.fd, k.old.peer) io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph) k.old.wb) k.old.inbox) io.log }
+    ensures io { specs.Shut chain.now (specs.map (specs.vals (λ y. y.field-0)) d.now) site.now (k.old.fd, k.old.peer) io.old (specs.writing (specs.stage_of k.old.tag k.old.x k.old.rr k.old.rec k.old.t4 (specs.vals (λ y. y.field-0) k.old.c) (specs.vals (λ y. y.field-0) k.old.s) k.old.cs k.old.ss k.old.head k.old.pend k.old.h2 k.old.src k.old.bs k.old.up k.old.ph) k.old.wb) k.old.inbox io.new }
+    ensures { specs.Same k.new.fd k.new.most k.new.peer k.old.fd k.old.most k.old.peer }
+{
+    let r = settle(k, chain, d, site, now);
+    if r == 1 {
+        close_out(k, chain, d, site, now);
+    } else if r == 3 {
+        if k.tag == 8 { hang_all(&k.ph.0); }
+    }
+}
+
 // A slot whose deadline passed, with no request at PHP, is ended, with close_notify once it has keys (RFC 9112 9.5).
 #[never_panics]
 fn lapse(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, now: u64)
@@ -2052,13 +2122,7 @@ fn lapse(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site, 
     ensures share { (k.new.most ≤ k.old.most) × (k.new.peer ≡ k.old.peer) }
 {
     if k.tag != 0 && k.until < now {
-        // A slot waiting for the socket tries it once more, and ends there unless that finished its record.
-        let r = if k.tag >= 5 { resume(k, chain, d, site, now) } else { 1 };
-        if r == 1 {
-            close_out(k, chain, d, site, now);
-        } else if r == 3 {
-            if k.tag == 8 { hang_all(&k.ph.0); }
-        }
+        if k.tag >= 5 { wind_up(k, chain, d, site, now); } else { close_out(k, chain, d, site, now); }
         finish(k);
     }
 }
