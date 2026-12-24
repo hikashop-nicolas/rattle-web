@@ -1,0 +1,739 @@
+from RattleGenerated.Prelude use ThisTarget
+mod P256 ⦃this_target : ThisTarget⦄ where
+
+-- P-256 and ECDSA: Montgomery arithmetic mod p and mod n, points, RFC 6979 nonces, signing.
+-- Leaves out: timing. A nonce that RFC 6979 rejects 8 times in a row gives no signature.
+from RattleGenerated.Prelude use ◌||◌, cond, eqb, true, false, ◌&&◌, ◌^◌, Some, None, inl, inr, ◌⊎◌, ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌++◌, ◌≤◌, refl, length
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from Rattle.tls.specs use bits2oct, drbg_kd, drbg_ve, drbg_kf, drbg_vg, k_gen, k_ok, ecdsa_r, ecdsa_s, sign_k, GX256, GY256, nbits, bev, rev_at, pow_bits, rn, smul_from, kbit256, ec_add, rp3, v15, Pt, P256, N256, RIP, RIN, rp, fv52, v5, hmac, vals
+from native.Nat use add-mod, mul-mod, mod-mod, mul-le-mul_left, mul-le-mul_right, add-mul-mod_self_right, mod-lt, pow-le-pow_right
+from native.List use replicate, length-append, length-replicate, get_or
+from std.List use append_assoc, append-nil
+from native.Bits use bit_and-two-pow-sub-one
+from Rattle.tls.crate.needs use sq_prod-returns-goal, mont_p_sq-norm-requires-goal, mont_p_sq-reduce_once-requires-goal, p_sq-returns-goal, p_addl-returns-goal
+from Rattle.tls.crate.needs use drbg_msg-returns-goal, rfc6979-drbg_msg-requires-goal, rfc6979-drbg_msg-2-requires-goal, fill-returns-goal, rfc6979-hmac-kd-requires-goal, rfc6979-hmac-ve-requires-goal, rfc6979-hmac-kf-requires-goal, rfc6979-hmac-vg-requires-goal, rfc6979-loop-f-init-goal, rfc6979-k_valid-requires-goal, rfc6979-returns-then-k_valid-goal, rfc6979-hmac-k2-requires-goal, rfc6979-hmac-v-requires-goal, rfc6979-loop-f-preserved-goal, rfc6979-returns-goal, ecdsa_sign-sign_k-requires-goal, ecdsa_sign-returns-goal, affine_x-returns-goal, sign_k-returns-goal, be_limbs-shl8-acc-requires-goal, be_limbs-loop-rest-preserved-goal, be_limbs-returns-goal, le_bytes52-loop-j-preserved-goal, be_bytes-loop-j-preserved-goal, be_bytes-returns-goal, n_mul-returns-goal, p_pow-loop-rest-preserved-goal, p_pow-returns-goal, n_pow-loop-rest-preserved-goal, n_pow-returns-goal, point_mul-loop-t-preserved-goal, point_mul-returns-goal, p_mul-returns-goal, mont-norm-requires-goal, mont-reduce_once-requires-goal, mont-returns-goal, red-returns-goal, secret-impl-Secret64-low52-returns-goal, secret-impl-Secret128-2-low52-returns-goal, reduce_once-returns-goal, mod_sub-returns-goal, mont_p-norm-requires-goal, mont_p-reduce_once-requires-goal, prod-returns-goal
+from Rattle.tls.crate.proofs.Curve use pow8
+from Rattle.tls.crate.proofs.Sbox use la, lx
+from Rattle.tls.crate.proofs.Sha use length-hmac, length-vals, vals-append, vals-replicate
+
+pub secret-impl-Secret64-low52-returns {𝓁} : secret-impl-Secret64-low52-returns-goal {𝓁}
+secret-impl-Secret64-low52-returns k = grind (bit_and-two-pow-sub-one 52 k.args.self.field-0)
+
+pub secret-impl-Secret128-2-low52-returns {𝓁} : secret-impl-Secret128-2-low52-returns-goal {𝓁}
+secret-impl-Secret128-2-low52-returns k = grind (bit_and-two-pow-sub-one 52 k.args.self.field-0)
+
+pub bit01 : (q : ℕ) → q < 2 → (q ≡ 0) ⊎ (q ≡ 1)
+bit01 zero h = inl refl
+bit01 (suc zero) h = inr refl
+bit01 (suc (suc n)) h = absurd (grind (h))
+
+pub mod-small : (a n : ℕ) → a < n → a % n ≡ a
+mod-small a n h = grind (h)
+
+pub mod-once : (a n : ℕ) → n ≤ a → a < 2 * n → a % n ≡ a - n
+mod-once a n h1 h2 = grind (h1, h2)
+
+pub reduce_once-returns {𝓁} : reduce_once-returns-goal {𝓁}
+reduce_once-returns k =
+    let below-x = k.requires.0 in
+    let ok = k.requires.1 in
+    let lt = k.requires.2 in
+    let t = k.addc-t.ensures.value in
+    let sel = k.fe_select.ensures.value in
+    elim (bit01 k.addc-t.result.1.field-0 t.2) [
+      inl q ↦ (grind (q, t.0, sel, ok, lt, below-x, t.1, mod-small), grind (q, sel, below-x))
+    | inr q ↦ (grind (q, t.0, sel, ok, lt, below-x, t.1, mod-once), grind (q, sel, t.1))
+    ]
+
+pub mod_sub-returns {𝓁} : mod_sub-returns-goal {𝓁}
+mod_sub-returns k =
+    let r = k.requires in
+    let NB : fv52 (v5 (λ y. y.field-0) (k.sub.result, k.sub-2.result, k.sub-3.result, k.sub-4.result, k.sub-5.result)) ≡ 2 ^ 260 - 1 - fv52 (v5 (λ y. y.field-0) k.args.b) =
+      grind (k.sub.ensures.value, k.sub-2.ensures.value, k.sub-3.ensures.value, k.sub-4.ensures.value, k.sub-5.ensures.value, k.classify-ones.ensures.value, r.1) in
+    let d = k.addc-d.ensures.value in
+    let e = k.addc-e.ensures.value in
+    let sel = k.fe_select.ensures.value in
+    elim (bit01 k.addc-d.result.1.field-0 d.2) [
+      inl q ↦
+        elim (bit01 k.addc-e.result.1.field-0 e.2) [
+          inl c ↦ absurd (grind (q, c, d.0, e.0, NB, k.classify.ensures.value, k.classify-2.ensures.value, r, e.1))
+        | inr c ↦ (grind (q, c, d.0, e.0, NB, k.classify.ensures.value, k.classify-2.ensures.value, r, sel, mod-small), grind (q, sel, e.1))
+        ]
+    | inr q ↦ (grind (q, d.0, NB, k.classify.ensures.value, r, sel, d.1, mod-once), grind (q, sel, d.1))
+    ]
+
+pub mont-div : (x np n0 : ℕ) → (n0 * np + 1) % 2 ^ 52 ≡ 0 → (x + ((x % 2 ^ 52) * np % 2 ^ 52) * n0) % 2 ^ 52 ≡ 0
+mont-div x np n0 h =
+    let W = 2 ^ 52 in
+    let r = x % W in
+    let Q = (r * np) % W in
+    let a1 = add-mod x (Q * n0) W in
+    let a2 = mul-mod Q n0 W in
+    let a3 = mod-mod (r * np) W in
+    let a4 = mul-mod (r * np) n0 W in
+    let a5 = add-mod r (r * np * n0) W in
+    let a6 = mod-mod x W in
+    let a7 = mul-mod r (n0 * np + 1) W in
+    grind (a1, a2, a3, a4, a5, a6, a7, h)
+
+pub red-returns {𝓁} : red-returns-goal {𝓁}
+red-returns k =
+    let ok = k.requires.0 in
+    let d = mont-div k.args.c.0.field-0 k.args.m.2.field-0 k.args.m.0.0.field-0 (grind (ok)) in
+    grind (k.low52.ensures.value, k.mul_wide.ensures.value, k.low52-q.ensures.value, k.mul_wide-2.ensures.value, k.add-s0.ensures.value, k.mul_wide-3.ensures.value, k.add.ensures.value, k.shr.ensures.value, k.add-2.ensures.value, k.mul_wide-4.ensures.value, k.add-3.ensures.value, k.mul_wide-5.ensures.value, k.add-4.ensures.value, k.mul_wide-6.ensures.value, k.add-5.ensures.value, d, ok, k.requires.1, k.requires.2)
+
+pub mont-bound : (V A B Q n : ℕ) → V * 2 ^ 260 ≡ A * B + Q * n → A < n → B < n → Q < 2 ^ 260 → n ≤ 2 ^ 256 → V < 2 * n
+mont-bound V A B Q n e ha hb hq hn =
+    let lb : B ≤ n = grind (hb) in
+    let la : A + 1 ≤ n = grind (ha) in
+    let lq : Q + 1 ≤ 2 ^ 260 = grind (hq) in
+    let h1 = mul-le-mul_left A lb in
+    let h2 = mul-le-mul_right n la in
+    let h3 = mul-le-mul_right n hn in
+    let h4 = mul-le-mul_right n lq in
+    grind (e, h1, h2, h3, h4)
+
+-- With inputs below 2n the result is still below 2n, as n ≤ 2^256 leaves 4n^2 / 2^260 under n.
+pub mont-bound2 : (V A B Q n : ℕ) → V * 2 ^ 260 ≡ A * B + Q * n → A < 2 * n → B < 2 * n → Q < 2 ^ 260 → n ≤ 2 ^ 256 → V < 2 * n
+mont-bound2 V A B Q n e ha hb hq hn =
+    let lb : B ≤ 2 * n = grind (hb) in
+    let la : A + 1 ≤ 2 * n = grind (ha) in
+    let lq : Q + 1 ≤ 2 ^ 260 = grind (hq) in
+    let h1 = mul-le-mul_left A lb in
+    let h2 = mul-le-mul_right (2 * n) la in
+    let h3 = mul-le-mul_right n hn in
+    let h4 = mul-le-mul_right n lq in
+    grind (e, h1, h2, h3, h4)
+
+pub mont-norm-requires {𝓁} : mont-norm-requires-goal {𝓁}
+mont-norm-requires k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+    let B = fv52 (v5 (λ y. y.field-0) k.args.b) in
+    let N = fv52 (v5 (λ y. y.field-0) k.args.m.0) in
+    let V = fv52 (v5 (λ y. y.field-0) k.red-r5.result.0) in
+    let p = k.prod-lo.ensures.value in
+    let e1 = k.red-r1.ensures.value in
+    let e2 = k.red-r2.ensures.value in
+    let e3 = k.red-r3.ensures.value in
+    let e4 = k.red-r4.ensures.value in
+    let e5 = k.red-r5.ensures.value in
+    let Q = k.red-r1.result.1.field-0 + 2 ^ 52 * k.red-r2.result.1.field-0 + 2 ^ 104 * k.red-r3.result.1.field-0
+      + 2 ^ 156 * k.red-r4.result.1.field-0 + 2 ^ 208 * k.red-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * B + Q * N = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let ok = k.requires.2 in
+    let hn : N ≤ 2 ^ 256 = grind (ok) in
+    let vb = mont-bound V A B Q N ex k.requires.3 k.requires.4 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    (grind (p.1, p.2, e1, e2, e3, e4, e5), grind (vb, hn))
+
+pub mont-reduce_once-requires {𝓁} : mont-reduce_once-requires-goal {𝓁}
+mont-reduce_once-requires k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+    let B = fv52 (v5 (λ y. y.field-0) k.args.b) in
+    let N = fv52 (v5 (λ y. y.field-0) k.args.m.0) in
+    let V = fv52 (v5 (λ y. y.field-0) k.red-r5.result.0) in
+    let p = k.prod-lo.ensures.value in
+    let e1 = k.red-r1.ensures.value in
+    let e2 = k.red-r2.ensures.value in
+    let e3 = k.red-r3.ensures.value in
+    let e4 = k.red-r4.ensures.value in
+    let e5 = k.red-r5.ensures.value in
+    let Q = k.red-r1.result.1.field-0 + 2 ^ 52 * k.red-r2.result.1.field-0 + 2 ^ 104 * k.red-r3.result.1.field-0
+      + 2 ^ 156 * k.red-r4.result.1.field-0 + 2 ^ 208 * k.red-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * B + Q * N = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let ok = k.requires.2 in
+    let hn : N ≤ 2 ^ 256 = grind (ok) in
+    let vb = mont-bound V A B Q N ex k.requires.3 k.requires.4 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    (k.norm.ensures.value.1, ok, grind (k.norm.ensures.value.0, vb))
+
+pub mont-returns {𝓁} : mont-returns-goal {𝓁}
+mont-returns k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+    let B = fv52 (v5 (λ y. y.field-0) k.args.b) in
+    let N = fv52 (v5 (λ y. y.field-0) k.args.m.0) in
+    let V = fv52 (v5 (λ y. y.field-0) k.red-r5.result.0) in
+    let p = k.prod-lo.ensures.value in
+    let e1 = k.red-r1.ensures.value in
+    let e2 = k.red-r2.ensures.value in
+    let e3 = k.red-r3.ensures.value in
+    let e4 = k.red-r4.ensures.value in
+    let e5 = k.red-r5.ensures.value in
+    let Q = k.red-r1.result.1.field-0 + 2 ^ 52 * k.red-r2.result.1.field-0 + 2 ^ 104 * k.red-r3.result.1.field-0
+      + 2 ^ 156 * k.red-r4.result.1.field-0 + 2 ^ 208 * k.red-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * B + Q * N = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let ok = k.requires.2 in
+    let hn : N ≤ 2 ^ 256 = grind (ok) in
+    let vb = mont-bound V A B Q N ex k.requires.3 k.requires.4 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    let r = k.reduce_once.ensures.value in
+    let nv = k.norm.ensures.value in
+    let m1 = mul-mod (V % N) (2 ^ 260) N in
+    let m2 = mod-mod V N in
+    let m3 = mul-mod V (2 ^ 260) N in
+    let m4 = add-mul-mod_self_right (A * B) Q N in
+    (grind (r.0, nv.0, m1, m2, m3, m4, ex), grind (r.0, nv.0, mod-lt, ok), r.1)
+
+pub mul52 : (x y : ℕ) → x < 2 ^ 52 → y < 2 ^ 52 → x * y < 2 ^ 104
+mul52 x y hx hy =
+    let ly : y ≤ 2 ^ 52 = grind (hy) in
+    let lx : x + 1 ≤ 2 ^ 52 = grind (hx) in
+    let h1 = mul-le-mul_left x ly in
+    let h2 = mul-le-mul_right (2 ^ 52) lx in
+    grind (h1, h2)
+
+pub prod-returns {𝓁} : prod-returns-goal {𝓁}
+prod-returns k =
+    let a = k.args.a in
+    let b = k.args.b in
+    let r = k.requires in
+    let ha0 : a.0.field-0 < 2 ^ 52 = grind (r.0) in
+    let ha1 : a.1.field-0 < 2 ^ 52 = grind (r.0) in
+    let ha2 : a.2.field-0 < 2 ^ 52 = grind (r.0) in
+    let ha3 : a.3.field-0 < 2 ^ 52 = grind (r.0) in
+    let ha4 : a.4.field-0 < 2 ^ 52 = grind (r.0) in
+    let hb0 : b.0.field-0 < 2 ^ 52 = grind (r.1) in
+    let hb1 : b.1.field-0 < 2 ^ 52 = grind (r.1) in
+    let hb2 : b.2.field-0 < 2 ^ 52 = grind (r.1) in
+    let hb3 : b.3.field-0 < 2 ^ 52 = grind (r.1) in
+    let hb4 : b.4.field-0 < 2 ^ 52 = grind (r.1) in
+    let m00 = mul52 a.0.field-0 b.0.field-0 ha0 hb0 in
+    let m01 = mul52 a.0.field-0 b.1.field-0 ha0 hb1 in
+    let m02 = mul52 a.0.field-0 b.2.field-0 ha0 hb2 in
+    let m03 = mul52 a.0.field-0 b.3.field-0 ha0 hb3 in
+    let m04 = mul52 a.0.field-0 b.4.field-0 ha0 hb4 in
+    let m10 = mul52 a.1.field-0 b.0.field-0 ha1 hb0 in
+    let m11 = mul52 a.1.field-0 b.1.field-0 ha1 hb1 in
+    let m12 = mul52 a.1.field-0 b.2.field-0 ha1 hb2 in
+    let m13 = mul52 a.1.field-0 b.3.field-0 ha1 hb3 in
+    let m14 = mul52 a.1.field-0 b.4.field-0 ha1 hb4 in
+    let m20 = mul52 a.2.field-0 b.0.field-0 ha2 hb0 in
+    let m21 = mul52 a.2.field-0 b.1.field-0 ha2 hb1 in
+    let m22 = mul52 a.2.field-0 b.2.field-0 ha2 hb2 in
+    let m23 = mul52 a.2.field-0 b.3.field-0 ha2 hb3 in
+    let m24 = mul52 a.2.field-0 b.4.field-0 ha2 hb4 in
+    let m30 = mul52 a.3.field-0 b.0.field-0 ha3 hb0 in
+    let m31 = mul52 a.3.field-0 b.1.field-0 ha3 hb1 in
+    let m32 = mul52 a.3.field-0 b.2.field-0 ha3 hb2 in
+    let m33 = mul52 a.3.field-0 b.3.field-0 ha3 hb3 in
+    let m34 = mul52 a.3.field-0 b.4.field-0 ha3 hb4 in
+    let m40 = mul52 a.4.field-0 b.0.field-0 ha4 hb0 in
+    let m41 = mul52 a.4.field-0 b.1.field-0 ha4 hb1 in
+    let m42 = mul52 a.4.field-0 b.2.field-0 ha4 hb2 in
+    let m43 = mul52 a.4.field-0 b.3.field-0 ha4 hb3 in
+    let m44 = mul52 a.4.field-0 b.4.field-0 ha4 hb4 in
+    (grind (k.mul_wide.ensures.value, k.mul_wide-2.ensures.value, k.mul_wide-3.ensures.value, k.mul_wide-4.ensures.value, k.mul_wide-5.ensures.value,
+      k.mul_wide-6.ensures.value, k.mul_wide-7.ensures.value, k.mul_wide-8.ensures.value, k.mul_wide-9.ensures.value, k.mul_wide-10.ensures.value,
+      k.mul_wide-11.ensures.value, k.mul_wide-12.ensures.value, k.mul_wide-13.ensures.value, k.mul_wide-14.ensures.value, k.mul_wide-15.ensures.value,
+      k.mul_wide-16.ensures.value, k.mul_wide-17.ensures.value, k.mul_wide-18.ensures.value, k.mul_wide-19.ensures.value, k.mul_wide-20.ensures.value,
+      k.mul_wide-21.ensures.value, k.mul_wide-22.ensures.value, k.mul_wide-23.ensures.value, k.mul_wide-24.ensures.value, k.mul_wide-25.ensures.value, k.add.ensures.value, k.add-2.ensures.value, k.add-3.ensures.value, k.add-4.ensures.value, k.add-5.ensures.value, k.add-6.ensures.value,
+      k.add-7.ensures.value, k.add-8.ensures.value, k.add-9.ensures.value, k.add-10.ensures.value, k.add-11.ensures.value, k.add-12.ensures.value,
+      k.add-13.ensures.value, k.add-14.ensures.value, k.add-15.ensures.value, k.add-16.ensures.value, k.classify.ensures.value), grind (k.mul_wide.ensures.value, k.mul_wide-2.ensures.value, k.mul_wide-3.ensures.value, k.mul_wide-4.ensures.value, k.mul_wide-5.ensures.value,
+      k.mul_wide-6.ensures.value, k.mul_wide-7.ensures.value, k.mul_wide-8.ensures.value, k.mul_wide-9.ensures.value, k.mul_wide-10.ensures.value,
+      k.mul_wide-11.ensures.value, k.mul_wide-12.ensures.value, k.mul_wide-13.ensures.value, k.mul_wide-14.ensures.value, k.mul_wide-15.ensures.value,
+      k.mul_wide-16.ensures.value, k.mul_wide-17.ensures.value, k.mul_wide-18.ensures.value, k.mul_wide-19.ensures.value, k.mul_wide-20.ensures.value,
+      k.mul_wide-21.ensures.value, k.mul_wide-22.ensures.value, k.mul_wide-23.ensures.value, k.mul_wide-24.ensures.value, k.mul_wide-25.ensures.value, k.add.ensures.value, k.add-2.ensures.value, k.add-3.ensures.value, k.add-4.ensures.value, k.add-5.ensures.value, k.add-6.ensures.value,
+      k.add-7.ensures.value, k.add-8.ensures.value, k.add-9.ensures.value, k.add-10.ensures.value, k.add-11.ensures.value, k.add-12.ensures.value,
+      k.add-13.ensures.value, k.add-14.ensures.value, k.add-15.ensures.value, k.add-16.ensures.value, k.classify.ensures.value, m00, m01, m02, m03, m04, m10, m11, m12, m13, m14, m20, m21, m22, m23, m24, m30, m31, m32, m33, m34, m40, m41, m42, m43, m44),
+     grind (k.mul_wide.ensures.value, k.mul_wide-2.ensures.value, k.mul_wide-3.ensures.value, k.mul_wide-4.ensures.value, k.mul_wide-5.ensures.value,
+      k.mul_wide-6.ensures.value, k.mul_wide-7.ensures.value, k.mul_wide-8.ensures.value, k.mul_wide-9.ensures.value, k.mul_wide-10.ensures.value,
+      k.mul_wide-11.ensures.value, k.mul_wide-12.ensures.value, k.mul_wide-13.ensures.value, k.mul_wide-14.ensures.value, k.mul_wide-15.ensures.value,
+      k.mul_wide-16.ensures.value, k.mul_wide-17.ensures.value, k.mul_wide-18.ensures.value, k.mul_wide-19.ensures.value, k.mul_wide-20.ensures.value,
+      k.mul_wide-21.ensures.value, k.mul_wide-22.ensures.value, k.mul_wide-23.ensures.value, k.mul_wide-24.ensures.value, k.mul_wide-25.ensures.value, k.add.ensures.value, k.add-2.ensures.value, k.add-3.ensures.value, k.add-4.ensures.value, k.add-5.ensures.value, k.add-6.ensures.value,
+      k.add-7.ensures.value, k.add-8.ensures.value, k.add-9.ensures.value, k.add-10.ensures.value, k.add-11.ensures.value, k.add-12.ensures.value,
+      k.add-13.ensures.value, k.add-14.ensures.value, k.add-15.ensures.value, k.add-16.ensures.value, k.classify.ensures.value, m11, m12, m13, m14, m21, m22, m23, m24, m31, m32, m33, m34, m41, m42, m43, m44))
+
+pub mul5352 : (x y : ℕ) → x < 2 ^ 53 → y < 2 ^ 52 → x * y < 2 ^ 105
+mul5352 x y hx hy =
+    let ly : y ≤ 2 ^ 52 = grind (hy) in
+    let lx : x + 1 ≤ 2 ^ 53 = grind (hx) in
+    let h1 = mul-le-mul_left x ly in
+    let h2 = mul-le-mul_right (2 ^ 52) lx in
+    grind (h1, h2)
+
+pub sq_prod-returns {𝓁} : sq_prod-returns-goal {𝓁}
+sq_prod-returns k =
+    let a = k.args.a in
+    let r = k.requires in
+    let ha0 : a.0.field-0 < 2 ^ 52 = grind (r) in
+    let ha1 : a.1.field-0 < 2 ^ 52 = grind (r) in
+    let ha2 : a.2.field-0 < 2 ^ 52 = grind (r) in
+    let ha3 : a.3.field-0 < 2 ^ 52 = grind (r) in
+    let ha4 : a.4.field-0 < 2 ^ 52 = grind (r) in
+    let hd0 : k.add-d0.result.field-0 < 2 ^ 53 = grind (ha0, k.add-d0.ensures.value) in
+    let hd1 : k.add-d1.result.field-0 < 2 ^ 53 = grind (ha1, k.add-d1.ensures.value) in
+    let hd2 : k.add-d2.result.field-0 < 2 ^ 53 = grind (ha2, k.add-d2.ensures.value) in
+    let hd3 : k.add-d3.result.field-0 < 2 ^ 53 = grind (ha3, k.add-d3.ensures.value) in
+    let m00 = mul52 a.0.field-0 a.0.field-0 ha0 ha0 in
+    let m11 = mul52 a.1.field-0 a.1.field-0 ha1 ha1 in
+    let m22 = mul52 a.2.field-0 a.2.field-0 ha2 ha2 in
+    let m33 = mul52 a.3.field-0 a.3.field-0 ha3 ha3 in
+    let m44 = mul52 a.4.field-0 a.4.field-0 ha4 ha4 in
+    let d01 = mul5352 k.add-d0.result.field-0 a.1.field-0 hd0 ha1 in
+    let d02 = mul5352 k.add-d0.result.field-0 a.2.field-0 hd0 ha2 in
+    let d03 = mul5352 k.add-d0.result.field-0 a.3.field-0 hd0 ha3 in
+    let d04 = mul5352 k.add-d0.result.field-0 a.4.field-0 hd0 ha4 in
+    let d12 = mul5352 k.add-d1.result.field-0 a.2.field-0 hd1 ha2 in
+    let d13 = mul5352 k.add-d1.result.field-0 a.3.field-0 hd1 ha3 in
+    let d14 = mul5352 k.add-d1.result.field-0 a.4.field-0 hd1 ha4 in
+    let d23 = mul5352 k.add-d2.result.field-0 a.3.field-0 hd2 ha3 in
+    let d24 = mul5352 k.add-d2.result.field-0 a.4.field-0 hd2 ha4 in
+    let d34 = mul5352 k.add-d3.result.field-0 a.4.field-0 hd3 ha4 in
+    (grind (k.add-d0.ensures.value, k.add-d1.ensures.value, k.add-d2.ensures.value, k.add-d3.ensures.value, k.mul_wide.ensures.value, k.mul_wide-2.ensures.value, k.mul_wide-3.ensures.value, k.mul_wide-4.ensures.value, k.mul_wide-5.ensures.value, k.mul_wide-6.ensures.value, k.mul_wide-7.ensures.value, k.mul_wide-8.ensures.value, k.mul_wide-9.ensures.value, k.mul_wide-10.ensures.value, k.mul_wide-11.ensures.value, k.mul_wide-12.ensures.value, k.mul_wide-13.ensures.value, k.mul_wide-14.ensures.value, k.mul_wide-15.ensures.value, k.add.ensures.value, k.add-2.ensures.value, k.add-3.ensures.value, k.add-4.ensures.value, k.add-5.ensures.value, k.add-6.ensures.value, k.classify.ensures.value),
+     grind (k.add-d0.ensures.value, k.add-d1.ensures.value, k.add-d2.ensures.value, k.add-d3.ensures.value, k.mul_wide.ensures.value, k.mul_wide-2.ensures.value, k.mul_wide-3.ensures.value, k.mul_wide-4.ensures.value, k.mul_wide-5.ensures.value, k.mul_wide-6.ensures.value, k.mul_wide-7.ensures.value, k.mul_wide-8.ensures.value, k.mul_wide-9.ensures.value, k.mul_wide-10.ensures.value, k.mul_wide-11.ensures.value, k.mul_wide-12.ensures.value, k.mul_wide-13.ensures.value, k.mul_wide-14.ensures.value, k.mul_wide-15.ensures.value, k.add.ensures.value, k.add-2.ensures.value, k.add-3.ensures.value, k.add-4.ensures.value, k.add-5.ensures.value, k.add-6.ensures.value, k.classify.ensures.value, m00, m11, m22, d01, d02, d03, d04, d12, d13),
+     grind (k.add-d0.ensures.value, k.add-d1.ensures.value, k.add-d2.ensures.value, k.add-d3.ensures.value, k.mul_wide.ensures.value, k.mul_wide-2.ensures.value, k.mul_wide-3.ensures.value, k.mul_wide-4.ensures.value, k.mul_wide-5.ensures.value, k.mul_wide-6.ensures.value, k.mul_wide-7.ensures.value, k.mul_wide-8.ensures.value, k.mul_wide-9.ensures.value, k.mul_wide-10.ensures.value, k.mul_wide-11.ensures.value, k.mul_wide-12.ensures.value, k.mul_wide-13.ensures.value, k.mul_wide-14.ensures.value, k.mul_wide-15.ensures.value, k.add.ensures.value, k.add-2.ensures.value, k.add-3.ensures.value, k.add-4.ensures.value, k.add-5.ensures.value, k.add-6.ensures.value, k.classify.ensures.value, m33, m44, d14, d23, d24, d34))
+
+pub mont_p-norm-requires {𝓁} : mont_p-norm-requires-goal {𝓁}
+mont_p-norm-requires k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+    let B = fv52 (v5 (λ y. y.field-0) k.args.b) in
+    let V = fv52 (v5 (λ y. y.field-0) k.red_p-r5.result.0) in
+    let p = k.prod-lo.ensures.value in
+    let e1 = k.red_p-r1.ensures.value in
+    let e2 = k.red_p-r2.ensures.value in
+    let e3 = k.red_p-r3.ensures.value in
+    let e4 = k.red_p-r4.ensures.value in
+    let e5 = k.red_p-r5.ensures.value in
+    let Q = k.red_p-r1.result.1.field-0 + 2 ^ 52 * k.red_p-r2.result.1.field-0 + 2 ^ 104 * k.red_p-r3.result.1.field-0
+      + 2 ^ 156 * k.red_p-r4.result.1.field-0 + 2 ^ 208 * k.red_p-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * B + Q * P256 = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let hn : P256 ≤ 2 ^ 256 = grind in
+    let vb = mont-bound2 V A B Q P256 ex k.requires.2 k.requires.3 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    (grind (p.1, p.2, e1, e2, e3, e4, e5), grind (vb, hn))
+
+pub mont_p-reduce_once-requires {𝓁} : mont_p-reduce_once-requires-goal {𝓁}
+mont_p-reduce_once-requires k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+    let B = fv52 (v5 (λ y. y.field-0) k.args.b) in
+    let V = fv52 (v5 (λ y. y.field-0) k.red_p-r5.result.0) in
+    let p = k.prod-lo.ensures.value in
+    let e1 = k.red_p-r1.ensures.value in
+    let e2 = k.red_p-r2.ensures.value in
+    let e3 = k.red_p-r3.ensures.value in
+    let e4 = k.red_p-r4.ensures.value in
+    let e5 = k.red_p-r5.ensures.value in
+    let Q = k.red_p-r1.result.1.field-0 + 2 ^ 52 * k.red_p-r2.result.1.field-0 + 2 ^ 104 * k.red_p-r3.result.1.field-0
+      + 2 ^ 156 * k.red_p-r4.result.1.field-0 + 2 ^ 208 * k.red_p-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * B + Q * P256 = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let hn : P256 ≤ 2 ^ 256 = grind in
+    let vb = mont-bound2 V A B Q P256 ex k.requires.2 k.requires.3 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    let mp = k.modp.ensures.value in
+    (k.norm.ensures.value.1, mp.0, grind (k.norm.ensures.value.0, vb, mp.1))
+
+pub mont_p_sq-norm-requires {𝓁} : mont_p_sq-norm-requires-goal {𝓁}
+mont_p_sq-norm-requires k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+        let V = fv52 (v5 (λ y. y.field-0) k.red_p-r5.result.0) in
+    let p = k.sq_prod-lo.ensures.value in
+    let e1 = k.red_p-r1.ensures.value in
+    let e2 = k.red_p-r2.ensures.value in
+    let e3 = k.red_p-r3.ensures.value in
+    let e4 = k.red_p-r4.ensures.value in
+    let e5 = k.red_p-r5.ensures.value in
+    let Q = k.red_p-r1.result.1.field-0 + 2 ^ 52 * k.red_p-r2.result.1.field-0 + 2 ^ 104 * k.red_p-r3.result.1.field-0
+      + 2 ^ 156 * k.red_p-r4.result.1.field-0 + 2 ^ 208 * k.red_p-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * A + Q * P256 = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let hn : P256 ≤ 2 ^ 256 = grind in
+    let vb = mont-bound2 V A A Q P256 ex k.requires.1 k.requires.1 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    (grind (p.1, p.2, e1, e2, e3, e4, e5), grind (vb, hn))
+
+pub mont_p_sq-reduce_once-requires {𝓁} : mont_p_sq-reduce_once-requires-goal {𝓁}
+mont_p_sq-reduce_once-requires k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+        let V = fv52 (v5 (λ y. y.field-0) k.red_p-r5.result.0) in
+    let p = k.sq_prod-lo.ensures.value in
+    let e1 = k.red_p-r1.ensures.value in
+    let e2 = k.red_p-r2.ensures.value in
+    let e3 = k.red_p-r3.ensures.value in
+    let e4 = k.red_p-r4.ensures.value in
+    let e5 = k.red_p-r5.ensures.value in
+    let Q = k.red_p-r1.result.1.field-0 + 2 ^ 52 * k.red_p-r2.result.1.field-0 + 2 ^ 104 * k.red_p-r3.result.1.field-0
+      + 2 ^ 156 * k.red_p-r4.result.1.field-0 + 2 ^ 208 * k.red_p-r5.result.1.field-0 in
+    let ex : V * 2 ^ 260 ≡ A * A + Q * P256 = grind (p.0, e1.0, e2.0, e3.0, e4.0, e5.0) in
+    let hn : P256 ≤ 2 ^ 256 = grind in
+    let vb = mont-bound2 V A A Q P256 ex k.requires.1 k.requires.1 (grind (e1.1, e2.1, e3.1, e4.1, e5.1)) hn in
+    let mp = k.modp.ensures.value in
+    (k.norm.ensures.value.1, mp.0, grind (k.norm.ensures.value.0, vb, mp.1))
+
+pub p_addl-returns {𝓁} : p_addl-returns-goal {𝓁}
+p_addl-returns k =
+    let A = fv52 (v5 (λ y. y.field-0) k.args.a) in
+    let B = fv52 (v5 (λ y. y.field-0) k.args.b) in
+    let t = k.addc-s.ensures.value in
+    let r = k.requires in
+    let c0 : k.addc-s.result.1.field-0 ≡ 0 = grind (t.0, r, k.classify.ensures.value) in
+    let sv : fv52 (v5 (λ y. y.field-0) k.addc-s.result.0) ≡ A + B = grind (t.0, c0, k.classify.ensures.value) in
+    let m1 = add-mod (A * RIP) (B * RIP) P256 in
+    let e1 : (A + B) * RIP ≡ A * RIP + B * RIP = grind in
+    (grind (sv, m1, e1), t.1, grind (sv, r))
+
+-- r 2^260 = a b (mod n) and R 2^260 = 1 (mod n) give r R = (a R) (b R) (mod n).
+pub mont-rep : (n R r a b : ℕ) → (2 ^ 260 * R) % n ≡ 1 % n → (r * 2 ^ 260) % n ≡ (a * b) % n
+    → (r * R) % n ≡ (((a * R) % n) * ((b * R) % n)) % n
+mont-rep n R r a b hr h =
+    let m1 = mul-mod (r * R) (2 ^ 260 * R) n in
+    let m2 = mul-mod (r * 2 ^ 260) (R * R) n in
+    let m3 = mul-mod (a * b) (R * R) n in
+    let m4 = mul-mod (a * R) (b * R) n in
+    let m5 = mul-mod (r * R) 1 n in
+    let e1 : (r * R * (2 ^ 260 * R)) ≡ (r * 2 ^ 260) * (R * R) = grind in
+    let e2 : (a * b) * (R * R) ≡ (a * R) * (b * R) = grind in
+    grind (m1, m2, m3, m4, m5, e1, e2, hr, h, mod-mod (r * R) n)
+
+pub p_mul-returns {𝓁} : p_mul-returns-goal {𝓁}
+p_mul-returns k =
+    let mt = k.mont_p.ensures.value in
+    let hr : (2 ^ 260 * RIP) % P256 ≡ 1 % P256 = grind in
+    (grind (mont-rep P256 RIP (fv52 (v5 (λ y. y.field-0) k.mont_p.result)) (fv52 (v5 (λ y. y.field-0) k.args.a)) (fv52 (v5 (λ y. y.field-0) k.args.b)) hr mt.0),
+     grind (mt.1, mt.2))
+
+pub p_sq-returns {𝓁} : p_sq-returns-goal {𝓁}
+p_sq-returns k =
+    let mt = k.mont_p_sq.ensures.value in
+    let hr : (2 ^ 260 * RIP) % P256 ≡ 1 % P256 = grind in
+    (grind (mont-rep P256 RIP (fv52 (v5 (λ y. y.field-0) k.mont_p_sq.result)) (fv52 (v5 (λ y. y.field-0) k.args.a)) (fv52 (v5 (λ y. y.field-0) k.args.a)) hr mt.0),
+     grind (mt.1, mt.2))
+
+pub sm-step : (t : ℕ) (k : List ℕ) (p q : Pt) → smul_from (suc t) k p q
+    ≡ smul_from t k p (cond (eqb (kbit256 k t) 1) (ec_add (ec_add q q) p) (ec_add q q))
+unfolding Rattle.tls.specs.smul_from
+sm-step t k p q = refl
+
+pub sm-zero : (k : List ℕ) (p q : Pt) → smul_from 0 k p q ≡ q
+unfolding Rattle.tls.specs.smul_from
+sm-zero k p q = refl
+
+pub point_mul-loop-t-preserved {𝓁} : point_mul-loop-t-preserved-goal {𝓁}
+point_mul-loop-t-preserved k =
+    let inv = k.loop-t.invariant in
+    let K = vals (λ y. y.field-0) k.args.k.now in
+    let P = rp3 (v15 (λ y. y.field-0) k.args.p) in
+    let Q = rp3 (v15 (λ y. y.field-0) k.loop-t.q) in
+    let r : k.loop-t.t ≡ suc k.t.result = grind (k.loop-t-test, k.t.is) in
+    let D : rp3 (v15 (λ y. y.field-0) k.point_dbl-d.result) ≡ ec_add Q Q = grind (k.point_dbl-d.ensures.value.0) in
+    let S : rp3 (v15 (λ y. y.field-0) k.point_add.result) ≡ ec_add (ec_add Q Q) P = grind (k.point_add.ensures.value.0, D) in
+    let sel = k.pt_select-q.ensures.value in
+    let kb = k.scalar_bit256.ensures.value in
+    let E : rp3 (v15 (λ y. y.field-0) k.pt_select-q.result) ≡ cond (eqb (kbit256 K k.t.result) 1) (ec_add (ec_add Q Q) P) (ec_add Q Q) =
+      elim (bit01 k.scalar_bit256.result.field-0 (grind (kb))) [
+        inl e ↦ grind (sel, e, kb, D)
+      | inr e ↦ grind (sel, e, kb, S)
+      ] in
+    let st = sm-step k.t.result K P Q in
+    let c : smul_from k.loop-t.t K P Q ≡ smul_from k.t.result K P (rp3 (v15 (λ y. y.field-0) k.pt_select-q.result)) =
+      ap (λ n. smul_from n K P Q) r ∙ st ∙ ap (smul_from k.t.result K P) (sym E) in
+    (sym c ∙ inv.0,
+     elim (bit01 k.scalar_bit256.result.field-0 (grind (kb))) [
+       inl e ↦ grind (sel, e, k.point_dbl-d.ensures.value.1)
+     | inr e ↦ grind (sel, e, k.point_add.ensures.value.1)
+     ],
+     grind (k.t.is, inv.2))
+
+pub point_mul-returns {𝓁} : point_mul-returns-goal {𝓁}
+point_mul-returns k =
+    let inv = k.loop-t.invariant in
+    let z : k.loop-t.t ≡ 0 = grind (k.loop-t-test) in
+    let K = vals (λ y. y.field-0) k.args.k.now in
+    let P = rp3 (v15 (λ y. y.field-0) k.args.p) in
+    let Q = rp3 (v15 (λ y. y.field-0) k.loop-t.q) in
+    (sym (sm-zero K P Q) ∙ ap (λ n. smul_from n K P Q) (sym z) ∙ inv.0, inv.1)
+
+pub n_mul-returns {𝓁} : n_mul-returns-goal {𝓁}
+n_mul-returns k =
+    let mt = k.mont.ensures.value in
+    let hr : (2 ^ 260 * RIN) % N256 ≡ 1 % N256 = grind in
+    let mp = k.modn.ensures.value in
+    (grind (mont-rep N256 RIN (fv52 (v5 (λ y. y.field-0) k.mont.result)) (fv52 (v5 (λ y. y.field-0) k.args.a)) (fv52 (v5 (λ y. y.field-0) k.args.b)) hr (grind (mt.0, mp.1)), mp.1),
+     grind (mt.1, mt.2, mp.1))
+
+pub pb-step : (m a b : ℕ) (bs : List ℕ) (acc : ℕ) → pow_bits m a (b ∷ bs) acc ≡ pow_bits m a bs (cond (eqb b 1) (((acc * acc) % m * a) % m) ((acc * acc) % m))
+unfolding Rattle.tls.specs.pow_bits
+pb-step m a b bs acc = refl
+
+pub pb-nil : (m a acc : ℕ) → pow_bits m a [] acc ≡ acc
+unfolding Rattle.tls.specs.pow_bits
+pb-nil m a acc = refl
+
+pub p_pow-loop-rest-preserved {𝓁} : p_pow-loop-rest-preserved-goal {𝓁}
+p_pow-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let A = rp (v5 (λ y. y.field-0) k.args.a) in
+    let ACC = rp (v5 (λ y. y.field-0) k.loop-rest.acc) in
+    let b = k.in-Some.field-0.0.now in
+    let e : k.loop-rest.rest.now ≡ b ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let sq = k.p_sq-acc.ensures.value in
+    let st = pb-step P256 A b k.in-Some.field-0.1.now ACC in
+    elim k.if-b-eq1.branch [
+      inl x ↦
+        let N : rp (v5 (λ y. y.field-0) k.if-b-eq1.acc) ≡ cond (eqb b 1) (((ACC * ACC) % P256 * A) % P256) ((ACC * ACC) % P256) =
+          grind (x.acc-is, x.p_mul-acc.ensures.value.0, sq.0, x.if-b-eq1.is) in
+        (sym (st ∙ ap (pow_bits P256 A k.in-Some.field-0.1.now) (sym N)) ∙ ap (λ l. pow_bits P256 A l ACC) (sym e) ∙ inv.0,
+         grind (x.acc-is, x.p_mul-acc.ensures.value.1))
+    | inr x ↦
+        let N : rp (v5 (λ y. y.field-0) k.if-b-eq1.acc) ≡ cond (eqb b 1) (((ACC * ACC) % P256 * A) % P256) ((ACC * ACC) % P256) =
+          grind (x.acc-is, sq.0, x.if-b-eq1.is) in
+        (sym (st ∙ ap (pow_bits P256 A k.in-Some.field-0.1.now) (sym N)) ∙ ap (λ l. pow_bits P256 A l ACC) (sym e) ∙ inv.0,
+         grind (x.acc-is, sq.1))
+    ]
+
+pub p_pow-returns {𝓁} : p_pow-returns-goal {𝓁}
+p_pow-returns k =
+    let inv = k.loop-rest.invariant in
+    let z : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None) in
+    (sym (pb-nil P256 (rp (v5 (λ y. y.field-0) k.args.a)) (rp (v5 (λ y. y.field-0) k.loop-rest.acc)))
+       ∙ ap (λ l. pow_bits P256 (rp (v5 (λ y. y.field-0) k.args.a)) l (rp (v5 (λ y. y.field-0) k.loop-rest.acc))) (sym z) ∙ inv.0, inv.1)
+
+pub n_pow-loop-rest-preserved {𝓁} : n_pow-loop-rest-preserved-goal {𝓁}
+n_pow-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let A = rn (v5 (λ y. y.field-0) k.args.a) in
+    let ACC = rn (v5 (λ y. y.field-0) k.loop-rest.acc) in
+    let b = k.in-Some.field-0.0.now in
+    let e : k.loop-rest.rest.now ≡ b ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let sq = k.n_mul-acc.ensures.value in
+    let st = pb-step N256 A b k.in-Some.field-0.1.now ACC in
+    elim k.if-b-eq1.branch [
+      inl x ↦
+        let N : rn (v5 (λ y. y.field-0) k.if-b-eq1.acc) ≡ cond (eqb b 1) (((ACC * ACC) % N256 * A) % N256) ((ACC * ACC) % N256) =
+          grind (x.acc-is, x.n_mul-acc-then-b-eq1.ensures.value.0, sq.0, x.if-b-eq1.is) in
+        (sym (st ∙ ap (pow_bits N256 A k.in-Some.field-0.1.now) (sym N)) ∙ ap (λ l. pow_bits N256 A l ACC) (sym e) ∙ inv.0,
+         grind (x.acc-is, x.n_mul-acc-then-b-eq1.ensures.value.1))
+    | inr x ↦
+        let N : rn (v5 (λ y. y.field-0) k.if-b-eq1.acc) ≡ cond (eqb b 1) (((ACC * ACC) % N256 * A) % N256) ((ACC * ACC) % N256) =
+          grind (x.acc-is, sq.0, x.if-b-eq1.is) in
+        (sym (st ∙ ap (pow_bits N256 A k.in-Some.field-0.1.now) (sym N)) ∙ ap (λ l. pow_bits N256 A l ACC) (sym e) ∙ inv.0,
+         grind (x.acc-is, sq.1))
+    ]
+
+pub n_pow-returns {𝓁} : n_pow-returns-goal {𝓁}
+n_pow-returns k =
+    let inv = k.loop-rest.invariant in
+    let z : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None) in
+    (sym (pb-nil N256 (rn (v5 (λ y. y.field-0) k.args.a)) (rn (v5 (λ y. y.field-0) k.loop-rest.acc)))
+       ∙ ap (λ l. pow_bits N256 (rn (v5 (λ y. y.field-0) k.args.a)) l (rn (v5 (λ y. y.field-0) k.loop-rest.acc))) (sym z) ∙ inv.0, inv.1)
+
+pub bev-step : (x : ℕ) (r : List ℕ) (acc : ℕ) → bev (x ∷ r) acc ≡ bev r (acc * 256 + x)
+unfolding Rattle.tls.specs.bev
+bev-step x r acc = refl
+
+pub bev-nil : (acc : ℕ) → bev [] acc ≡ acc
+unfolding Rattle.tls.specs.bev
+bev-nil acc = refl
+
+pub rv-step : (l : List ℕ) (n : ℕ) → rev_at l (suc n) ≡ get_or l n 0 ∷ rev_at l n
+unfolding Rattle.tls.specs.rev_at
+rv-step l n = refl
+
+pub rv-zero : (l : List ℕ) → rev_at l 0 ≡ []
+unfolding Rattle.tls.specs.rev_at
+rv-zero l = refl
+
+pub be_limbs-shl8-acc-requires {𝓁} : be_limbs-shl8-acc-requires-goal {𝓁}
+be_limbs-shl8-acc-requires k =
+    let inv = k.loop-rest.invariant in
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let m = length k.args.b.now - length k.loop-rest.rest.now in
+    let lm : m ≤ 31 = grind (e, inv.3, k.requires) in
+    let two : 0 < 2 = grind in
+    let lm8 : 8 * m ≤ 248 = grind (lm) in
+    let pw : 2 ^ (8 * m) ≤ 2 ^ 248 = pow-le-pow_right two lm8 in
+    (inv.1, grind (inv.2, pw))
+
+pub be_limbs-loop-rest-preserved {𝓁} : be_limbs-loop-rest-preserved-goal {𝓁}
+be_limbs-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let m = length k.args.b.now - length k.loop-rest.rest.now in
+    let lm : m ≤ 31 = grind (e, inv.3, k.requires) in
+    let sh = k.shl8-acc.ensures.value in
+    let A = fv52 (v5 (λ y. y.field-0) k.loop-rest.acc) in
+    let st = bev-step k.in-Some.field-0.0.now.field-0 (vals (λ y. y.field-0) k.in-Some.field-0.1.now) A in
+    let m1 : length k.args.b.now - length k.in-Some.field-0.1.now ≡ suc m = grind (e, inv.3) in
+    (grind (sh.0, st, e, inv.0), sh.1, grind (sh.0, inv.2, m1, pow8 m), grind (e, inv.3))
+
+pub be_limbs-returns {𝓁} : be_limbs-returns-goal {𝓁}
+be_limbs-returns k =
+    let inv = k.loop-rest.invariant in
+    let z : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None) in
+    (grind (inv.0, z, bev-nil (fv52 (v5 (λ y. y.field-0) k.loop-rest.acc))), inv.1, grind (inv.2, z))
+
+pub le_bytes52-loop-j-preserved {𝓁} : le_bytes52-loop-j-preserved-goal {𝓁}
+le_bytes52-loop-j-preserved k =
+    let inv = k.loop-j.invariant in
+    let X = fv52 (v5 (λ y. y.field-0) k.loop-j.x) in
+    let r : 32 - k.loop-j.j ≡ suc (32 - (k.loop-j.j + 1)) = grind (k.loop-j-test) in
+    let b : X % 256 ≡ k.loop-j.x.0.field-0 % 256 = grind (inv.1) in
+    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ vals (λ y. y.field-0) k.loop-j.out ++ (X % 256 ∷ []) = grind (k.push.ensures.value, k.byte0.ensures.value, b, vals-append) in
+    (grind (inv.0, r, p, k.shr8_52-x.ensures.value.0, append_assoc, k.j.is), k.shr8_52-x.ensures.value.1, grind (k.loop-j-test, k.j.is))
+
+pub be_bytes-loop-j-preserved {𝓁} : be_bytes-loop-j-preserved-goal {𝓁}
+be_bytes-loop-j-preserved k =
+    let inv = k.loop-j.invariant in
+    let L = vals (λ y. y.field-0) k.le_bytes52-le.result in
+    let r : k.loop-j.j ≡ suc k.j.result = grind (k.loop-j-test, k.j.is) in
+    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ vals (λ y. y.field-0) k.loop-j.out ++ (get_or L k.j.result 0 ∷ []) =
+      grind (k.push.ensures.value, k.byte_at.ensures.value, k.as_slice.ensures.value, vals-append) in
+    let st = rv-step L k.j.result in
+    (grind (inv.0, r, p, st, append_assoc), grind (k.j.is, inv.1))
+
+pub be_bytes-returns {𝓁} : be_bytes-returns-goal {𝓁}
+be_bytes-returns k =
+    let inv = k.loop-j.invariant in
+    let z : k.loop-j.j ≡ 0 = grind (k.loop-j-test) in
+    grind (inv.0, z, rv-zero (vals (λ y. y.field-0) k.le_bytes52-le.result), append-nil, k.le_bytes52-le.ensures.value)
+
+pub pm2-bits : (1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ []) ≡ nbits (P256 - 2) 256
+unfolding Rattle.tls.specs.nbits
+pm2-bits = refl
+
+pub nm2-bits : (1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 1 ∷ 0 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 1 ∷ []) ≡ nbits (N256 - 2) 256
+unfolding Rattle.tls.specs.nbits
+nm2-bits = refl
+
+pub affine_x-returns {𝓁} : affine_x-returns-goal {𝓁}
+affine_x-returns k =
+    (grind (k.p_out.ensures.value.0, k.p_mul.ensures.value.0, k.p_pow.ensures.value.0, pm2-bits), k.p_out.ensures.value.1)
+
+pub sign_k-returns {𝓁} : sign_k-returns-goal {𝓁}
+sign_k-returns k =
+    let K = vals (λ y. y.field-0) k.args.k.now in
+    let D = vals (λ y. y.field-0) k.args.d.now in
+    let Hh = vals (λ y. y.field-0) k.args.h.now in
+    let nn = k.modn-n.ensures.value in
+    let pt : rp3 (v15 (λ y. y.field-0) k.point_mul.result) ≡ smul_from 256 K (GX256, GY256, 1) (0, 1, 0) =
+      grind (k.point_mul.ensures.value.0, k.g_mont.ensures.value.0) in
+    let SR : fv52 (v5 (λ y. y.field-0) k.reduce_once-r.result) ≡ ecdsa_r K =
+      grind (k.reduce_once-r.ensures.value.0, k.affine_x.ensures.value.0, pt, nn.1) in
+    let KI : rn (v5 (λ y. y.field-0) k.n_pow-kinv.result) ≡ pow_bits N256 (bev K 0) (nbits (N256 - 2) 256) 1 =
+      grind (k.n_pow-kinv.ensures.value.0, k.n_in.ensures.value.0, k.be_limbs.ensures.value.0, nm2-bits) in
+    let E : fv52 (v5 (λ y. y.field-0) k.reduce_once-e.result) ≡ bev Hh 0 % N256 =
+      grind (k.reduce_once-e.ensures.value.0, k.be_limbs-2.ensures.value.0, nn.1) in
+    let SS : fv52 (v5 (λ y. y.field-0) k.n_out-s.result) ≡ ecdsa_s D Hh K (ecdsa_r K) =
+      grind (k.n_out-s.ensures.value.0, k.n_mul-2.ensures.value.0, KI, k.n_add.ensures.value.0, k.n_in-2.ensures.value.0, E,
+        k.n_mul.ensures.value.0, k.n_in-3.ensures.value.0, k.n_in-4.ensures.value.0, SR, k.be_limbs-3.ensures.value.0) in
+    elim k.after-if-zr-eq0.branch [
+      inl x ↦ elim x.after-if-zr-eq0-2.branch [
+          inl y ↦ grind (x.value-is, y.if-zr-eq0.is, k.declassify-zr.ensures.value, k.fe_nz.ensures.value, SR)
+        | inr y ↦ grind (x.value-is, y.if-zr-eq0.is, y.if-zs-eq0.is, k.declassify-zr.ensures.value, k.fe_nz.ensures.value, SR,
+            k.declassify-zs.ensures.value, k.fe_nz-2.ensures.value, SS)
+        ]
+    | inr x ↦ grind (x.value-is, x.if-zr-eq0.is, x.if-zs-eq0.is, k.declassify-zr.ensures.value, k.fe_nz.ensures.value, SR,
+        k.declassify-zs.ensures.value, k.fe_nz-2.ensures.value, SS, x.append.ensures.value, x.as_slice.ensures.value,
+        x.be_bytes.ensures.value, x.be_bytes-else-zs-eq0.ensures.value)
+    ]
+
+pub length-rv : (l : List ℕ) (n : ℕ) → length (rev_at l n) ≡ n
+unfolding Rattle.tls.specs.rev_at
+length-rv l zero = refl
+length-rv l (suc n) = grind (length-rv l n)
+
+pub rep1-0 : replicate {A = ℕ} 1 0 ≡ 0 ∷ []
+unfolding native.List.replicate
+rep1-0 = refl
+
+pub kg-step : (f : ℕ) (kk v : List ℕ) → k_gen (suc f) kk v ≡ cond (k_ok (hmac kk v)) (Some (hmac kk v))
+    (k_gen f (hmac kk (hmac kk v ++ (0 ∷ []))) (hmac (hmac kk (hmac kk v ++ (0 ∷ []))) (hmac kk v)))
+unfolding Rattle.tls.specs.k_gen
+kg-step f kk v = refl
+
+pub kg-zero : (kk v : List ℕ) → k_gen 0 kk v ≡ None
+unfolding Rattle.tls.specs.k_gen
+kg-zero kk v = refl
+
+pub fill-returns {𝓁} : fill-returns-goal {𝓁}
+fill-returns k =
+    grind (k.resize_with_copies.ensures.value, k.classify.ensures.value, k.new-z, vals-replicate, append-nil)
+
+pub rfc6979-hmac-kd-requires {𝓁} : rfc6979-hmac-kd-requires-goal {𝓁}
+rfc6979-hmac-kd-requires k =
+    grind (k.as_slice.ensures.value, k.as_slice-4.ensures.value, k.fill.ensures.value, k.drbg_msg.ensures.value.1, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-hmac-ve-requires {𝓁} : rfc6979-hmac-ve-requires-goal {𝓁}
+rfc6979-hmac-ve-requires k =
+    grind (k.as_slice-5.ensures.value, k.as_slice-6.ensures.value, k.hmac-kd.ensures.value, k.fill-ones.ensures.value, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-hmac-kf-requires {𝓁} : rfc6979-hmac-kf-requires-goal {𝓁}
+rfc6979-hmac-kf-requires k =
+    grind (k.as_slice-7.ensures.value, k.as_slice-10.ensures.value, k.hmac-kd.ensures.value, k.drbg_msg-2.ensures.value.1, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-hmac-vg-requires {𝓁} : rfc6979-hmac-vg-requires-goal {𝓁}
+rfc6979-hmac-vg-requires k =
+    grind (k.as_slice-11.ensures.value, k.as_slice-12.ensures.value, k.hmac-kf.ensures.value, k.hmac-ve.ensures.value, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-loop-f-init {𝓁} : rfc6979-loop-f-init-goal {𝓁}
+rfc6979-loop-f-init k =
+    let X = vals (λ y. y.field-0) k.args.x.now in
+    let H = vals (λ y. y.field-0) k.args.h.now in
+    let HO : vals (λ y. y.field-0) k.be_bytes-ho.result ≡ bits2oct H = grind (k.be_bytes-ho.ensures.value, k.reduce_once.ensures.value.0, k.be_limbs.ensures.value.0, k.modn.ensures.value.1) in
+    let KD : vals (λ y. y.field-0) k.hmac-kd.result ≡ drbg_kd X H = grind (k.hmac-kd.ensures.value, k.as_slice.ensures.value, k.as_slice-4.ensures.value, k.fill.ensures.value,
+      k.drbg_msg.ensures.value.0, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value, k.fill-ones.ensures.value, HO) in
+    let VE : vals (λ y. y.field-0) k.hmac-ve.result ≡ drbg_ve X H = grind (k.hmac-ve.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value, k.fill-ones.ensures.value, KD) in
+    let KF : vals (λ y. y.field-0) k.hmac-kf.result ≡ drbg_kf X H = grind (k.hmac-kf.ensures.value, k.as_slice-7.ensures.value, k.as_slice-10.ensures.value,
+      k.drbg_msg-2.ensures.value.0, k.as_slice-8.ensures.value, k.as_slice-9.ensures.value, KD, VE, HO) in
+    let VG : vals (λ y. y.field-0) k.hmac-vg.result ≡ drbg_vg X H = grind (k.hmac-vg.ensures.value, k.as_slice-11.ensures.value, k.as_slice-12.ensures.value, KF, VE) in
+    (grind (KF, VG), grind only (k.hmac-kf.ensures.value, length-vals, length-hmac), grind only (k.hmac-vg.ensures.value, length-vals, length-hmac), grind)
+
+pub rfc6979-k_valid-requires {𝓁} : rfc6979-k_valid-requires-goal {𝓁}
+rfc6979-k_valid-requires k =
+    grind (k.as_slice-15.ensures.value, k.hmac-c.ensures.value, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-returns-then-k_valid {𝓁} : rfc6979-returns-then-k_valid-goal {𝓁}
+rfc6979-returns-then-k_valid k =
+        let inv = k.loop-f.invariant in
+    let r : k.loop-f.f ≡ suc k.f.result = grind (k.loop-f-test, k.f.is) in
+    let C : vals (λ y. y.field-0) k.hmac-c.result ≡ hmac (vals (λ y. y.field-0) k.loop-f.kk) (vals (λ y. y.field-0) k.loop-f.v) = grind (k.hmac-c.ensures.value, k.as_slice-13.ensures.value, k.as_slice-14.ensures.value) in
+    let st = kg-step k.f.result (vals (λ y. y.field-0) k.loop-f.kk) (vals (λ y. y.field-0) k.loop-f.v) in
+    let ok : k_ok (vals (λ y. y.field-0) k.hmac-c.result) ≡ true = grind (k.k_valid.ensures.value, k.if-k_valid.is, k.as_slice-15.ensures.value) in
+    (grind (inv.0, r, st, C, ok), grind (ok, C, length-vals, length-hmac))
+
+pub rfc6979-hmac-k2-requires {𝓁} : rfc6979-hmac-k2-requires-goal {𝓁}
+rfc6979-hmac-k2-requires k =
+    grind (k.as_slice-16.ensures.value, k.as_slice-19.ensures.value, k.append.ensures.value, k.copy.ensures.value, k.as_slice-17.ensures.value, k.as_slice-18.ensures.value, k.fill-2.ensures.value, k.hmac-c.ensures.value, k.loop-f.invariant.1, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-hmac-v-requires {𝓁} : rfc6979-hmac-v-requires-goal {𝓁}
+rfc6979-hmac-v-requires k =
+    grind (k.as_slice-20.ensures.value, k.as_slice-21.ensures.value, k.hmac-k2.ensures.value, k.hmac-c.ensures.value, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-loop-f-preserved {𝓁} : rfc6979-loop-f-preserved-goal {𝓁}
+rfc6979-loop-f-preserved k =
+        let inv = k.loop-f.invariant in
+    let r : k.loop-f.f ≡ suc k.f.result = grind (k.loop-f-test, k.f.is) in
+    let C : vals (λ y. y.field-0) k.hmac-c.result ≡ hmac (vals (λ y. y.field-0) k.loop-f.kk) (vals (λ y. y.field-0) k.loop-f.v) = grind (k.hmac-c.ensures.value, k.as_slice-13.ensures.value, k.as_slice-14.ensures.value) in
+    let st = kg-step k.f.result (vals (λ y. y.field-0) k.loop-f.kk) (vals (λ y. y.field-0) k.loop-f.v) in
+    let no : k_ok (vals (λ y. y.field-0) k.hmac-c.result) ≡ false = grind (k.k_valid.ensures.value, k.if-k_valid.is, k.as_slice-15.ensures.value) in
+    let FZ : vals (λ y. y.field-0) k.as_slice-18.result.now ≡ 0 ∷ [] = grind only (k.as_slice-18.ensures.value, k.fill-2.ensures.value, rep1-0) in
+    let CP : vals (λ y. y.field-0) k.copy.result ≡ vals (λ y. y.field-0) k.hmac-c.result = grind only (k.copy.ensures.value, k.as_slice-17.ensures.value) in
+    let M : vals (λ y. y.field-0) k.as_slice-19.result.now ≡ vals (λ y. y.field-0) k.hmac-c.result ++ (0 ∷ []) = grind only (k.as_slice-19.ensures.value, k.append.ensures.value, CP, FZ) in
+    let KK : vals (λ y. y.field-0) k.as_slice-16.result.now ≡ vals (λ y. y.field-0) k.loop-f.kk = grind only (k.as_slice-16.ensures.value) in
+    let K2 : vals (λ y. y.field-0) k.hmac-k2.result ≡ hmac (vals (λ y. y.field-0) k.loop-f.kk) (vals (λ y. y.field-0) k.hmac-c.result ++ (0 ∷ [])) = grind only (k.hmac-k2.ensures.value, M, KK) in
+    let V2 : vals (λ y. y.field-0) k.hmac-v.result ≡ hmac (vals (λ y. y.field-0) k.hmac-k2.result) (vals (λ y. y.field-0) k.hmac-c.result) = grind (k.hmac-v.ensures.value, k.as_slice-20.ensures.value, k.as_slice-21.ensures.value) in
+    (grind (inv.0, r, st, C, no, K2, V2), grind only (k.hmac-k2.ensures.value, length-vals, length-hmac), grind only (k.hmac-v.ensures.value, length-vals, length-hmac), grind (r, inv.3))
+
+pub rfc6979-returns {𝓁} : rfc6979-returns-goal {𝓁}
+rfc6979-returns k =
+    let inv = k.loop-f.invariant in
+    let z : k.loop-f.f ≡ 0 = grind (k.loop-f-test) in
+    (grind (inv.0, z, kg-zero (vals (λ y. y.field-0) k.loop-f.kk) (vals (λ y. y.field-0) k.loop-f.v)), grind)
+
+pub ecdsa_sign-sign_k-requires {𝓁} : ecdsa_sign-sign_k-requires-goal {𝓁}
+ecdsa_sign-sign_k-requires k =
+    grind (k.requires, k.rfc6979.ensures.value.1, k.in-Some.is, k.as_slice.ensures.value, length-vals)
+
+pub ecdsa_sign-returns {𝓁} : ecdsa_sign-returns-goal {𝓁}
+ecdsa_sign-returns k =
+    elim k.match-rfc6979.branch [
+      inl x ↦ grind (x.value-is, x.sign_k.ensures.value, x.as_slice.ensures.value, x.in-Some.is, k.rfc6979.ensures.value.0)
+    | inr x ↦ grind (x.value-is, x.in-None.is, k.rfc6979.ensures.value.0)
+    ]
+
+pub drbg_msg-returns {𝓁} : drbg_msg-returns-goal {𝓁}
+drbg_msg-returns k =
+    grind (k.append.ensures.value, k.append-2.ensures.value, k.copy-m.ensures.value, k.push.ensures.value, k.classify.ensures.value, k.requires, vals-append, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-drbg_msg-requires {𝓁} : rfc6979-drbg_msg-requires-goal {𝓁}
+rfc6979-drbg_msg-requires k =
+    let lh : length (vals (λ y. y.field-0) k.be_bytes-ho.result) ≡ 32 = grind (k.be_bytes-ho.ensures.value, length-rv) in
+    grind (k.as_slice-2.ensures.value, k.as_slice-3.ensures.value, k.fill-ones.ensures.value, lh, k.requires, length-vals, length-append, length-replicate, length-hmac)
+
+pub rfc6979-drbg_msg-2-requires {𝓁} : rfc6979-drbg_msg-2-requires-goal {𝓁}
+rfc6979-drbg_msg-2-requires k =
+    let lh : length (vals (λ y. y.field-0) k.be_bytes-ho.result) ≡ 32 = grind (k.be_bytes-ho.ensures.value, length-rv) in
+    grind (k.as_slice-8.ensures.value, k.as_slice-9.ensures.value, k.hmac-ve.ensures.value, lh, k.requires, length-vals, length-append, length-replicate, length-hmac)

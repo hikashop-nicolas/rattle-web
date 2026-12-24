@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Lanes ⦃this_target : ThisTarget⦄ where
+
+-- AES on two words: the state kept in lanes through every round.
+from RattleGenerated.Prelude use ◌||◌, eqb, Bool, true, ◌&&◌, ◌^◌, bit_and, bit_xor, ◌⊎◌, ◌<◌, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌++◌, ◌≤◌, refl
+from Prim.Native.Nat use suc, zero
+from std.Path use ◌∙◌
+from native.Nat use mul-le-mul_right, mod-eq_of_lt
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bits use test_bit-mul-two-pow
+from native.Nat use pow-add, div-div-eq-div-mul
+from Rattle.tls.specs use lane
+from Rattle.tls.specs use xtime, mixcol
+from native.Bits use two-pow-pos, eq_of_test_bit-eq, zero-test_bit, test_bit-bit_xor, bit_and-le_right
+from native.Nat use mul-div-mul_right
+from Rattle.tls.crate.proofs.Sbox use lane-and, lane-bit, lane-def, lane-lt
+
+-- ---- AES on two words: the state in lanes through every round ----
+
+pub lane-div8 : (i j w : ℕ) → lane i (w / 2 ^ (8 * j)) ≡ lane (i + j) w
+lane-div8 i j w = grind (lane-def i (w / 2 ^ (8 * j)), lane-def (i + j) w, div-div-eq-div-mul w (2 ^ (8 * j)) (2 ^ (8 * i)),
+  pow-add 2 (8 * j) (8 * i))
+
+pub lane-mul8 : (i j w : ℕ) → j ≤ i → lane i (w * 2 ^ (8 * j)) ≡ lane (i - j) w
+lane-mul8 i j w h = grind (h, lane-def i (w * 2 ^ (8 * j)), lane-def (i - j) w, pow-add 2 (8 * (i - j)) (8 * j),
+  mul-div-mul_right {m = 2 ^ (8 * j)} w (2 ^ (8 * (i - j))) (two-pow-pos (8 * j)))
+
+pub lane-mul8-low : (i j w : ℕ) → i < j → lane i (w * 2 ^ (8 * j)) ≡ 0
+lane-mul8-low i j w h = eq_of_test_bit-eq (lane i (w * 2 ^ (8 * j))) 0 (λ c.
+  grind (h, lane-bit i (w * 2 ^ (8 * j)) c, test_bit-mul-two-pow (8 * j) w (8 * i + c), zero-test_bit c))
+
+-- A word shifted right by j bytes, then masked.
+pub lterm-r : (i j w C r u : ℕ) → r ≡ w / 2 ^ (8 * j) → u ≡ bit_and r C → lane i u ≡ bit_and (lane (i + j) w) (lane i C)
+lterm-r i j w C r u hr hu = grind (hr, hu, lane-and i r C, lane-div8 i j w)
+
+-- A word masked, then shifted left by j bytes with nothing lost.
+pub lterm-l : (i j w C v u : ℕ) → j ≤ i → C * 2 ^ (8 * j) < 2 ^ 64 → v ≡ bit_and w C → u ≡ v * 2 ^ (8 * j) % 2 ^ 64
+    → lane i u ≡ bit_and (lane (i - j) w) (lane (i - j) C)
+lterm-l i j w C v u hj hc hv hu =
+  let b : v * 2 ^ (8 * j) < 2 ^ 64 = grind (hv, hc, bit_and-le_right w C, mul-le-mul_right (2 ^ (8 * j)) (bit_and-le_right w C)) in
+  grind (hu, mod-eq_of_lt b, lane-mul8 i j v hj, hv, lane-and (i - j) w C)
+
+pub lterm-l0 : (i j w C v u : ℕ) → i < j → C * 2 ^ (8 * j) < 2 ^ 64 → v ≡ bit_and w C → u ≡ v * 2 ^ (8 * j) % 2 ^ 64 → lane i u ≡ 0
+lterm-l0 i j w C v u hj hc hv hu =
+  let b : v * 2 ^ (8 * j) < 2 ^ 64 = grind (hv, hc, bit_and-le_right w C, mul-le-mul_right (2 ^ (8 * j)) (bit_and-le_right w C)) in
+  grind (hu, mod-eq_of_lt b, lane-mul8-low i j v hj)
+
+pub band255 : (v : ℕ) → v < 256 → bit_and v 255 ≡ v
+band255 v h = grind (bit_and-two-pow-sub-one 8 v, mod-eq_of_lt h)
+
+pub band255l : (i w : ℕ) → bit_and (lane i w) 255 ≡ lane i w
+band255l i w = band255 (lane i w) (lane-lt i w)
+
+pub xtb : ℕ → ℕ
+xtb a = bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (a % 2 * 2 ^ 1) (a / 2 ^ 1 % 2 * 2 ^ 2))
+  (a / 2 ^ 2 % 2 * 2 ^ 3)) (a / 2 ^ 3 % 2 * 2 ^ 4)) (a / 2 ^ 4 % 2 * 2 ^ 5)) (a / 2 ^ 5 % 2 * 2 ^ 6)) (a / 2 ^ 6 % 2 * 2 ^ 7))
+  (a / 2 ^ 7 % 2)) (a / 2 ^ 7 % 2 * 2 ^ 1)) (a / 2 ^ 7 % 2 * 2 ^ 3)) (a / 2 ^ 7 % 2 * 2 ^ 4)
+
+pub xtb-def : (a : ℕ) → xtb a ≡ bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (a % 2 * 2 ^ 1) (a / 2 ^ 1 % 2 * 2 ^ 2))
+  (a / 2 ^ 2 % 2 * 2 ^ 3)) (a / 2 ^ 3 % 2 * 2 ^ 4)) (a / 2 ^ 4 % 2 * 2 ^ 5)) (a / 2 ^ 5 % 2 * 2 ^ 6)) (a / 2 ^ 6 % 2 * 2 ^ 7))
+  (a / 2 ^ 7 % 2)) (a / 2 ^ 7 % 2 * 2 ^ 1)) (a / 2 ^ 7 % 2 * 2 ^ 3)) (a / 2 ^ 7 % 2 * 2 ^ 4)
+unfolding xtb
+xtb-def a = refl
+
+pub chkx : ℕ → Bool
+chkx zero = true
+chkx (suc n) = eqb (xtb n) (xtime n) && chkx n
+
+pub chkx-256 : chkx 256 ≡ true
+unfolding chkx xtb
+chkx-256 = refl
+
+pub chkx-ok : (n x : ℕ) → chkx n ≡ true → x < n → xtb x ≡ xtime x
+unfolding chkx
+chkx-ok zero x h lt = grind
+chkx-ok (suc n) x h lt = grind (chkx-ok n x)
+
+pub xtb-ok : (x : ℕ) → x < 256 → xtb x ≡ xtime x
+xtb-ok x lt = chkx-ok 256 x chkx-256 lt
+
+-- MixColumns as each lane computes it: xtime of the lane and the next, then the three others.
+pub mg : ℕ → ℕ → ℕ → ℕ → ℕ
+mg p q r s = bit_xor (bit_xor (bit_xor (bit_xor (xtime p) (xtime q)) q) r) s
+
+pub mg-def : (p q r s : ℕ) → mg p q r s ≡ bit_xor (bit_xor (bit_xor (bit_xor (xtime p) (xtime q)) q) r) s
+unfolding mg
+mg-def p q r s = refl
+
+pub xo0 : (P Q b c d : ℕ) → bit_xor (bit_xor (bit_xor P (bit_xor Q b)) c) d ≡ bit_xor (bit_xor (bit_xor (bit_xor P Q) b) c) d
+xo0 P Q b c d = eq_of_test_bit-eq (bit_xor (bit_xor (bit_xor P (bit_xor Q b)) c) d) (bit_xor (bit_xor (bit_xor (bit_xor P Q) b) c) d) (λ n. grind (test_bit-bit_xor P (bit_xor Q b) n, test_bit-bit_xor Q b n, test_bit-bit_xor (bit_xor P (bit_xor Q b)) c n, test_bit-bit_xor (bit_xor (bit_xor P (bit_xor Q b)) c) d n, test_bit-bit_xor P Q n, test_bit-bit_xor (bit_xor P Q) b n, test_bit-bit_xor (bit_xor (bit_xor P Q) b) c n, test_bit-bit_xor (bit_xor (bit_xor (bit_xor P Q) b) c) d n))
+
+pub xo1 : (a Q R c d : ℕ) → bit_xor (bit_xor (bit_xor a Q) (bit_xor R c)) d ≡ bit_xor (bit_xor (bit_xor (bit_xor Q R) c) d) a
+xo1 a Q R c d = eq_of_test_bit-eq (bit_xor (bit_xor (bit_xor a Q) (bit_xor R c)) d) (bit_xor (bit_xor (bit_xor (bit_xor Q R) c) d) a) (λ n. grind (test_bit-bit_xor a Q n, test_bit-bit_xor R c n, test_bit-bit_xor (bit_xor a Q) (bit_xor R c) n, test_bit-bit_xor (bit_xor (bit_xor a Q) (bit_xor R c)) d n, test_bit-bit_xor Q R n, test_bit-bit_xor (bit_xor Q R) c n, test_bit-bit_xor (bit_xor (bit_xor Q R) c) d n, test_bit-bit_xor (bit_xor (bit_xor (bit_xor Q R) c) d) a n))
+
+pub xo2 : (a b R S d : ℕ) → bit_xor (bit_xor (bit_xor a b) R) (bit_xor S d) ≡ bit_xor (bit_xor (bit_xor (bit_xor R S) d) a) b
+xo2 a b R S d = eq_of_test_bit-eq (bit_xor (bit_xor (bit_xor a b) R) (bit_xor S d)) (bit_xor (bit_xor (bit_xor (bit_xor R S) d) a) b) (λ n. grind (test_bit-bit_xor a b n, test_bit-bit_xor (bit_xor a b) R n, test_bit-bit_xor S d n, test_bit-bit_xor (bit_xor (bit_xor a b) R) (bit_xor S d) n, test_bit-bit_xor R S n, test_bit-bit_xor (bit_xor R S) d n, test_bit-bit_xor (bit_xor (bit_xor R S) d) a n, test_bit-bit_xor (bit_xor (bit_xor (bit_xor R S) d) a) b n))
+
+pub xo3 : (P a b c S : ℕ) → bit_xor (bit_xor (bit_xor (bit_xor P a) b) c) S ≡ bit_xor (bit_xor (bit_xor (bit_xor S P) a) b) c
+xo3 P a b c S = eq_of_test_bit-eq (bit_xor (bit_xor (bit_xor (bit_xor P a) b) c) S) (bit_xor (bit_xor (bit_xor (bit_xor S P) a) b) c) (λ n. grind (test_bit-bit_xor P a n, test_bit-bit_xor (bit_xor P a) b n, test_bit-bit_xor (bit_xor (bit_xor P a) b) c n, test_bit-bit_xor (bit_xor (bit_xor (bit_xor P a) b) c) S n, test_bit-bit_xor S P n, test_bit-bit_xor (bit_xor S P) a n, test_bit-bit_xor (bit_xor (bit_xor S P) a) b n, test_bit-bit_xor (bit_xor (bit_xor (bit_xor S P) a) b) c n))
+
+pub mix-mg : (a b c d : ℕ) → mixcol (a, b, c, d) ≡ (mg a b c d, mg b c d a, mg c d a b, mg d a b c)
+mix-mg a b c d = grind (mg-def a b c d, mg-def b c d a, mg-def c d a b, mg-def d a b c,
+  xo0 (xtime a) (xtime b) b c d, xo1 a (xtime b) (xtime c) c d, xo2 a b (xtime c) (xtime d) d, xo3 (xtime a) a b c (xtime d))
