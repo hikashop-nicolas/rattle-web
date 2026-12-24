@@ -1,0 +1,115 @@
+// A site's files: the lookup, and the pieces, call by call (STATIC-PLAN.md D4, D5).
+use std::io;
+use std::os::linux;
+use crate::{Site, fits};
+
+// What openat2's error answers: 404 (4 missing, 6 refused by the lookup itself), 403, else 500 (D6).
+#[total]
+fn err_kind(r: isize) -> u8
+    ensures { result ≡ specs.err_kind r }
+{
+    if r == -2 || r == -20 || r == -36 { return 4; }
+    if r == -18 || r == -40 { return 6; }
+    if r == -1 || r == -13 { return 3; }
+    5
+}
+
+// The descriptor openat2 gave, if any.
+#[total]
+fn fd_of(r: isize) -> Option<u32>
+    ensures { result ≡ specs.fd_of r }
+{
+    if r < 0 || r > 0x7fff_ffff { None } else { Some(r as u32) }
+}
+
+#[never_panics]
+fn open_beneath(root: u32, p: &[u8]) -> isize
+    requires { specs.is_string p.now ≡ true }
+    always io { specs.Own (specs.FOpen root p.now io.old) io.log }
+    ensures io { (o : specs.FOpen root p.now io.old io.new) × (o.call.result ≡ result) }
+{
+    let how = [0u8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0];
+    linux::openat2(root, p, &how, 24)
+}
+
+// The lookup of a file reply: openat2 beneath the root, fstat, close (D4); kind, size, mtime.
+#[never_panics]
+pub fn probe(root: u32, tg: &Option<(Vec<u8>, Vec<u8>, bool)>) -> (u8, u64, u64, u64)
+    requires { specs.is_string (specs.tpath tg.now) ≡ true }
+    always io { specs.Own (specs.Probing root tg.now io.old) io.log }
+    ensures io { specs.Probe root tg.now io.old io.new result }
+{
+    match tg {
+        None => (4, 0, 0, 0),
+        Some(x) => {
+            let r = open_beneath(root, x.0.as_slice());
+            match fd_of(r) {
+                None => (err_kind(r), 0, 0, 0),
+                Some(f) => {
+                    let mut b = [0u8; 144];
+                    let st = linux::fstat(f, &mut b);
+                    unsafe { linux::close(f); }
+                    if st != 0 {
+                        return (5, 0, 0, 0);
+                    }
+                    http::site::stat_info(&b)
+                }
+            }
+        }
+    }
+}
+
+// The same file as the head promised.
+#[total]
+fn same(src: &(Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32)), st: isize, b: &[u8]) -> bool
+    ensures { result ≡ specs.same_b src.now st b.now }
+{
+    if st != 0 { return false; }
+    let i = http::site::stat_info(b);
+    i.0 == 0 && i.1 == src.3 && i.2 == src.4 && i.3 == src.5
+}
+
+// What a pread64 gave, at most what is left.
+#[total]
+fn piece_bytes(src: &(Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32)), n: isize, b: &[u8; 16384]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.piece_b src.now n b.now }
+    ensures fits { (v : List ℕ) → (result ≡ Some v) → (length v ≤ src.now.2) × (length v ≤ 16384) × (0 < src.now.2 → 0 < length v) }
+{
+    if n <= 0 { return None; }
+    let mut m = n as u64;
+    if m > src.2 { m = src.2; }
+    if m > 16384 { m = 16384; }
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(b.as_slice().split_at(m as usize).0);
+    Some(v)
+}
+
+// The next piece of a file (D5): open again, check, read at most 2^14 bytes at the offset, close.
+#[never_panics]
+pub fn piece(site: &Site, src: &(Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32))) -> Option<Vec<u8>>
+    always io { specs.Own (specs.Piecing site.now src.now io.old) io.log }
+    ensures io { specs.Piece site.now src.now io.old io.new result }
+    ensures fits { (v : List ℕ) → (result ≡ Some v) → (length v ≤ src.now.2) × (length v ≤ 16384) × (src.now.1 ≤ 9223372036854775807) × (0 < src.now.2 → 0 < length v) }
+{
+    if src.1 > 0x7fff_ffff_ffff_ffff {
+        return None;
+    }
+    let (dir, tg, _) = http::site::hroute(site.0, site.1.as_slice(), site.2.as_slice(), site.3.as_slice(), src.6.as_slice(), src.0.as_slice());
+    let p = http::site::route_open(tg);
+    let r = open_beneath(dir, p.as_slice());
+    let f = match fd_of(r) {
+        None => return None,
+        Some(f) => f,
+    };
+    let mut b = [0u8; 144];
+    let st = linux::fstat(f, &mut b);
+    let out = if same(src, st, &b) {
+        let mut buf = [0u8; 16384];
+        let n = linux::pread64(f, &mut buf, src.1 as usize);
+        piece_bytes(src, n, &buf)
+    } else {
+        None
+    };
+    unsafe { linux::close(f); }
+    out
+}
