@@ -1,5 +1,7 @@
 # rattle.conf
 
+Installing, updating, separate users for each site and what to do when something is wrong: [running.md](running.md).
+
 tlsweb reads `/config/rattle.conf` once at start. Without the file it serves its built-in page, as before.
 With it, it serves the files of one folder, of more folders under URL prefixes, and of other sites by
 host name (STATIC-PLAN.md, MAPPINGS-PLAN.md and HOSTS-PLAN.md have the design and the proofs).
@@ -46,7 +48,7 @@ redirect /* 301 https://a.example.com/*
 | `index` | the file served for a folder | At most once; default `index.html`. One safe segment. |
 | `location` | a URL prefix, then a folder | Any number, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once in its site. The folder is a path as for `root`, and must open when the server starts. |
 | `host` | one or more host names | Starts a site; any number of sites and names. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above. A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port. A wildcard is `*.` then such a name, and stands for exactly one label in its place. Names are compared without case, and each is given once in the file (a wildcard too). `localhost` and `rattle-web.example.com` belong to the default site unless a host site is given one: then that site serves it. |
-| `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
+| `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts and [on HUP](#new-certificates): the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 | `redirect` | an old address, a code, a new address | Any number, in any order, in the default site or a `host` site: see [Redirects](#redirects). |
 | `header` | an optional address, a field's name and its value | Any number, in any order, in the default site or a `host` site: see [Extra fields](#extra-fields-on-replies). |
 | `compress` | `on`, `off`, or a level from 1 to 9 | At most once in the default site and in each `host` site; `off` without it: see [Compression](#compression). |

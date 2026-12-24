@@ -102,3 +102,5 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
 - Phase 4, new certificates on HUP: built 24 December 2026. `tests/new_certs.py` runs it. It cost less than feared: a pair is used in one step of a connection only, the
   answer to its ClientHello, so the record of the loop's life got two more events (a change, and a change that failed) and the proofs of the connections did not change.
   Not checked, at a start either: that a certificate belongs to the key beside it. nginx refuses such a pair. It needs the public key of the certificate, so it is work of its own.
+- Phase 5, the guide and the day: `docs/running.md`, whose Docker and systemd halves were followed step by step on a fresh Debian 13. `tests/whole_day.py` runs two copies for a
+  minute with visitors, uploads, slow downloads and an HTTP/2 connection while certificates change and copies are replaced: nothing is lost. It found the busy client that held up a stop (phase 1).

@@ -63,7 +63,7 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 | **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certbot or lego can renew certificates through it |
 | **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
 
-One [configuration file](docs/config.md) describes it all. A PHP site next to a plain one:
+One [configuration file](docs/config.md) describes it all, and a [guide](docs/running.md) says how to install, update and watch it, with Docker or systemd. A PHP site next to a plain one:
 
 ```text
 root /srv/site
