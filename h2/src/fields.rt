@@ -1,0 +1,364 @@
+// The fields of a request over HTTP/2: which are refused, and the request they make (RFC 9113 8.2, 8.3).
+// Guarantees: specs/Serve.antt (S below); a malformed request never reaches a handler.
+use crate::engine::{Eng};
+use crate::hpack;
+ghost { use Rattle.h2.specs.Serve as S };
+ghost { use Rattle.http.specs as H };
+
+// A field (name, value), as HPACK gives it.
+pub type Fld = (Vec<u8>, Vec<u8>);
+// A body as its handler takes it (BODIES-PLAN.md D14): (bytes not taken, head time, DATA bytes, mode).
+pub type Sk = (Vec<u8>, (u64, Option<u64>), usize, usize);
+// A request being read: (stream, over the list size, fields, DATA bytes, body).
+pub type Rq = (usize, bool, Vec<Fld>, usize, Sk);
+// A reply waiting for the window: (stream, content left).
+pub type Pd = (usize, Vec<u8>);
+// The decoder's table: (entries, size, maximum), as hpack::Table.
+pub type Hp = (Vec<Fld>, usize, usize);
+// A site's request waiting for the host's lookup: (stream, path, HEAD, fields).
+pub type Wq = (usize, Vec<u8>, bool, Vec<Fld>, Vec<u8>);
+// The host's source of a file reply: (path, next offset, bytes left, size, seconds, nanoseconds).
+pub type Fsrc = (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32));
+pub type Fp = (usize, Fsrc);
+pub type Fs = Option<(Vec<Wq>, Vec<Fp>, Vec<Vec<u8>>, Vec<bool>)>;
+// (engine, requests, replies, encoder table size, size update due, recent ids, SETTINGS time, top, decoder,
+// a site's files).
+pub type Conn = (Eng, Vec<Rq>, Vec<Pd>, usize, bool, Vec<usize>, u64, usize, Hp, Fs);
+type Ps = (usize, usize, usize, usize);
+
+pub const MAX_FRAME: usize = 16384;
+const MAX_LIST: usize = 8192;
+pub const BODY_MAX: usize = 16384;
+pub const MAX_SEEN: usize = 128;
+pub const SETTINGS_WAIT: u64 = 5;
+pub const BODY_WAIT: u64 = 30;
+pub const WINDOW: usize = 65535;
+
+#[total]
+pub fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// ---- HPACK hook ----
+
+// The table size, capped at 4097 (S.hsz).
+#[total]
+fn hsz(es: &[Fld]) -> usize
+    ensures { result ≡ S.hsz es.now 0 }
+{
+    let mut acc: usize = 0;
+    let mut rest = es;
+    while let Some((e, tail)) = rest.split_first() {
+        if e.0.len() > 4096 || e.1.len() > 4096 || acc + e.0.len() + e.1.len() + 32 > 4096 { return 4097; }
+        acc = acc + e.0.len() + e.1.len() + 32;
+        rest = tail;
+    }
+    acc
+}
+
+#[total]
+fn hp_ok(h: &Hp) -> bool
+    ensures { result ≡ S.hp_ok h.now }
+{
+    h.1 <= h.2 && h.2 <= 4096 && hsz(h.0.as_slice()) == h.1
+}
+
+// HPACK HOOK: a complete block's fields, unless their list is oversized, and the table after it;
+// None a COMPRESSION_ERROR.
+#[total]
+pub fn decode(hp: Hp, m: &[u8]) -> (Option<(bool, Vec<Fld>)>, Hp)
+    ensures { result ≡ S.trim (S.decode hp m.now) }
+{
+    if !(m.len() < 4294967296 && hp_ok(&hp)) { return (None, (Vec::new(), 0, 0)); }
+    let (es, sz, mx) = hp;
+    let mut t = hpack::Table { entries: es, size: sz, max: mx };
+    match hpack::decode(&mut t, m, MAX_LIST) {
+        None => (None, (Vec::new(), 0, 0)),
+        Some(r) => {
+            let hpack::Table { entries, size, max } = t;
+            (Some(r), (entries, size, max))
+        }
+    }
+}
+
+// decode without the fields: with chk, whether they are all regular ones.
+#[total]
+pub fn skim(hp: Hp, m: &[u8], chk: bool) -> (Option<bool>, Hp)
+    ensures { result ≡ S.skim chk (S.decode hp m.now) }
+{
+    if !(m.len() < 4294967296 && hp_ok(&hp)) { return (None, (Vec::new(), 0, 0)); }
+    let (es, sz, mx) = hp;
+    let mut t = hpack::Table { entries: es, size: sz, max: mx };
+    match hpack::skip(&mut t, m, 0, m.len(), false, chk) {
+        None => (None, (Vec::new(), 0, 0)),
+        Some(r) => {
+            let hpack::Table { entries, size, max } = t;
+            (Some(r), (entries, size, max))
+        }
+    }
+}
+
+#[total]
+pub fn henc(fs: &[Fld]) -> Vec<u8>
+    ensures { result ≡ S.henc fs.now }
+{
+    hpack::encode(fs)
+}
+
+#[total]
+pub fn size_update(v: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ S.size_update v }
+{
+    if v < 31 {
+        out.push((32 + v) as u8);
+    } else if v - 31 < 128 {
+        out.push(63);
+        out.push((v - 31) as u8);
+    } else {
+        out.push(63);
+        out.push(((v - 31) % 128 + 128) as u8);
+        out.push(((v - 31) / 128 % 256) as u8);
+    }
+}
+
+// ---- Field rules (§8.2) ----
+
+#[total]
+fn name_ok(n: &[u8]) -> bool
+    ensures { result ≡ S.name_ok n.now }
+{
+    if n.len() == 0 { return false; }
+    let mut rest = n;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !(http::is_tchar(c) && !(c >= 65 && c <= 90)) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn value_ok(v: &[u8]) -> bool
+    ensures { result ≡ S.value_ok v.now }
+{
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !(c == 9 || (c >= 32 && c != 127)) { return false; }
+        rest = tail;
+    }
+    if v.len() == 0 { return true; }
+    let a = v[0];
+    let z = v[v.len() - 1];
+    !(a == 32 || a == 9) && !(z == 32 || z == 9)
+}
+
+#[total]
+fn conn_name(n: &[u8]) -> bool
+    ensures { result ≡ S.conn_name n.now }
+{
+    n == b"connection" || n == b"proxy-connection" || n == b"keep-alive" || n == b"transfer-encoding" || n == b"upgrade"
+}
+
+#[total]
+pub fn fine_name(n: &[u8]) -> bool
+    ensures { result ≡ S.fine_name n.now }
+{
+    name_ok(n) && !conn_name(n)
+}
+
+#[total]
+pub fn fine_rest(n: &[u8], v: &[u8]) -> bool
+    ensures { result ≡ S.fine_rest (n.now, v.now) }
+{
+    value_ok(v) && (!(n == b"te") || v == b"trailers")
+}
+
+#[total]
+fn regular(n: &[u8], v: &[u8]) -> bool
+    ensures { result ≡ S.regular_ok (n.now, v.now) }
+{
+    fine_name(n) && fine_rest(n, v)
+}
+
+#[total]
+fn regulars(fs: &[Fld]) -> bool
+    ensures { result ≡ S.regulars fs.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if !regular(f.0.as_slice(), f.1.as_slice()) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// ---- Pseudo-header fields (§8.3) ----
+
+#[total]
+fn is_pseudo(n: &[u8]) -> bool
+    ensures { result ≡ S.is_pseudo n.now }
+{
+    n.len() > 0 && n[0] == 58
+}
+
+#[total]
+fn pseudo(ps: Ps, i: usize, f: &Fld) -> Option<Ps>
+    requires { i + 1 < 2 ^ 64 }
+    ensures { result ≡ S.pseudo ps i f.now }
+{
+    if !value_ok(f.1.as_slice()) { return None; }
+    let n = f.0.as_slice();
+    if n == b":method" { return if ps.0 == 0 { Some((i + 1, ps.1, ps.2, ps.3)) } else { None }; }
+    if n == b":scheme" { return if ps.1 == 0 { Some((ps.0, i + 1, ps.2, ps.3)) } else { None }; }
+    if n == b":path" { return if ps.2 == 0 { Some((ps.0, ps.1, i + 1, ps.3)) } else { None }; }
+    if n == b":authority" { return if ps.3 == 0 { Some((ps.0, ps.1, ps.2, i + 1)) } else { None }; }
+    None
+}
+
+#[total]
+pub fn walk(fs: &[Fld]) -> Option<(Ps, usize)>
+    ensures value { result ≡ S.walk (0, 0, 0, 0) 0 fs.now }
+    ensures fits {
+        elim result [ None ↦ ⊤
+          | Some w ↦ (w.0.0 ≤ w.1) × (w.0.1 ≤ w.1) × (w.0.2 ≤ w.1) × (w.0.3 ≤ w.1) × (w.1 ≤ length fs.now) ]
+    }
+{
+    let mut ps: Ps = (0, 0, 0, 0);
+    let mut i: usize = 0;
+    while i < fs.len() {
+        let f = &fs[i];
+        if !is_pseudo(f.0.as_slice()) {
+            if regulars(fs.split_at(i).1) { return Some((ps, i)); }
+            return None;
+        }
+        match pseudo(ps, i, f) {
+            None => { return None; }
+            Some(q) => { ps = q; }
+        }
+        i += 1;
+    }
+    Some((ps, i))
+}
+
+#[total]
+pub fn digits(v: &[u8]) -> bool
+    ensures { result ≡ H.digits v.now }
+{
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !(c >= 48 && c <= 57) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn dec(v: &[u8]) -> usize
+    ensures { result ≡ H.dec_from 0 v.now }
+{
+    let mut acc: usize = 0;
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        if acc < 100000 { acc = acc * 10 + (if c >= 48 { c - 48 } else { 0 }) as usize; }
+        rest = tail;
+    }
+    acc
+}
+
+#[total]
+pub fn cl_ok(rs: &[Fld], blen: usize) -> bool
+    ensures { result ≡ S.cl_ok rs.now blen }
+{
+    let k = http::count_named(rs, b"content-length");
+    if k == 0 { return true; }
+    if k != 1 { return false; }
+    match http::first_named(rs, b"content-length") {
+        None => false,
+        Some(v) => digits(v) && v.len() != 0 && (blen > BODY_MAX || dec(v) == blen),
+    }
+}
+
+// The reply number and HEAD for a complete request, None when it is malformed.
+#[total]
+pub fn h2_answer(ns: &[Vec<u8>], fs: &[Fld], blen: usize, cur: u64) -> Option<(u8, bool)>
+    requires { cur ≤ 100000 }
+    ensures { result ≡ S.h2_answer ns.now fs.now blen cur }
+{
+    let (ps, n) = match walk(fs) { None => { return None; } Some(w) => w };
+    if ps.0 == 0 { return None; }
+    let rs = fs.split_at(n).1;
+    let m = fs[ps.0 - 1].1.as_slice();
+    let t: &[u8];
+    let a: Option<&[u8]>;
+    if m == b"CONNECT" {
+        if !(ps.1 == 0 && ps.2 == 0 && ps.3 != 0) { return None; }
+        let x = fs[ps.3 - 1].1.as_slice();
+        match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+        t = x;
+        a = Some(x);
+    } else {
+        if ps.1 == 0 || ps.2 == 0 { return None; }
+        let p = fs[ps.2 - 1].1.as_slice();
+        if !((p.len() > 0 && p[0] == 47) || p == b"*") { return None; }
+        t = p;
+        if ps.3 == 0 {
+            a = http::first_named(rs, b"host");
+        } else {
+            let x = fs[ps.3 - 1].1.as_slice();
+            match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+            a = Some(x);
+        }
+    }
+    if !cl_ok(rs, blen) { return None; }
+    let good = http::count_named(rs, b"host") <= 1 && match a { None => true, Some(x) => http::is_host_value(x) };
+    let k = if !good { 3 } else if blen > BODY_MAX { 10 } else { http::reply_req(ns, true, cur, m, t, a, rs) };
+    Some((k, m == b"HEAD"))
+}
+
+// D7: what a site answers itself (a GET or HEAD the built-in page would route): (path, HEAD).
+#[total]
+pub fn h2_want(ns: &[Vec<u8>], fs: &[Fld], blen: usize) -> Option<(Vec<u8>, bool, Vec<u8>)>
+    ensures { result ≡ S.h2_want ns.now fs.now blen }
+{
+    let (ps, n) = match walk(fs) { None => { return None; } Some(w) => w };
+    if ps.0 == 0 { return None; }
+    let rs = fs.split_at(n).1;
+    let m = fs[ps.0 - 1].1.as_slice();
+    let t: &[u8];
+    let a: Option<&[u8]>;
+    if m == b"CONNECT" {
+        if !(ps.1 == 0 && ps.2 == 0 && ps.3 != 0) { return None; }
+        let x = fs[ps.3 - 1].1.as_slice();
+        match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+        t = x;
+        a = Some(x);
+    } else {
+        if ps.1 == 0 || ps.2 == 0 { return None; }
+        let p = fs[ps.2 - 1].1.as_slice();
+        if !((p.len() > 0 && p[0] == 47) || p == b"*") { return None; }
+        t = p;
+        if ps.3 == 0 {
+            a = http::first_named(rs, b"host");
+        } else {
+            let x = fs[ps.3 - 1].1.as_slice();
+            match http::first_named(rs, b"host") { None => {} Some(h) => { if !(h == x) { return None; } } }
+            a = Some(x);
+        }
+    }
+    if !cl_ok(rs, blen) { return None; }
+    let good = http::count_named(rs, b"host") <= 1 && match a { None => true, Some(x) => http::is_host_value(x) };
+    if !good || blen > BODY_MAX { return None; }
+    match http::site_route(ns, m, t, a, rs) {
+        None => None,
+        Some(p) => {
+            let h = match a {
+                None => http::rhost(ns, b""),
+                Some(x) => http::rhost(ns, http::host_name(x)),
+            };
+            Some((p, m == b"HEAD", h))
+        }
+    }
+}

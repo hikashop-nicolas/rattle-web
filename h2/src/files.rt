@@ -1,0 +1,278 @@
+// A site's files: the host's lookups and pieces (STATIC-PLAN.md D7).
+// Leaves to its caller: reading the file; a piece belongs to the stream it was asked for.
+use crate::engine::{Eng, look, grant, grant_n, finish, drop_strm};
+use crate::{rst_frame, headers_frame, data_frame};
+use crate::fields::{Fld, Wq, Fsrc, Fp, Fs, Conn, MAX_FRAME, bytes, henc, size_update};
+use crate::sending::{pump};
+ghost { use Rattle.h2.specs.Serve as S };
+ghost { use Rattle.h2.specs.Engine as E };
+
+// ---- A site's files (D7): the host's lookups and pieces ----
+
+// Whether a request waits for the host's lookup.
+#[total]
+pub fn wants(c: &Conn) -> bool
+    ensures { result ≡ S.wants c.now }
+{
+    match &c.9 { None => false, Some(f) => f.0.len() > 0 }
+}
+
+// The first request waiting, taken out.
+#[total]
+pub fn next_want(c: Conn) -> (Option<Wq>, Conn)
+    ensures { result ≡ S.next_want c }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    match fz {
+        None => (None, (e, q, p, enc, due, seen, t0, top, hp, None)),
+        Some((ws, ps, ns, fl)) => {
+            let mut first: Option<Wq> = None;
+            let mut rest: Vec<Wq> = Vec::new();
+            for w in ws {
+                if first.is_none() { first = Some(w); } else { rest.push(w); }
+            }
+            (first, (e, q, p, enc, due, seen, t0, top, hp, Some((rest, ps, ns, fl))))
+        }
+    }
+}
+
+#[total]
+fn live_f(st: &Eng, ps: Vec<Fp>) -> Vec<Fp>
+    ensures { result ≡ S.live_f st.now ps }
+{
+    let mut out: Vec<Fp> = Vec::new();
+    for p in ps {
+        let a = look(st.9.as_slice(), p.0).0;
+        if a == 1 || a == 2 { out.push(p); }
+    }
+    out
+}
+
+#[total]
+fn lname(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.lname n.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for c in n {
+        out.push(if *c >= 65 && *c <= 90 { *c + 32 } else { *c });
+    }
+    out
+}
+
+#[total]
+fn lfields(acc: Vec<Fld>, fs: &[Fld]) -> Vec<Fld>
+    ensures { result ≡ acc ++ S.lfields fs.now }
+{
+    let mut out: Vec<Fld> = acc;
+    for f in fs {
+        out.push((lname(f.0.as_slice()), bytes(f.1.as_slice())));
+    }
+    out
+}
+
+#[total]
+fn add_fp(st: &Eng, fz: Fs, p: Fp) -> Fs
+    ensures { result ≡ S.add_fp st.now fz p }
+{
+    match fz {
+        None => None,
+        Some((ws, ps, ns, fl)) => {
+            let mut ps2 = ps;
+            ps2.push(p);
+            Some((ws, live_f(st, ps2), ns, fl))
+        }
+    }
+}
+
+#[total]
+pub fn r_fields(st: &[u8], fs: &[Fld]) -> Vec<Fld>
+    ensures { result ≡ (S.w_status, st.now) ∷ S.lfields fs.now }
+{
+    let mut out: Vec<Fld> = Vec::new();
+    out.push((bytes(b":status"), bytes(st)));
+    lfields(out, fs)
+}
+
+// The host's reply r on stream s, with no file to follow: as answer.
+#[total]
+fn say(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>)) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.answer c s r) }
+{
+    let fs = r_fields(r.0.as_slice(), r.2.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    if b.len() > MAX_FRAME {
+        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
+    }
+    if r.3.len() == 0 {
+        return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp, fz));
+    }
+    let mut p2 = p;
+    p2.push((s, r.3));
+    (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz))
+}
+
+// The host's reply r on stream s, src.2 bytes of the file to follow (HEADERS alone, the file waits for
+// the windows); with none, as answer, and its content goes at once: the client may send nothing more.
+#[total]
+pub fn fanswer(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>), src: Fsrc) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.fanswer c s r src) }
+{
+    if src.2 == 0 {
+        let (o, c2) = say(c, s, r);
+        let mut out = o;
+        let (o2, c3) = pump(c2);
+        out.extend_from_copies(o2.as_slice());
+        return (out, c3);
+    }
+    let fs = r_fields(r.0.as_slice(), r.2.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    if b.len() > MAX_FRAME {
+        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
+    }
+    let f2 = add_fp(&e, fz, (s, src));
+    (headers_frame(s, false, b.as_slice()), (e, q, p, enc, false, seen, t0, top, hp, f2))
+}
+
+// The room to ask for the next piece of n bytes left at level lv: a compressed piece may be 28 bytes longer (Z14).
+#[total]
+fn fask(lv: u8, n: u64) -> usize
+    ensures { result ≡ S.fask lv n }
+{
+    if lv == 0 {
+        if n > 16384 { 16384 } else { n as usize }
+    } else if n > 16356 { 16384 } else { n as usize + 28 }
+}
+
+// How many bytes to read for it when g were granted.
+#[total]
+fn fread(lv: u8, g: usize) -> usize
+    ensures { result ≡ S.fread lv g }
+{
+    if lv == 0 { g } else if g > 28 { g - 28 } else { 0 }
+}
+
+#[total]
+fn want_in(st: &Eng, ps: &[Fp]) -> Option<(usize, Fsrc)>
+    ensures { result ≡ S.want_in st.now ps.now }
+{
+    for p in ps {
+        let lv = p.1.7.0;
+        let n = fread(lv, grant_n(st, p.0, fask(lv, p.1.2)));
+        if n > 0 {
+            return Some((p.0, (bytes(p.1.0.as_slice()), p.1.1, n as u64, p.1.3, p.1.4, p.1.5, bytes(p.1.6.as_slice()), p.1.7)));
+        }
+    }
+    None
+}
+
+// The next piece the windows allow: (stream, its source with what may go now as the bytes left).
+#[total]
+pub fn want(c: &Conn) -> Option<(usize, Fsrc)>
+    ensures { result ≡ S.want c.now }
+{
+    match &c.9 {
+        None => None,
+        Some(f) => want_in(&c.0, f.1.as_slice()),
+    }
+}
+
+#[total]
+fn drop_fp(s: usize, ps: Vec<Fp>) -> Vec<Fp>
+    ensures { result ≡ S.drop_fp s ps }
+{
+    let mut out: Vec<Fp> = Vec::new();
+    for x in ps { if x.0 != s { out.push(x); } }
+    out
+}
+
+#[total]
+fn adv_fp(s: usize, n: usize, z: (u8, u32), ps: Vec<Fp>) -> Vec<Fp>
+    requires { n ≤ 16384 }
+    ensures { result ≡ S.adv_fp s n z ps }
+{
+    let mut out: Vec<Fp> = Vec::new();
+    for x in ps {
+        if x.0 == s {
+            let (id, (path, o, l, sz, sec, nsec, hn, _)) = x;
+            let o2 = if o <= 9223372036854775807 { o + n as u64 } else { o };
+            let l2 = if l >= n as u64 { l - n as u64 } else { 0 };
+            out.push((id, (path, o2, l2, sz, sec, nsec, hn, z)));
+        } else {
+            out.push(x);
+        }
+    }
+    out
+}
+
+#[total]
+fn fp_find(s: usize, ps: &[Fp]) -> Option<(u64, u64)>
+    ensures { result ≡ elim (S.fp_of s ps.now) [ None ↦ None | Some x ↦ Some (x.1, x.2) ] }
+{
+    for p in ps {
+        if p.0 == s { return Some((p.1.1, p.1.2)); }
+    }
+    None
+}
+
+#[total]
+fn fs_drop(s: usize, fz: Fs) -> Fs
+    ensures { result ≡ S.fs_drop s fz }
+{
+    match fz { None => None, Some((ws, ps, ns, fl)) => Some((ws, drop_fp(s, ps), ns, fl)) }
+}
+
+// A piece that cannot be read: RST_STREAM INTERNAL_ERROR, the stream and its file reply dropped.
+#[total]
+pub fn freset(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.freset c s) }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fs_drop(s, fz)))
+}
+
+#[total]
+fn gave_ok(e: &Eng, s: usize, n: usize, m: usize, off: u64, left: u64) -> bool
+    ensures { result ≡ (ltb 0 m && leb m 16384 && ltb 0 n && leb n 16384 && leb n left && leb off 9223372036854775807 && eqb (E.grant e.now s m).0 m) }
+{
+    m > 0 && m <= 16384 && n > 0 && n <= 16384 && (n as u64) <= left && off <= 9223372036854775807 && grant_n(e, s, m) == m
+}
+
+#[total]
+fn give_f(c: Conn, s: usize, n: usize, b: &[u8], z: (u8, u32), off: u64, left: u64) -> (Vec<u8>, Conn)
+    requires { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ (x.1 ≡ off) × (x.2 ≡ left) ] ] }
+    ensures { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ result ≡ S.rb (S.give_f c s n b.now z f) ] ] }
+{
+    let m = b.len();
+    if !gave_ok(&c.0, s, n, m, off, left) {
+        return freset(c, s);
+    }
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_, g) = grant(e, s, m);
+    if (n as u64) == left {
+        return (data_frame(s, true, b), (finish(g, s), q, p, enc, due, seen, t0, top, hp, fs_drop(s, fz)));
+    }
+    let f2 = match fz { None => None, Some((ws, ps, ns, fl)) => Some((ws, adv_fp(s, n, z, ps), ns, fl)) };
+    (data_frame(s, false, b), (g, q, p, enc, due, seen, t0, top, hp, f2))
+}
+
+// n bytes of stream s's file, read for want, go out as b: one DATA frame, END_STREAM with the last bytes.
+// Bytes the windows or the reply do not allow reset the stream instead.
+#[total]
+pub fn give(c: Conn, s: usize, n: usize, b: &[u8], z: (u8, u32)) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.give c s n b.now z) }
+{
+    let hit = match &c.9 {
+        None => { return (Vec::new(), c); }
+        Some(f) => fp_find(s, f.1.as_slice()),
+    };
+    match hit {
+        None => (Vec::new(), c),
+        Some((off, left)) => give_f(c, s, n, b, z, off, left),
+    }
+}

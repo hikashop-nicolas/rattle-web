@@ -1,0 +1,156 @@
+// What the handler takes, and content sent as far as the windows let it (RFC 9113 5.2).
+// Guarantees: never more than the windows and the frame size allow.
+use crate::engine::{Eng, Strm, look, grant, grant_n, finish, sub};
+use crate::{data_frame, window_frame};
+use crate::fields::{Rq, Pd, Conn};
+use crate::requests::{complete, take_q, sk_len, sk_head, credit};
+ghost { use Rattle.h2.specs.Serve as S };
+ghost { use Rattle.h2.specs.Engine as E };
+ghost { from Rattle.h2.specs use render_all };
+
+// ---- The handler takes bytes (D14) ----
+
+// s's streaming handler takes up to k of its bytes: (bytes taken, bytes to send, next state).
+#[total]
+pub fn consume(c: Conn, now: u64, s: usize, k: usize) -> (Vec<u8>, Vec<u8>, Conn)
+    ensures { result ≡ S.cb (S.consume c now s k) }
+{
+    let (ql, _g, mode) = sk_len(s, c.1.as_slice());
+    if mode == 0 { return (Vec::new(), Vec::new(), c); }
+    let t = sk_head(s, c.1.as_slice(), k);
+    let n = t.len();
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let c2 = (e, take_q(s, n, q), p, enc, due, seen, t0, top, hp, fz);
+    if mode == 2 && n == ql {
+        let mut out = credit(s, 1, n);
+        let (o, c3) = complete(c2, s, now);
+        out.extend_from_copies(o.as_slice());
+        return (t, out, c3);
+    }
+    (t, credit(s, if mode == 2 { 1 } else { 0 }, n), c2)
+}
+
+// The streams whose handlers have bytes to take.
+#[total]
+pub fn sinks(c: &Conn) -> Vec<usize>
+    ensures { result ≡ S.sinks c.now.1 }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let mut rest = c.1.as_slice();
+    while let Some((q, tail)) = rest.split_first() {
+        if q.4.3 > 0 && q.4.0.len() > 0 { out.push(q.0); }
+        rest = tail;
+    }
+    out
+}
+
+// ---- Sending the content ----
+
+#[total]
+fn live_q(st: &Eng, qs: Vec<Rq>) -> Vec<Rq>
+    ensures { result ≡ S.live_q st.now qs }
+{
+    let mut out: Vec<Rq> = Vec::new();
+    for q in qs {
+        let a = look(st.9.as_slice(), q.0).0;
+        if a == 1 || a == 2 { out.push(q); }
+    }
+    out
+}
+
+#[total]
+fn live_p(st: &Eng, ps: Vec<Pd>) -> Vec<Pd>
+    ensures { result ≡ S.live_p st.now ps }
+{
+    let mut out: Vec<Pd> = Vec::new();
+    for p in ps {
+        let a = look(st.9.as_slice(), p.0).0;
+        if a == 1 || a == 2 { out.push(p); }
+    }
+    out
+}
+
+/// Whether the ids rise and no state is 0: putting back what look finds then changes nothing.
+#[total]
+fn tidy(t: &[Strm]) -> bool
+    ensures { result ≡ true → (s : ℕ) → E.put s (E.look s t.now).0 (E.look s t.now).1 t.now ≡ t.now }
+{
+    let mut prev: usize = 0;
+    for &x in t {
+        if x.0 <= prev || x.1 == 0 { return false; }
+        prev = x.0;
+    }
+    true
+}
+
+/// Whether nothing may go on stream s now and grant would leave the connection as it is.
+#[total]
+fn blocked(st: &Eng, ord: bool, s: usize, want: usize) -> bool
+    requires { ord ≡ true → (s : ℕ) → E.put s (E.look s st.now.9).0 (E.look s st.now.9).1 st.now.9 ≡ st.now.9 }
+    ensures { result ≡ true → E.grant st.now s want ≡ (0, st.now) }
+{
+    ord && grant_n(st, s, want) == 0
+}
+
+#[total]
+fn flush(st0: Eng, ps: Vec<Pd>) -> (Vec<u8>, Eng, Vec<Pd>)
+    ensures { result ≡ S.flb [] [] (S.flush st0 ps) }
+{
+    let mut st = st0;
+    let mut ord = tidy(st.9.as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    let mut keep: Vec<Pd> = Vec::new();
+    for p in ps {
+        let want = p.1.len();
+        // A reply that waits costs a look at the streams, not a new table.
+        if blocked(&st, ord, p.0, want) {
+            keep.push(p);
+            continue;
+        }
+        let (n, g) = grant(st, p.0, want);
+        if n == 0 {
+            st = g;
+            keep.push(p);
+        } else if n == want {
+            out.extend_from_copies(data_frame(p.0, true, p.1.as_slice()).as_slice());
+            st = finish(g, p.0);
+        } else {
+            out.extend_from_copies(data_frame(p.0, false, sub(p.1.as_slice(), 0, n).as_slice()).as_slice());
+            keep.push((p.0, sub(p.1.as_slice(), n, want - n)));
+            st = g;
+        }
+        ord = tidy(st.9.as_slice());
+    }
+    (out, st, keep)
+}
+
+// What handlers of closed streams held goes back to the connection.
+#[total]
+fn dead_wu(st: &Eng, qs: &[Rq]) -> Vec<u8>
+    ensures { result ≡ render_all (S.dead_wu st.now qs.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = qs;
+    while let Some((q, tail)) = rest.split_first() {
+        if q.4.0.len() > 0 {
+            let a = look(st.9.as_slice(), q.0).0;
+            if !(a == 1 || a == 2) { out.extend_from_copies(window_frame(0, q.4.0.len()).as_slice()); }
+        }
+        rest = tail;
+    }
+    out
+}
+
+// Drop what belongs to closed streams, then send what the windows allow.
+#[total]
+pub fn pump(c: Conn) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pump c) }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut out = dead_wu(&e, q.as_slice());
+    let lp = live_p(&e, p);
+    let lq = live_q(&e, q);
+    let (o, e2, keep) = flush(e, lp);
+    out.extend_from_copies(o.as_slice());
+    (out, (e2, lq, keep, enc, due, seen, t0, top, hp, fz))
+}

@@ -1,0 +1,147 @@
+// A reply as HTTP/2 frames (RFC 9113 8.1).
+// Guarantees: the http crate's reply, the same fields and content as over HTTP/1.1.
+use crate::engine::{finish, with_ph, drop_strm};
+use crate::{rst_frame, goaway_frame, headers_frame};
+use crate::fields::{Fld, Conn, MAX_FRAME, bytes, henc, size_update};
+ghost { use Rattle.h2.specs.Serve as S };
+ghost { use Rattle.http.specs as H };
+
+// ---- The reply (h2_render) ----
+
+#[total]
+fn status(k: u8) -> Vec<u8>
+    ensures { result ≡ (H.base_resp k).0 }
+{
+    if k >= 16 { bytes(b"206") }
+    else if k == 14 { bytes(b"416") }
+    else if k == 0 || k == 1 { bytes(b"200") }
+    else if k == 2 { bytes(b"204") }
+    else if k == 4 { bytes(b"404") }
+    else if k == 5 { bytes(b"405") }
+    else if k == 6 { bytes(b"501") }
+    else if k == 7 { bytes(b"505") }
+    else if k == 8 { bytes(b"414") }
+    else if k == 9 { bytes(b"431") }
+    else if k == 10 { bytes(b"413") }
+    else if k == 11 { bytes(b"421") }
+    else if k == 12 { bytes(b"304") }
+    else if k == 13 { bytes(b"412") }
+    else if k == 15 { bytes(b"417") }
+    else { bytes(b"400") }
+}
+
+#[total]
+fn field(out: &mut Vec<Fld>, n: &[u8], v: &[u8])
+    ensures { out.new ≡ out.old ++ ((n.now, v.now) ∷ []) }
+{
+    out.push((bytes(n), bytes(v)));
+}
+
+// The fields of reply k with lowercase names, before Date and Cache-Control (§8.2).
+#[total]
+fn base_fields(out: &mut Vec<Fld>, k: u8)
+    ensures { out.new ≡ out.old ++ S.lfields (H.base_resp k).2 }
+{
+    if k >= 16 {
+        field(out, b"content-type", b"text/html");
+        field(out, b"content-range", http::crange(k).as_slice());
+        field(out, b"content-length", http::dec2(http::range_last(k) + 1 - http::range_first(k)).as_slice());
+        field(out, b"etag", b"\"rattle-1\"");
+        field(out, b"last-modified", b"Sun, 20 Dec 2026 00:00:00 GMT");
+    } else if k == 14 {
+        field(out, b"content-range", b"bytes */15");
+        field(out, b"content-type", b"text/plain");
+        field(out, b"content-length", b"64");
+    } else if k == 0 || k == 1 {
+        field(out, b"content-type", b"text/html");
+        field(out, b"content-length", b"15");
+        field(out, b"etag", b"\"rattle-1\"");
+        field(out, b"last-modified", b"Sun, 20 Dec 2026 00:00:00 GMT");
+        field(out, b"accept-ranges", b"bytes");
+    } else if k == 2 {
+        field(out, b"allow", b"GET, HEAD, OPTIONS");
+    } else if k == 5 {
+        field(out, b"allow", b"GET, HEAD, OPTIONS");
+        field(out, b"content-type", b"text/plain");
+        field(out, b"content-length", b"63");
+    } else if k == 12 {
+        field(out, b"etag", b"\"rattle-1\"");
+    } else {
+        field(out, b"content-type", b"text/plain");
+        if k == 4 { field(out, b"content-length", b"47"); }
+        else if k == 6 { field(out, b"content-length", b"75"); }
+        else if k == 7 { field(out, b"content-length", b"70"); }
+        else if k == 8 { field(out, b"content-length", b"63"); }
+        else if k == 9 { field(out, b"content-length", b"63"); }
+        else if k == 10 { field(out, b"content-length", b"56"); }
+        else if k == 11 { field(out, b"content-length", b"93"); }
+        else if k == 13 { field(out, b"content-length", b"71"); }
+        else if k == 15 { field(out, b"content-length", b"65"); }
+        else { field(out, b"content-length", b"85"); }
+    }
+}
+
+#[total]
+fn h2_fields(now: u64, k: u8, hd: bool) -> Vec<Fld>
+    ensures { result ≡ S.h2_fields (S.h2_resp now k hd) }
+{
+    let mut out: Vec<Fld> = Vec::new();
+    out.push((bytes(b":status"), status(k)));
+    out.push((bytes(b"date"), http::imf(http::stamp(now))));
+    if k == 0 || k == 1 || k == 12 || k >= 16 {
+        field(&mut out, b"cache-control", b"no-cache");
+    } else {
+        field(&mut out, b"cache-control", b"no-store");
+    }
+    field(&mut out, b"strict-transport-security", http::hsts());
+    base_fields(&mut out, k);
+    out
+}
+
+#[total]
+fn h2_content(k: u8, hd: bool) -> Vec<u8>
+    ensures { result ≡ (S.h2_resp 0 k hd).3 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if !hd { http::put_content(&mut out, k); }
+    out
+}
+
+#[total]
+pub fn cut(c: Conn, code: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.cut c code) }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let last = e.4;
+    (goaway_frame(last, code), (with_ph(e, 3), q, p, enc, due, seen, t0, top, hp, fz))
+}
+
+#[total]
+pub fn malformed(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.malformed c s) }
+{
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    (rst_frame(s, 1), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// h2_render: HEADERS now, the content when the windows allow (§8.1, §8.3.2).
+#[total]
+pub fn answer(c: Conn, s: usize, now: u64, k: u8, hd: bool) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.answer c s (S.h2_resp now k hd)) }
+{
+    let fs = h2_fields(now, k, hd);
+    let content = h2_content(k, hd);
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    if b.len() > MAX_FRAME {
+        return (rst_frame(s, 2), (drop_strm(s, e), q, p, enc, due, seen, t0, top, hp, fz));
+    }
+    if content.len() == 0 {
+        return (headers_frame(s, true, b.as_slice()), (finish(e, s), q, p, enc, false, seen, t0, top, hp, fz));
+    }
+    let mut p2 = p;
+    p2.push((s, content));
+    (headers_frame(s, false, b.as_slice()), (e, q, p2, enc, false, seen, t0, top, hp, fz))
+}

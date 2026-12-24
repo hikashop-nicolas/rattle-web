@@ -1,0 +1,120 @@
+// Replies whose content comes in parts (PHP-PLAN.md P5).
+// Guarantees: the parts in order, then the end of the stream once.
+use crate::engine::{Eng, look, grant, grant_n, finish};
+use crate::{headers_frame, continuation_frame, frame_render, data_frame, window_frame};
+use crate::fields::{Fld, Conn, MAX_FRAME, henc, size_update};
+use crate::files::{r_fields};
+use crate::requests::{pick, sk_len, credit, sreset};
+ghost { use Rattle.h2.specs.Serve as S };
+ghost { use Rattle.h2.specs.Engine as E };
+ghost { from Rattle.h2.specs use render_all };
+
+// ---- Replies whose content comes in parts (PHP-PLAN.md P5) ----
+
+// A field block of any length: HEADERS, then CONTINUATION frames when it is over one frame.
+#[total]
+fn head_frames(s: usize, b: &[u8]) -> Vec<u8>
+    ensures { result ≡ render_all (S.head_frames s b.now) }
+{
+    let n = b.len();
+    if n <= MAX_FRAME { return headers_frame(s, false, b); }
+    let mut out = frame_render(1, 0, s, b.split_at(MAX_FRAME).0);
+    let mut rest = b.split_at(MAX_FRAME).1;
+    let mut k = (n - MAX_FRAME - 1) / MAX_FRAME;
+    while k > 0 && rest.len() >= MAX_FRAME {
+        out.extend_from_copies(continuation_frame(s, false, rest.split_at(MAX_FRAME).0).as_slice());
+        rest = rest.split_at(MAX_FRAME).1;
+        k -= 1;
+    }
+    out.extend_from_copies(continuation_frame(s, true, rest).as_slice());
+    out
+}
+
+#[total]
+pub fn may_send(e: &Eng, s: usize) -> bool
+    ensures { result ≡ E.sendable (E.look s e.now.9).0 }
+{
+    let a = look(e.9.as_slice(), s).0;
+    a == 1 || a == 2
+}
+
+// The head of a reply on stream s; its content follows through pgive and pfin.
+#[total]
+pub fn phead(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>)) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.phead c s r) }
+{
+    if !may_send(&c.0, s) { return (Vec::new(), c); }
+    let fs = r_fields(r.0.as_slice(), r.2.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let mut b: Vec<u8> = Vec::new();
+    if due { size_update(enc, &mut b); }
+    b.extend_from_copies(henc(fs.as_slice()).as_slice());
+    (head_frames(s, b.as_slice()), (e, q, p, enc, false, seen, t0, top, hp, fz))
+}
+
+// How many of n bytes may go on stream s now.
+#[total]
+pub fn room(c: &Conn, s: usize, n: usize) -> usize
+    ensures { result ≡ E.grant_n c.now.0 s n }
+{
+    grant_n(&c.0, s, n)
+}
+
+// Whether stream s may take 1024 bytes: less, and a compressed file might wait for ever (COMPRESSION-PLAN.md Z14).
+#[total]
+pub fn wide(c: &Conn, s: usize) -> bool
+    ensures { result ≡ S.wide c.now s }
+{
+    look(c.0.9.as_slice(), s).1 >= 2147483648 + 1024
+}
+
+// One DATA frame of the content; bytes the windows do not allow reset the stream.
+#[total]
+pub fn pgive(c: Conn, s: usize, b: &[u8]) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pgive c s b.now) }
+{
+    if !may_send(&c.0, s) { return (Vec::new(), c); }
+    let n = b.len();
+    if !(n > 0 && grant_n(&c.0, s, n) == n) { return sreset(c, s, 2, 0); }
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_, g) = grant(e, s, n);
+    (data_frame(s, false, b), (g, q, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// The content is whole: END_STREAM, and RST_STREAM NO_ERROR when the client is still sending (D18).
+#[total]
+pub fn pfin(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pfin c s) }
+{
+    if !may_send(&c.0, s) { return (Vec::new(), c); }
+    let mut out = data_frame(s, true, b"");
+    if look(c.0.9.as_slice(), s).0 == 1 {
+        let (r, c2) = sreset(c, s, 0, 0);
+        out.extend_from_copies(r.as_slice());
+        return (out, c2);
+    }
+    let (ql, _g, _mode) = sk_len(s, c.1.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_hit, others) = pick(s, q);
+    if ql > 0 { out.extend_from_copies(window_frame(0, ql).as_slice()); }
+    (out, (finish(e, s), others, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// The host answers s itself: what its body held is given back, and the rest is as it comes (D14).
+#[total]
+pub fn pdrop(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pdrop c s) }
+{
+    let (ql, _g, mode) = sk_len(s, c.1.as_slice());
+    let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
+    let (_hit, others) = pick(s, q);
+    (credit(s, if mode == 1 { 0 } else { 1 }, ql), (e, others, p, enc, due, seen, t0, top, hp, fz))
+}
+
+// The content cannot be made whole: RST_STREAM INTERNAL_ERROR.
+#[total]
+pub fn pcut(c: Conn, s: usize) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.pcut c s) }
+{
+    if may_send(&c.0, s) { sreset(c, s, 2, 0) } else { (Vec::new(), c) }
+}

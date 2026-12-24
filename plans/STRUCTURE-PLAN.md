@@ -45,7 +45,7 @@ Order: tlsweb (it changes most), tls, http, h2.
   lines and eight modules. The root is tidied as well: plans, scripts and the plain HTTP demo have their folders.
 - 2026-12-24: tls is cut: 16 proof files, 12 spec files and 13 modules, none over 750 lines.
 - 2026-12-24: http is cut: 17 spec files and 15 modules, none over 750 lines. Its proofs were cut already.
-- Next: h2.
+- 2026-12-24: h2 is cut: serve.rt became seven modules. No source file is over 1,000 lines, so the list of long files is empty.
 
 ## The inventory
 
