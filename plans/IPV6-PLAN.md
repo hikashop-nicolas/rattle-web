@@ -3,7 +3,7 @@
 tlsweb and port80 listen on IPv4 only. A visitor with only IPv6 cannot reach them, and a domain with an `AAAA` record fails for
 visitors and for certificate challenges. This plan makes both programs answer on both, with the same proofs as today.
 
-Status: **D1 to D8 are open.** Nothing is built.
+Status: D1 to D8 accepted as recommended on 24 December 2026. What is built is under "Progress".
 
 ## Today
 
@@ -60,3 +60,7 @@ Each gets a negative control and a line in the proof inventory.
 - Listening on one chosen address only. Neither program can do that today for IPv4.
 - Link-local addresses with a zone (`fe80::1%eth0`) in `allow` and `deny`.
 - Putting it live: a separate decision, with the server's firewall and the domain's `AAAA` record.
+
+## Progress
+
+- Phase 1: started.
