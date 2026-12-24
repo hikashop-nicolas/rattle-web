@@ -422,8 +422,8 @@ The checks of the request come first (400, 421), then the site's redirects, then
 - Content-Type by extension (html, htm, css, js, mjs, json, svg, png, jpg, jpeg, gif, webp, ico, txt,
   pdf, woff2, wasm; images avif, bmp, heic; fonts woff, ttf, otf, eot; video mp4, m4v, webm, ogv, mov, mpg, mpeg; audio mp3,
   m4a, aac, ogg, oga, opus, wav, flac; archives zip, gz, tar, 7z, rar; documents doc, xls, ppt, docx, xlsx, pptx, odt, ods, odp;
-  xml, csv, vtt, map, webmanifest; anything else, xhtml and xsl included, application/octet-stream), with `X-Content-Type-Options: nosniff`; ETag and Last-Modified from the
-  size and modification time, so 304, 206 and 416 work per file; HSTS on every reply.
+  xml, csv, vtt, map, webmanifest; anything else, xhtml and xsl included, application/octet-stream), with `X-Content-Type-Options: nosniff`; Last-Modified is the
+  modification time and the ETag the size, that time and the time of the last change (ctime), so 304, 206 and 416 work per file; HSTS on every reply.
 - Locations: the request's path is decoded and split into segments first (the rules above), then the
   location whose prefix is made of the path's first whole segments, with the most segments, serves the
   rest of the path from its folder; with none, `root` does. So `/docs` serves `/docs` and `/docs/x`, not
@@ -445,3 +445,10 @@ The checks of the request come first (400, 421), then the site's redirects, then
   server_name; without one, or for a name of no site, by the default site.
 - The same over HTTP/1.1 and HTTP/2. A file that changes while it is sent is cut short: over HTTP/1.1
   the connection closes, over HTTP/2 the stream is reset and the connection lives on.
+- Updating files on a running site: write the new version beside the old one and rename it into place, as
+  `rsync` does without `--inplace`. A client then gets one version or the other, or a reply cut short, never a
+  mix, even if both have the same size and modification time: every piece is read only from a file whose size,
+  modification time and time of last change (ctime) are still those of the reply's head. A file written over in
+  place is noticed the same way, but for a write that lands between that look and the read right after it, or
+  within the clock tick of the write before it. The ETag holds the ctime too, so a copy, a `chmod` or a restored
+  backup gives a file a new tag, and two machines give the same file different ones.

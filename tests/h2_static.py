@@ -193,6 +193,14 @@ try:
     o, e = q.communicate(timeout=60)
     got = sum(int(n) for n in re.findall(rb"recv DATA frame <length=([0-9]+)", o))
     check("file changed mid-reply: stream reset", 0 < got < 20_000_000 and re.search(rb"recv RST_STREAM frame <[^>]*stream_id=[0-9]+>\s+\(error_code=INTERNAL_ERROR", o) is not None, (got, o[-300:]))
+    # The same size and modification time, as a copy with cp -p leaves them: still another version.
+    write(ROOT + "/twin.bin", b"x" * 20_000_000); os.utime(ROOT + "/twin.bin", (1_700_000_000, 1_700_000_000))
+    q = subprocess.Popen(["nghttp", "-v", "-n", "-w", "14", "-W", "16", URL + "/twin.bin"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(.3)
+    write(ROOT + "/twin.new", b"y" * 20_000_000); os.utime(ROOT + "/twin.new", (1_700_000_000, 1_700_000_000)); os.replace(ROOT + "/twin.new", ROOT + "/twin.bin")
+    o, e = q.communicate(timeout=60)
+    got = sum(int(n) for n in re.findall(rb"recv DATA frame <length=([0-9]+)", o))
+    check("a twin mid-reply: stream reset", 0 < got < 20_000_000 and re.search(rb"recv RST_STREAM frame <[^>]*stream_id=[0-9]+>\s+\(error_code=INTERNAL_ERROR", o) is not None, (got, o[-300:]))
     st, hd, b = curl("/app.js")
     check("server still serves after a reset", st == "200" and b == b"1;\n", st)
     # h2spec against a site's index: every case it runs must pass.

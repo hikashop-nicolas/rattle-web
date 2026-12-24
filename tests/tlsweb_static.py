@@ -192,7 +192,7 @@ try:
     check("space in a query: 400", code(r) == b"400", head_of(r))
     # A file that changes while it is sent: the reply stops (close_notify) without the rest.
     write(ROOT + "/grow.bin", b"x" * 40_000_000)
-    s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
     t = ctx.wrap_socket(s, server_hostname="localhost"); t.sendall(get(b"/grow.bin"))
     out = t.recv(1024)
     time.sleep(.3)
@@ -204,6 +204,25 @@ try:
         out += d
     t.close()
     check("file changed mid-reply: cut short", out.startswith(b"HTTP/1.1 200") and len(body_of(out)) < 40_000_000 and b"y" not in body_of(out), len(body_of(out)))
+    # The same size and the same modification time, as a copy with cp -p leaves them: still another version, never mixed in.
+    def swapped(how):
+        write(ROOT + "/twin.bin", b"x" * 20_000_000); os.utime(ROOT + "/twin.bin", (1_700_000_000, 1_700_000_000))
+        s = connect(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        t = ctx.wrap_socket(s, server_hostname="localhost"); t.sendall(get(b"/twin.bin")); o = t.recv(1024); time.sleep(.3)
+        write(ROOT + ("/twin.new" if how == "renamed" else "/twin.bin"), b"y" * 20_000_000)
+        os.utime(ROOT + ("/twin.new" if how == "renamed" else "/twin.bin"), (1_700_000_000, 1_700_000_000))
+        if how == "renamed": os.replace(ROOT + "/twin.new", ROOT + "/twin.bin")
+        while True:
+            try: d = t.recv(65536)
+            except (ssl.SSLError, OSError): break
+            o += d
+            if not d or b"yy" in d: break
+        t.close(); return o
+    tags = []
+    for how in ("renamed", "written over"):
+        o = swapped(how); b = body_of(o); check("a twin %s mid-reply: cut short, not mixed" % how, o.startswith(b"HTTP/1.1 200") and 0 < len(b) < 20_000_000 and b"y" not in b, (len(b), b.count(b"y")))
+        tags.append(re.search(rb'(?i)\r\netag: ("[^"]+")', o).group(1))
+    check("each version has its own tag", len(set(tags)) == 2, tags)
 finally:
     srv.kill(); srv.wait()
 
