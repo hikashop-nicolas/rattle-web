@@ -65,4 +65,8 @@ Each gets a negative control and a line in the proof inventory.
 
 - Phase 1 (addresses): `http/src/addr.rt`, specs/Addr.antt, proofs/Addr.antt and Addrtext.antt. `allow` and `deny` take IPv6 addresses and ranges, and what PHP gets is
   written in the short form. Proved: `client-same`, `range-in`, `range-of`, `addr-back`, `run-longest` (`::` stands for the longest run of zeros). An address that says an IPv4 one in IPv6's
-  form is refused in a line, also in hexadecimal, and an IPv6 address with dots in it is refused as well. tlsweb still listens on IPv4 only.
+  form is refused in a line, also in hexadecimal, and an IPv6 address with dots in it is refused as well.
+- Phase 2 (tlsweb): `tlsweb/src/listen.rt`, specs/Listen.antt, proofs/Listen.antt. The kind of socket, its address and its options are in main's contract, with the fall back to IPv4 when
+  Linux answers "no such address family". Line `ipv6 on|off`. The limit goes by `net`, the first 64 bits: `one-net`, `fair`.
+- Phase 3 (port80): the same socket and the same line. A copy of the code, since the two programs share no system calls.
+- Phase 4: tests/tlsweb_ipv6.py, with visitors from several networks, a kernel that refuses IPv6, and two copies; port80.py has its own.

@@ -59,6 +59,7 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 | **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
 | **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
+| **IPv6** | One port for IPv4 and IPv6 visitors, on by default; access rules and PHP see both kinds of address |
 | **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certbot or lego can renew certificates through it |
 | **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
 
@@ -77,7 +78,7 @@ static /uploads
 
 PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 190 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** `.htaccess` files, reverse proxying, IPv6 and automatic certificates.
+**Not supported today:** `.htaccess` files, reverse proxying and automatic certificates.
 
 ## Read a proof
 
@@ -131,7 +132,7 @@ flowchart TD
     E <--> G["PHP-FPM · FastCGI"]
 ```
 
-The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process, at most 64 of them from one client address unless the [config](docs/config.md) says otherwise. When it is full, the connection idle longest makes room. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
+The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process, at most 64 of them from one client address (for IPv6, one /64 network) unless the [config](docs/config.md) says otherwise. When it is full, the connection idle longest makes room. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
 **Next up** · The [PHP plan](plans/done/PHP-PLAN.md) is finished. [Redirects](plans/done/REDIRECTS-PLAN.md) work, and [plain HTTP](plans/done/PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules and extra headers](plans/done/ACCESS-PLAN.md) work, and [compression](plans/done/COMPRESSION-PLAN.md) works for files and for PHP's pages. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 

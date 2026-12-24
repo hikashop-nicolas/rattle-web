@@ -166,7 +166,7 @@ t.close()
 N = 1500
 def server_txq():  # bytes queued on the server's socket (local port 8443), from /proc/net/tcp
     q = 0
-    for line in open("/proc/net/tcp").read().splitlines()[1:]:
+    for line in [l for n in ("tcp", "tcp6") for l in open("/proc/net/" + n).read().splitlines()[1:]]:
         f = line.split()
         if f[1].endswith(":20FB") and f[3] == "01": q = max(q, int(f[4].split(":")[0], 16))
     return q

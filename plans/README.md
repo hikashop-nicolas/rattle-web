@@ -7,7 +7,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 | Plan | What is left |
 |---|---|
-| [IPV6-PLAN.md](IPV6-PLAN.md) | being built, phase 1 of 4 |
+| [IPV6-PLAN.md](IPV6-PLAN.md) | being built, phase 4 of 4 |
 
 ## Done
 

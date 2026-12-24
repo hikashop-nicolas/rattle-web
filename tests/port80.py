@@ -5,6 +5,8 @@ Writes /config/rattle.conf and folders under /srv, so run it only in a throwaway
   docker run --rm --network none --sysctl=net.ipv4.ip_unprivileged_port_start=1024 --sysctl="net.ipv4.tcp_wmem=4096 8192 16384" -v "$PWD":/t:ro rattle-web-check:3237c14 python3 /t/tests/port80.py /t/out/port80
 """
 import os, re, resource, shutil, signal, socket, struct, subprocess, sys, threading, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ipv6_kernel
 
 BIN = sys.argv[1]
 assert os.path.exists("/.dockerenv") or os.environ.get("RATTLE_THROWAWAY") == "1", "run in a throwaway container"
@@ -277,7 +279,7 @@ p = start(SITES)
 try:
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
     connect().close(); s.connect(("127.0.0.1", PORT)); s.sendall(req(b"www.example.com", b"/?" + b"^" * 7900))
-    held = lambda: [l for l in open("/proc/net/tcp").read().splitlines()[1:] if l.split()[1].endswith(":%04X" % PORT) and l.split()[3] == "01"]
+    held = lambda: [l for f in ("tcp", "tcp6") for l in open("/proc/net/" + f).read().splitlines()[1:] if l.split()[1].endswith(":%04X" % PORT) and l.split()[3] == "01"]
     time.sleep(5); mid = len(held()); time.sleep(9); left = held()
     check("a client that never reads is cut", mid == 1 and not left, "%d after 5 s, %d after 14 s" % (mid, len(left))); s.close()
 finally: check("still running, no reader", stop(p))
@@ -307,7 +309,8 @@ def refused(name, text, code_, why, **kw):
     check(name, q.returncode == code_ and err == why.encode() + b"\n", b"%d " % q.returncode + err)
 for name, good_, bad, why in [("http_port", "8081", ["0", "65536", "x", "80 81", ""], "one port, 1 to 65535"),
                              ("acme_webroot", "/srv/acme", ["srv/acme", "/srv/../acme", "/srv/.acme", "/srv//acme", ""], "the folder is an absolute path of plain names"),
-                             ("http_connections", "512", ["15", "4097", "-1", "many", "16 17", ""], "one number, 16 to 4096")]:
+                             ("http_connections", "512", ["15", "4097", "-1", "many", "16 17", ""], "one number, 16 to 4096"),
+                             ("ipv6", "off", ["yes", "on off", ""], "on or off")]:
     for v in bad: refused("%s %s" % (name, v), "root /srv/a\n%s %s\n" % (name, v), 27, "rattle.conf:2: %s: %s" % (name, why))
     refused(name + " twice", "root /srv/a\n%s %s\n%s %s\n" % (name, good_, name, good_), 27, "rattle.conf:3: %s: given twice" % name)
     refused(name + " after a host", SITES + "%s %s\n" % (name, good_), 27, "rattle.conf:8: %s: before the first host line" % name)
@@ -332,5 +335,19 @@ try:
 finally:
     if b: stop(b)
     stop(a) if a.returncode is None else None
+# ---- IPv6 and IPv4 (IPV6-PLAN.md D8) ----
+def six(port=None):
+    try:
+        with socket.create_connection(("::1", port or PORT), timeout=5) as s: s.sendall(req(b"www.example.com", b"/x")); return code(rest(s))
+    except ConnectionRefusedError: return None
+def four(): return code(ask(req(b"www.example.com", b"/x")))
+for name, line, kw, want in [("both kinds by default", "", {}, b"308"), ("ipv6 off", "ipv6 off\n", {}, None), ("no IPv6 in the kernel", "", {"preexec_fn": ipv6_kernel.refusing(97)}, None)]:
+    p = start(line + SITES, **kw)
+    try: got = four(), six(); check(name, got == (b"308", want), str(got))
+    finally: check("still running, " + name, stop(p))
+q = start(SITES, preexec_fn=ipv6_kernel.refusing(13))
+try: q.communicate(timeout=5)
+except subprocess.TimeoutExpired: q.kill()
+check("any other refusal of an IPv6 socket stops the start", q.returncode == 1, b"%d" % (q.returncode or 0))
 print("port80:", "FAIL" if fail else "all passed")
 sys.exit(1 if fail else 0)

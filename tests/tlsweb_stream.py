@@ -50,14 +50,14 @@ def codes(r):
 
 def server_rxq():  # bytes waiting in the server's receive queues (local port 8443), from /proc/net/tcp
     q = 0
-    for line in open("/proc/net/tcp").read().splitlines()[1:]:
+    for line in [l for n in ("tcp", "tcp6") for l in open("/proc/net/" + n).read().splitlines()[1:]]:
         f = line.split()
         if f[1].endswith(":20FB") and f[3] == "01": q = max(q, int(f[4].split(":")[1], 16))
     return q
 
 
 def server_conns():  # the server's connections it has not closed (established or CLOSE_WAIT)
-    return sum(1 for line in open("/proc/net/tcp").read().splitlines()[1:]
+    return sum(1 for f in ("tcp", "tcp6") for line in open("/proc/net/" + f).read().splitlines()[1:]
                if line.split()[1].endswith(":20FB") and line.split()[3] in ("01", "08"))
 
 

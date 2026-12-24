@@ -51,11 +51,18 @@ redirect /* 301 https://a.example.com/*
 | `header` | an optional address, a field's name and its value | Any number, in any order, in the default site or a `host` site: see [Extra fields](#extra-fields-on-replies). |
 | `compress` | `on`, `off`, or a level from 1 to 9 | At most once in the default site and in each `host` site; `off` without it: see [Compression](#compression). |
 
-One line is about the whole server, at most once and before the first `host` line:
+Two lines are about the whole server, each at most once and before the first `host` line:
 
 | Name | Value | Default |
 |---|---|---|
 | `connections_per_address` | how many connections one client address may have at once, 0 to 4096; `0` is no limit | 64 |
+| `ipv6` | `on`: visitors over IPv6 and over IPv4, on the same port. `off`: IPv4 only | `on` |
+
+**IPv6.** port80 follows the `ipv6` line too. Where Linux has no IPv6, both programs serve IPv4 alone; any other failure to open the port stops the start. **Your firewall has
+its own rules for IPv6**: open or close port 443 (and 80) there as you did for IPv4, and in Docker turn IPv6 on for the network. Visitors come over IPv6 once the domain has an AAAA
+record. Refusals, with exit code 27: `ipv6: on or off`, `ipv6: given twice` and `ipv6: before the first host line`.
+
+For `connections_per_address`, all the IPv6 addresses with the same first 64 bits are one client: a home or a server usually has that many to itself.
 
 A connection over the limit is closed at once, before the TLS handshake. The count is per process: four copies on one port allow an address up to four
 times the number. Everyone behind one address (an office, a mobile operator, a proxy in front of tlsweb) shares it, so raise it or write `0` there. Refusals,
@@ -236,7 +243,7 @@ tlsweb speaks TLS only. `port80`, a second small program, answers plain HTTP bes
 certificate client's HTTP-01 challenge. It never serves a site, and holds no key. It reads the same file, `/config/rattle.conf`, whose `host` lines say
 which names it redirects; another name gets 421. `server_port`, unless 443, is in the addresses it sends clients to.
 
-Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. (`connections_per_address` is tlsweb's alone.) Each at most once, before the first `host` line:
+Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. (`connections_per_address` is tlsweb's alone; `ipv6` is for both.) Each at most once, before the first `host` line:
 
 | Name | Value | Default |
 |---|---|---|

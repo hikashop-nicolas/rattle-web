@@ -45,8 +45,8 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip tlsweb_turns"
 # Run by their own steps below, just as necessary.
-others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
-not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
+others="tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+not_alone=" tlsweb_ipv6 tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
 h2image=$H2_IMAGE
@@ -158,6 +158,8 @@ for f in "$work"/snap/tests/tlsweb_*.py; do
     [[ "$not_alone" != *" $n "* ]] || continue
     if [[ "$empty_certs" == *" $n "* ]]; then py "$n" tlsweb empty "tests/$n.py"; else py "$n" tlsweb cert "tests/$n.py"; fi
 done
+# IPv6 (IPV6-PLAN.md): visitors from several networks, so lo gets their addresses.
+suite tlsweb_ipv6 tlsweb cert "$image" "--cap-add=NET_ADMIN" python3 /t/tests/tlsweb_ipv6.py /rel/tlsweb
 # Plain HTTP (PORT80-PLAN.md): ports below 1024 refused to its user, and a small TCP send buffer.
 suite port80 port80 none "$image" "--sysctl=net.ipv4.ip_unprivileged_port_start=1024
 --sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/port80.py /rel/port80
