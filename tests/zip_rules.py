@@ -53,7 +53,7 @@ for _ in range(4000):
 ask("ae none", "0", "ae", "Accept=gzip")
 
 # ---- types ----
-yes = """text/html text/css text/javascript application/javascript application/x-javascript application/json application/ld+json application/manifest+json
+yes = """text/html text/css text/javascript application/javascript application/x-javascript application/json application/ld+json application/manifest+json application/vnd.api+json
 application/xml text/xml application/rss+xml application/atom+xml application/xhtml+xml image/svg+xml text/plain text/csv text/vtt application/wasm
 font/ttf font/otf application/vnd.ms-fontobject image/x-icon image/vnd.microsoft.icon""".split()
 no = """image/png image/jpeg image/webp image/avif video/mp4 audio/mpeg application/zip application/gzip font/woff font/woff2 application/pdf text/event-stream
