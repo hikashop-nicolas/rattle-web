@@ -1,10 +1,10 @@
 # Smaller files and a proof inventory
 
-Status: a plan, 2026-12-24. Nothing is moved yet. It comes after the hardening round and before IPv6.
+Status: T1 to T5 accepted on 2026-12-24. The inventory comes first, then the split, crate by crate, then IPv6.
 
 ## Why
 
-The sources are 91,000 lines in 315 files, but 15 files have more than 1,000 lines and the five largest hold almost a
+The sources are 91,000 lines in 315 files, but 14 files have more than 1,000 lines and the five largest hold almost a
 quarter of everything. A reader cannot tell from such a file what it promises, and two changes at once collide in it.
 
 | File | Lines | What it mixes |
@@ -43,14 +43,16 @@ Order: tlsweb (it changes most), tls, http, h2.
 One page, `docs/PROOFS.md`, generated. For each major capability it answers four questions:
 
 1. **What is claimed**, in one plain sentence, and what is not claimed.
-2. **Which theorem establishes it**: its name, its file and line, and its statement copied from the source.
+2. **Which theorem establishes it**: its name, its file, and its statement copied from the source. No line number: it would be out of date
+   after every edit above it.
 3. **Which assumptions it depends on**, from a short numbered list explained once at the top: the checker, the CPU, the
    models of Linux's system calls, the hardness assumptions of cryptography, the operator's part (such as replacing files whole).
-4. **Which deliberate bug shows that the checker would notice**: controls that name this very theorem as what must fail
-   (`prefix@THEOREM` in controls.txt; 201 controls name one today).
+4. **Which deliberate bug shows that the checker would notice**: a control that names this very theorem as what must fail
+   (`prefix@THEOREM` in controls.txt), or names a step that its proof uses. The checker stops at the first thing that fails,
+   which is often such a step. The page then shows how the theorem uses it.
 
 The sentences and the choice of assumptions are written by hand in `conformance/inventory.txt`. `tools/inventory.py` adds the
-rest from the sources. CI fails when a theorem no longer exists, when no control names it, or when the page is out of date.
+rest from the sources. CI fails when a theorem no longer exists, when no control names it or a step of its proof, or when the page is out of date.
 
 What it cannot do: the checker has no command that lists what a theorem depends on, so the assumptions are a reviewed statement,
 not a computed one. The page says so.
@@ -60,12 +62,12 @@ paths stay in the site; access rules; the right site and certificate for a name;
 uploads; HTTP/2 stream states, flow control and HPACK; limits per client; TLS records, key schedule, SHA-256, ChaCha20-Poly1305,
 AES-GCM, X25519, constant time; session tickets; shutdown; plain HTTP.
 
-## Open decisions
+## Decisions (accepted 2026-12-24)
 
-| | Question | Recommendation |
+| | Question | Decision |
 |---|---|---|
 | T1 | How long may a source file be? | **1,000 lines.** Long enough for a job with its contracts, and 300 files already fit. |
 | T2 | When? | **After the hardening round, before IPv6**, which would otherwise add to the largest files. |
 | T3 | All at once, or crate by crate? | **Crate by crate**, one branch each, merged when its checks pass. |
 | T4 | The inventory before or after the split? | **Before.** It says which theorems matter, and it proves that the split lost none. |
-| T5 | Must every theorem of the inventory have a control that names it? | **Yes.** Without one, question 4 has no answer. Missing ones are written. |
+| T5 | Must every theorem of the inventory have a control that names it? | **Yes**, or a step that its proof uses. Without one, question 4 has no answer. Missing ones are written. |

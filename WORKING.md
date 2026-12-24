@@ -133,6 +133,13 @@ end (with the trial's exit status); `results.tsv` (one row per control) and `sum
 error and compile-only refusal). `tests/controls_runner_test.sh` checks the runner with fake
 trials and no Docker (about 2 minutes); run it after changing `controls.sh`.
 
+## The proof inventory and long files
+
+`docs/PROOFS.md` is generated: after a change to a theorem that it lists, to a control that names one, or to
+`conformance/inventory.txt`, run `python3 tools/inventory.py` and commit the page. A theorem in the inventory needs a control
+that names it, or a step that its proof uses. `python3 tools/longfiles.py` refuses a source file over 1,000 lines. The older
+ones are in `tools/longfiles.txt`, whose numbers only go down: `--write` lowers them. `tests/inventory_test.sh` tests both.
+
 ## AnTT proof notes
 
 - Rewrite: `rw (eq) term`, `rw eq at h`. Results of functions with io: `record { plain = ...; io = ... }`.

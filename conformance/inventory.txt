@@ -1,0 +1,201 @@
+# The proof inventory: what is written by hand. tools/inventory.py adds the rest and writes docs/PROOFS.md.
+#   assume ID Title | what is assumed
+#   == Capability            starts one
+#   claim ...                what is claimed, in plain words
+#   not ...                  what is not claimed
+#   needs ID ID              the assumptions it depends on (A1, A2 and A3 go without saying)
+#   theorem FILE NAME        what establishes it; a control must name it, or a step its proof uses
+#   types PREFIX ::: TEXT    for what the type checker alone refuses: the control of that prefix whose line holds TEXT
+
+assume A1 The proof checker | AnTT accepts only true theorems. It is new software, and its caches are part of it.
+assume A2 The compiler and the processor | Rattle's front end reads our code and contracts as we mean them, and its models of x86-64 and of the program's memory match the real machine.
+assume A3 The statements | The definitions in the specs/ folders say what we think they say. They are written by hand from the standards, checked against published test vectors where there are any, and open to review.
+assume A4 Linux | System calls do what the model says: openat2 stays beneath its folder, accept4 gives the client's address, a socket keeps the order of its bytes, the clock is right.
+assume A5 Cryptography | AES-GCM, ChaCha20-Poly1305, SHA-256, HKDF, X25519 and ECDSA on P-256 are as hard to break as believed, and getrandom gives bytes nobody can guess.
+assume A6 The operator | The configuration says what is wanted, private keys stay private, files are replaced whole (by renaming), and only trusted programs write to the sites' folders.
+assume A7 PHP-FPM | It speaks FastCGI 1.0 and runs the script that it is told to run. What a script does is outside this inventory.
+assume A8 The reference decoder | Rattle's definition of DEFLATE decoding follows RFC 1951.
+
+== Only the system calls of the model
+claim Whatever clients send, the HTTPS server makes only the system calls that its trace specification allows, with the arguments it allows, and never panics.
+not That it always makes progress, or that it cannot run out of stack or memory.
+needs A4
+theorem tlsweb/proofs/Guarantee.antt its_claim
+
+== Replies in order over HTTP/1.1
+claim What a connection was sent, with what still waits to be sent, is one reply to each of the first n requests it carried, in order, with nothing between them. This holds at every moment, also in the middle of a write.
+not That the client receives every byte.
+needs A4
+theorem tlsweb/proofs/Order.antt in-order
+
+== Replies in order over HTTP/2
+claim What an HTTP/2 connection was sent is the start of what the HTTP/2 layer gives for the bytes the client sent, and no stream gets a second reply.
+not Which of several streams is served first.
+needs A4
+theorem tlsweb/proofs/Order.antt h2-in-order
+theorem h2/proofs/ServeTheorems.antt one-reply
+
+== Reading a request head
+claim A head is accepted only when it follows the grammar of RFC 9112, and the names and values that the server acts on are those that were sent.
+not That every head other servers accept is accepted here.
+theorem http/proofs/Head.antt head-sound
+
+== Where one request ends and the next begins
+claim With Content-Length, a request that keeps the connection ends after exactly that many bytes. A chunked body is accepted only when it is well formed to its last byte. So no byte of one request is read as part of the next (request smuggling).
+not That a proxy in front of the server draws the same lines.
+theorem http/proofs/Bodies.antt kept-length
+theorem http/proofs/Chunked.antt chunked-sound
+
+== Files stay inside their folder
+claim Every part of a path that leads to a file is a plain name: not empty, not starting with a dot, no slash and no zero byte. So no address reaches a hidden file or leaves the site's folder.
+not What a symbolic link that the operator puts inside the folder points to there.
+needs A4 A6
+theorem http/proofs/Site.antt path-safe
+theorem http/proofs/Site.antt rel-clean
+
+== The right site for a name
+claim A request for a name that the configuration gives to a site is answered by that site, with that site's certificate.
+not That the name's DNS record points here.
+needs A6
+theorem http/proofs/Site.antt pick-exact
+
+== Access rules
+claim A visitor whom the rules refuse gets the 403 and nothing of a file: nothing is looked up for the request and PHP is not asked. A rule for one exact address wins over the rules of its folders.
+not That an address belongs to a person.
+needs A4 A6
+theorem tlsweb/proofs/Access.antt no-lookup
+theorem tlsweb/proofs/Access.antt early-only
+theorem tlsweb/proofs/Access.antt shut-out-h2
+theorem http/proofs/Access.antt key-exact
+
+== Redirects
+claim A redirect line is applied before any file or script is looked for. It leads to the host in the configuration, whatever the request, and lines that lead to each other in a circle stop the server at start.
+not That the target exists, or that PHP does not send a visitor back.
+needs A6
+theorem tlsweb/proofs/Redirects.antt redir-first
+theorem http/proofs/Locate.antt loc-host
+theorem http/proofs/Redir.antt loops-all
+
+== Header lines cannot be injected
+claim Names and values of the fields that the server, its configuration or PHP adds to a reply hold no line break and no zero byte, so none of them can start a second field or a second reply.
+not That the values are wise.
+theorem http/proofs/Dress.antt field-safe
+theorem fcgi/proofs/Cgi.antt fields-safe
+
+== Compressed files
+claim A compressed file unpacks to exactly the bytes that were read, over HTTP/1.1 and HTTP/2, and looks complete only when it is.
+not How small the result is.
+needs A6 A8
+theorem tlsweb/proofs/Zipped.antt unzips-file1
+theorem tlsweb/proofs/Zipped.antt unzips-file2
+
+== Compressed PHP pages
+claim A compressed PHP page unpacks to exactly what PHP wrote, and a page that is already compressed is not compressed again.
+not How small the result is.
+needs A7 A8
+theorem tlsweb/proofs/ZipPhp.antt unzips-php1
+theorem tlsweb/proofs/ZipPhp.antt unzips-php2
+theorem http/proofs/Zip.antt never-twice
+
+== PHP's replies arrive whole
+claim The client gets PHP's page in order with nothing added. The mark that says the page is complete comes only after PHP-FPM ended the request, so a page that was cut short does not look complete.
+not That PHP's page is the right one.
+needs A4 A7
+theorem tlsweb/proofs/Streams.antt reply-exact2
+theorem fcgi/proofs/Up.antt head-exact
+
+== Uploads reach PHP whole
+claim PHP gets exactly the bytes that the client uploaded, in order, and is told that they are all there only when they are.
+not How long an upload may take, beyond the deadlines.
+needs A4 A7
+theorem tlsweb/proofs/Http1.antt stdin-exact1
+theorem tlsweb/proofs/Streams.antt stdin-exact2
+
+== Only PHP files run as PHP
+claim A script is run only on a site with a php line, when its path is made of plain names, only the last of them ends in .php, and it lies under no folder that the configuration calls static. The file was found on disk just before.
+not That the file did not change between our look and PHP-FPM's.
+needs A4 A6 A7
+theorem http/proofs/Php.antt only-php
+theorem tlsweb/proofs/Goals.antt script-checked
+
+== HTTP/2 frames
+claim A frame is read back exactly as it was written, and an accepted request has only clean fields: lowercase names, no control bytes in values, and none of the fields that describe a connection.
+not That every client keeps to the standard.
+theorem h2/proofs/Frames.antt frame-roundtrip
+theorem h2/proofs/ServeTheorems.antt fields-clean
+theorem h2/proofs/ServeTheorems.antt regular-clean
+
+== HTTP/2 flow control
+claim The server never sends more than the client's windows allow, for the connection and for the stream, and takes from both windows exactly what it sent.
+not That a client opens its windows.
+theorem h2/proofs/Engine.antt window-respected
+theorem h2/proofs/Engine.antt window-debited
+
+== Header compression (HPACK)
+claim What the server packs unpacks to the same fields, and the table that a client fills never grows past the 4,096 bytes that we allow.
+not How small the result is.
+theorem h2/proofs/HpackTheorems.antt hpack-encode-roundtrip
+theorem h2/proofs/HpackTheorems.antt hpack-bounded
+theorem h2/proofs/HpackTheorems.antt huffman-roundtrip
+
+== Closing an HTTP/2 connection
+claim When the server closes an HTTP/2 connection after GOAWAY, that frame is the last thing it says before TLS's own goodbye (close_notify).
+not That the client reads it.
+needs A4
+theorem tlsweb/proofs/Close.antt h2-goaway-then-notify
+
+== One client cannot take every place
+claim Connections from one address never exceed the limit in the configuration. The address counted is the one that Linux gave for that connection, and when the server is full, the connection idle longest makes room.
+not That an attacker has only one address.
+needs A4 A6
+theorem tlsweb/proofs/Fair.antt fair
+theorem tlsweb/proofs/Fair.antt peer-kernel
+theorem tlsweb/proofs/Lib.antt oldest-returns
+
+== Deadlines
+claim After each turn of the main loop, no connection is left whose deadline had passed at that turn's clock reading.
+not How long a turn takes.
+needs A4
+theorem tlsweb/proofs/Lib.antt main-swept-requires
+
+== The TLS handshake and records
+claim Our definition of a TLS 1.3 record gives the published bytes of RFC 8448 for the server's flight, and a published AES-GCM example with a changed tag is refused. The code's contracts say that it follows these definitions for every input.
+not That TLS 1.3 itself is secure. That is the work of others.
+needs A5 A6
+theorem tls/proofs/Lib.antt flight-8448
+theorem tls/proofs/Lib.antt gcm-4-forged
+
+== The cryptographic functions
+claim Our definitions of the functions give the published test vectors. The code's contracts say that it computes these definitions for every input, however it is optimised.
+not That the functions are hard to break.
+needs A5
+theorem tls/proofs/Lib.antt spec-abc
+theorem tls/proofs/Lib.antt hkdf-5869-1-okm
+theorem tls/proofs/Lib.antt aes-fips-b
+theorem tls/proofs/Chacha.antt chacha20-8439
+theorem tls/proofs/Chacha.antt poly1305-8439
+theorem tls/proofs/Lib.antt x25519-1
+theorem tls/proofs/Lib.antt ecdsa-6979-sample
+
+== Secrets do not steer the program
+claim Secret bytes have their own types, which cannot be compared, used as an index or used in a condition. So the code's branches and memory addresses do not depend on them.
+not That the processor takes the same time for every value. This is a rule that the type checker applies, not a theorem.
+needs A5
+types tls ::: if x == byte_at(t, i) { } else
+types tls ::: [0u64; 256][a.0 as usize]
+
+== Coming back without a full handshake
+claim New session tickets are sealed under the current key. A ticket opens only under the current or the previous one.
+not That an old ticket stops working at once when the keys change.
+needs A5 A6
+theorem tls/proofs/Lib.antt ticket-sealed-current
+theorem tls/proofs/Lib.antt ticket-opens-two
+
+== Plain HTTP on port 80
+claim The small program for port 80 opens its configuration and certificate challenge files, never a key, a certificate or a page. It redirects only to names in the configuration, and a byte that arrives does not extend a connection's deadline.
+not That HTTPS answers at the target.
+needs A4 A6
+theorem port80/proofs/Order.antt never-keys
+theorem http/proofs/Plain.antt uname-from
+theorem http/proofs/Plain.antt chal-only
+theorem port80/proofs/Order.antt p80-deadline

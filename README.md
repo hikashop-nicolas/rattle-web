@@ -102,6 +102,8 @@ Together those bytes must match the replies to a prefix of the requests received
 | Can a plain HTTP request choose where it is redirected? | [Redirect and challenge proofs](http/proofs/Plain.antt) · [What the program opens and sends](port80/proofs/Order.antt) |
 | When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
+**[What is proved, and what it rests on](docs/PROOFS.md)** lists the server's major capabilities. For each it gives the claim in plain words, the theorem, the assumptions, and a deliberate bug that the checker catches.
+
 ### Protocol coverage
 
 The [requirements matrix](conformance/requirements.md) tracks **777 requirements across seven RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
