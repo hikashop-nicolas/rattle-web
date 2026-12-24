@@ -1,0 +1,63 @@
+-- Key and certificate files (RFC 7468, RFC 4648, RFC 5208, RFC 5915).
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, drop, eqb, leb, length, take, true, false, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.tls.specs.Gcm use dsum
+from Rattle.tls.specs.Ecdsa use k_ok
+
+-- ---- Key and certificate files (RFC 7468 PEM, RFC 4648 base64, RFC 5208/5915 key) ----
+
+-- A base64 digit's value, 64 for any other byte.
+abbrev pub b64v : ℕ → ℕ
+b64v c = cond (leb 65 c && leb c 90) (c - 65) (cond (leb 97 c && leb c 122) (c - 71)
+    (cond (leb 48 c && leb c 57) (c + 4) (cond (eqb c 43) 62 (cond (eqb c 47) 63 64))))
+
+-- The bytes left in acc after n digits (0, 2 or 3) at '=' or the end.
+abbrev pub b64_end : ℕ → ℕ → List ℕ → Option (List ℕ)
+b64_end acc n out = cond (eqb n 0) (Some out) (cond (eqb n 2) (Some (out ++ (acc / 16 ∷ [])))
+    (cond (eqb n 3) (Some (out ++ (acc / 1024 ∷ acc / 4 % 256 ∷ []))) None))
+
+unfoldable pub b64_from : List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+b64_from [] acc n out = b64_end acc n out
+b64_from (c ∷ r) acc n out = cond (eqb c 61) (b64_end acc n out) (cond (eqb (b64v c) 64) None
+    (cond (eqb n 3) (b64_from r 0 0 (out ++ ((acc * 64 + b64v c) / 65536 ∷ (acc * 64 + b64v c) / 256 % 256 ∷ (acc * 64 + b64v c) % 256 ∷ [])))
+        (b64_from r (acc * 64 + b64v c) (n + 1) out)))
+
+abbrev pub b64dec : List ℕ → Option (List ℕ)
+b64dec s = b64_from s 0 0 []
+
+-- PEM bodies: the runs between dashes, line breaks dropped; runs with a space are labels.
+unfoldable pub has_sp : List ℕ → Bool
+has_sp [] = false
+has_sp (c ∷ r) = eqb c 32 || has_sp r
+
+abbrev pub flush : List ℕ → List (List ℕ) → List (List ℕ)
+flush cur acc = cond (eqb (length cur) 0 || has_sp cur) acc (acc ++ (cur ∷ []))
+
+unfoldable pub pem_from : List ℕ → List ℕ → List (List ℕ) → List (List ℕ)
+pem_from [] cur acc = flush cur acc
+pem_from (c ∷ r) cur acc = cond (eqb c 45) (pem_from r [] (flush cur acc))
+    (cond (eqb c 10 || eqb c 13) (pem_from r cur acc) (pem_from r (cur ++ (c ∷ [])) acc))
+
+abbrev pub is_some : Option (List ℕ) → Bool
+is_some None = false
+is_some (Some x) = true
+
+abbrev pub get_some : Option (List ℕ) → List ℕ
+get_some None = []
+get_some (Some x) = x
+
+-- Every body decoded, in order; None if one is not base64.
+unfoldable pub dec_from : List (List ℕ) → List (List ℕ) → Option (List (List ℕ))
+dec_from [] acc = Some acc
+dec_from (b ∷ r) acc = cond (is_some (b64dec b)) (dec_from r (acc ++ (get_some (b64dec b) ∷ []))) None
+
+abbrev pub pem_der : List ℕ → Option (List (List ℕ))
+pem_der t = dec_from (pem_from t [] []) []
+
+-- certbot / OpenSSL PKCS#8 for a P-256 key: this exact 36-byte prefix (version 0, id-ecPublicKey, prime256v1,
+-- ECPrivateKey version 1), then d; 1 <= d < n.
+abbrev pub PK8 : List ℕ
+PK8 = 48 ∷ 129 ∷ 135 ∷ 2 ∷ 1 ∷ 0 ∷ 48 ∷ 19 ∷ 6 ∷ 7 ∷ 42 ∷ 134 ∷ 72 ∷ 206 ∷ 61 ∷ 2 ∷ 1 ∷ 6 ∷ 8 ∷ 42 ∷ 134 ∷ 72 ∷ 206 ∷ 61 ∷ 3 ∷ 1 ∷ 7 ∷ 4 ∷ 109 ∷ 48 ∷ 107 ∷ 2 ∷ 1 ∷ 1 ∷ 4 ∷ 32 ∷ []
+
+abbrev pub p256_key : List ℕ → Option (List ℕ)
+p256_key der = cond (eqb (dsum (take 36 der) PK8 0) 0 && leb 68 (length der) && k_ok (take 32 (drop 36 der)))
+    (Some (take 32 (drop 36 der))) None

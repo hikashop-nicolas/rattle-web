@@ -1,0 +1,178 @@
+-- P-256 (SP 800-186) and ECDSA (FIPS 186-5) with RFC 6979 nonces.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, length, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+from Rattle.tls.specs.Curve use Fe, below, le_bytes, v5
+from Rattle.tls.specs.Sha use hmac
+
+-- P-256 values on five 52-bit limbs.
+abbrev pub fv52 : Fe → ℕ
+fv52 f = f.0 + f.1 * 2 ^ 52 + f.2 * 2 ^ 104 + f.3 * 2 ^ 156 + f.4 * 2 ^ 208
+
+-- A modulus for the code: its limbs, the limbs of 2^260 - n, and -1/n mod 2^52.
+abbrev pub mod_ok : Fe → Fe → ℕ → Bool
+mod_ok n k np = below (2 ^ 52) n && below (2 ^ 52) k && eqb (fv52 n + fv52 k) (2 ^ 260) && leb (fv52 n + 1) (2 ^ 256)
+  && leb 1 (fv52 n) && eqb ((n.0 * np + 1) % 2 ^ 52) 0 && leb (np + 1) (2 ^ 52)
+
+-- P-256 (SP 800-186 3.2.1.3) and ECDSA signing (FIPS 186-5 6.4.1) with RFC 6979 nonces.
+abbrev pub P256 : ℕ
+P256 = 2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1
+
+abbrev pub N256 : ℕ
+N256 = 115792089210356248762697446949407573529996955224135760342422259061068512044369
+
+abbrev pub B256 : ℕ
+B256 = 41058363725152142129326129780047268409114441015993725554835256314039467401291
+
+abbrev pub GX256 : ℕ
+GX256 = 48439561293906451759052585252797914202762949526041747995844080717082404635286
+
+abbrev pub GY256 : ℕ
+GY256 = 36134250956749795798585127919587881956611106672985015071877198253568414405109
+
+abbrev pub pa : ℕ → ℕ → ℕ
+pa a b = (a + b) % P256
+
+abbrev pub ps : ℕ → ℕ → ℕ
+ps a b = (a + P256 - b) % P256
+
+abbrev pub pm : ℕ → ℕ → ℕ
+pm a b = (a * b) % P256
+
+-- Projective points (X : Y : Z); (0 : 1 : 0) is the point at infinity.
+abbrev pub Pt : Type 0
+Pt = ℕ × ℕ × ℕ
+
+-- Renes, Costello, Batina 2016, algorithm 4 (complete addition, a = -3), in stages.
+-- Steps 35 to 43.
+abbrev pub add_end : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Pt
+add_end t3 t4 x3 z3 y3 t0 = (ps (pm t3 x3) (pm t4 y3), pa (pm x3 z3) (pm t0 y3), pa (pm t4 z3) (pm t3 t0))
+
+-- Steps 21 to 34, from X3 after step 20 and Y3 after step 25.
+abbrev pub add_mid : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Pt
+add_mid t0 t1 t2 t3 t4 x3 y3 =
+    add_end t3 t4 (pa t1 (pa x3 (pa x3 x3))) (ps t1 (pa x3 (pa x3 x3)))
+      (pa (pa (ps (ps y3 (pa (pa t2 t2) t2)) t0) (ps (ps y3 (pa (pa t2 t2) t2)) t0)) (ps (ps y3 (pa (pa t2 t2) t2)) t0))
+      (ps (pa (pa t0 t0) t0) (pa (pa t2 t2) t2))
+
+-- Steps 1 to 20 and 25, given the three products t0, t1, t2.
+abbrev pub add_start : Pt → Pt → ℕ → ℕ → ℕ → Pt
+add_start p q t0 t1 t2 =
+    add_mid t0 t1 t2 (ps (pm (pa p.0 p.1) (pa q.0 q.1)) (pa t0 t1)) (ps (pm (pa p.1 p.2) (pa q.1 q.2)) (pa t1 t2))
+      (ps (ps (pm (pa p.0 p.2) (pa q.0 q.2)) (pa t0 t2)) (pm B256 t2))
+      (pm B256 (ps (pm (pa p.0 p.2) (pa q.0 q.2)) (pa t0 t2)))
+
+abbrev pub ec_add : Pt → Pt → Pt
+ec_add p q = add_start p q (pm p.0 q.0) (pm p.1 q.1) (pm p.2 q.2)
+
+-- k P by double and add always, bits t - 1 down to 0 of k (big-endian bytes).
+abbrev pub kbit256 : List ℕ → ℕ → ℕ
+kbit256 k t = (get_or k (31 - t / 8) 0 / 2 ^ (t % 8)) % 2
+
+unfoldable pub smul_from : ℕ → List ℕ → Pt → Pt → Pt
+smul_from zero k p q = q
+smul_from (suc t) k p q = smul_from t k p (cond (eqb (kbit256 k t) 1) (ec_add (ec_add q q) p) (ec_add q q))
+
+-- The code keeps x mod p as limbs holding x * 2^260 mod p (Montgomery form); RIP = 2^-260 mod p.
+abbrev pub RIP : ℕ
+RIP = 7237005573962268882148632022282255988953858561911638725784712260406896230400
+
+abbrev pub RIN : ℕ
+RIN = 53395929217921002312485472220366615692481935314157977169126736381498215954459
+
+abbrev pub rp : Fe → ℕ
+rp f = (fv52 f * RIP) % P256
+
+abbrev pub canon : ℕ → Fe → Bool
+canon n f = below (2 ^ 52) f && leb (fv52 f + 1) n
+
+abbrev pub rp3 : Fe × Fe × Fe → Pt
+rp3 p = (rp p.0, rp p.1, rp p.2)
+
+abbrev pub canon3 : Fe × Fe × Fe → Bool
+canon3 p = canon P256 p.0 && canon P256 p.1 && canon P256 p.2
+
+abbrev pub v15 : {A : Type 0} → (A → ℕ) → (A × A × A × A × A) × (A × A × A × A × A) × (A × A × A × A × A) → Fe × Fe × Fe
+v15 f p = (v5 f p.0, v5 f p.1, v5 f p.2)
+
+-- a^e mod m by square and multiply over the bits of e, top bit first (the bits are public).
+unfoldable pub pow_bits : ℕ → ℕ → List ℕ → ℕ → ℕ
+pow_bits m a [] acc = acc
+pow_bits m a (b ∷ bs) acc = pow_bits m a bs (cond (eqb b 1) (((acc * acc) % m * a) % m) ((acc * acc) % m))
+
+-- The low t bits of x, top bit first.
+unfoldable pub nbits : ℕ → ℕ → List ℕ
+nbits x zero = []
+nbits x (suc t) = (x / 2 ^ t) % 2 ∷ nbits x t
+
+abbrev pub rn : Fe → ℕ
+rn f = (fv52 f * RIN) % N256
+
+-- A big-endian byte string as a number.
+unfoldable pub bev : List ℕ → ℕ → ℕ
+bev [] acc = acc
+bev (x ∷ r) acc = bev r (acc * 256 + x)
+
+-- Items n - 1 down to 0 of l.
+unfoldable pub rev_at : List ℕ → ℕ → List ℕ
+rev_at l zero = []
+rev_at l (suc n) = get_or l n 0 ∷ rev_at l n
+
+-- SEC 1 2.3.7 / RFC 6979 2.3.3: 32 bytes, big-endian.
+abbrev pub int2oct : ℕ → List ℕ
+int2oct x = rev_at (le_bytes 32 x) 32
+
+-- RFC 6979 3.2 with HMAC-SHA-256 for P-256: qlen = hlen = 256, so one HMAC output is a candidate
+-- and bits2int is bev. Candidates are drawn at most 8 times (each is rejected with probability under 2^-32).
+abbrev pub bits2oct : List ℕ → List ℕ
+bits2oct h = int2oct (bev h 0 % N256)
+
+abbrev pub drbg_kd : List ℕ → List ℕ → List ℕ
+drbg_kd x h = hmac (replicate 32 0) (((replicate 32 1 ++ (0 ∷ [])) ++ x) ++ bits2oct h)
+
+abbrev pub drbg_ve : List ℕ → List ℕ → List ℕ
+drbg_ve x h = hmac (drbg_kd x h) (replicate 32 1)
+
+abbrev pub drbg_kf : List ℕ → List ℕ → List ℕ
+drbg_kf x h = hmac (drbg_kd x h) (((drbg_ve x h ++ (1 ∷ [])) ++ x) ++ bits2oct h)
+
+abbrev pub drbg_vg : List ℕ → List ℕ → List ℕ
+drbg_vg x h = hmac (drbg_kf x h) (drbg_ve x h)
+
+abbrev pub k_ok : List ℕ → Bool
+k_ok v = leb 1 (bev v 0) && leb (bev v 0 + 1) N256
+
+unfoldable pub k_gen : ℕ → List ℕ → List ℕ → Option (List ℕ)
+k_gen zero kk v = None
+k_gen (suc f) kk v = cond (k_ok (hmac kk v)) (Some (hmac kk v))
+    (k_gen f (hmac kk (hmac kk v ++ (0 ∷ []))) (hmac (hmac kk (hmac kk v ++ (0 ∷ []))) (hmac kk v)))
+
+abbrev pub rfc6979 : List ℕ → List ℕ → Option (List ℕ)
+rfc6979 x h = k_gen 8 (drbg_kf x h) (drbg_vg x h)
+
+-- FIPS 186-5 6.4.1: r = x(k G) mod n, s = k^-1 (e + r d) mod n, with e = bits2int(H(M)).
+abbrev pub ec_x : Pt → ℕ
+ec_x p = pm p.0 (pow_bits P256 p.2 (nbits (P256 - 2) 256) 1)
+
+abbrev pub ecdsa_r : List ℕ → ℕ
+ecdsa_r k = ec_x (smul_from 256 k (GX256, GY256, 1) (0, 1, 0)) % N256
+
+abbrev pub ecdsa_s : List ℕ → List ℕ → List ℕ → ℕ → ℕ
+ecdsa_s d h k r = (pow_bits N256 (bev k 0) (nbits (N256 - 2) 256) 1 * ((bev h 0 + r * bev d 0) % N256)) % N256
+
+abbrev pub sign_k : List ℕ → List ℕ → List ℕ → Option (List ℕ)
+sign_k d h k = cond (eqb (ecdsa_r k) 0 || eqb (ecdsa_s d h k (ecdsa_r k)) 0) None
+    (Some (int2oct (ecdsa_r k) ++ int2oct (ecdsa_s d h k (ecdsa_r k))))
+
+abbrev pub sign_opt : List ℕ → List ℕ → Option (List ℕ) → Option (List ℕ)
+sign_opt d h None = None
+sign_opt d h (Some k) = sign_k d h k
+
+-- The signature r || s (64 bytes) of the hash h under the private key d (32 bytes each).
+abbrev pub ecdsa_sign : List ℕ → List ℕ → Option (List ℕ)
+ecdsa_sign d h = sign_opt d h (rfc6979 d h)
+
+-- A nonce, when there is one, is a valid 32-byte scalar.
+abbrev pub ok_opt : Option (List ℕ) → Bool
+ok_opt None = true
+ok_opt (Some k) = k_ok k && eqb (length k) 32

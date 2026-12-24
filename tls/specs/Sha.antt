@@ -1,0 +1,138 @@
+-- SHA-256 (FIPS 180-4), HMAC (RFC 2104) and HKDF (RFC 5869).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, ◌&&◌, List, [], bit_and, bit_xor, cond, drop, leb, length, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_right, big_endian
+from native.List use get_or, replicate
+
+-- The values of a list of secrets (or of any wrapped integers).
+abbrev pub vals : {A : Type 0} → (A → ℕ) → List A → List ℕ
+vals f [] = []
+vals f (x ∷ rest) = f x ∷ vals f rest
+
+-- SHA-256, FIPS 180-4 section 6.2 (as in HACL* Spec.SHA2). Words are naturals below 2^32.
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 a b = (a + b) % 4294967296
+
+abbrev pub rotr : ℕ → ℕ → ℕ
+rotr n x = rotate_right 32 x n
+
+-- 4.2: Ch, Maj, the big sigmas and the small sigmas.
+abbrev pub ch : ℕ → ℕ → ℕ → ℕ
+ch x y z = bit_xor (bit_and x y) (bit_and (bit_xor x 4294967295) z)
+
+abbrev pub maj : ℕ → ℕ → ℕ → ℕ
+maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+abbrev pub bsig0 : ℕ → ℕ
+bsig0 x = bit_xor (bit_xor (rotr 2 x) (rotr 13 x)) (rotr 22 x)
+
+abbrev pub bsig1 : ℕ → ℕ
+bsig1 x = bit_xor (bit_xor (rotr 6 x) (rotr 11 x)) (rotr 25 x)
+
+abbrev pub ssig0 : ℕ → ℕ
+ssig0 x = bit_xor (bit_xor (rotr 7 x) (rotr 18 x)) (x / 8)
+
+abbrev pub ssig1 : ℕ → ℕ
+ssig1 x = bit_xor (bit_xor (rotr 17 x) (rotr 19 x)) (x / 1024)
+
+abbrev pub S8 : Type 0
+S8 = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub W16 : Type 0
+W16 = S8 × S8
+
+-- The values of a state and of a window of wrapped integers.
+abbrev pub v8 : {A : Type 0} → (A → ℕ) → A × A × A × A × A × A × A × A → S8
+v8 f s = (f s.0, f s.1, f s.2, f s.3, f s.4, f s.5, f s.6, f s.7)
+
+abbrev pub v16 : {A : Type 0} → (A → ℕ) → (A × A × A × A × A × A × A × A) × (A × A × A × A × A × A × A × A) → W16
+v16 f w = (v8 f w.0, v8 f w.1)
+
+-- 4.2.2: the 64 round constants; 5.3.3: the initial hash value.
+abbrev pub K256 : List ℕ
+K256 = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298 ]
+
+abbrev pub H0 : S8
+H0 = (1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225)
+
+-- 6.2.2 step 3: one round on (a, b, c, d, e, f, g, h).
+abbrev pub round : S8 → ℕ → ℕ → S8
+round s k w = (add32 (add32 (add32 (add32 (add32 s.7 (bsig1 s.4)) (ch s.4 s.5 s.6)) k) w) (add32 (bsig0 s.0) (maj s.0 s.1 s.2)),
+    s.0, s.1, s.2, add32 s.3 (add32 (add32 (add32 (add32 s.7 (bsig1 s.4)) (ch s.4 s.5 s.6)) k) w), s.4, s.5, s.6)
+
+-- 6.2.2 step 1, as a sliding window of 16 words in two halves: W(t) for t >= 16
+-- from W(t-2), W(t-7), W(t-15), W(t-16).
+abbrev pub slide : W16 → W16
+slide w = ((w.0.1, w.0.2, w.0.3, w.0.4, w.0.5, w.0.6, w.0.7, w.1.0),
+    (w.1.1, w.1.2, w.1.3, w.1.4, w.1.5, w.1.6, w.1.7,
+     add32 (add32 (add32 (ssig1 w.1.6) w.1.1) (ssig0 w.0.1)) w.0.0))
+
+-- Rounds with the constants ks; the window's first word is W(t).
+unfoldable pub compress : S8 → W16 → List ℕ → S8
+compress s w [] = s
+compress s w (k ∷ ks) = compress (round s k w.0.0) (slide w) ks
+
+abbrev pub add8 : S8 → S8 → S8
+add8 s t = (add32 s.0 t.0, add32 s.1 t.1, add32 s.2 t.2, add32 s.3 t.3,
+    add32 s.4 t.4, add32 s.5 t.5, add32 s.6 t.6, add32 s.7 t.7)
+
+-- 5.2.1: the big-endian word at byte offset i (bytes past the end read as 0).
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 b i = get_or b i 0 * 16777216 + get_or b (i + 1) 0 * 65536 + get_or b (i + 2) 0 * 256 + get_or b (i + 3) 0
+
+abbrev pub load : List ℕ → W16
+load b = ((be32 b 0, be32 b 4, be32 b 8, be32 b 12, be32 b 16, be32 b 20, be32 b 24, be32 b 28),
+    (be32 b 32, be32 b 36, be32 b 40, be32 b 44, be32 b 48, be32 b 52, be32 b 56, be32 b 60))
+
+-- 6.2.2 step 4: one 64-byte block.
+abbrev pub block : S8 → List ℕ → S8
+block s b = add8 s (compress s (load b) K256)
+
+unfoldable pub blocks : ℕ → S8 → List ℕ → S8
+blocks zero s _ = s
+blocks (suc n) s xs = blocks n (block s (take 64 xs)) (drop 64 xs)
+
+-- 5.1.1: 1, then zeros to 56 mod 64, then the bit length in 64 bits.
+abbrev pub pad : List ℕ → List ℕ
+pad m = (m ++ (128 ∷ replicate ((119 - length m % 64) % 64) 0)) ++ big_endian 8 (8 * length m)
+
+abbrev pub digest : S8 → List ℕ
+digest s = big_endian 4 s.0 ++ (big_endian 4 s.1 ++ (big_endian 4 s.2 ++ (big_endian 4 s.3
+    ++ (big_endian 4 s.4 ++ (big_endian 4 s.5 ++ (big_endian 4 s.6 ++ big_endian 4 s.7))))))
+
+abbrev pub sha256 : List ℕ → List ℕ
+sha256 m = digest (blocks (length (pad m) / 64) H0 (pad m))
+
+-- HMAC (RFC 2104) with SHA-256: block size 64. A key longer than a block is hashed first.
+abbrev pub key_block : List ℕ → List ℕ
+key_block k = cond (leb (length k) 64) (k ++ replicate (64 - length k) 0)
+    (sha256 k ++ replicate 32 0)
+
+abbrev pub xorc : ℕ → List ℕ → List ℕ
+xorc c [] = []
+xorc c (x ∷ rest) = bit_xor x c ∷ xorc c rest
+
+abbrev pub hmac : List ℕ → List ℕ → List ℕ
+hmac k m = sha256 (xorc 92 (key_block k) ++ sha256 (xorc 54 (key_block k) ++ m))
+
+-- HKDF (RFC 5869) with HMAC-SHA-256. Extract: PRK = HMAC(salt, IKM).
+abbrev pub hkdf_extract : List ℕ → List ℕ → List ℕ
+hkdf_extract salt ikm = hmac salt ikm
+
+-- Expand: T(i) = HMAC(PRK, T(i-1) | info | i), for n blocks from counter i.
+unfoldable pub expand_from : ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+expand_from zero i prev prk info = []
+expand_from (suc n) i prev prk info =
+    hmac prk ((prev ++ info) ++ (i ∷ [])) ++ expand_from n (suc i) (hmac prk ((prev ++ info) ++ (i ∷ []))) prk info
+
+-- The first l bytes of T(1) | T(2) | ...; l is at most 255 * 32.
+abbrev pub hkdf_expand : List ℕ → List ℕ → ℕ → List ℕ
+hkdf_expand prk info l = take l (expand_from ((l + 31) / 32) 1 [] prk info)

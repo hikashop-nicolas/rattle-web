@@ -1,0 +1,42 @@
+-- One TLS record sealed and opened (RFC 8446 5.2, 5.3).
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use ◌||◌, Option, None, ◌&&◌, List, [], cond, drop, eqb, leb, length, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from native.List use get_or, replicate
+from Rattle.tls.specs.Chacha use cp_open, cp_seal
+from Rattle.tls.specs.Gcm use gcm_open, gcm_seal, xorl
+
+-- TLS 1.3 record layer (RFC 8446 5.2, 5.3), AES-128-GCM.
+-- 5.3: the per-record nonce, the IV xored with the sequence number as 12 big-endian bytes.
+abbrev pub rec_nonce : List ℕ → ℕ → List ℕ
+rec_nonce iv seq = xorl iv (replicate 4 0 ++ big_endian 8 seq) 0
+
+-- 5.2: the record header, which is also the AEAD's additional data.
+abbrev pub rec_aad : ℕ → List ℕ
+rec_aad n = 23 ∷ 3 ∷ 3 ∷ (n / 256) ∷ (n % 256) ∷ []
+
+-- A record holding content m of type ty, with no padding.
+abbrev pub rec_seal : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+rec_seal key iv seq ty m = rec_aad (length m + 17) ++ gcm_seal key (rec_nonce iv seq) (rec_aad (length m + 17)) (m ++ (ty ∷ []))
+
+-- The inner plaintext of a record, if its header is well formed and its tag is right.
+-- legacy_record_version is ignored (5.1).
+abbrev pub rec_open : List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ)
+rec_open key iv seq hdr body = cond (eqb (length hdr) 5 && eqb (get_or hdr 0 0) 23 && leb 17 (length body) && leb (length body) 16640
+    && eqb (length body) (get_or hdr 3 0 * 256 + get_or hdr 4 0))
+  (gcm_open key (rec_nonce iv seq) hdr (take (length body - 16) body) (drop (length body - 16) body)) None
+
+-- The same two under TLS_CHACHA20_POLY1305_SHA256 (RFC 8446 5.2: the same record, another AEAD).
+abbrev pub rec_seal_c : List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ
+rec_seal_c key iv seq ty m = rec_aad (length m + 17) ++ cp_seal key (rec_nonce iv seq) (rec_aad (length m + 17)) (m ++ (ty ∷ []))
+
+abbrev pub rec_open_c : List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ)
+rec_open_c key iv seq hdr body = cond (eqb (length hdr) 5 && eqb (get_or hdr 0 0) 23 && leb 17 (length body) && leb (length body) 16640
+    && eqb (length body) (get_or hdr 3 0 * 256 + get_or hdr 4 0))
+  (cp_open key (rec_nonce iv seq) hdr (take (length body - 16) body) (drop (length body - 16) body)) None
+
+-- 5.4: the last nonzero byte of the inner plaintext is the content type.
+-- Gives (n, ty): the content is the first n - 1 bytes; n = 0 when every byte is zero.
+abbrev pub last_nz : List ℕ → ℕ → ℕ × ℕ → ℕ × ℕ
+last_nz [] i acc = acc
+last_nz (x ∷ r) i acc = last_nz r (suc i) (cond (eqb x 0) acc (suc i, x))

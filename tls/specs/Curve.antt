@@ -1,0 +1,105 @@
+-- X25519 (RFC 7748).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Bool, ◌&&◌, List, [], bit_and, bit_xor, cond, eqb, leb, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+
+-- X25519 (RFC 7748). Field elements are naturals below p = 2^255 - 19.
+abbrev pub P25519 : ℕ
+P25519 = 2 ^ 255 - 19
+
+-- The code's field elements: five limbs, limb i weighing 2^(51 i).
+abbrev pub Fe : Type 0
+Fe = ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub v5 : {A : Type 0} → (A → ℕ) → A × A × A × A × A → Fe
+v5 f x = (f x.0, f x.1, f x.2, f x.3, f x.4)
+
+abbrev pub fev : Fe → ℕ
+fev f = f.0 + f.1 * 2 ^ 51 + f.2 * 2 ^ 102 + f.3 * 2 ^ 153 + f.4 * 2 ^ 204
+
+abbrev pub below : ℕ → Fe → Bool
+below b f = leb (f.0 + 1) b && leb (f.1 + 1) b && leb (f.2 + 1) b && leb (f.3 + 1) b && leb (f.4 + 1) b
+
+-- a + b, a - b and a * b in the field, on reduced values.
+abbrev pub fadd : ℕ → ℕ → ℕ
+fadd a b = (a + b) % P25519
+
+abbrev pub fsub : ℕ → ℕ → ℕ
+fsub a b = (a + P25519 - b) % P25519
+
+abbrev pub fmul : ℕ → ℕ → ℕ
+fmul a b = (a * b) % P25519
+
+-- n bytes of m from position i, little-endian; bytes past the end read as 0.
+unfoldable pub le_at : List ℕ → ℕ → ℕ → ℕ
+le_at m i zero = 0
+le_at m i (suc n) = get_or m i 0 + 256 * le_at m (suc i) n
+
+-- 5: decodeUCoordinate masks the top bit of the last byte; values at or above p are reduced.
+abbrev pub dec_u : List ℕ → ℕ
+dec_u u = (le_at u 0 31 + 2 ^ 248 * (get_or u 31 0 % 128)) % P25519
+
+-- 5: decodeScalar25519 byte by byte: clear the 3 low bits of byte 0, clear bit 7 and set bit 6 of byte 31.
+abbrev pub clamp_byte : List ℕ → ℕ → ℕ
+clamp_byte k j = cond (eqb j 0) (bit_and (get_or k 0 0) 248) (cond (eqb j 31) (bit_and (get_or k 31 0) 63 + 64) (get_or k j 0))
+
+-- Bit t of the decoded scalar.
+abbrev pub kbit : List ℕ → ℕ → ℕ
+kbit k t = (clamp_byte k (t / 8) / 2 ^ (t % 8)) % 2
+
+-- The ladder state (x2, z2, x3, z3, swap).
+abbrev pub Ladder : Type 0
+Ladder = ℕ × ℕ × ℕ × ℕ × ℕ
+
+-- 5: the arithmetic of one ladder step, after the conditional swap.
+abbrev pub lmath : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Ladder
+lmath u sw x2 z2 x3 z3 =
+    (fmul (fmul (fadd x2 z2) (fadd x2 z2)) (fmul (fsub x2 z2) (fsub x2 z2)),
+     fmul (fsub (fmul (fadd x2 z2) (fadd x2 z2)) (fmul (fsub x2 z2) (fsub x2 z2)))
+       (fadd (fmul (fadd x2 z2) (fadd x2 z2)) (fmul 121665 (fsub (fmul (fadd x2 z2) (fadd x2 z2)) (fmul (fsub x2 z2) (fsub x2 z2))))),
+     fmul (fadd (fmul (fsub x3 z3) (fadd x2 z2)) (fmul (fadd x3 z3) (fsub x2 z2))) (fadd (fmul (fsub x3 z3) (fadd x2 z2)) (fmul (fadd x3 z3) (fsub x2 z2))),
+     fmul u (fmul (fsub (fmul (fsub x3 z3) (fadd x2 z2)) (fmul (fadd x3 z3) (fsub x2 z2))) (fsub (fmul (fsub x3 z3) (fadd x2 z2)) (fmul (fadd x3 z3) (fsub x2 z2)))),
+     sw)
+
+-- swap ^= k_t; cswap(swap, x2, x3); cswap(swap, z2, z3); then the arithmetic; swap = k_t.
+abbrev pub lswap : ℕ → ℕ → ℕ → Ladder → Ladder
+lswap u kt sw s = lmath u kt (cond (eqb sw 1) s.2 s.0) (cond (eqb sw 1) s.3 s.1) (cond (eqb sw 1) s.0 s.2) (cond (eqb sw 1) s.1 s.3)
+
+abbrev pub lstep : List ℕ → ℕ → ℕ → Ladder → Ladder
+lstep k u t s = lswap u (kbit k t) (bit_xor s.4 (kbit k t)) s
+
+-- Bits t - 1 down to 0.
+unfoldable pub ladder_from : ℕ → List ℕ → ℕ → Ladder → Ladder
+ladder_from zero k u s = s
+ladder_from (suc t) k u s = ladder_from t k u (lstep k u t s)
+
+-- a^e by square and multiply over the bits of e, top bit first (the bits are public).
+unfoldable pub pow_list : ℕ → List ℕ → ℕ → ℕ
+pow_list a [] acc = acc
+pow_list a (b ∷ bs) acc = pow_list a bs (fmul (fmul acc acc) (cond (eqb b 1) a 1))
+
+abbrev pub bits_val : List ℕ → ℕ → ℕ
+bits_val [] acc = acc
+bits_val (b ∷ bs) acc = bits_val bs (2 * acc + b)
+
+-- p - 2 = 2^255 - 21, top bit first (proofs/ checks its value): the inverse is z^(p - 2).
+abbrev pub INV_BITS : List ℕ
+INV_BITS = replicate 250 1 ++ (0 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ [])
+
+abbrev pub le_bytes : ℕ → ℕ → List ℕ
+le_bytes zero x = []
+le_bytes (suc n) x = x % 256 ∷ le_bytes n (x / 256)
+
+-- 5: after the last swap, x2 * z2^(p - 2), encoded little-endian.
+abbrev pub fin : Ladder → ℕ
+fin s = fmul (cond (eqb s.4 1) s.2 s.0) (pow_list (cond (eqb s.4 1) s.3 s.1) INV_BITS 1)
+
+abbrev pub x25519 : List ℕ → List ℕ → List ℕ
+x25519 k u = le_bytes 32 (fin (ladder_from 255 k (dec_u u) (1, 0, dec_u u, 1, 0)))
+
+-- The values of the code's ladder state, reduced.
+abbrev pub lv : {A B : Type 0} → (A → ℕ) → (B → ℕ) → (A × A × A × A × A) × (A × A × A × A × A) × (A × A × A × A × A) × (A × A × A × A × A) × B → Ladder
+lv f g s = (fev (v5 f s.0) % P25519, fev (v5 f s.1) % P25519, fev (v5 f s.2) % P25519, fev (v5 f s.3) % P25519, g s.4)
+
+abbrev pub lbelow : {A B : Type 0} → (A → ℕ) → (A × A × A × A × A) × (A × A × A × A × A) × (A × A × A × A × A) × (A × A × A × A × A) × B → Bool
+lbelow f s = below (2 ^ 52) (v5 f s.0) && below (2 ^ 52) (v5 f s.1) && below (2 ^ 52) (v5 f s.2) && below (2 ^ 52) (v5 f s.3)

@@ -1,0 +1,208 @@
+-- Handshake messages (RFC 8446 4) and ALPN (RFC 7301), server side.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, drop, eqb, leb, ltb, length, take, true, false, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+from Rattle.tls.specs.Sha use ch
+
+-- ---- TLS 1.3 handshake messages (RFC 8446 4), server side; they are public bytes ----
+
+abbrev pub b2 : List ℕ → ℕ → ℕ
+b2 m i = get_or m i 0 * 256 + get_or m (i + 1) 0
+
+abbrev pub b3 : List ℕ → ℕ → ℕ
+b3 m i = get_or m i 0 * 65536 + b2 m (i + 1)
+
+-- RFC 8446 4.2: the body of the first extension of type t in m[p, e), if the list is well formed up to it.
+-- The fuel is one step per byte, more than enough: each step moves 4 bytes or more.
+unfoldable pub ext_find : ℕ → List ℕ → ℕ → ℕ → ℕ → Option ℕ
+ext_find zero m t p e = None
+ext_find (suc f) m t p e = cond (leb (p + 4) e)
+    (cond (leb (p + 4 + b2 m (p + 2)) e) (cond (eqb (b2 m p) t) (Some (p + 4)) (ext_find f m t (p + 4 + b2 m (p + 2)) e)) None)
+    None
+
+-- Does m[p, e) hold the 16-bit value v at an even offset.
+unfoldable pub has16 : ℕ → List ℕ → ℕ → ℕ → ℕ → Bool
+has16 zero m v p e = false
+has16 (suc f) m v p e = cond (leb (p + 2) e) (eqb (b2 m p) v || has16 f m v (p + 2) e) false
+
+abbrev pub vlen : ℕ → List ℕ → ℕ → ℕ
+vlen w m p = cond (eqb w 1) (get_or m p 0) (b2 m p)
+
+-- The vector at p (a w-byte length, then the items) fits in [p, e) and lists v.
+abbrev pub lists16 : ℕ → List ℕ → ℕ → ℕ → ℕ → Bool
+lists16 w m v p e = leb (p + w + vlen w m p) e && has16 (vlen w m p) m v (p + w) (p + w + vlen w m p)
+
+abbrev pub obind : Option ℕ → (ℕ → Option ℕ) → Option ℕ
+obind None f = None
+obind (Some q) f = f q
+
+abbrev pub otest : Option ℕ → (ℕ → Bool) → Bool
+otest None f = false
+otest (Some q) f = f q
+
+-- ClientHello (RFC 8446 4.1.2) field positions: type, length (3), version (2), random (32), then the vectors.
+abbrev pub ch_cs : List ℕ → ℕ
+ch_cs m = 39 + get_or m 38 0
+
+abbrev pub ch_comp : List ℕ → ℕ
+ch_comp m = ch_cs m + 2 + b2 m (ch_cs m)
+
+abbrev pub ch_ext : List ℕ → ℕ
+ch_ext m = ch_comp m + 1 + get_or m (ch_comp m) 0
+
+abbrev pub ch_end : List ℕ → ℕ
+ch_end m = ch_ext m + 2 + b2 m (ch_ext m)
+
+-- The frame is exact, the session id at most 32 bytes, TLS_AES_128_GCM_SHA256 or TLS_CHACHA20_POLY1305_SHA256 offered,
+-- compression null only.
+abbrev pub ch_frame : List ℕ → Bool
+ch_frame m = eqb (get_or m 0 0) 1 && eqb (b3 m 1 + 4) (length m) && leb 39 (length m) && leb (get_or m 38 0) 32
+    && eqb (ch_end m) (length m) && (lists16 2 m 4865 (ch_cs m) (ch_comp m) || lists16 2 m 4867 (ch_cs m) (ch_comp m))
+    && eqb (get_or m (ch_comp m) 0) 1 && eqb (get_or m (ch_comp m + 1) 0) 0
+
+abbrev pub ext_in : List ℕ → ℕ → Option ℕ
+ext_in m t = ext_find (ch_end m - (ch_ext m + 2)) m t (ch_ext m + 2) (ch_end m)
+
+abbrev pub ext_end : List ℕ → ℕ → ℕ
+ext_end m q = q + b2 m (q - 2)
+
+-- supported_versions lists TLS 1.3, signature_algorithms lists ecdsa_secp256r1_sha256.
+abbrev pub ch_ok : List ℕ → Bool
+ch_ok m = ch_frame m && otest (ext_in m 43) (λ q. lists16 1 m 772 q (ext_end m q))
+    && otest (ext_in m 13) (λ q. lists16 2 m 1027 q (ext_end m q))
+
+-- key_share: the client's 32-byte X25519 key (group 29); entries have the extension layout.
+abbrev pub ch_share : List ℕ → Option ℕ
+ch_share m = obind (ext_in m 51) (λ q. cond (leb (q + 2 + b2 m q) (ext_end m q))
+    (obind (ext_find (b2 m q) m 29 (q + 2) (q + 2 + b2 m q)) (λ r. cond (eqb (b2 m (r - 2)) 32) (Some r) None)) None)
+
+-- The position of the client's X25519 share, when the server can answer this ClientHello.
+-- No HelloRetryRequest: a client that sends no X25519 share is refused.
+abbrev pub ch_parse : List ℕ → Option ℕ
+ch_parse m = cond (ch_ok m) (ch_share m) None
+
+-- Cipher suites (RFC 8446 B.4): q is the suite's second byte, 1 for TLS_AES_128_GCM_SHA256 and
+-- 3 for TLS_CHACHA20_POLY1305_SHA256. The server picks: ChaCha20-Poly1305 when the client offers it.
+abbrev pub cs_of : List ℕ → ℕ
+cs_of m = cond (lists16 2 m 4867 (ch_cs m) (ch_comp m)) 3 1
+
+-- ServerHello (RFC 8446 4.1.3): suite q, key_share (X25519), supported_versions (TLS 1.3).
+abbrev pub sh_body : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+sh_body q rnd sid pk = (((3 ∷ 3 ∷ []) ++ rnd) ++ (length sid ∷ sid)) ++ (19 ∷ q ∷ 0 ∷ 0 ∷ 46 ∷ 0 ∷ 51 ∷ 0 ∷ 36 ∷ 0 ∷ 29 ∷ 0 ∷ 32 ∷ [])
+    ++ (pk ++ (0 ∷ 43 ∷ 0 ∷ 2 ∷ 3 ∷ 4 ∷ []))
+
+abbrev pub server_hello_q : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+server_hello_q q rnd sid pk = 2 ∷ 0 ∷ 0 ∷ length (sh_body q rnd sid pk) ∷ sh_body q rnd sid pk
+
+-- The ServerHello choosing TLS_AES_128_GCM_SHA256 (the suite of RFC 8448).
+abbrev pub server_hello : List ℕ → List ℕ → List ℕ → List ℕ
+server_hello rnd sid pk = server_hello_q 1 rnd sid pk
+
+-- A found extension lies in its list.
+abbrev pub ext_ok : List ℕ → Option ℕ → Bool
+ext_ok m None = true
+ext_ok m (Some q) = leb 4 q && leb (q + b2 m (q - 2)) (ch_end m)
+
+abbrev pub obelow : Option ℕ → ℕ → Bool
+obelow None n = true
+obelow (Some r) n = leb (r + 1) n
+
+abbrev pub be3 : ℕ → List ℕ
+be3 n = n / 65536 ∷ n / 256 % 256 ∷ n % 256 ∷ []
+
+-- A handshake message: type, 3-byte length, body (RFC 8446 4).
+abbrev pub hs_msg : ℕ → List ℕ → List ℕ
+hs_msg t b = t ∷ be3 (length b) ++ b
+
+-- ---- ALPN (RFC 7301), server side ----
+
+-- The name at p is "http/1.1" (3.1, 6): length 8, then those bytes.
+abbrev pub is_h11 : List ℕ → ℕ → Bool
+is_h11 m p = eqb (get_or m p 0) 8 && eqb (get_or m (p + 1) 0) 104 && eqb (get_or m (p + 2) 0) 116 && eqb (get_or m (p + 3) 0) 116
+    && eqb (get_or m (p + 4) 0) 112 && eqb (get_or m (p + 5) 0) 47 && eqb (get_or m (p + 6) 0) 49 && eqb (get_or m (p + 7) 0) 46
+    && eqb (get_or m (p + 8) 0) 49
+
+-- The name at p is "h2" (RFC 9113 3.2): length 2, then those bytes.
+abbrev pub is_h2 : List ℕ → ℕ → Bool
+is_h2 m p = eqb (get_or m p 0) 2 && eqb (get_or m (p + 1) 0) 104 && eqb (get_or m (p + 2) 0) 50
+
+-- Our pick from a well-formed list: h2 if listed (g), else http/1.1 if listed (f), else none in common.
+abbrev pub alpn_pick : Bool → Bool → ℕ
+alpn_pick f g = cond g 4 (cond f 1 2)
+
+-- ProtocolNameList (3.1) in m[p, e): names of one length byte then at least one byte ("empty strings MUST NOT be included"),
+-- filling it exactly. 4: well formed and lists h2 (or g, seen before p), 1: lists http/1.1 and not h2 (or f), 2: neither,
+-- 3: malformed.
+unfoldable pub alpn_walk : ℕ → List ℕ → ℕ → ℕ → Bool → Bool → ℕ
+alpn_walk zero m p e f g = cond (eqb p e) (alpn_pick f g) 3
+alpn_walk (suc n) m p e f g = cond (eqb p e) (alpn_pick f g)
+    (cond (eqb (get_or m p 0) 0 || ltb e (p + 1 + get_or m p 0)) 3 (alpn_walk n m (p + 1 + get_or m p 0) e (f || is_h11 m p) (g || is_h2 m p)))
+
+-- The extension's body at q: a 2-byte list length that fills it, at least 2 bytes (protocol_name_list<2..2^16-1>).
+-- No extension: 0, HTTP/1.1 as before ALPN.
+abbrev pub alpn_in : List ℕ → Option ℕ → ℕ
+alpn_in m None = 0
+alpn_in m (Some q) = cond (eqb (b2 m q + 2) (b2 m (q - 2)) && leb 2 (b2 m q)) (alpn_walk (b2 m q) m (q + 2) (q + 2 + b2 m q) false false) 3
+
+-- Our choice for a ClientHello (3.2): 0 no ALPN extension, 1 http/1.1, 4 h2 (preferred when offered),
+-- 2 no protocol we speak (no_application_protocol), 3 a malformed extension.
+abbrev pub alpn_of : List ℕ → ℕ
+alpn_of m = alpn_in m (ext_in m 16)
+
+-- The choices the handshake goes on with.
+abbrev pub alpn_ok : List ℕ → Bool
+alpn_ok m = leb (alpn_of m) 1 || eqb (alpn_of m) 4
+
+-- The no_application_protocol alert (3.2, RFC 8446 6.2: fatal, 120), in clear: no keys before the ServerHello.
+abbrev pub alpn_alert : List ℕ
+alpn_alert = 21 ∷ 3 ∷ 3 ∷ 0 ∷ 2 ∷ 2 ∷ 120 ∷ []
+
+-- EncryptedExtensions (RFC 8446 4.3.1): none, or the ALPN extension with the one name we chose (RFC 7301 3.1).
+abbrev pub ee_none : List ℕ
+ee_none = 8 ∷ 0 ∷ 0 ∷ 2 ∷ 0 ∷ 0 ∷ []
+
+abbrev pub ee_h11 : List ℕ
+ee_h11 = 8 ∷ 0 ∷ 0 ∷ 17 ∷ 0 ∷ 15 ∷ 0 ∷ 16 ∷ 0 ∷ 11 ∷ 0 ∷ 9 ∷ 8 ∷ 104 ∷ 116 ∷ 116 ∷ 112 ∷ 47 ∷ 49 ∷ 46 ∷ 49 ∷ []
+
+abbrev pub ee_h2 : List ℕ
+ee_h2 = 8 ∷ 0 ∷ 0 ∷ 11 ∷ 0 ∷ 9 ∷ 0 ∷ 16 ∷ 0 ∷ 5 ∷ 0 ∷ 3 ∷ 2 ∷ 104 ∷ 50 ∷ []
+
+abbrev pub encrypted_extensions : List ℕ → List ℕ
+encrypted_extensions ch = cond (eqb (alpn_of ch) 1) ee_h11 (cond (eqb (alpn_of ch) 4) ee_h2 ee_none)
+
+-- Certificate (RFC 8446 4.4.2): empty context, each DER certificate with no extensions.
+unfoldable pub cert_entries : List (List ℕ) → List ℕ
+cert_entries [] = []
+cert_entries (c ∷ r) = ((be3 (length c) ++ c) ++ (0 ∷ 0 ∷ [])) ++ cert_entries r
+
+abbrev pub certificate : List (List ℕ) → List ℕ
+certificate cs = hs_msg 11 (0 ∷ be3 (length (cert_entries cs)) ++ cert_entries cs)
+
+-- DER INTEGER of a 32-byte big-endian value: leading zero bytes dropped (one kept), 0 put back before a high bit.
+unfoldable pub lead0 : ℕ → List ℕ → ℕ → ℕ
+lead0 zero x i = i
+lead0 (suc f) x i = cond (eqb (get_or x i 0) 0) (lead0 f x (i + 1)) i
+
+abbrev pub der_body : List ℕ → List ℕ
+der_body x = cond (leb 128 (get_or x (lead0 31 x 0) 0)) (0 ∷ drop (lead0 31 x 0) x) (drop (lead0 31 x 0) x)
+
+abbrev pub der_int : List ℕ → List ℕ
+der_int x = 2 ∷ length (der_body x) ∷ der_body x
+
+-- ECDSA-Sig-Value (RFC 5480 2.2.3 / RFC 3279 2.2.3): SEQUENCE { r INTEGER, s INTEGER }, from r || s.
+abbrev pub der_sig : List ℕ → List ℕ
+der_sig rs = 48 ∷ length (der_int (take 32 rs) ++ der_int (drop 32 rs)) ∷ (der_int (take 32 rs) ++ der_int (drop 32 rs))
+
+-- CertificateVerify (RFC 8446 4.4.3): ecdsa_secp256r1_sha256, and the content it signs.
+abbrev pub certificate_verify : List ℕ → List ℕ
+certificate_verify sig = hs_msg 15 ((4 ∷ 3 ∷ 0 ∷ length sig ∷ []) ++ sig)
+
+abbrev pub L_CV : List ℕ
+L_CV = 84 ∷ 76 ∷ 83 ∷ 32 ∷ 49 ∷ 46 ∷ 51 ∷ 44 ∷ 32 ∷ 115 ∷ 101 ∷ 114 ∷ 118 ∷ 101 ∷ 114 ∷ 32 ∷ 67 ∷ 101 ∷ 114 ∷ 116 ∷ 105 ∷ 102 ∷ 105 ∷ 99 ∷ 97 ∷ 116 ∷ 101 ∷ 86 ∷ 101 ∷ 114 ∷ 105 ∷ 102 ∷ 121 ∷ []
+
+abbrev pub cv_content : List ℕ → List ℕ
+cv_content th = (replicate 64 32 ++ L_CV) ++ (0 ∷ th)
+
+-- Finished (RFC 8446 4.4.4).
+abbrev pub finished : List ℕ → List ℕ
+finished vd = hs_msg 20 vd

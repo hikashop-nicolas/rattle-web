@@ -1,0 +1,217 @@
+-- AES-128 (FIPS 197), and the layouts that the code keeps its state in.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, ◌&&◌, List, [], bit_and, bit_xor, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_right, rotate_left
+from native.List use get_or
+from Rattle.tls.specs.Sha use block
+
+-- AES-128 (FIPS 197), encryption only (GCM never decrypts with the block cipher).
+-- Bytes are naturals below 256; the state is four columns of four bytes (3.4).
+abbrev pub Col : Type 0
+Col = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub St : Type 0
+St = Col × Col × Col × Col
+
+-- 4.2: multiplication by x in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1, without branching.
+abbrev pub xtime : ℕ → ℕ
+xtime a = bit_xor ((a * 2) % 256) (bit_and 27 ((256 - a / 128) % 256))
+
+-- 4.2: a * b, one bit of b per step.
+abbrev pub gfrom : ℕ → ℕ → ℕ → ℕ → ℕ
+gfrom zero a b p = p
+gfrom (suc n) a b p = gfrom n (xtime a) (b / 2) (bit_xor p (bit_and a ((256 - b % 2) % 256)))
+
+unfoldable pub gmul : ℕ → ℕ → ℕ
+gmul a b = gfrom 8 a b 0
+
+-- e^2 * x: from x^(2^k - 1) to x^(2^(k+1) - 1).
+abbrev pub up : ℕ → ℕ → ℕ
+up e x = gmul (gmul e e) x
+
+abbrev pub pow127 : ℕ → ℕ
+pow127 x = up (up (up (up (up (up x x) x) x) x) x) x
+
+-- 5.1.1: the multiplicative inverse in GF(2^8), as x^254 (0 for 0).
+abbrev pub ginv : ℕ → ℕ
+ginv x = gmul (pow127 x) (pow127 x)
+
+-- 5.1.1: the affine map, as b xor its rotations by 1 to 4, xor 0x63.
+abbrev pub rotl8 : ℕ → ℕ → ℕ
+rotl8 n x = rotate_left 8 x n
+
+unfoldable pub sbox : ℕ → ℕ
+sbox x = bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (ginv x) (rotl8 1 (ginv x))) (rotl8 2 (ginv x)))
+    (rotl8 3 (ginv x))) (rotl8 4 (ginv x))) 99
+
+-- Byte i of a word, the least significant first (lane i of eight packed bytes).
+unfoldable pub lane : ℕ → ℕ → ℕ
+lane i w = w / 2 ^ (8 * i) % 256
+
+abbrev pub N8 : Type 0
+N8 = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub lanes : ℕ → N8
+lanes w = (lane 0 w, lane 1 w, lane 2 w, lane 3 w, lane 4 w, lane 5 w, lane 6 w, lane 7 w)
+
+abbrev pub sbox8 : N8 → N8
+sbox8 v = (sbox v.0, sbox v.1, sbox v.2, sbox v.3, sbox v.4, sbox v.5, sbox v.6, sbox v.7)
+
+abbrev pub cat8 : Col → Col → N8
+cat8 a b = (a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3)
+
+-- One exchange of the transposition (BearSSL's SWAPN): where m has bit j, bit j + d of a and bit j of b trade places.
+abbrev pub swa : ℕ → ℕ → ℕ → ℕ → ℕ
+swa d m a b = bit_xor a (bit_and (bit_xor (a / 2 ^ d) b) m * 2 ^ d % 2 ^ 64)
+
+abbrev pub swb : ℕ → ℕ → ℕ → ℕ → ℕ
+swb d m a b = bit_xor b (bit_and (bit_xor (a / 2 ^ d) b) m)
+
+-- The three stages: exchanges at distance 1, 2 and 4, between words k and k + d.
+unfoldable pub tr1 : N8 → N8
+tr1 w = (swa 1 6148914691236517205 w.0 w.1, swb 1 6148914691236517205 w.0 w.1, swa 1 6148914691236517205 w.2 w.3, swb 1 6148914691236517205 w.2 w.3,
+    swa 1 6148914691236517205 w.4 w.5, swb 1 6148914691236517205 w.4 w.5, swa 1 6148914691236517205 w.6 w.7, swb 1 6148914691236517205 w.6 w.7)
+
+unfoldable pub tr2 : N8 → N8
+tr2 w = (swa 2 3689348814741910323 w.0 w.2, swa 2 3689348814741910323 w.1 w.3, swb 2 3689348814741910323 w.0 w.2, swb 2 3689348814741910323 w.1 w.3,
+    swa 2 3689348814741910323 w.4 w.6, swa 2 3689348814741910323 w.5 w.7, swb 2 3689348814741910323 w.4 w.6, swb 2 3689348814741910323 w.5 w.7)
+
+unfoldable pub tr4 : N8 → N8
+tr4 w = (swa 4 1085102592571150095 w.0 w.4, swa 4 1085102592571150095 w.1 w.5, swa 4 1085102592571150095 w.2 w.6, swa 4 1085102592571150095 w.3 w.7,
+    swb 4 1085102592571150095 w.0 w.4, swb 4 1085102592571150095 w.1 w.5, swb 4 1085102592571150095 w.2 w.6, swb 4 1085102592571150095 w.3 w.7)
+
+-- Eight words transposed in every lane: bit j of lane i of word k becomes bit k of lane i of word j.
+unfoldable pub tr8 : N8 → N8
+tr8 w = tr4 (tr2 (tr1 w))
+
+-- A state in two words: columns 0 and 1 in the lanes of a, 2 and 3 in those of b.
+abbrev pub pv : ℕ → ℕ → St
+pv a b = ((lane 0 a, lane 1 a, lane 2 a, lane 3 a), (lane 4 a, lane 5 a, lane 6 a, lane 7 a),
+    (lane 0 b, lane 1 b, lane 2 b, lane 3 b), (lane 4 b, lane 5 b, lane 6 b, lane 7 b))
+
+abbrev pub xt8 : N8 → N8
+xt8 v = (xtime v.0, xtime v.1, xtime v.2, xtime v.3, xtime v.4, xtime v.5, xtime v.6, xtime v.7)
+
+-- The values of a column or a state of secrets.
+abbrev pub c4 : {A : Type 0} → (A → ℕ) → A × A × A × A → Col
+c4 f c = (f c.0, f c.1, f c.2, f c.3)
+
+abbrev pub s4 : {A : Type 0} → (A → ℕ) → (A × A × A × A) × (A × A × A × A) × (A × A × A × A) × (A × A × A × A) → St
+s4 f s = (c4 f s.0, c4 f s.1, c4 f s.2, c4 f s.3)
+
+abbrev pub xorcol : Col → Col → Col
+xorcol a b = (bit_xor a.0 b.0, bit_xor a.1 b.1, bit_xor a.2 b.2, bit_xor a.3 b.3)
+
+abbrev pub subcol : Col → Col
+subcol c = (sbox c.0, sbox c.1, sbox c.2, sbox c.3)
+
+-- 5.1.3: the column times {03}x^3 + {01}x^2 + {01}x + {02}.
+abbrev pub mixcol : Col → Col
+mixcol c = (bit_xor (bit_xor (bit_xor (xtime c.0) (bit_xor (xtime c.1) c.1)) c.2) c.3,
+    bit_xor (bit_xor (bit_xor c.0 (xtime c.1)) (bit_xor (xtime c.2) c.2)) c.3,
+    bit_xor (bit_xor (bit_xor c.0 c.1) (xtime c.2)) (bit_xor (xtime c.3) c.3),
+    bit_xor (bit_xor (bit_xor (bit_xor (xtime c.0) c.0) c.1) c.2) (xtime c.3))
+
+abbrev pub sub_bytes : St → St
+sub_bytes s = (subcol s.0, subcol s.1, subcol s.2, subcol s.3)
+
+-- 5.1.2: row r moves r columns to the left.
+abbrev pub shift_rows : St → St
+shift_rows s = ((s.0.0, s.1.1, s.2.2, s.3.3), (s.1.0, s.2.1, s.3.2, s.0.3),
+    (s.2.0, s.3.1, s.0.2, s.1.3), (s.3.0, s.0.1, s.1.2, s.2.3))
+
+abbrev pub mix_columns : St → St
+mix_columns s = (mixcol s.0, mixcol s.1, mixcol s.2, mixcol s.3)
+
+abbrev pub add_key : St → St → St
+add_key s k = (xorcol s.0 k.0, xorcol s.1 k.1, xorcol s.2 k.2, xorcol s.3 k.3)
+
+-- 5.2: the next round key from the previous one and the round constant.
+abbrev pub next_rk : St → ℕ → St
+next_rk k rc = (xorcol k.0 (xorcol (subcol (k.3.1, k.3.2, k.3.3, k.3.0)) (rc, 0, 0, 0)),
+    xorcol k.1 (xorcol k.0 (xorcol (subcol (k.3.1, k.3.2, k.3.3, k.3.0)) (rc, 0, 0, 0))),
+    xorcol k.2 (xorcol k.1 (xorcol k.0 (xorcol (subcol (k.3.1, k.3.2, k.3.3, k.3.0)) (rc, 0, 0, 0)))),
+    xorcol k.3 (xorcol k.2 (xorcol k.1 (xorcol k.0 (xorcol (subcol (k.3.1, k.3.2, k.3.3, k.3.0)) (rc, 0, 0, 0))))))
+
+abbrev pub RCON : List ℕ
+RCON = [ 1, 2, 4, 8, 16, 32, 64, 128, 27, 54 ]
+
+-- 5.1: the rounds, one per round constant; the last has no MixColumns.
+unfoldable pub rounds : List ℕ → St → St → St
+rounds [] s k = s
+rounds (rc ∷ []) s k = add_key (shift_rows (sub_bytes s)) (next_rk k rc)
+rounds (rc ∷ (rc2 ∷ rest)) s k = rounds (rc2 ∷ rest) (add_key (mix_columns (shift_rows (sub_bytes s))) (next_rk k rc)) (next_rk k rc)
+
+abbrev pub aes_block : St → St → St
+aes_block k b = rounds RCON (add_key b k) k
+
+-- 3.4: input byte r + 4c is state row r, column c.
+abbrev pub load_st : List ℕ → St
+load_st b = ((get_or b 0 0, get_or b 1 0, get_or b 2 0, get_or b 3 0), (get_or b 4 0, get_or b 5 0, get_or b 6 0, get_or b 7 0),
+    (get_or b 8 0, get_or b 9 0, get_or b 10 0, get_or b 11 0), (get_or b 12 0, get_or b 13 0, get_or b 14 0, get_or b 15 0))
+
+abbrev pub store_col : Col → List ℕ
+store_col c = c.0 ∷ c.1 ∷ c.2 ∷ c.3 ∷ []
+
+abbrev pub store_st : St → List ℕ
+store_st s = store_col s.0 ++ (store_col s.1 ++ (store_col s.2 ++ store_col s.3))
+
+unfoldable pub aes128 : List ℕ → List ℕ → List ℕ
+aes128 key block = store_st (aes_block (load_st key) (load_st block))
+
+-- The 11 round keys of a key, computed once; then a block under them.
+unfoldable pub keys_after : List ℕ → St → List St
+keys_after [] k = []
+keys_after (rc ∷ rest) k = next_rk k rc ∷ keys_after rest (next_rk k rc)
+
+abbrev pub sched : List ℕ → List St
+sched key = load_st key ∷ keys_after RCON (load_st key)
+
+unfoldable pub rk_rounds : List St → St → St
+rk_rounds [] s = s
+rk_rounds (k ∷ []) s = add_key (shift_rows (sub_bytes s)) k
+rk_rounds (k ∷ (k2 ∷ rest)) s = rk_rounds (k2 ∷ rest) (add_key (mix_columns (shift_rows (sub_bytes s))) k)
+
+unfoldable pub aes_rk : List St → St → St
+aes_rk [] b = b
+aes_rk (k ∷ ks) b = rk_rounds ks (add_key b k)
+
+-- Four blocks in eight bit planes (aes4). Bit k of lane i of w:
+abbrev pub gb : ℕ → ℕ → ℕ → ℕ
+gb i k w = lane i w / 2 ^ k % 2
+
+-- The byte whose bit j is bit k of lane i of plane j.
+unfoldable pub bq : ℕ → ℕ → N8 → ℕ
+bq i k q = gb i k q.0 + 2 * gb i k q.1 + 4 * gb i k q.2 + 8 * gb i k q.3 + 16 * gb i k q.4 + 32 * gb i k q.5
+    + 64 * gb i k q.6 + 128 * gb i k q.7
+
+-- A state from its words of even and odd columns: row r of column c in lane 2 r + c / 2.
+abbrev pub eo : ℕ → ℕ → St
+eo e o = ((lane 0 e, lane 2 e, lane 4 e, lane 6 e), (lane 0 o, lane 2 o, lane 4 o, lane 6 o),
+    (lane 1 e, lane 3 e, lane 5 e, lane 7 e), (lane 1 o, lane 3 o, lane 5 o, lane 7 o))
+
+-- Block b of eight planes: byte (r, c) at lane 2 r + c / 2, bit 4 (c % 2) + b of each plane.
+unfoldable pub qb : ℕ → N8 → St
+qb b q = ((bq 0 b q, bq 2 b q, bq 4 b q, bq 6 b q), (bq 0 (4 + b) q, bq 2 (4 + b) q, bq 4 (4 + b) q, bq 6 (4 + b) q),
+    (bq 1 b q, bq 3 b q, bq 5 b q, bq 7 b q), (bq 1 (4 + b) q, bq 3 (4 + b) q, bq 5 (4 + b) q, bq 7 (4 + b) q))
+
+abbrev pub St4 : Type 0
+St4 = St × St × St × St
+
+abbrev pub q4 : N8 → St4
+q4 q = (qb 0 q, qb 1 q, qb 2 q, qb 3 q)
+
+abbrev pub map4 : (St → St) → St4 → St4
+map4 f s = (f s.0, f s.1, f s.2, f s.3)
+
+abbrev pub add4 : St4 → St4 → St4
+add4 s k = (add_key s.0 k.0, add_key s.1 k.1, add_key s.2 k.2, add_key s.3 k.3)
+
+-- ShiftRows on one plane, as sr1 computes it.
+abbrev pub sr1 : ℕ → ℕ
+sr1 x = bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_and x 65535) (bit_and x 4293918720 / 2 ^ 4))
+    (bit_and x 983040 * 2 ^ 12 % 2 ^ 64)) (bit_and x 280375465082880 / 2 ^ 8)) (bit_and x 1095216660480 * 2 ^ 8 % 2 ^ 64))
+    (bit_and x 17293822569102704640 / 2 ^ 12)) (bit_and x 1152640029630136320 * 2 ^ 4 % 2 ^ 64)
+
+abbrev pub rotr64 : ℕ → ℕ → ℕ
+rotr64 n x = rotate_right 64 x n

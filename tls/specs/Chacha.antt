@@ -1,0 +1,130 @@
+-- ChaCha20, Poly1305 and their AEAD (RFC 8439).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Option, Some, None, ◌&&◌, List, [], bit_and, bit_xor, cond, eqb, leb, length, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from native.List use get_or, replicate
+from Rattle.tls.specs.Aes use Col, St
+from Rattle.tls.specs.Curve use le_at, le_bytes
+from Rattle.tls.specs.Gcm use dsum, xorl
+from Rattle.tls.specs.Sha use add32
+
+-- ChaCha20 (RFC 8439 2.1 to 2.4). Words are naturals below 2^32; the state is four rows of four words.
+abbrev pub rotl32 : ℕ → ℕ → ℕ
+rotl32 n x = rotate_left 32 x n
+
+-- 2.1: a += b; d ^= a; d <<<= r1; c += d; b ^= c; b <<<= r2, on (a, b, c, d).
+abbrev pub qhalf : ℕ → ℕ → Col → Col
+qhalf r1 r2 q = (add32 q.0 q.1, rotl32 r2 (bit_xor q.1 (add32 q.2 (rotl32 r1 (bit_xor q.3 (add32 q.0 q.1))))),
+    add32 q.2 (rotl32 r1 (bit_xor q.3 (add32 q.0 q.1))), rotl32 r1 (bit_xor q.3 (add32 q.0 q.1)))
+
+abbrev pub qround : Col → Col
+qround q = qhalf 8 7 (qhalf 16 12 q)
+
+-- 2.3: the column round, QUARTERROUND(0, 4, 8, 12) to (3, 7, 11, 15); row r holds words 4r to 4r + 3.
+abbrev pub rows4 : Col → Col → Col → Col → St
+rows4 a b c d = ((a.0, b.0, c.0, d.0), (a.1, b.1, c.1, d.1), (a.2, b.2, c.2, d.2), (a.3, b.3, c.3, d.3))
+
+abbrev pub col_round : St → St
+col_round s = rows4 (qround (s.0.0, s.1.0, s.2.0, s.3.0)) (qround (s.0.1, s.1.1, s.2.1, s.3.1))
+    (qround (s.0.2, s.1.2, s.2.2, s.3.2)) (qround (s.0.3, s.1.3, s.2.3, s.3.3))
+
+-- The diagonal round, QUARTERROUND(0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14).
+abbrev pub diag4 : Col → Col → Col → Col → St
+diag4 x y z w = ((x.0, y.0, z.0, w.0), (w.1, x.1, y.1, z.1), (z.2, w.2, x.2, y.2), (y.3, z.3, w.3, x.3))
+
+abbrev pub diag_round : St → St
+diag_round s = diag4 (qround (s.0.0, s.1.1, s.2.2, s.3.3)) (qround (s.0.1, s.1.2, s.2.3, s.3.0))
+    (qround (s.0.2, s.1.3, s.2.0, s.3.1)) (qround (s.0.3, s.1.0, s.2.1, s.3.2))
+
+-- n inner blocks (a column round, then a diagonal round).
+unfoldable pub drounds : ℕ → St → St
+drounds zero s = s
+drounds (suc n) s = drounds n (diag_round (col_round s))
+
+-- The little-endian word at byte i (bytes past the end read as 0).
+abbrev pub le32 : List ℕ → ℕ → ℕ
+le32 b i = get_or b i 0 + get_or b (i + 1) 0 * 256 + get_or b (i + 2) 0 * 65536 + get_or b (i + 3) 0 * 16777216
+
+-- 2.3: constants, key, block counter, nonce.
+abbrev pub cc_init : List ℕ → ℕ → List ℕ → St
+cc_init key ctr nonce = ((1634760805, 857760878, 2036477234, 1797285236),
+    (le32 key 0, le32 key 4, le32 key 8, le32 key 12), (le32 key 16, le32 key 20, le32 key 24, le32 key 28),
+    (ctr, le32 nonce 0, le32 nonce 4, le32 nonce 8))
+
+abbrev pub add_row : Col → Col → Col
+add_row a b = (add32 a.0 b.0, add32 a.1 b.1, add32 a.2 b.2, add32 a.3 b.3)
+
+abbrev pub add_st : St → St → St
+add_st a b = (add_row a.0 b.0, add_row a.1 b.1, add_row a.2 b.2, add_row a.3 b.3)
+
+-- A word serialized little-endian.
+abbrev pub le4 : ℕ → List ℕ
+le4 w = w % 256 ∷ w / 256 % 256 ∷ w / 65536 % 256 ∷ w / 16777216 % 256 ∷ []
+
+abbrev pub row_bytes : Col → List ℕ
+row_bytes c = le4 c.0 ++ (le4 c.1 ++ (le4 c.2 ++ le4 c.3))
+
+abbrev pub st_bytes : St → List ℕ
+st_bytes s = row_bytes s.0 ++ (row_bytes s.1 ++ (row_bytes s.2 ++ row_bytes s.3))
+
+-- 2.3: 20 rounds, the initial state added, serialized (64 bytes).
+unfoldable pub chacha_block : List ℕ → ℕ → List ℕ → List ℕ
+chacha_block key ctr nonce = st_bytes (add_st (drounds 10 (cc_init key ctr nonce)) (cc_init key ctr nonce))
+
+-- 2.4: n blocks of keystream from block counter ctr.
+unfoldable pub cc_stream : ℕ → List ℕ → ℕ → List ℕ → List ℕ
+cc_stream zero key ctr nonce = []
+cc_stream (suc n) key ctr nonce = chacha_block key ctr nonce ++ cc_stream n key (ctr + 1) nonce
+
+abbrev pub chacha20 : List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+chacha20 key ctr nonce p = xorl p (cc_stream ((length p + 63) / 64) key ctr nonce) 0
+
+-- Poly1305 (RFC 8439 2.5), over the integers mod 2^130 - 5.
+abbrev pub P1305 : ℕ
+P1305 = 2 ^ 130 - 5
+
+-- r: the key's first 16 bytes, little-endian, clamped with 0x0ffffffc0ffffffc0ffffffc0fffffff.
+abbrev pub clamp_r : List ℕ → ℕ
+clamp_r key = bit_and (le_at key 0 16) 21267647620597763993911028882763415551
+
+-- The block at i (up to 16 bytes) and a 1 byte after it, as a number; bytes past the end read as 0.
+abbrev pub pblk : List ℕ → ℕ → ℕ
+pblk m i = le_at m i 16 + 2 ^ (8 * cond (leb 16 (length m - i)) 16 (length m - i))
+
+-- n blocks from position i: acc = ((acc + block) * r) % p.
+unfoldable pub poly_from : ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ
+poly_from zero a r m i = a
+poly_from (suc n) a r m i = poly_from n (((a + pblk m i) * r) % P1305) r m (i + 16)
+
+-- acc + s, the low 16 bytes little-endian.
+abbrev pub poly1305 : List ℕ → List ℕ → List ℕ
+poly1305 key m = le_bytes 16 ((poly_from ((length m + 15) / 16) 0 (clamp_r key) m 0 + le_at key 16 16) % 2 ^ 128)
+
+-- The code's numbers mod 2^130 - 5: three limbs, of 44, 44 and 42 bits once reduced.
+abbrev pub v3 : {A : Type 0} → (A → ℕ) → A × A × A → ℕ × ℕ × ℕ
+v3 f x = (f x.0, f x.1, f x.2)
+
+abbrev pub pv3 : ℕ × ℕ × ℕ → ℕ
+pv3 h = h.0 + h.1 * 2 ^ 44 + h.2 * 2 ^ 88
+
+-- AEAD_CHACHA20_POLY1305 (RFC 8439 2.6, 2.8). 2.6: the one-time key is the first half of block 0.
+abbrev pub poly_key : List ℕ → List ℕ → List ℕ
+poly_key key nonce = take 32 (chacha_block key 0 nonce)
+
+abbrev pub pad16 : ℕ → List ℕ
+pad16 n = replicate ((16 - n % 16) % 16) 0
+
+-- 2.8: the additional data and the ciphertext, each padded to 16 bytes, then both lengths on 8 bytes little-endian.
+abbrev pub mac_data : List ℕ → List ℕ → List ℕ
+mac_data a c = a ++ (pad16 (length a) ++ (c ++ (pad16 (length c) ++ (le_bytes 8 (length a) ++ le_bytes 8 (length c)))))
+
+abbrev pub cp_tag : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+cp_tag key nonce a c = poly1305 (poly_key key nonce) (mac_data a c)
+
+-- The ciphertext (block counter from 1), then the 16-byte tag.
+abbrev pub cp_seal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+cp_seal key nonce a p = chacha20 key 1 nonce p ++ cp_tag key nonce a (chacha20 key 1 nonce p)
+
+-- The plaintext only when the 16-byte tag matches.
+abbrev pub cp_open : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+cp_open key nonce a c t = cond (eqb (dsum (cp_tag key nonce a c) t 0) 0 && eqb (length t) 16) (Some (chacha20 key 1 nonce c)) None

@@ -1,0 +1,90 @@
+-- GHASH and AES-128-GCM (NIST SP 800-38D).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Option, Some, None, ◌&&◌, List, [], bit_and, bit_xor, cond, eqb, length, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_or, replicate
+from Rattle.tls.specs.Aes use aes128
+from Rattle.tls.specs.Sha use vals
+
+-- GCM (NIST SP 800-38D). A block is a natural below 2^128; the standard's bit 0 is its top bit.
+abbrev pub mask128 : ℕ → ℕ
+mask128 b = (2 ^ 128 - b) % 2 ^ 128
+
+-- 6.3, algorithm 1: X * Y, one bit of X per step, top bit first; R is 11100001 || 0^120.
+unfoldable pub gf_from : ℕ → ℕ → ℕ → ℕ → ℕ
+gf_from zero x v z = z
+gf_from (suc n) x v z = gf_from n ((x * 2) % 2 ^ 128) (bit_xor (v / 2) (bit_and (225 * 2 ^ 120) (mask128 (v % 2))))
+    (bit_xor z (bit_and v (mask128 (x / 2 ^ 127))))
+
+abbrev pub gf128 : ℕ → ℕ → ℕ
+gf128 x y = gf_from 128 x y 0
+
+-- Carry-less product of the low n bits of a with b, low bit first (the fast multiply is proved by it).
+unfoldable pub clm : ℕ → ℕ → ℕ → ℕ
+clm zero a b = 0
+clm (suc n) a b = bit_xor (b * (a % 2)) (clm n (a / 2) b * 2)
+
+-- n bytes of m from position i as a big-endian number; bytes past the end read as 0.
+unfoldable pub be_at : List ℕ → ℕ → ℕ → ℕ → ℕ
+be_at m i zero acc = acc
+be_at m i (suc n) acc = be_at m (suc i) n (((acc * 256) % 2 ^ 128 + get_or m i 0) % 2 ^ 128)
+
+-- 6.4: GHASH over n blocks of m from position i, so a partial last block is zero-padded.
+unfoldable pub ghash_from : ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ
+ghash_from zero y h m i = y
+ghash_from (suc n) y h m i = ghash_from n (gf128 (bit_xor y (be_at m i 16 0)) h) h m (i + 16)
+
+-- The last n bytes of x, big-endian.
+abbrev pub bytes_from : ℕ → ℕ → List ℕ
+bytes_from zero x = []
+bytes_from (suc n) x = (x / 2 ^ (8 * n)) % 256 ∷ bytes_from n x
+
+-- 6.2: the low 32 bits count modulo 2^32.
+abbrev pub inc32 : ℕ → ℕ
+inc32 j = j - j % 2 ^ 32 + (j % 2 ^ 32 + 1) % 2 ^ 32
+
+-- 6.5: n blocks of keystream from counter block cb.
+unfoldable pub keystream : ℕ → List ℕ → ℕ → List ℕ
+keystream zero key cb = []
+keystream (suc n) key cb = aes128 key (bytes_from 16 cb) ++ keystream n key (inc32 cb)
+
+-- Each byte of a xor the byte of b at the same position (0 past b's end), from position i.
+abbrev pub xorl : List ℕ → List ℕ → ℕ → List ℕ
+xorl [] b i = []
+xorl (x ∷ r) b i = bit_xor x (get_or b i 0) ∷ xorl r b (suc i)
+
+-- 7.1 step 2, for a 96-bit IV: J0 = IV || 0^31 || 1.
+abbrev pub gcm_j0 : List ℕ → ℕ
+gcm_j0 iv = ((be_at iv 0 12 0 * 2 ^ 32) % 2 ^ 128 + 1) % 2 ^ 128
+
+-- 7.1 step 1: H = E(K, 0^128).
+abbrev pub gcm_h : List ℕ → ℕ
+gcm_h key = be_at (aes128 key (replicate 16 0)) 0 16 0
+
+-- 7.1 step 3: C = GCTR(K, inc32(J0), P); decryption is the same map.
+abbrev pub gcm_ct : List ℕ → List ℕ → List ℕ → List ℕ
+gcm_ct key iv p = xorl p (keystream ((length p + 15) / 16) key (inc32 (gcm_j0 iv))) 0
+
+-- 7.1 steps 4 to 6: S = GHASH(A, C, len(A) || len(C)), T = E(K, J0) xor S.
+abbrev pub gcm_s : List ℕ → List ℕ → List ℕ → ℕ
+gcm_s key a c = gf128 (bit_xor (ghash_from ((length c + 15) / 16) (ghash_from ((length a + 15) / 16) 0 (gcm_h key) a 0) (gcm_h key) c 0)
+    ((8 * length a * 2 ^ 64 + 8 * length c) % 2 ^ 128)) (gcm_h key)
+
+abbrev pub gcm_tag : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+gcm_tag key iv a c = xorl (aes128 key (bytes_from 16 (gcm_j0 iv))) (bytes_from 16 (gcm_s key a c)) 0
+
+-- Authenticated encryption: the ciphertext, then the 16-byte tag.
+abbrev pub gcm_seal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+gcm_seal key iv a p = gcm_ct key iv p ++ gcm_tag key iv a (gcm_ct key iv p)
+
+-- The sum of the byte differences (e - t mod 256); zero exactly when the tags agree.
+abbrev pub dsum : List ℕ → List ℕ → ℕ → ℕ
+dsum [] t i = 0
+dsum (x ∷ r) t i = (x + 256 - get_or t i 0) % 256 + dsum r t (suc i)
+
+-- 7.2: the plaintext only when the 16-byte tag matches.
+abbrev pub gcm_open : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+gcm_open key iv a c t = cond (eqb (dsum (gcm_tag key iv a c) t 0) 0 && eqb (length t) 16) (Some (gcm_ct key iv c)) None
+
+abbrev pub opt_vals : {A : Type 0} → (A → ℕ) → Option (List A) → Option (List ℕ)
+opt_vals f None = None
+opt_vals f (Some l) = Some (vals f l)
