@@ -1,0 +1,504 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Admit ⦃this_target : ThisTarget⦄ where
+
+-- New connections (admit, crowd, vacancy, oldest), and at most 64 requests at PHP.
+-- Proves: a connection is let in only within its client's limit, and a full table gives up the
+--   connection idle longest (oldest-returns).
+-- Assumes: accept4 gives the client's address.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, None, pos, Option
+from native.List use take, get_or, get_elem?
+from Prim.Native.Nat use ◌^◌, suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, leb, Bool, ◌⊎◌, cond
+from Rattle.tls.specs use pem_der, p256_key
+from Rattle.tlsweb.specs use Fd, Ups
+from Rattle.tlsweb.specs use Sock, Opted, Reused, Prompt, Accepted, resting, ours, crowd, same_host
+from Rattle.tlsweb.specs use Live, free, live, map
+from Rattle.tlsweb.specs use load, fpm_count, Keyed, s4, Calm, Every
+from Rattle.tlsweb.specs use origin, onward, tried, joined, ejected, moved, dropped
+from Rattle.tlsweb.contracts use Conn-Value
+from std.Path use sym, ◌∙◌, ap, subst
+from RattleStatements.Proofs.OwnCalls use own_steps
+from RattleIntegers.Integer use ◌≤ℤ◌
+from native.List use length-map, length-set, map-set, set-set, get_or-set_same, set
+from Rattle.tlsweb.specs use vals
+from Rattle.http.specs use rstate
+from Rattle.http.specs.Php use plain
+from Rattle.tlsweb.specs use stay, Phase
+from Rattle.tlsweb.specs use fresh, reading
+from Rattle.tlsweb.specs use okay
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, ◌-◌, ◌+◌
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.h2.specs.Serve use C
+from Rattle.tlsweb.crate.proofs.Handshake use bool-cases
+from Rattle.tlsweb.crate.proofs.Table use accepted-of, at-map, atleast3, below-succ, boot-mk, boot-of, booted-mk, bound-of, cm, cph, cph-low, cst, every-set, lg-bind, lg-listen, lg-port, lg-prompt, lg-reuse, lg-socket, lt-or-ge, peer-got, pr, run-one, run-who, set-back, set-back2, within-step
+from Rattle.tlsweb.crate.proofs.Wake use slot-is-live
+
+-- ---- At most 64 requests at PHP (D28) ----
+
+abbrev pub tg : Conn-Value → ℕ
+tg k = load k.tag k.most
+
+pub load-le : (t t2 m m2 : ℕ) → ((9 ≤ t2) → 9 ≤ t) → m2 ≤ m → load t2 m2 ≤ load t m
+load-le t t2 m m2 h l = go (leb 9 t2) refl (leb 9 t) refl
+  where
+    go : (a : Bool) → leb 9 t2 ≡ a → (b : Bool) → leb 9 t ≡ b → cond a 1 0 + m2 ≤ cond b 1 0 + m
+    go true e true f = grind (l)
+    go true e false f = absurd (grind (h (grind (e)), f))
+    go false e true f = grind (l)
+    go false e false f = grind (l)
+
+pub load-more : (t t2 m m2 n : ℕ) → ((9 ≤ t2) → 9 ≤ t) → m2 ≤ m + n → load t2 m2 ≤ load t m + n
+load-more t t2 m m2 n h l = grind (load-le t t2 (m + n) m2 h l)
+
+pub load-one : (t m : ℕ) → load t m ≤ 1 + m
+load-one t m = go (leb 9 t)
+  where
+    go : (a : Bool) → cond a 1 0 + m ≤ 1 + m
+    go true = grind
+    go false = grind
+
+pub fpm-set : (l : List ℕ) (i t n : ℕ) → t ≤ get_or l i 0 + n → fpm_count (set l i t) ≤ fpm_count l + n
+fpm-set [] i t n h = grind
+fpm-set (x ∷ l) (suc i) t n h = grind (fpm-set l i t n h)
+fpm-set (x ∷ l) zero t n h = grind (h)
+
+-- A slot's turn that starts nothing at PHP adds none.
+pub fpm-turn : (l : List Conn-Value) (i : ℕ) (v v2 : Conn-Value) → get_elem? l i ≡ Some v → ((9 ≤ v2.tag) → 9 ≤ v.tag) → v2.most ≤ v.most
+    → fpm_count (map tg (set l i v2)) ≤ fpm_count (map tg l)
+fpm-turn l i v v2 E q m = rw (map-set tg l i v2) (grind (fpm-set (map tg l) i (tg v2) 0 (rw (at-map l i v tg 0 E) (grind (load-le v.tag v2.tag v.most v2.most q m)))))
+
+-- One that starts a request finds a place first.
+pub fpm-start : (l : List Conn-Value) (i : ℕ) (v v2 : Conn-Value) (room : Bool) → get_elem? l i ≡ Some v
+    → ((9 ≤ v2.tag) → (9 ≤ v.tag) ⊎ (room ≡ true)) → v2.most ≤ v.most → ((room ≡ true) → fpm_count (map tg l) < 64)
+    → fpm_count (map tg l) ≤ 64 → fpm_count (map tg (set l i v2)) ≤ 64
+fpm-start l i v v2 true E q m r c = rw (map-set tg l i v2) (grind (fpm-set (map tg l) i (tg v2) 1 (rw (at-map l i v tg 0 E) (grind (load-one v2.tag v2.most, m))), r refl))
+fpm-start l i v v2 false E q m r c =
+    grind (fpm-turn l i v v2 E (λ h. elim (q h) [ inl x ↦ x | inr x ↦ absurd (grind (x)) ]) m, c)
+
+-- What oldest looks at: idle, and since when.
+abbrev pub rv : Conn-Value → Bool × ℕ
+rv = (λ k. (resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born))
+
+abbrev pub tagof : Conn-Value → ℕ
+tagof k = k.tag
+
+past-end : {A : Type 0} (l : List A) (j : ℕ) (e : A) → ¬ (j < length l) → get_or l j e ≡ e
+past-end [] j e h = refl
+past-end (x ∷ l) zero e h = absurd (h (grind tt))
+past-end (x ∷ l) (suc j) e h = past-end l j e (λ q. h (grind (q)))
+
+not-live : (t : ℕ) (f : Fd) (ph : Phase) (ib : List ℕ) → cond (eqb t 0) free (live f ph ib) ≡ free → t ≡ 0
+not-live zero f ph ib e = refl
+not-live (suc t) f ph ib e = absurd (grind (e))
+
+pub free-tag : (l : List Conn-Value) (i : ℕ) → get_or (map cm l) i free ≡ free → i < length l → get_or (map tagof l) i 1 ≡ 0
+free-tag [] i e b = absurd (grind (b))
+free-tag (x ∷ l) zero e b = not-live x.tag (x.fd, x.peer) (cph x) x.inbox e
+free-tag (x ∷ l) (suc i) e b = free-tag l i e (grind (b))
+
+plus-one : (n : ℕ) → n + 1 ≡ suc n
+plus-one n = grind tt
+
+pub opt-cases : (r : Option ℕ) → ((i : ℕ) × (r ≡ Some i)) ⊎ (r ≡ None)
+opt-cases None = inr refl
+opt-cases (Some i) = inl (i, refl)
+
+pub zero-or : (n : ℕ) → (n ≡ 0) ⊎ ¬ (n ≡ 0)
+zero-or zero = inl refl
+zero-or (suc n) = inr (λ e. absurd (grind (e)))
+
+-- The best of the first i slots, and one slot more.
+abbrev Best : List (Bool × ℕ) → ℕ → Option (ℕ × ℕ) → Type 0
+Best L i r = elim r [
+    None ↦ (j : ℕ) → j < i → (get_or L j (false, 0)).0 ≡ false
+  | Some b ↦ (b.0 < i) × (get_or L b.0 (false, 0) ≡ (true, b.1)) × ((j : ℕ) → j < i → (get_or L j (false, 0)).0 ≡ true → b.1 ≤ (get_or L j (false, 0)).1) ]
+
+best-none : (L : List (Bool × ℕ)) (i : ℕ) → Best L i None → (get_or L i (false, 0)).0 ≡ false → Best L (suc i) None
+best-none L i B e j lt = elim (below-succ j i lt) [ inl a ↦ B j a | inr q ↦ rw (q) e ]
+
+best-first : (L : List (Bool × ℕ)) (i u : ℕ) → Best L i None → get_or L i (false, 0) ≡ (true, u) → Best L (suc i) (Some (i, u))
+best-first L i u B e = (grind tt, e, λ j lt t. elim (below-succ j i lt) [ inl a ↦ absurd (grind (B j a, t)) | inr q ↦ rw (q) (grind (e)) ])
+
+best-keep : (L : List (Bool × ℕ)) (i : ℕ) (b : ℕ × ℕ) → Best L i (Some b) → ((get_or L i (false, 0)).0 ≡ true → b.1 ≤ (get_or L i (false, 0)).1) → Best L (suc i) (Some b)
+best-keep L i b B e = (grind (B.0), B.1, λ j lt t. elim (below-succ j i lt) [ inl a ↦ B.2 j a t | inr q ↦ rw (q) (e (rw (q) at t)) ])
+
+best-new : (L : List (Bool × ℕ)) (i u : ℕ) (b : ℕ × ℕ) → Best L i (Some b) → get_or L i (false, 0) ≡ (true, u) → u ≤ b.1 → Best L (suc i) (Some (i, u))
+best-new L i u b B e le = (grind tt, e, λ j lt t. elim (below-succ j i lt) [ inl a ↦ grind (B.2 j a t, le) | inr q ↦ rw (q) (grind (e)) ])
+
+best-skip : (L : List (Bool × ℕ)) (i : ℕ) (r : Option (ℕ × ℕ)) → Best L i r → (get_or L i (false, 0)).0 ≡ false → Best L (suc i) r
+best-skip L i None B e = best-none L i B e
+best-skip L i (Some b) B e = best-keep L i b B (λ t. absurd (grind (e, t)))
+
+pub oldest-loop-i-preserved {𝓁} : needs.oldest-loop-i-preserved-goal {𝓁}
+oldest-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let i = k.loop-i.i in
+    let v = k.element-conns.value in
+    let L = map rv k.args.conns.now in
+    let G : get_or L i (false, 0) ≡ rv v = at-map k.args.conns.now i v rv (false, 0) k.element-conns.is in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     elim k.if-resting.branch [
+         inl a ↦
+           let E : get_or L i (false, 0) ≡ (true, v.born) = G ∙ ap (λ z. (z, v.born)) (sym k.resting.ensures.value ∙ a.if-resting.is) in
+           elim a.match-best.branch [
+               inl b ↦ rw (a.best-is, b.value-is, k.i.is ∙ plus-one i) (best-first L i v.born (rw (b.in-None.is) at inv.1) E)
+             | inr b ↦
+                 let IB = rw (b.in-Some.is) at inv.1 in
+                 elim b.if-b-born.branch [
+                     inl c ↦ rw (a.best-is, b.value-is, c.value-is, k.i.is ∙ plus-one i) (best-keep L i b.in-Some.field-0 IB (λ _. rw (E) c.if-b-born.is))
+                   | inr c ↦ rw (a.best-is, b.value-is, c.value-is, k.i.is ∙ plus-one i) (best-new L i v.born b.in-Some.field-0 IB E (grind (c.if-b-born.is)))
+                   ]
+             ]
+       | inr a ↦ rw (a.best-is, k.i.is ∙ plus-one i) (best-skip L i k.loop-i.best inv.1 (ap (λ z. z.0) G ∙ sym k.resting.ensures.value ∙ a.if-resting.is))
+       ])
+
+pub oldest-returns {𝓁} : needs.oldest-returns-goal {𝓁}
+oldest-returns k =
+    let inv = k.loop-i.invariant in
+    let L = map rv k.args.conns.now in
+    let IN : (j : ℕ) → (get_or L j (false, 0)).0 ≡ true → j < k.loop-i.i = λ j t.
+      elim (lt-or-ge j k.loop-i.i) [ inl a ↦ a | inr g ↦
+        absurd (grind (t, past-end L j (false, 0) (rw (length-map k.args.conns.now rv) (λ q. absurd (grind (q, g, k.loop-i-test.is, k.len.ensures.value)))))) ] in
+    elim k.match-best-2.branch [
+        inl a ↦ let B = rw (a.in-None-best.is) at inv.1 in
+          rw (a.value-is) (λ j. elim (bool-cases (get_or L j (false, 0)).0) [ inl t ↦ B j (IN j t) | inr f ↦ f ])
+      | inr a ↦ let B = rw (a.in-Some-best.is) at inv.1 in
+          rw (a.value-is) (grind (B.0, inv.0), (rw (B.1) refl, λ j t. rw (B.1) (B.2 j (IN j t) t)))
+      ]
+
+pub vacancy-loop-i-preserved {𝓁} : needs.vacancy-loop-i-preserved-goal {𝓁}
+vacancy-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     λ j lt e. elim (below-succ j k.loop-i.i (omega (lt, k.i.is))) [
+         inl a ↦ inv.1 j a e
+       | inr q ↦ k.if-tag-eq0.is (sym (at-map k.args.conns.now k.loop-i.i k.element-conns.value tagof 1 k.element-conns.is) ∙ rw q at e) ])
+
+pub vacancy-returns {𝓁} : needs.vacancy-returns-goal {𝓁}
+vacancy-returns k = λ j e.
+    let N : ¬ (j < length k.args.conns.now) = λ b. k.loop-i.invariant.1 j (grind (b, k.loop-i-test.is, k.len.ensures.value, k.loop-i.invariant.0)) e in
+    absurd (grind (e, past-end (map tagof k.args.conns.now) j 1 (rw (length-map k.args.conns.now tagof) N)))
+
+pub ours-cm : (who : List ℕ) (t : ℕ) (f : Fd) (ph : Phase) (ib q : List ℕ)
+    → ((t ≡ 0) → ours who (cond (eqb t 0) free (live f ph ib)) q ≡ 0) × (¬ (t ≡ 0) → ours who (cond (eqb t 0) free (live f ph ib)) q ≡ cond (same_host who q) 1 0)
+ours-cm who zero f ph ib q = (λ _. refl, λ h. absurd (h refl))
+ours-cm who (suc t) f ph ib q = (λ h. absurd (grind (h)), λ _. grind tt)
+
+pub ours-one : (who : List ℕ) (l : Live) (q : List ℕ) → ours who l q ≤ 1
+ours-one who free q = grind tt
+ours-one who (live f ph ib) q = grind tt
+
+pub crowd-loop-rest-preserved {𝓁} : needs.crowd-loop-rest-preserved-goal {𝓁}
+crowd-loop-rest-preserved k =
+    let x = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let OC = ours-cm k.args.who.now x.tag (x.fd, x.peer) (cph x) x.inbox x.peer in
+    let REST : k.loop-rest.rest.now ≡ x ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let IV = rw (REST) at k.loop-rest.invariant in
+    let N : k.after-if-tag-ne0.n ≡ k.loop-rest.n + ours k.args.who.now (cm x) x.peer = elim k.after-if-tag-ne0.branch [
+        inl a ↦ grind (a.n-is, a.n.is, OC.1 a.if-tag-ne0.is, a.if-same_host.is, a.same_host.ensures.value, a.as_slice.ensures.value)
+      | inr a ↦ elim a.not-then-tag-ne0.branch [ inl b ↦ grind (a.n-is, OC.0 b.if-tag-ne0.is) | inr b ↦ grind (a.n-is, b.if-same_host.is, b.same_host.ensures.value, b.as_slice.ensures.value, OC.1 b.if-tag-ne0.is) ] ] in
+    let O1 : ours k.args.who.now (cm x) x.peer ≤ 1 = ours-one k.args.who.now (cm x) x.peer in
+    (grind (N, O1, IV.0), ap (λ z. z + crowd k.args.who.now (map cm T) (map pr T)) N ∙ grind (IV.1))
+
+pub crowd-returns {𝓁} : needs.crowd-returns-goal {𝓁}
+crowd-returns k =
+    let REST : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    let IV = rw (REST) at k.loop-rest.invariant in
+    grind (IV.1)
+
+pub fpm-vac : (l : List Conn-Value) → Every (λ k. (k.tag ≡ 0) × (k.most ≡ 0) × (k.peer ≡ [])) l → fpm_count (map tg l) ≡ 0
+unfolding Every
+fpm-vac [] E = refl
+fpm-vac (x ∷ l) E = rw (E.0.0, E.0.1, fpm-vac l E.1) refl
+
+-- ---- admit ----
+
+pub admit-accept4-incoming-always {𝓁} : needs.admit-accept4-incoming-always-goal {𝓁}
+admit-accept4-incoming-always k = own_steps λ _ e. within-step (tried _ _ _ e)
+
+pub admit-returns-then-incoming-gt {𝓁} : needs.admit-returns-then-incoming-gt-goal {𝓁}
+admit-returns-then-incoming-gt k =
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h }; io = run-one (tried _ _ _ k.accept4-incoming.ensures.io.0) })
+
+pub admit-returns-then-holds {𝓁} : needs.admit-returns-then-holds-goal {𝓁}
+admit-returns-then-holds k =
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h }; io = run-one (tried _ _ _ k.accept4-incoming.ensures.io.0) })
+
+pub admit-getsockname-always {𝓁} : needs.admit-getsockname-always-goal {𝓁}
+admit-getsockname-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. (_, _, _, origin, inr (inr (inr (inr (_, _, U, k.if-fd-ep.is, accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is e)))))
+
+pub admit-close-always {𝓁} : needs.admit-close-always-goal {𝓁}
+admit-close-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inl refl) e)
+
+pub admit-returns-in-None {𝓁} : needs.admit-returns-in-None-goal {𝓁}
+admit-returns-in-None k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h };
+      io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inl refl) k.close.ensures.io.0) })
+
+pub admit-epoll_ctl_add-always {𝓁} : needs.admit-epoll_ctl_add-always-goal {𝓁}
+admit-epoll_ctl_add-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. (_, _, _, origin, inr (inr (inr (inl (_, _, _, _, U, k.if-fd-ep.is, AC, e)))))
+
+pub admit-close-then-epoll_ctl_add-ne0-always {𝓁} : needs.admit-close-then-epoll_ctl_add-ne0-always-goal {𝓁}
+admit-close-then-epoll_ctl_add-ne0-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inr (_, k.epoll_ctl_add.ensures.io.0)) e)
+
+pub admit-returns-then-epoll_ctl_add-ne0 {𝓁} : needs.admit-returns-then-epoll_ctl_add-ne0-goal {𝓁}
+admit-returns-then-epoll_ctl_add-ne0 k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h };
+      io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is AC (inr (_, k.epoll_ctl_add.ensures.io.0)) k.close-then-epoll_ctl_add-ne0.ensures.io.0) })
+
+pub admit-start-always {𝓁} : needs.admit-start-always-goal {𝓁}
+admit-start-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 16) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    own_steps λ _ e. (_, _, _, run-one JOIN, inr (inl (_, _, _, _, GS, inr (inl (_, _, _, stay, e)))))
+
+pub admit-shutdown-always {𝓁} : needs.admit-shutdown-always-goal {𝓁}
+admit-shutdown-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 16) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    let ST = (rw k.in-None-start.is at k.start.ensures).io in
+    own_steps λ _ e. (_, _, _, run-one JOIN, inr (inr (inl (_, _, _, _, _, GS, ST, e))))
+
+pub admit-close-in-None-always {𝓁} : needs.admit-close-in-None-always-goal {𝓁}
+admit-close-in-None-always k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 16) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    let ST = (rw k.in-None-start.is at k.start.ensures).io in
+    own_steps λ _ e. (_, _, _, onward _ _ _ _ (run-one JOIN) (dropped (get_or (map pr k.args.conns.old) k.in-Some.field-0 []) _ _ _ _ _ _ _ _ _ GS ST k.shutdown.ensures.io.0 e), inl refl)
+
+pub admit-returns {𝓁} : needs.admit-returns-goal {𝓁}
+admit-returns k =
+    let A = k.accept4-incoming.ensures.io in
+    let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 16) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
+    let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let W = map cm k.args.conns.old in
+    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let ADD = k.epoll_ctl_add.ensures.io in
+    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    elim k.match-start.branch [
+        inl b ↦
+          let ST = (rw b.in-None-start.is at k.start.ensures).io in
+          let R = run-who (set-back2 (map pr k.args.conns.old) k.in-Some.field-0 _ []) (onward _ _ _ _ (run-one JOIN) (dropped (get_or (map pr k.args.conns.old) k.in-Some.field-0 []) _ _ _ _ _ _ _ _ _ GS ST b.shutdown.ensures.io.0 b.close-in-None.ensures.io.0)) in
+          rw (b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h }; io = rw (set-back W k.in-Some.field-0 _ VC.1) at R })
+      | inr b ↦
+          let K = b.in-Some-start.field-0 in
+          let SP = (rw b.in-Some-start.is at k.start.ensures.plain.value) in
+          let SEG = (rw b.in-Some-start.is at k.start.ensures).io in
+          let DM = b.deref_mut.ensures in
+          let C : k.args.conns.new ≡ set k.args.conns.old k.in-Some.field-0 K =
+            sym DM.after ∙ b.end-value ∙ ap (λ l. set l k.in-Some.field-0 K) DM.before in
+          let T1 : ¬ (K.tag ≡ 0) = λ e. grind (e, SP.1) in
+          let CMK : cm K ≡ live (k.fd.result, k.split_at-who.result.0.now) (reading (cst K)) K.inbox =
+            slot-is-live K.tag (K.fd, K.peer) (cph K) K.inbox T1 ∙ ap (λ f. live (f, K.peer) (cph K) K.inbox) SP.0 ∙ ap (λ p. live (k.fd.result, p) (cph K) K.inbox) SP.5
+              ∙ ap (λ q. live (k.fd.result, k.split_at-who.result.0.now) q K.inbox) (cph-low K (grind (SP.1))) in
+          let EQ : set (set W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh [])) k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) (reading (cst K)) K.inbox)
+              ≡ map cm k.args.conns.new =
+            set-set W k.in-Some.field-0 _ _ ∙ ap (set W k.in-Some.field-0) (sym CMK)
+              ∙ sym (map-set cm k.args.conns.old k.in-Some.field-0 K) ∙ ap (map cm) (sym C) in
+          let R = onward _ _ _ _ (run-one JOIN) (moved _ _ _ _ _ _ _ _ _ GS SEG) in
+          let PQ : set (map pr k.args.conns.old) k.in-Some.field-0 k.split_at-who.result.0.now ≡ map pr k.args.conns.new =
+            ap (set (map pr k.args.conns.old) k.in-Some.field-0) (sym SP.5)
+              ∙ sym (map-set pr k.args.conns.old k.in-Some.field-0 K) ∙ ap (map pr) (sym C) in
+          let CK : Calm K.tag (vals (λ y. y.field-0) K.c) (vals (λ y. y.field-0) K.s) K.cs K.head K.inbox K.wb (Keyed (vals (λ y. y.field-0) K.c) (vals (λ y. y.field-0) K.kc.0) K.kc.1 (map (s4 (λ y. y.field-0)) K.kc.2) K.kc.3.field-0 × Keyed (vals (λ y. y.field-0) K.s) (vals (λ y. y.field-0) K.ks.0) K.ks.1 (map (s4 (λ y. y.field-0)) K.ks.2) K.ks.3.field-0 × Ups K.ph.0 K.most) (okay K.up.2) × (K.tag ≡ 3 → K.state ≡ rstate K.head) =
+            rw (SP.1, SP.2) (inr (inl ((grind tt, grind tt, λ h. absurd (grind (h)), λ h. absurd (grind (h))), refl)), λ h. absurd (grind (h))) in
+          rw (b.io-is) (record { plain = record {
+              value = rw (C) (every-set k.args.conns.old k.in-Some.field-0 K k.requires.plain CK, length-set k.args.conns.old k.in-Some.field-0 K);
+              unnamed-2 = λ h. rw (C, map-set tg k.args.conns.old k.in-Some.field-0 K) (grind (h,
+                fpm-set (map tg k.args.conns.old) k.in-Some.field-0 (tg K) 0 (rw (SP.1, SP.4) (grind tt)))) };
+            io = run-who PQ (rw (EQ) at R) })
+      ]
+
+pub main-socket-raw-always {𝓁} : needs.main-socket-raw-always-goal {𝓁}
+main-socket-raw-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let LC = (rw k.in-Some-load_certs.is at k.load_certs.ensures).io in
+    let BOOT = boot-mk B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at LC) in
+    own_steps λ _ e. lg-socket BOOT e
+
+pub main-setsockopt_reuseaddr-always {𝓁} : needs.main-setsockopt_reuseaddr-always-goal {𝓁}
+main-setsockopt_reuseaddr-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let LC = (rw k.in-Some-load_certs.is at k.load_certs.ensures).io in
+    let BOOT = boot-mk B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at LC) in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.load_certs.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    own_steps λ _ e. lg-reuse BOOT SK e
+
+pub main-setsockopt_reuseport-always {𝓁} : needs.main-setsockopt_reuseport-always-goal {𝓁}
+main-setsockopt_reuseport-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let LC = (rw k.in-Some-load_certs.is at k.load_certs.ensures).io in
+    let BOOT = boot-mk B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at LC) in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.load_certs.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.load_certs.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    own_steps λ _ e. lg-port BOOT OP e
+
+pub main-setsockopt_nodelay-always {𝓁} : needs.main-setsockopt_nodelay-always-goal {𝓁}
+main-setsockopt_nodelay-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let LC = (rw k.in-Some-load_certs.is at k.load_certs.ensures).io in
+    let BOOT = boot-mk B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at LC) in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.load_certs.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.load_certs.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.load_certs.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    own_steps λ _ e. lg-prompt BOOT RU e
+
+pub main-bind-always {𝓁} : needs.main-bind-always-goal {𝓁}
+main-bind-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let LC = (rw k.in-Some-load_certs.is at k.load_certs.ensures).io in
+    let BOOT = boot-mk B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at LC) in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.load_certs.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.load_certs.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.load_certs.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    let (nit, ng) = k.setsockopt_nodelay.ensures.io in
+    let ND : Prompt k.server.result k.load_certs.io k.setsockopt_nodelay.io = (_, RU, nit, sym ng.0 ∙ k.if-setsockopt_nodelay-ne0.is) in
+    own_steps λ _ e. lg-bind BOOT ND e k.address.ensures.value
+
+pub main-listen-always {𝓁} : needs.main-listen-always-goal {𝓁}
+main-listen-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let LC = (rw k.in-Some-load_certs.is at k.load_certs.ensures).io in
+    let BOOT = boot-mk B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at LC) in
+    let (sit, sg) = k.socket-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let SK : Sock k.server.result k.load_certs.io k.socket-raw.io = (sit, sym sg.0 ∙ A3.0 ∙ ap pos (sym k.server.is), grind (A3.1, k.server.is)) in
+    let (rit, rg) = k.setsockopt_reuseaddr.ensures.io in
+    let OP : Opted k.server.result k.load_certs.io k.setsockopt_reuseaddr.io = (_, SK, rit, sym rg.0 ∙ k.if-setsockopt_reuseaddr-ne0.is) in
+    let (pit, pg) = k.setsockopt_reuseport.ensures.io in
+    let RU : Reused k.server.result k.load_certs.io k.setsockopt_reuseport.io = (_, OP, pit, sym pg.0 ∙ k.if-setsockopt_reuseport-ne0.is) in
+    let (nit, ng) = k.setsockopt_nodelay.ensures.io in
+    let ND : Prompt k.server.result k.load_certs.io k.setsockopt_nodelay.io = (_, RU, nit, sym ng.0 ∙ k.if-setsockopt_nodelay-ne0.is) in
+    let (bit, bg) = k.bind.ensures.io in
+    let BD = bound-of ND bit (sym bg.0 ∙ k.if-bind-ne0.is) k.address.ensures.value in
+    own_steps λ _ e. lg-listen BOOT BD e

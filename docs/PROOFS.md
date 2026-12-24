@@ -1237,7 +1237,7 @@ pub peer-kernel : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {b0 : List
 
 </details>
 
-**Theorem** `oldest-returns` in [tlsweb/proofs/Lib.antt](../tlsweb/proofs/Lib.antt)
+**Theorem** `oldest-returns` in [tlsweb/proofs/Admit.antt](../tlsweb/proofs/Admit.antt)
 
 ```text
 pub oldest-returns {𝓁} : needs.oldest-returns-goal {𝓁}
@@ -1267,7 +1267,7 @@ pub oldest-returns {𝓁} : needs.oldest-returns-goal {𝓁}
 
 **Assumes** [A1](#what-is-assumed), [A2](#what-is-assumed), [A3](#what-is-assumed), [A4](#what-is-assumed).
 
-**Theorem** `main-swept-requires` in [tlsweb/proofs/Lib.antt](../tlsweb/proofs/Lib.antt)
+**Theorem** `main-swept-requires` in [tlsweb/proofs/Turns.antt](../tlsweb/proofs/Turns.antt)
 
 ```text
 pub main-swept-requires {𝓁} : needs.main-swept-requires-goal {𝓁}

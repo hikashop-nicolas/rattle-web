@@ -158,7 +158,7 @@ per-site options will be more fields of a site block.
 | `hroute-builtin`, `hroute-pick`, `pick_in-holds`, `pick_in-none` | `http/proofs/Site.antt` | headline 1: an empty or built-in host name goes to the default site; any other goes to a host site whose names hold it (case-insensitively), and to the default site only when no host site holds it (then the 421 check has refused it already) |
 | `pick-unique` (with `ieq-det`, `nd-match`) | `http/proofs/Site.antt` | headline 1, uniqueness: with no name twice, as `conf-ok` gives, the host site whose names hold the host is the one chosen |
 | `hroute-plain` | `http/proofs/Site.antt` | with no host site every request goes to the default site: `sway` is today's `route` |
-| `hopen-names`, `configured-unique` | `tlsweb/proofs/Lib.antt` | the started server's names are the file's (`HOpen` copies them), so `pick-unique` holds for the running site |
+| `hopen-names`, `configured-unique` | `tlsweb/proofs/Config.antt` | the started server's names are the file's (`HOpen` copies them), so `pick-unique` holds for the running site |
 | `open_hosts`, `configure` contracts | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | each host site's root and locations opened once at start, in file order (`HOpen`), every call of it in the log (`HOpening`), a refusal naming the host line or the location line (`HFailed`) |
 | I/O spec | `tlsweb/specs/Lib.antt` | headline 2: every `openat2` of a request or of a file's piece is beneath the descriptor `hroute` gives for the request's host name (`sway site host path`), on HTTP/1.1 and HTTP/2; the host rides in `Req`, the h2 `Wq` and the piece source `Src` |
 
@@ -170,7 +170,7 @@ Phase 2 adds:
 | `sni_rec` contract | `tls/src/lib.rt`, `tls/specs/Lib.antt` | the server_name read is the spec's `sni_rec` |
 | `site_ix-holds`, `site_ix-none`, `site_ix-unique` | `http/proofs/Site.antt` | headline 3: the certificate's site is exactly the host site whose names hold the server_name (with no name twice, as `conf-ok` gives), else the default site |
 | I/O spec, hello step, `cert_ix` | `tlsweb/specs/Lib.antt`, `tlsweb/src/main.rt` | the ServerHello flight is `hello_of` with the chain and key of entry `cix` of the lists `Boot` loads (rule `replied`); the TLS crate's theorems apply to that pair unchanged |
-| `cload-len`, `boot-cix` | `tlsweb/proofs/Lib.antt` | headline 3 for the running server: the lists hold the default pair then one per host site, so `cix` is always entry `cix0`: `site_ix` of the server_name, 0 without one |
+| `cload-len`, `boot-cix` | `tlsweb/proofs/Config.antt` | headline 3 for the running server: the lists hold the default pair then one per host site, so `cix` is always entry `cix0`: `site_ix` of the server_name, 0 without one |
 | `conn_names`, rules `answered`, `fanswered`, `keyed2` | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | every reply's 421 check (HTTP/1.1 and HTTP/2) takes `cview` of the connection's ClientHello record |
 | `sni-mismatch`, `sni-match`, `sni-none` | `http/proofs/Site.antt` | headline 4: on a connection with a server_name, a known host of another site is not allowed (421), one of the same site is; without a server_name the check is phase 1's |
 | `load_certs` contract, `Boot` | `tlsweb/src/main.rt`, `tlsweb/specs/Lib.antt` | each `cert` folder's two files read once at start in file order, key then chain, with `/certs`' checks (`CLoad`); every read in the log (`CLoading`); a refusal naming the `cert` line (`CFailed`, 23 or 24, exit 28) |
@@ -189,7 +189,7 @@ Phase 3 (H16 to H20) replaces `pick_in`, `pick-unique`, `site_ix-unique`, `site_
 | `glook-flat`, `gix-flat` | `http/proofs/Site.antt` | the 421 check's lookup on the flat view is the site lookup |
 | `sni-allows`, `sni-none` | `http/proofs/Site.antt` | headline 4: with a server_name s, a host is allowed exactly when it names a site and that site is s's; without one, every known host |
 | `sni-nohost` | `http/proofs/Site.antt` | H20: no host is allowed and asks for the server_name, so its site serves it; without one, the default site |
-| `site_ix-le`, `boot-cix` | `tlsweb/proofs/Lib.antt` | the handshake still takes entry `site_ix` of the lists, never a fallback |
+| `site_ix-le`, `boot-cix` | `tlsweb/proofs/Config.antt` | the handshake still takes entry `site_ix` of the lists, never a fallback |
 
 ## Phases
 

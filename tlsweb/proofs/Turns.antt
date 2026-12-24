@@ -1,0 +1,534 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Turns ⦃this_target : ThisTarget⦄ where
+
+-- The table's turns after the events: touch, send_off, depart, and the sweep.
+-- Proves: every deadline is checked against a clock reading of the same turn (main-swept-requires), and a slot
+--   that ends is closed once.
+-- Assumes: the clock is right.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some
+from native.List use get_or, get_elem?
+from Prim.Native.Nat use ◌^◌, suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, ◌⊎◌
+from Rattle.tlsweb.specs use Fd
+from Rattle.tlsweb.specs use Oldest, Busy, Vacant, Taken, nobody, Site
+from Rattle.tlsweb.specs use Chains, Keys
+from Rattle.tlsweb.specs use Polling, Run, Live, empty, free, live, slot_of, map
+from Rattle.tlsweb.specs use Enlisted, enil, emore, enlisted, has_fd, links2, fpm_count, Every, Turn, Within
+from Rattle.tlsweb.specs use origin, onward
+from Rattle.tlsweb.contracts use Conn-Value
+from Rattle.tlsweb.crate.proofs.Deadline use get-set-other, swept-step, swept-every, swept-set-at, get-set-same
+from std.Path use sym, ◌∙◌, ap
+from RattleStatements.Proofs.OwnCalls use own_steps
+from RattleIntegers.Integer use ◌≤ℤ◌
+from native.List use length-map, length-set, map-set, set-get_or, get_or-set_same, set
+from Rattle.tlsweb.specs use vals
+from Rattle.http.specs.Php use plain
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.tlsweb.specs use Phase
+from Rattle.tlsweb.specs use reading
+from Rattle.tlsweb.specs use php, enrolled, watched, Hup
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, ◌-◌, ◌+◌
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.h2.specs.Serve use C
+from Rattle.tlsweb.crate.proofs.Admit use fpm-set, fpm-start, fpm-turn, free-tag, load-more, opt-cases, rv, tagof, tg, zero-or
+from Rattle.tlsweb.crate.proofs.Loop use every-at, part-within, rewatched-run, run-to, run-trans, turn-run, watch-run, within-legal
+from Rattle.tlsweb.crate.proofs.Table use at-map, ck, cm, cph, every-set, pr, run-who
+
+-- ---- The table's turns: touch, send_off, depart ----
+
+-- One slot's turn, as a step of the table.
+-- A slot whose client is the same leaves the addresses as they were.
+pub peers-set : (l : List Conn-Value) (i : ℕ) (v v2 : Conn-Value) → get_elem? l i ≡ Some v → v2.peer ≡ v.peer → map pr (set l i v2) ≡ map pr l
+peers-set l i v v2 E Q = map-set pr l i v2 ∙ ap (set (map pr l) i) (Q ∙ sym (at-map l i v pr [] E)) ∙ set-get_or (map pr l) i []
+
+pub table-turn : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} (l l2 : List Conn-Value) (i : ℕ) (v v2 : Conn-Value) {a now : List Exchange}
+    → get_elem? l i ≡ Some v → l2 ≡ set l i v2 → v2.peer ≡ v.peer → Turn ch d site (cm v) a (cm v2) now
+    → Run ch d site s ep (map cm l) (map pr l) a (map cm l2) (map pr l2) now
+table-turn l l2 i v v2 E C Q T =
+    run-who (sym (peers-set l i v v2 E Q) ∙ ap (map pr) (sym C)) (run-to (sym (map-set cm l i v2) ∙ ap (map cm) (sym C)) (turn-run _ i _ _ _ _ (at-map l i v cm free E) T))
+
+pub run-within : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w0 w : List Live} {p0 p : List (List ℕ)} {a b now : List Exchange}
+    → Run ch d site s ep w0 p0 a w p b → Within ch d site s ep w p b now → Within ch d site s ep w0 p0 a now
+run-within R W = let (w1, p1, m, R1, q) = W in (w1, p1, m, run-trans R R1, q)
+
+pub run-only : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w0 w : List Live} {p0 p : List (List ℕ)} {a now : List Exchange}
+    → Run ch d site s ep w0 p0 a w p now → Within ch d site s ep w0 p0 a now
+run-only R = (_, _, _, R, inl refl)
+
+-- A slot whose request is at PHP.
+pub php-slot : (k : Conn-Value) → k.tag ≡ 9
+    → cm k ≡ live (k.fd, k.peer) (reading (php k.rec (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.x k.pend k.up)) k.inbox
+php-slot k e = rw (e) refl
+
+pub spare-evict-requires {𝓁} : needs.spare-evict-requires-goal {𝓁}
+spare-evict-requires k =
+    record { plain = every-at _ _ _ k.requires.plain (rw (k.deref_mut.ensures.before) at k.element-value.is); io = tt }
+
+pub spare-evict-always {𝓁} : needs.spare-evict-always-goal {𝓁}
+spare-evict-always k =
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value.is in
+    own_steps λ _ e. part-within _ k.in-Some.field-0 _ _ _ (at-map k.args.conns.old k.in-Some.field-0 k.element-value.value cm free EL) e
+
+pub spare-returns-then-is_some {𝓁} : needs.spare-returns-then-is_some-goal {𝓁}
+spare-returns-then-is_some k =
+    elim (opt-cases k.vacancy.result) [
+        inl p ↦
+          let V = rw (k.as_slice.ensures.value) at (rw (p.1) at k.vacancy.ensures).value in
+          let T = free-tag k.args.conns.old p.0 V.1 V.0 in
+          rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h; room = inr (inl (p.0, T)); least = inl refl }; io = origin })
+      | inr p ↦ absurd (grind (p, k.is_some.ensures.value, k.if-is_some.is))
+      ]
+
+pub spare-returns {𝓁} : needs.spare-returns-goal {𝓁}
+spare-returns k =
+    let TAKEN : Taken (map tagof k.args.conns.old) = elim (opt-cases k.vacancy.result) [
+        inl p ↦ absurd (grind (p.1, k.is_some.ensures.value, k.if-is_some.is))
+      | inr p ↦ rw (k.as_slice.ensures.value) at (rw (p) at k.vacancy.ensures).value ] in
+    elim k.after-match-oldest.branch [
+        inl a ↦
+          let i = a.in-Some.field-0 in
+          let v = a.element-value.value in
+          let v2 = a.borrow-evict.new in
+          let DM = a.deref_mut.ensures in
+          let C : k.args.conns.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ a.end-value ∙ ap (λ l. set l i v2) DM.before in
+          let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at a.element-value.is in
+          let EE = a.evict.ensures.plain in
+          let OL : (i < length k.args.conns.old) × Oldest (map rv k.args.conns.old) i = rw (k.as_slice-2.ensures.value) at (rw a.in-Some.is at k.oldest.ensures).value in
+          let ROOM : (k.args.now ≡ 0) ⊎ Vacant (map tagof k.args.conns.new) = elim (zero-or k.args.now) [
+              inl z ↦ inl z
+            | inr n ↦ inr (i, rw (C, map-set tagof k.args.conns.old i v2,
+                get_or-set_same (map tagof k.args.conns.old) i v2.tag 1 (rw (length-map k.args.conns.old tagof) OL.0)) (EE.unnamed-2 n)) ] in
+          rw (a.io-is) (record { plain = record {
+              value = rw (C) (every-set k.args.conns.old i v2 k.requires.plain EE.value, length-set k.args.conns.old i v2);
+              unnamed-2 = λ h. rw (C) (grind (fpm-turn k.args.conns.old i v v2 EL EE.unnamed-3 EE.share.0, h));
+              room = elim ROOM [ inl z ↦ inl z | inr z ↦ inr (inl z) ];
+              least = inr (TAKEN, (i, OL.1, λ j n. rw (C) (get-set-other k.args.conns.old i j v2 n))) };
+            io = table-turn k.args.conns.old k.args.conns.new i v v2 EL C EE.share.1 a.evict.ensures.io })
+      | inr a ↦ 
+          let BZ : Busy (map rv k.args.conns.old) = rw (k.as_slice-2.ensures.value) at (rw a.in-None.is at k.oldest.ensures).value in
+          rw (a.io-is, a.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h; room = inr (inr BZ); least = inl refl }; io = origin })
+      ]
+
+pub welcome-admit-always {𝓁} : needs.welcome-admit-always-goal {𝓁}
+welcome-admit-always k = own_steps λ _ e. run-within k.spare.ensures.io e
+
+pub welcome-returns {𝓁} : needs.welcome-returns-goal {𝓁}
+welcome-returns k =
+    let S = k.spare.ensures.plain in
+    let A = k.admit.ensures.plain in
+    record { plain = record { value = (A.value.0, A.value.1 ∙ S.value.1); unnamed-2 = λ h. A.unnamed-2 (S.unnamed-2 h) };
+      io = run-trans k.spare.ensures.io k.admit.ensures.io }
+
+pub touch-on_event-w-requires {𝓁} : needs.touch-on_event-w-requires-goal {𝓁}
+touch-on_event-w-requires k =
+    record { plain = every-at _ _ _ k.requires.plain.1 (rw (k.deref_mut.ensures.before) at k.element-value-2.is); io = tt }
+
+pub touch-on_event-w-always {𝓁} : needs.touch-on_event-w-always-goal {𝓁}
+touch-on_event-w-always k =
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value-2.is in
+    own_steps λ _ e. part-within _ k.args.i _ _ _ (at-map k.args.conns.old k.args.i k.element-value-2.value cm free EL) e
+
+pub touch-rewatch-always {𝓁} : needs.touch-rewatch-always-goal {𝓁}
+touch-rewatch-always k =
+    let i = k.args.i in
+    let v = k.element-value-2.value in
+    let v2 = k.borrow-on_event.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-2.is in
+    let RR = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.on_event-w.ensures.plain.share.1 k.on_event-w.ensures.io in
+    own_steps λ _ e. run-only (rewatched-run RR e)
+
+pub touch-returns {𝓁} : needs.touch-returns-goal {𝓁}
+touch-returns k =
+    let i = k.args.i in
+    let v = k.element-value-2.value in
+    let v2 = k.borrow-on_event.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-2.is in
+    let RR = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.on_event-w.ensures.plain.share.1 k.on_event-w.ensures.io in
+    let RW = rewatched-run RR k.rewatch.ensures.io in
+    rw (k.end-conns) (record {
+      plain = record {
+        value = (rw (C) (every-set _ _ _ k.requires.plain.1 k.on_event-w.ensures.plain.value), rw (C) (length-set k.args.conns.old i v2));
+        unnamed-2 = λ h. rw (C) (grind (fpm-turn k.args.conns.old i v v2 EL k.on_event-w.ensures.plain.unnamed-2 k.on_event-w.ensures.plain.share.0, h)) };
+      io = RW })
+
+pub send_off-start-w-requires {𝓁} : needs.send_off-start-w-requires-goal {𝓁}
+send_off-start-w-requires k =
+    record { plain = every-at _ _ _ k.requires.plain.1 (rw (k.deref_mut.ensures.before) at k.element-value-2.is); io = tt }
+
+pub send_off-start-w-always {𝓁} : needs.send_off-start-w-always-goal {𝓁}
+send_off-start-w-always k =
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value-2.is in
+    own_steps λ _ e. part-within _ k.args.i _ _ _ (at-map k.args.conns.old k.args.i k.element-value-2.value cm free EL) e
+
+pub send_off-watch-always {𝓁} : needs.send_off-watch-always-goal {𝓁}
+send_off-watch-always k =
+    let i = k.args.i in
+    let v = k.element-value-2.value in
+    let v2 = k.borrow-start.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-2.is in
+    let RR = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.start-w.ensures.plain.share.1 k.start-w.ensures.io in
+    own_steps λ _ e. run-only (onward _ _ _ _ RR (watched _ _ _ _ _ e.1))
+
+pub send_off-enroll-always {𝓁} : needs.send_off-enroll-always-goal {𝓁}
+send_off-enroll-always k =
+    let i = k.args.i in
+    let v = k.element-value-2.value in
+    let v2 = k.borrow-start.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-2.is in
+    let RR = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.start-w.ensures.plain.share.1 k.start-w.ensures.io in
+    let RW = watch-run RR k.watch.ensures.io in
+    let E3 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-3.value = grind (k.element-value-3.is, k.deref.ensures.value) in
+    let E4 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-4.value = grind (k.element-value-4.is, k.deref-then-tag-eq9.ensures.value) in
+    let V : k.element-value-3.value ≡ k.element-value-4.value = grind (E3, E4) in
+    let GP = at-map k.borrow-deref_mut.new i k.element-value-4.value cm free E4 ∙ php-slot k.element-value-4.value (ap (λ y. y.tag) (sym V) ∙ k.if-tag-eq9.is) in
+    own_steps λ _ e. run-only (onward _ _ _ _ RW (enrolled _ i _ _ _ _ GP e.1))
+
+pub send_off-returns {𝓁} : needs.send_off-returns-goal {𝓁}
+send_off-returns k =
+    let i = k.args.i in
+    let v = k.element-value-2.value in
+    let v2 = k.borrow-start.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-2.is in
+    let RR = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.start-w.ensures.plain.share.1 k.start-w.ensures.io in
+    let RW = watch-run RR k.watch.ensures.io in
+    let E3 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-3.value = grind (k.element-value-3.is, k.deref.ensures.value) in
+    let EV : Every ck k.borrow-deref_mut.new = rw (C) (every-set k.args.conns.old i v2 k.requires.plain.1 k.start-w.ensures.plain.value) in
+    let LN = length-set k.args.conns.old i v2 in
+    let FP : ((k.args.room ≡ true) → fpm_count (map tg k.args.conns.old) < 64) → (fpm_count (map tg k.args.conns.old) ≤ 64)
+        → fpm_count (map tg k.borrow-deref_mut.new) ≤ 64 =
+      λ r h. rw (C) (fpm-start k.args.conns.old i v v2 k.args.room EL k.start-w.ensures.plain.unnamed-2 k.start-w.ensures.plain.share.0 r h) in
+    elim k.if-tag-eq9.branch [
+        inl b ↦
+          let E4 : get_elem? k.borrow-deref_mut.new i ≡ Some b.element-value-4.value = grind (b.element-value-4.is, b.deref-then-tag-eq9.ensures.value) in
+          let V : k.element-value-3.value ≡ b.element-value-4.value = grind (E3, E4) in
+          let GP = at-map k.borrow-deref_mut.new i b.element-value-4.value cm free E4 ∙ php-slot b.element-value-4.value (ap (λ y. y.tag) (sym V) ∙ b.if-tag-eq9.is) in
+          let RE = onward _ _ _ _ RW (enrolled _ i _ _ _ _ GP b.enroll.ensures.io.1) in
+          elim b.if-not-enroll.branch [
+              inl c ↦
+                let N = c.deref_mut-then-not-enroll.ensures in
+                let E5 : get_elem? k.borrow-deref_mut.new i ≡ Some c.element-value-5.value = rw (N.before) at c.element-value-5.is in
+                let C5 = sym N.after ∙ c.end-value-2 ∙ ap (λ l. set l i (record c.element-value-5.value { until = 0 })) N.before in
+                let SAME : set (map cm k.borrow-deref_mut.new) i (cm c.element-value-5.value) ≡ map cm k.borrow-deref_mut.new =
+                  ap (set (map cm k.borrow-deref_mut.new) i) (sym (at-map k.borrow-deref_mut.new i c.element-value-5.value cm free E5)) ∙ set-get_or _ i free in
+                rw (b.io-is) (record {
+                  plain = record {
+                    value = (rw (C5) (every-set _ _ _ EV (every-at _ _ _ EV E5)), rw (C5) (length-set k.borrow-deref_mut.new i _ ∙ rw (C) LN));
+                    unnamed-2 = λ r h. rw (C5) (grind (fpm-turn k.borrow-deref_mut.new i c.element-value-5.value (record c.element-value-5.value { until = 0 }) E5 (λ x. x) (grind tt), FP r h)) };
+                  io = run-who (sym (peers-set k.borrow-deref_mut.new i c.element-value-5.value (record c.element-value-5.value { until = 0 }) E5 refl) ∙ ap (map pr) (sym C5))
+                    (run-to (sym SAME ∙ sym (map-set cm k.borrow-deref_mut.new i _) ∙ ap (map cm) (sym C5)) RE) })
+            | inr c ↦ rw (b.io-is, c.end-conns) (record { plain = record { value = (EV, rw (C) LN); unnamed-2 = FP }; io = RE })
+            ]
+      | inr b ↦ rw (b.io-is, b.end-conns) (record { plain = record { value = (EV, rw (C) LN); unnamed-2 = FP }; io = RW })
+      ]
+
+pub has-app : (us : List Hup) (i : ℕ) (h : Hup) → get_elem? us i ≡ Some h → has_fd h.1.0 us ≡ true
+has-app [] i h e = absurd (grind (e))
+has-app (x ∷ us) zero h e = let E : x ≡ h = grind (e) in rw (E) (grind tt)
+has-app (x ∷ us) (suc i) h e = let R = has-app us i h e in rw (R) (grind tt)
+
+pub enlist-enroll-always {𝓁} : needs.enlist-enroll-always-goal {𝓁}
+enlist-enroll-always k = own_steps λ _ e. emore _ _ _ k.loop-i.invariant (has-app k.args.k.now.ph.0 k.loop-i.i k.element-value.value (rw (k.deref.ensures.value) at k.element-value.is)) e
+
+pub enlist-loop-i-init {𝓁} : needs.enlist-loop-i-init-goal {𝓁}
+enlist-loop-i-init k = enil
+
+pub enlist-loop-i-preserved {𝓁} : needs.enlist-loop-i-preserved-goal {𝓁}
+enlist-loop-i-preserved k = emore _ _ _ k.loop-i.invariant (has-app k.args.k.now.ph.0 k.loop-i.i k.element-value.value (rw (k.deref.ensures.value) at k.element-value.is)) k.enroll.ensures.io
+
+pub enlist-returns {𝓁} : needs.enlist-returns-goal {𝓁}
+enlist-returns k = record { plain = tt; io = k.loop-i.invariant }
+
+pub send_waiting-h2_start-w-always {𝓁} : needs.send_waiting-h2_start-w-always-goal {𝓁}
+send_waiting-h2_start-w-always k =
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    own_steps λ _ e. part-within _ k.args.i _ _ _ (at-map k.args.conns.old k.args.i k.element-value-3.value cm free EL) e
+
+pub enlisted-run : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w0 w : List Live} {p0 p : List (List ℕ)} {a b : List Exchange} {fd : Fd} {ph : Phase} {ib : List ℕ} {c : List Exchange} (i : ℕ)
+    → get_or w i free ≡ live fd ph ib → Run ch d site s ep w0 p0 a w p b → Enlisted ep (links2 ph) b c → Run ch d site s ep w0 p0 a w p c
+enlisted-run i G R enil = R
+enlisted-run i G R (emore f b2 c E H x) = onward _ _ _ _ (enlisted-run i G R E) (enlisted _ i _ f _ _ _ G H x.1)
+
+-- A slot whose requests over HTTP/2 may be at PHP.
+pub h2-slot : (k : Conn-Value) → (k.tag ≡ 4) ⊎ (k.tag ≡ 8) → (cm k ≡ live (k.fd, k.peer) (cph k) k.inbox) × (links2 (cph k) ≡ k.ph.0)
+h2-slot k q = elim q [ inl e ↦ rw (e) (refl, refl) | inr e ↦ rw (e) (refl, refl) ]
+
+pub send_waiting-h2_start-w-requires {𝓁} : needs.send_waiting-h2_start-w-requires-goal {𝓁}
+send_waiting-h2_start-w-requires k =
+    record { plain = every-at _ _ _ k.requires.plain.1 (rw (k.deref_mut.ensures.before) at k.element-value-3.is); io = tt }
+
+pub send_waiting-enlist-always {𝓁} : needs.send_waiting-enlist-always-goal {𝓁}
+send_waiting-enlist-always k =
+    let i = k.args.i in
+    let v = k.element-value-3.value in
+    let v2 = k.borrow-h2_start.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-3.is in
+    let RR = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.h2_start-w.ensures.plain.share.1 k.h2_start-w.ensures.io in
+    let E3 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-4.value = grind (k.element-value-4.is, k.deref-t.ensures.value) in
+    let E5 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-5.value = grind (k.element-value-5.is, k.deref-then-t-eq8.ensures.value) in
+    let V : k.element-value-4.value ≡ k.element-value-5.value = grind (E3, E5) in
+    let TG : (k.element-value-5.value.tag ≡ 4) ⊎ (k.element-value-5.value.tag ≡ 8) = rw (← V) (elim k.after-if-t-eq4-2.branch [ inl c ↦ inl c.if-t-eq4.is | inr c ↦ inr c.if-t-eq8.is ]) in
+    let SL = h2-slot k.element-value-5.value TG in
+    own_steps λ _ e. run-only (enlisted-run i (at-map k.borrow-deref_mut.new i k.element-value-5.value cm free E5 ∙ SL.0) RR (rw (sym SL.1) at e))
+
+pub send_waiting-rewatch-always {𝓁} : needs.send_waiting-rewatch-always-goal {𝓁}
+send_waiting-rewatch-always k =
+    let i = k.args.i in
+    let v = k.element-value-3.value in
+    let v2 = k.borrow-h2_start.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-3.is in
+    let RR : Run k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now k.args.server k.args.ep (map cm k.args.conns.old) (map pr k.args.conns.old) k.io.old (map cm k.borrow-deref_mut.new) (map pr k.borrow-deref_mut.new) k.h2_start-w.io = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.h2_start-w.ensures.plain.share.1 k.h2_start-w.ensures.io in
+    let E3 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-4.value = grind (k.element-value-4.is, k.deref-t.ensures.value) in
+    let RE : Run k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now k.args.server k.args.ep (map cm k.args.conns.old) (map pr k.args.conns.old) k.io.old (map cm k.borrow-deref_mut.new) (map pr k.borrow-deref_mut.new) k.after-if-t-eq4.io = elim k.after-if-t-eq4.branch [
+          inl b ↦
+            let E5 : get_elem? k.borrow-deref_mut.new i ≡ Some b.element-value-5.value = grind (b.element-value-5.is, b.deref-then-t-eq8.ensures.value) in
+            let V : k.element-value-4.value ≡ b.element-value-5.value = grind (E3, E5) in
+            let TG : (b.element-value-5.value.tag ≡ 4) ⊎ (b.element-value-5.value.tag ≡ 8) = rw (← V) (elim b.after-if-t-eq4-2.branch [ inl c ↦ inl c.if-t-eq4.is | inr c ↦ inr c.if-t-eq8.is ]) in
+            let SL = h2-slot b.element-value-5.value TG in
+            rw (b.io-is) (enlisted-run i (at-map k.borrow-deref_mut.new i b.element-value-5.value cm free E5 ∙ SL.0) RR (rw (sym SL.1) at b.enlist.ensures.io))
+        | inr b ↦ rw (b.io-is) RR ] in
+    own_steps λ _ e. run-only (rewatched-run RE e)
+
+pub send_waiting-returns {𝓁} : needs.send_waiting-returns-goal {𝓁}
+send_waiting-returns k =
+    let i = k.args.i in
+    let v = k.element-value-3.value in
+    let v2 = k.borrow-h2_start.new in
+    let DM = k.deref_mut.ensures in
+    let C : k.borrow-deref_mut.new ≡ set k.args.conns.old i v2 = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i v2) DM.before in
+    let EL : get_elem? k.args.conns.old i ≡ Some v = rw (DM.before) at k.element-value-3.is in
+    let RR : Run k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now k.args.server k.args.ep (map cm k.args.conns.old) (map pr k.args.conns.old) k.io.old (map cm k.borrow-deref_mut.new) (map pr k.borrow-deref_mut.new) k.h2_start-w.io = table-turn k.args.conns.old k.borrow-deref_mut.new i v v2 EL C k.h2_start-w.ensures.plain.share.1 k.h2_start-w.ensures.io in
+    let E3 : get_elem? k.borrow-deref_mut.new i ≡ Some k.element-value-4.value = grind (k.element-value-4.is, k.deref-t.ensures.value) in
+    let EV : Every ck k.borrow-deref_mut.new = rw (C) (every-set k.args.conns.old i v2 k.requires.plain.1 k.h2_start-w.ensures.plain.value) in
+    let LN : length k.borrow-deref_mut.new ≡ length k.args.conns.old = rw (C) (length-set k.args.conns.old i v2) in
+    let FP : (fpm_count (map tg k.args.conns.old) + k.args.n ≤ 64) → fpm_count (map tg k.borrow-deref_mut.new) ≤ 64 = λ h. rw (C, map-set tg k.args.conns.old i v2)
+        (grind (h, fpm-set (map tg k.args.conns.old) i (tg v2) k.args.n (rw (at-map k.args.conns.old i v tg 0 EL) (load-more v.tag v2.tag v.most v2.most k.args.n k.h2_start-w.ensures.plain.unnamed-2 k.h2_start-w.ensures.plain.share.0)))) in
+    let RE : Run k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now k.args.server k.args.ep (map cm k.args.conns.old) (map pr k.args.conns.old) k.io.old (map cm k.borrow-deref_mut.new) (map pr k.borrow-deref_mut.new) k.after-if-t-eq4.io = elim k.after-if-t-eq4.branch [
+          inl b ↦
+            let E5 : get_elem? k.borrow-deref_mut.new i ≡ Some b.element-value-5.value = grind (b.element-value-5.is, b.deref-then-t-eq8.ensures.value) in
+            let V : k.element-value-4.value ≡ b.element-value-5.value = grind (E3, E5) in
+            let TG : (b.element-value-5.value.tag ≡ 4) ⊎ (b.element-value-5.value.tag ≡ 8) = rw (← V) (elim b.after-if-t-eq4-2.branch [ inl c ↦ inl c.if-t-eq4.is | inr c ↦ inr c.if-t-eq8.is ]) in
+            let SL = h2-slot b.element-value-5.value TG in
+            rw (b.io-is) (enlisted-run i (at-map k.borrow-deref_mut.new i b.element-value-5.value cm free E5 ∙ SL.0) RR (rw (sym SL.1) at b.enlist.ensures.io))
+        | inr b ↦ rw (b.io-is) RR ] in
+    rw (k.end-conns) (record { plain = record { value = (EV, LN); unnamed-2 = FP }; io = rewatched-run RE k.rewatch.ensures.io })
+
+pub depart-send_waiting-always {𝓁} : needs.depart-send_waiting-always-goal {𝓁}
+depart-send_waiting-always k = own_steps λ _ e. run-within k.loop-i.invariant.0 e
+
+pub depart-send_off-requires {𝓁} : needs.depart-send_off-requires-goal {𝓁}
+depart-send_off-requires k = record { plain = (grind (k.loop-i-test.is, k.len.ensures.value), k.loop-i.invariant.1); io = tt }
+
+pub depart-send_off-always {𝓁} : needs.depart-send_off-always-goal {𝓁}
+depart-send_off-always k = own_steps λ _ e. run-within k.loop-i.invariant.0 e
+
+pub depart-loop-i-init {𝓁} : needs.depart-loop-i-init-goal {𝓁}
+depart-loop-i-init k = (origin, k.requires.plain, refl, λ h. h)
+
+pub depart-returns {𝓁} : needs.depart-returns-goal {𝓁}
+depart-returns k = rw (k.end-conns) (record { plain = record { value = (k.loop-i.invariant.1, k.loop-i.invariant.2); unnamed-2 = k.loop-i.invariant.3 }; io = k.loop-i.invariant.0 })
+
+pub depart-loop-i-preserved {𝓁} : needs.depart-loop-i-preserved-goal {𝓁}
+depart-loop-i-preserved k =
+    let I = k.loop-i.invariant in
+    elim k.if-park.branch [
+        inl b ↦ rw (b.conns-is, b.io-is) (elim b.after-if-late.branch [
+            inl c ↦ rw (c.conns-is, c.io-is) (run-trans I.0 c.send_off.ensures.io, c.send_off.ensures.plain.value.0, c.send_off.ensures.plain.value.1 ∙ I.2,
+              λ h. c.send_off.ensures.plain.unnamed-2 (λ r. let Z = b.links.ensures.value (grind (r, b.room.is)) in rw (sym b.as_slice.ensures.value) (grind (Z, r, b.room.is))) (I.3 h))
+          | inr c ↦ rw (c.conns-is, c.io-is) I
+          ])
+      | inr b ↦ rw (b.conns-is, b.io-is) (elim b.if-len-gt0.branch [
+            inl c ↦
+              let AT : (fpm_count (map tg k.args.conns.old) ≤ 64) → fpm_count (map tg k.loop-i.conns) + c.if-at-lt64.n ≤ 64 = λ h. elim c.if-at-lt64.branch [
+                  inl z ↦ let Q = rw (c.as_slice-then-len-gt0.ensures.value) at c.links-at.ensures.value z.if-at-lt64.is in grind (Q, z.n-is, z.if-at-lt64.is)
+                | inr z ↦ grind (I.3 h, z.n-is) ] in
+              rw (c.conns-is, c.io-is) (elim c.if-due_now.branch [
+                inl e ↦ rw (e.conns-is, e.io-is) (run-trans I.0 e.send_waiting.ensures.io, e.send_waiting.ensures.plain.value.0, e.send_waiting.ensures.plain.value.1 ∙ I.2,
+                  λ h. e.send_waiting.ensures.plain.unnamed-2 (AT h))
+              | inr e ↦ rw (e.conns-is, e.io-is) I ])
+          | inr c ↦ rw (c.conns-is, c.io-is) I ])
+      ]
+
+-- What the event loop knows of its table: how it came from the empty one, calm slots, at most 64 requests at PHP.
+abbrev pub Table : Chains → Keys → Site → ℕ → ℕ → List Conn-Value → List Exchange → Type 0
+Table ch d site s ep l now = (b0 : List Exchange) × Polling ch d site s ep b0 × Run ch d site s ep empty nobody b0 (map cm l) (map pr l) now × Every ck l × (fpm_count (map tg l) ≤ 64)
+
+pub main-welcome-always {𝓁} : needs.main-welcome-always-goal {𝓁}
+main-welcome-always k =
+    let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+    own_steps λ _ e. within-legal PO R (rw (k.as_slice-then-fresh.ensures.value, k.as_slice-then-fresh-2.ensures.value) at e)
+
+pub main-touch-requires {𝓁} : needs.main-touch-requires-goal {𝓁}
+main-touch-requires k =
+    let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+    record { plain = (rw (sym k.as_slice-else-fd-server.ensures.value) (rw k.in-Some-slot_of.is at k.slot_of.ensures).value, EV); io = tt }
+
+pub main-touch-always {𝓁} : needs.main-touch-always-goal {𝓁}
+main-touch-always k =
+    let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+    own_steps λ _ e. within-legal PO R (rw (k.as_slice-in-Some.ensures.value, k.as_slice-in-Some-2.ensures.value) at e)
+
+pub main-depart-requires {𝓁} : needs.main-depart-requires-goal {𝓁}
+main-depart-requires k =
+    let (b0, PO, R, EV, CN) : Table k.in-Some-load_certs.field-0.0 (map (vals (λ y. y.field-0)) k.in-Some-load_certs.field-0.1) k.in-Some-configure.field-0 k.server.result k.ep.result k.if-fresh.conns k.if-fresh.io = elim k.if-fresh.branch [
+        inl b ↦ let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+          let AE = b.welcome.ensures in
+          rw (b.conns-is, b.io-is) (b0, PO, run-trans R (rw (b.as_slice-then-fresh.ensures.value, b.as_slice-then-fresh-2.ensures.value) at AE.io), AE.plain.value.0, AE.plain.unnamed-2 CN)
+      | inr b ↦ rw (b.conns-is, b.io-is) k.loop-j.invariant ] in
+    record { plain = EV; io = tt }
+
+pub main-depart-always {𝓁} : needs.main-depart-always-goal {𝓁}
+main-depart-always k =
+    let (b0, PO, R, EV, CN) : Table k.in-Some-load_certs.field-0.0 (map (vals (λ y. y.field-0)) k.in-Some-load_certs.field-0.1) k.in-Some-configure.field-0 k.server.result k.ep.result k.if-fresh.conns k.if-fresh.io = elim k.if-fresh.branch [
+        inl b ↦ let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+          let AE = b.welcome.ensures in
+          rw (b.conns-is, b.io-is) (b0, PO, run-trans R (rw (b.as_slice-then-fresh.ensures.value, b.as_slice-then-fresh-2.ensures.value) at AE.io), AE.plain.value.0, AE.plain.unnamed-2 CN)
+      | inr b ↦ rw (b.conns-is, b.io-is) k.loop-j.invariant ] in
+    own_steps λ _ e. within-legal PO R (rw (k.as_slice-7.ensures.value, k.as_slice-8.ensures.value) at e)
+
+pub main-loop-i-init {𝓁} : needs.main-loop-i-init-goal {𝓁}
+main-loop-i-init k =
+    let (b0, PO, R, EV, CN) : Table k.in-Some-load_certs.field-0.0 (map (vals (λ y. y.field-0)) k.in-Some-load_certs.field-0.1) k.in-Some-configure.field-0 k.server.result k.ep.result k.if-fresh.conns k.if-fresh.io = elim k.if-fresh.branch [
+        inl b ↦ let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+          let AE = b.welcome.ensures in
+          rw (b.conns-is, b.io-is) (b0, PO, run-trans R (rw (b.as_slice-then-fresh.ensures.value, b.as_slice-then-fresh-2.ensures.value) at AE.io), AE.plain.value.0, AE.plain.unnamed-2 CN)
+      | inr b ↦ rw (b.conns-is, b.io-is) k.loop-j.invariant ] in
+    ((b0, PO, run-trans R (rw (k.as_slice-7.ensures.value, k.as_slice-8.ensures.value) at k.depart.ensures.io), k.depart.ensures.plain.value.0),
+     (λ j v h. absurd (grind (h))), k.depart.ensures.plain.unnamed-2 CN)
+
+-- The sweep, per slot: its wake turn (a paused handler goes on, D12), its epoll update, its expire turn.
+pub main-wake-w-requires {𝓁} : needs.main-wake-w-requires-goal {𝓁}
+main-wake-w-requires k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    record { plain = every-at _ _ _ EV (rw (k.deref_mut.ensures.before) at k.element-value-3.is); io = tt }
+
+pub main-wake-w-always {𝓁} : needs.main-wake-w-always-goal {𝓁}
+main-wake-w-always k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value-3.is in
+    let G = at-map k.loop-i.conns k.loop-i.i k.element-value-3.value cm free EL in
+    own_steps λ _ e. within-legal PO R
+      (part-within _ k.loop-i.i _ _ _ G (rw (k.as_slice-9.ensures.value, k.as_slice-10.ensures.value) at e))
+
+pub main-rewatch-always {𝓁} : needs.main-rewatch-always-goal {𝓁}
+main-rewatch-always k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let DM = k.deref_mut.ensures in
+    let i = k.loop-i.i in
+    let C = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i k.borrow-wake.new) DM.before in
+    let EL = rw (DM.before) at k.element-value-3.is in
+    let G = at-map k.loop-i.conns i k.element-value-3.value cm free EL in
+    let T = rw (k.as_slice-9.ensures.value, k.as_slice-10.ensures.value) at k.wake-w.ensures.io in
+    let EQ = sym (map-set cm k.loop-i.conns i k.borrow-wake.new) ∙ ap (map cm) (sym C) in
+    let RR = run-to EQ (run-trans R (turn-run _ i _ _ _ _ G T)) in
+    own_steps λ _ e. within-legal PO (rewatched-run RR e) (_, _, _, origin, inl refl)
+
+pub main-expire-requires {𝓁} : needs.main-expire-requires-goal {𝓁}
+main-expire-requires k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let DM = k.deref_mut.ensures in
+    let i = k.loop-i.i in
+    let C = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i k.borrow-wake.new) DM.before in
+    let EL = rw (DM.before) at k.element-value-3.is in
+    let G = at-map k.loop-i.conns i k.element-value-3.value cm free EL in
+    let T = rw (k.as_slice-9.ensures.value, k.as_slice-10.ensures.value) at k.wake-w.ensures.io in
+    let EQ = sym (map-set cm k.loop-i.conns i k.borrow-wake.new) ∙ ap (map cm) (sym C) in
+    let RR = run-to EQ (run-trans R (turn-run _ i _ _ _ _ G T)) in
+    let RW = rewatched-run RR k.rewatch.ensures.io in
+    let L : i < length k.loop-i.conns = grind (k.loop-i-test.is, k.len-4.ensures.value) in
+    let DM3 = k.deref_mut-2.ensures in
+    let EL4 = rw (DM3.before) at k.element-value-5.is in
+    let V : Some k.borrow-wake.new ≡ Some k.element-value-5.value = sym (get-set-same k.loop-i.conns i k.borrow-wake.new L) ∙ rw (C) at EL4 in
+    let V4 : k.borrow-wake.new ≡ k.element-value-5.value = grind (V) in
+    record { plain = rw (sym V4) k.wake-w.ensures.plain.value; io = tt }
+
+pub main-expire-always {𝓁} : needs.main-expire-always-goal {𝓁}
+main-expire-always k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let DM = k.deref_mut.ensures in
+    let i = k.loop-i.i in
+    let C = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i k.borrow-wake.new) DM.before in
+    let EL = rw (DM.before) at k.element-value-3.is in
+    let G = at-map k.loop-i.conns i k.element-value-3.value cm free EL in
+    let T = rw (k.as_slice-9.ensures.value, k.as_slice-10.ensures.value) at k.wake-w.ensures.io in
+    let EQ = sym (map-set cm k.loop-i.conns i k.borrow-wake.new) ∙ ap (map cm) (sym C) in
+    let RR = run-to EQ (run-trans R (turn-run _ i _ _ _ _ G T)) in
+    let RW = rewatched-run RR k.rewatch.ensures.io in
+    let L : i < length k.loop-i.conns = grind (k.loop-i-test.is, k.len-4.ensures.value) in
+    let DM3 = k.deref_mut-2.ensures in
+    let EL4 = rw (DM3.before) at k.element-value-5.is in
+    let V : Some k.borrow-wake.new ≡ Some k.element-value-5.value = sym (get-set-same k.loop-i.conns i k.borrow-wake.new L) ∙ rw (C) at EL4 in
+    let V4 : k.borrow-wake.new ≡ k.element-value-5.value = grind (V) in
+    let G2 = at-map k.borrow-deref_mut.new i k.element-value-5.value cm free EL4 in
+    own_steps λ _ e. within-legal PO RW
+      (part-within _ i _ _ _ G2 (rw (k.as_slice-11.ensures.value, k.as_slice-12.ensures.value) at e))
+
+pub main-loop-i-preserved {𝓁} : needs.main-loop-i-preserved-goal {𝓁}
+main-loop-i-preserved k =
+    let (b0, PO, R, EV) = k.loop-i.invariant.0 in
+    let DM = k.deref_mut.ensures in
+    let i = k.loop-i.i in
+    let C = sym DM.after ∙ k.end-value ∙ ap (λ l. set l i k.borrow-wake.new) DM.before in
+    let EL = rw (DM.before) at k.element-value-3.is in
+    let G = at-map k.loop-i.conns i k.element-value-3.value cm free EL in
+    let T = rw (k.as_slice-9.ensures.value, k.as_slice-10.ensures.value) at k.wake-w.ensures.io in
+    let EQ = sym (map-set cm k.loop-i.conns i k.borrow-wake.new) ∙ ap (map cm) (sym C) in
+    let RR = run-to EQ (run-trans R (turn-run _ i _ _ _ _ G T)) in
+    let RW = rewatched-run RR k.rewatch.ensures.io in
+    let L : i < length k.loop-i.conns = grind (k.loop-i-test.is, k.len-4.ensures.value) in
+    let DM3 = k.deref_mut-2.ensures in
+    let EL4 = rw (DM3.before) at k.element-value-5.is in
+    let V : Some k.borrow-wake.new ≡ Some k.element-value-5.value = sym (get-set-same k.loop-i.conns i k.borrow-wake.new L) ∙ rw (C) at EL4 in
+    let V4 : k.borrow-wake.new ≡ k.element-value-5.value = grind (V) in
+    let G2 = at-map k.borrow-deref_mut.new i k.element-value-5.value cm free EL4 in
+    let C2 = sym DM3.after ∙ k.end-value-2 ∙ ap (λ l. set l i k.borrow-expire.new) DM3.before in
+    let T2 = rw (k.as_slice-11.ensures.value, k.as_slice-12.ensures.value) at k.expire.ensures.io in
+    let RR2 = run-trans RW (turn-run _ i _ _ _ _ G2 T2) in
+    let EQ2 = sym (map-set cm k.borrow-deref_mut.new i k.borrow-expire.new) ∙ ap (map cm) (sym C2) in
+    let X = k.expire.ensures.plain.unnamed-2 in
+    let EV1 = every-set _ _ _ EV k.wake-w.ensures.plain.value in
+    let SW = rw (sym C) at (swept-set-at k.loop-i.conns i _ k.borrow-wake.new k.loop-i.invariant.1) in
+    let LL : i < length k.borrow-deref_mut.new = rw (C, length-set k.loop-i.conns i k.borrow-wake.new) L in
+    let P1 : map pr k.borrow-deref_mut.new ≡ map pr k.loop-i.conns =
+      ap (map pr) C ∙ peers-set k.loop-i.conns i k.element-value-3.value k.borrow-wake.new EL k.wake-w.ensures.plain.share.1 in
+    let P2 : map pr k.borrow-deref_mut-2.new ≡ map pr k.borrow-deref_mut.new =
+      ap (map pr) C2 ∙ peers-set k.borrow-deref_mut.new i k.element-value-5.value k.borrow-expire.new EL4 k.expire.ensures.plain.share.1 in
+    ((b0, PO, run-who (sym (P2 ∙ P1)) (run-to EQ2 RR2), rw (C2, C) (every-set _ _ _ EV1 k.expire.ensures.plain.value)),
+     rw (C2) (swept-step k.borrow-deref_mut.new i _ _ k.element-value-5.value k.borrow-expire.new (grind (k.i.is)) SW LL EL4 X.0 X.1),
+     rw (C2) (grind (fpm-turn k.borrow-deref_mut.new i k.element-value-5.value k.borrow-expire.new EL4 k.expire.ensures.plain.unnamed-3 k.expire.ensures.plain.share.0,
+       rw (sym C) at (fpm-turn k.loop-i.conns i k.element-value-3.value k.borrow-wake.new EL k.wake-w.ensures.plain.unnamed-2 k.wake-w.ensures.plain.share.0), k.loop-i.invariant.2)))
+
+pub main-swept-requires {𝓁} : needs.main-swept-requires-goal {𝓁}
+main-swept-requires k =
+    rw (k.as_slice-13.ensures.value) (swept-every k.loop-i.conns k.loop-i.i _ k.loop-i.invariant.1
+      (grind (k.loop-i-test.is, k.len-4.ensures.value)))
+
+pub main-loop-j-preserved {𝓁} : needs.main-loop-j-preserved-goal {𝓁}
+main-loop-j-preserved k =
+    let (b0, PO, R, EV, CN) = k.loop-j.invariant in
+    elim k.if-fd-server.branch [
+        inl b ↦
+          rw (b.conns-is, b.io-is) (b0, PO, R, EV, CN)
+      | inr b ↦
+          elim b.match-slot_of.branch [
+              inl c ↦ rw (b.conns-is, b.io-is, c.conns-is, c.io-is) (b0, PO, R, EV, CN)
+            | inr c ↦
+                let TE = c.touch.ensures in
+                rw (b.conns-is, b.io-is, c.conns-is, c.io-is) (b0, PO,
+                  run-trans R (rw (c.as_slice-in-Some.ensures.value, c.as_slice-in-Some-2.ensures.value) at TE.io), TE.plain.value.0, TE.plain.unnamed-2 CN)
+            ]
+      ]

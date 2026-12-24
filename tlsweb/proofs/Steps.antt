@@ -1,0 +1,196 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+-- Chaining the moves of one connection (Seg), and where a connection may end (Shut).
+-- Proves: moves put one after the other are again a run of the state machine; the handshake stages may end
+--   anywhere, a request stage only after close_notify.
+-- Assumes nothing: it is about the definitions of specs/Lib.antt alone.
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, pos
+from Prim.Native.Nat use ◌^◌, suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, Bool, ◌⊎◌
+from Rattle.tls.specs use ap_alert_t as ap_alert
+from Rattle.tlsweb.specs use Fd
+from Rattle.tlsweb.specs use Site
+from Rattle.tlsweb.specs use Chains, Keys
+from Rattle.tlsweb.specs use again, quiet, stage_of
+from std.Path use sym, ◌∙◌, ap
+from RattleIntegers.Integer use ℤ, ◌≤ℤ◌
+from Rattle.tlsweb.specs use hello, fin, req, rep, bye
+from Rattle.std.specs.System.Linux use Appends, Gave, request as syscall
+from Rattle.std.specs.System.Io use Exchange, WritesOn, GivesUp, no_write_yet, one_more_write
+from Rattle.tlsweb.specs use left, Seg, stay, step, Move, Phase, Stage, Stopped, Fill, Filling, idle, grow, Src
+from Rattle.tlsweb.specs use seq_cap, fresh, reading, writing, more, sent, random
+from Rattle.tlsweb.specs use at_php, Up, Ph
+from Rattle.tlsweb.specs use sink, sinknotify, Bs
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, ◌-◌, ◌+◌
+from Rattle.tlsweb.specs use hangup, gone, notify, Shut, closable, bare, keyless, wquiet
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.h2.specs.Serve use C
+
+-- ---- Chaining steps ----
+
+pub seg-trans : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {p : Phase} {i : List ℕ} {b : List Exchange} {p1 : Phase} {i1 : List ℕ} {c : List Exchange} {p2 : Phase} {i2 : List ℕ}
+    → Seg ch d site fd a p i b p1 i1 → Seg ch d site fd b p1 i1 c p2 i2 → Seg ch d site fd a p i c p2 i2
+seg-trans s stay = s
+seg-trans s (step b2 c2 q1 q2 j1 j2 t m) = step b2 c2 q1 q2 j1 j2 (seg-trans s t) m
+
+pub stopped-trans : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a b now : List Exchange} {p p1 : Phase} {i i1 : List ℕ}
+    → Seg ch d site fd a p i b p1 i1 → Stopped ch d site fd b p1 i1 now → Stopped ch d site fd a p i now
+stopped-trans s t = elim t [
+    inl x ↦ inl (x.0, x.1, seg-trans s x.2)
+  | inr y ↦ elim y [
+        inl x ↦ inr (inl (x.0, x.1, x.2, seg-trans s x.3, x.4))
+      | inr x ↦ inr (inr (x.0, x.1, x.2, seg-trans s x.3, x.4))
+      ]
+  ]
+
+pub at-seg : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a b : List Exchange} {p p1 : Phase} {i i1 : List ℕ}
+    → Seg ch d site fd a p i b p1 i1 → Stopped ch d site fd a p i b
+at-seg s = inl (_, _, s)
+
+pub one : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a b : List Exchange} {p p1 : Phase} {i i1 : List ℕ}
+    → Seg ch d site fd a p i a p i → Move ch d site fd a p i b p1 i1 → Seg ch d site fd a p i b p1 i1
+one s m = step _ _ _ _ _ _ s m
+
+pub then : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a b : List Exchange} {p0 p p1 : Phase} {i0 i i1 : List ℕ}
+    → Seg ch d site fd x p0 i0 a p i → Move ch d site fd a p i b p1 i1 → Seg ch d site fd x p0 i0 b p1 i1
+then s m = step _ _ _ _ _ _ s m
+
+-- Reading records.
+pub fill-seg : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {a : List Exchange} {ib0 : List ℕ} {b : List Exchange} {ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading st) ib0 → Fill fd.0 a ib0 b ib → Seg ch d site fd x p0 i0 b (reading st) ib
+fill-seg s idle = s
+fill-seg {st = st} s (grow prev next ib f nr ok r c) = step prev next (reading st) (reading st) ib _ (fill-seg s f) (more prev next st ib nr ok r c)
+fill-seg {st = st} s (quiet prev next ib f nr ok r c) = step prev next (reading st) (reading st) ib _ (fill-seg s f) (again prev next st ib nr ok r c)
+fill-seg {st = st} s (gone prev next ib f nr ok r c) = step prev next (reading st) (reading st) ib _ (fill-seg s f) (hangup prev next st ib nr ok r c)
+
+pub fill-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 ib0 : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading st) ib0 → Filling fd.0 a ib0 now → Stopped ch d site fd x p0 i0 now
+fill-stopped s f = elim f [
+    inl y ↦ inl (_, y.0, fill-seg s y.1)
+  | inr y ↦ inr (inl (y.0, _, y.1, fill-seg s y.2, (y.3, y.4, y.5)))
+  ]
+
+-- Writing.
+pub writes-seg : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {ib : List ℕ} {a : List Exchange} {bytes : List ℕ} {b : List Exchange} {left : List ℕ}
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → WritesOn fd.0 bytes a b left → Seg ch d site fd x p0 i0 b (writing st left) ib
+writes-seg s no_write_yet = s
+writes-seg {st = st} {ib = ib} s (one_more_write mid after left w it) =
+    step mid after (writing st left) _ ib ib (writes-seg s w) (sent mid after st left ib it)
+
+pub writes-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → (left : List ℕ) × WritesOn fd.0 bytes a now left → Stopped ch d site fd x p0 i0 now
+writes-stopped s w = inl (_, _, writes-seg s w.1)
+
+pub gives-up : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes ib : List ℕ} {e : ℕ}
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → GivesUp fd.0 bytes a now e → Stopped ch d site fd x p0 i0 now
+gives-up {st = st} {ib = ib} s g = inl (_, _, step _ _ _ _ ib ib (writes-seg s g.2) (sent _ _ st g.1 ib g.3))
+
+-- ---- Where a connection may end (Shut) ----
+
+pub shut-trans : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 p : Phase} {i0 i : List ℕ}
+    → Seg ch d site fd x p0 i0 a p i → Shut ch d site fd a p i now → Shut ch d site fd x p0 i0 now
+shut-trans s t = elim t [
+    inl y ↦ inl (y.0, y.1, seg-trans s y.2, y.3)
+  | inr y ↦ elim y [
+        inl z ↦ inr (inl (z.0, z.1, z.2, seg-trans s z.3, z.4, z.5))
+      | inr z ↦ inr (inr (z.0, z.1, z.2, z.3, seg-trans s z.4, z.5, z.6, z.7))
+      ]
+  ]
+
+pub shut-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a now : List Exchange} {p : Phase} {i : List ℕ}
+    → Shut ch d site fd a p i now → Stopped ch d site fd a p i now
+shut-stopped t = elim t [
+    inl y ↦ inl (y.0, y.1, y.2)
+  | inr y ↦ elim y [
+        inl z ↦ inr (inl (z.0, z.1, z.2, z.3, z.4))
+      | inr z ↦ inr (inl (z.0, writing z.1 z.2, z.3, z.4, z.5))
+      ]
+  ]
+
+-- A write that took nothing ends a connection.
+pub gives-up-shut : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes ib : List ℕ} {e : ℕ} → at_php st ≡ false
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → GivesUp fd.0 bytes a now e → Shut ch d site fd x p0 i0 now
+gives-up-shut P s g = inr (inr (g.0, _, g.1, _, writes-seg s g.2, g.3, g.4, P))
+
+pub gives-up-shut-eq : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes bytes2 ib : List ℕ} {e : ℕ} → at_php st ≡ false
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → GivesUp fd.0 bytes2 a now e → Shut ch d site fd x p0 i0 now
+gives-up-shut-eq P s q g = gives-up-shut P s (rw q at g)
+
+pub bye-closable : (left : List ℕ) → left ≡ [] → closable (writing bye left) ≡ true
+unfolding closable wquiet
+bye-closable left e = rw (e) refl
+
+pub hello-closable : (rr : List ℕ) → closable (reading (hello rr)) ≡ true
+unfolding closable keyless
+hello-closable rr = refl
+
+pub fin-closable : (rr rec t4 : List ℕ) (x : Bool) → closable (reading (fin rr rec t4 x)) ≡ true
+unfolding closable keyless
+fin-closable rr rec t4 x = refl
+
+pub cap-closable : (rec c s : List ℕ) (cs ss : ℕ) (rest : List ℕ) (k : Bool) (pend : List ℕ) (src : Src) → seq_cap ≤ ss
+    → closable (writing (rep rec c s cs ss rest k pend src) []) ≡ true
+unfolding closable wquiet
+cap-closable rec c s cs ss rest k pend src h = grind (h)
+
+pub fresh-bare : bare fresh ≡ true
+unfolding bare
+fresh-bare = refl
+
+-- The handshake stages may end anywhere.
+pub low-closable : (t : ℕ) (x : Bool) (rr rec t4 c s : List ℕ) (cs ss : ℕ) (head pend : List ℕ) (g : C) (src : Src) (bs : Bs) (up : Up) (ph : Ph)
+    → 1 ≤ t → t ≤ 4 → ¬ (t ≡ 3) → ¬ (t ≡ 4) → closable (reading (stage_of t x rr rec t4 c s cs ss head pend g src bs up ph)) ≡ true
+unfolding closable keyless
+low-closable zero x rr rec t4 c s cs ss head pend g src bs up ph h1 h2 h3 h4 = absurd (grind (h1))
+low-closable (suc zero) x rr rec t4 c s cs ss head pend g src bs up ph h1 h2 h3 h4 = refl
+low-closable (suc (suc zero)) x rr rec t4 c s cs ss head pend g src bs up ph h1 h2 h3 h4 = refl
+low-closable (suc (suc (suc zero))) x rr rec t4 c s cs ss head pend g src bs up ph h1 h2 h3 h4 = absurd (h3 refl)
+low-closable (suc (suc (suc (suc zero)))) x rr rec t4 c s cs ss head pend g src bs up ph h1 h2 h3 h4 = absurd (h4 refl)
+low-closable (suc (suc (suc (suc (suc t))))) x rr rec t4 c s cs ss head pend g src bs up ph h1 h2 h3 h4 = absurd (grind (h2))
+
+-- close_notify from a request state.
+pub notify-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {rec c s : List ℕ} {cs ss : ℕ} {head pend ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading (req rec c s cs ss head pend)) ib → Stopped ch d site fd a (writing bye (ap_alert s ss)) [] now → Stopped ch d site fd x p0 i0 now
+notify-stopped g t = stopped-trans (then g (notify _ _ _ _ _ _ _ _ _)) t
+
+pub notify-shut : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {rec c s : List ℕ} {cs ss : ℕ} {head pend ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading (req rec c s cs ss head pend)) ib → Shut ch d site fd a (writing bye (ap_alert s ss)) [] now → Shut ch d site fd x p0 i0 now
+notify-shut g t = shut-trans (then g (notify _ _ _ _ _ _ _ _ _)) t
+
+-- close_notify from the sink (D16).
+pub sinknotify-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {rec c s : List ℕ} {cs ss : ℕ} {bs : Bs} {buf ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading (sink rec c s cs ss bs buf)) ib → Stopped ch d site fd a (writing bye (ap_alert s ss)) [] now → Stopped ch d site fd x p0 i0 now
+sinknotify-stopped g t = stopped-trans (then g (sinknotify _ _ _ _ _ _ _ _ _)) t
+
+pub sinknotify-shut : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ} {rec c s : List ℕ} {cs ss : ℕ} {bs : Bs} {buf ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading (sink rec c s cs ss bs buf)) ib → Shut ch d site fd a (writing bye (ap_alert s ss)) [] now → Shut ch d site fd x p0 i0 now
+sinknotify-shut g t = shut-trans (then g (sinknotify _ _ _ _ _ _ _ _ _)) t
+
+-- ---- first ----
+
+abbrev pub rand64 : {n : ℕ} {prev next : List Exchange} → (it : Appends (syscall "getrandom" [ n,0 ] []) prev next) → n ≡ 64
+    → Appends (syscall "getrandom" [ 64,0 ] []) prev next
+rand64 it e = record { call = it.call; is_call = (it.is_call.0 ∙ ap (λ m. syscall "getrandom" [ m,0 ] []) e, it.is_call.1); is_next = it.is_next }
+
+pub rand-seg : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a b : List Exchange} {old new : List ℕ} {res : ℤ}
+    → (it : Appends (syscall "getrandom" [ length old,0 ] []) a b) → Gave it.call [ (old, new) ] res
+    → length old ≡ 64 → res ≡ pos 64 → Seg ch d site fd a fresh [] b (reading (hello new)) []
+rand-seg {new = new} it gave L R = then stay (random _ _ new (rand64 it L) (sym gave.0 ∙ R) (gave.1.0.0 ∙ L) gave.1.0.1)
+
+pub rand-ib : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a b : List Exchange} {old new ib : List ℕ} {res : ℤ}
+    → (it : Appends (syscall "getrandom" [ length old,0 ] []) a b) → Gave it.call [ (old, new) ] res
+    → length old ≡ 64 → res ≡ pos 64 → ib ≡ [] → Seg ch d site fd a fresh [] b (reading (hello new)) ib
+rand-ib it gave L R e = rw (e) (rand-seg it gave L R)
+
+pub writes-stopped-eq : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes bytes2 ib : List ℕ}
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → (left : List ℕ) × WritesOn fd.0 bytes2 a now left → Stopped ch d site fd x p0 i0 now
+writes-stopped-eq s e w = writes-stopped s (rw e at w)
+
+pub writes-seg-eq : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x : List Exchange} {p0 : Phase} {i0 : List ℕ} {st : Stage} {ib : List ℕ} {a : List Exchange} {bytes bytes2 : List ℕ} {b : List Exchange} {left : List ℕ}
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → WritesOn fd.0 bytes2 a b left → Seg ch d site fd x p0 i0 b (writing st left) ib
+writes-seg-eq s e w = writes-seg s (rw e at w)
+
+pub gives-up-eq : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {st : Stage} {i0 bytes bytes2 ib : List ℕ} {e : ℕ}
+    → Seg ch d site fd x p0 i0 a (writing st bytes) ib → bytes2 ≡ bytes → GivesUp fd.0 bytes2 a now e → Stopped ch d site fd x p0 i0 now
+gives-up-eq s q g = gives-up s (rw q at g)

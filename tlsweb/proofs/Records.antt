@@ -1,0 +1,247 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Records ⦃this_target : ThisTarget⦄ where
+
+-- Reading: from the socket to whole TLS records (feed, absorb, grow, slurp).
+-- Proves: the bytes buffered are the bytes read, in order, and the buffer keeps its bound.
+-- Leaves to its user: opening the records.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, pos
+from native.List use take, length-append, get_or, get_elem?
+from Prim.Native.Nat use ◌^◌, suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, ◌⊎◌
+from Rattle.tlsweb.specs use quiet
+from std.Path use sym, ◌∙◌, ap
+from RattleStatements.Proofs.OwnCalls use own_steps
+from RattleIntegers.Integer use negsuc, positive_part, ℤ, ◌≤ℤ◌
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Ok, Err, Result
+from native.List use length-replicate
+from Rattle.std.specs.System.Io use StartsWith, bytes_read, decode
+from Rattle.tlsweb.specs use begun, got
+from Rattle.http.specs use rstate, chop
+from Rattle.http.specs.Php use plain
+from Rattle.std.specs.System.Io use Exchange, Reads, count_of
+from Rattle.tlsweb.specs use absorb, left, full, idle, grow
+from Rattle.tlsweb.specs use answer
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, ◌-◌, ◌+◌
+from Rattle.tlsweb.specs use gone
+from RattleGenerated.Prelude use ◌≢◌
+
+-- ---- The request head ----
+
+pub take-len : (l r : List ℕ) → take (length l) (l ++ r) ≡ l
+take-len [] r = grind
+take-len (x ∷ l) r = grind (take-len l r)
+
+pub chop-snoc : (l : List ℕ) (x : ℕ) → chop (l ++ [ x ]) ≡ l
+chop-snoc l x = grind (length-append, take-len l [ x ])
+
+pub feed-step-requires {𝓁} : needs.feed-step-requires-goal {𝓁}
+feed-step-requires k =
+    let buf : k.as_slice.result.now ≡ k.args.head.old ++ [ k.args.byte ] = k.as_slice.ensures.value ∙ k.push.ensures.value in
+    (rw (buf) (grind (length-append)), k.requires.1 ∙ ap rstate (sym (chop-snoc k.args.head.old k.args.byte) ∙ ap chop (sym buf)))
+
+-- ---- Small helpers ----
+
+item-or : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ Some v → get_or xs i 0 ≡ v
+item-or [] i v h = absurd (grind (h))
+item-or (x ∷ r) zero v h = grind (h)
+item-or (x ∷ r) (suc i) v h = grind (item-or r i v (grind (h)))
+
+past-or : (xs : List ℕ) (i : ℕ) → length xs ≤ i → get_or xs i 0 ≡ 0
+past-or [] i h = refl
+past-or (x ∷ r) zero h = absurd (grind (h))
+past-or (x ∷ r) (suc i) h = grind (past-or r i (grind (h)))
+
+pub at-returns {𝓁} : needs.at-returns-goal {𝓁}
+at-returns k = elim k.if-i-len.branch [
+    inl b ↦ grind (b.value-is, item-or k.args.v.now k.args.i b.element-v.value b.element-v.is)
+  | inr b ↦ grind (b.value-is, past-or k.args.v.now k.args.i (grind (b.if-i-len.is, k.len.ensures.value)))
+  ]
+
+-- ---- absorb ----
+
+absorb-cons : (h : List ℕ) (x : ℕ) (xs : List ℕ) → full h ≡ false → absorb h (x ∷ xs) ≡ absorb (h ++ [ x ]) xs
+unfolding absorb
+absorb-cons h x xs f = grind (f)
+
+absorb-full : (h xs : List ℕ) → full h ≡ true → absorb h xs ≡ h
+unfolding absorb
+absorb-full h [] f = refl
+absorb-full h (x ∷ xs) f = grind (f)
+
+absorb-nil : (h : List ℕ) → absorb h [] ≡ h
+unfolding absorb
+absorb-nil h = refl
+
+left-cons : (h : List ℕ) (x : ℕ) (xs : List ℕ) → full h ≡ false → left h (x ∷ xs) ≡ left (h ++ [ x ]) xs
+unfolding left
+left-cons h x xs f = grind (f)
+
+left-full : (h xs : List ℕ) → full h ≡ true → left h xs ≡ xs
+unfolding left
+left-full h [] f = refl
+left-full h (x ∷ xs) f = grind (f)
+
+left-nil : (h : List ℕ) → left h [] ≡ []
+unfolding left
+left-nil h = refl
+
+pub nil-of-len : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+nil-of-len [] h = refl
+nil-of-len (x ∷ r) h = absurd (grind (h))
+
+pub absorb-loop-rest-preserved {𝓁} : needs.absorb-loop-rest-preserved-goal {𝓁}
+absorb-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let FE = k.feed-stop.ensures.value in
+    let F0 : full k.loop-rest.head ≡ false = sym inv.2 ∙ k.if-full.is in
+    let A : absorb k.borrow-feed-in-Some.new T ≡ absorb k.args.head.old k.args.m.now =
+      rw (FE.0) (sym (absorb-cons k.loop-rest.head X T F0) ∙ rw (← REST) inv.0) in
+    let LL : left k.borrow-feed-in-Some.new T ≡ left k.args.head.old k.args.m.now =
+      rw (FE.0) (sym (left-cons k.loop-rest.head X T F0) ∙ rw (← REST) inv.3) in
+    let F : k.after-if-stop.value ≡ full k.borrow-feed-in-Some.new = elim k.after-if-stop.branch [
+        inl b ↦ elim b.after-if-stop-in-Some.branch [
+            inl c ↦ grind (b.value-is, c.if-stop.is, FE.3)
+          | inr c ↦ grind (b.value-is, c.if-len-ge24576.is, c.len.ensures.value)
+          ]
+      | inr b ↦ grind (b.value-is, b.if-stop.is, FE.3, b.if-len-ge24576.is, b.len.ensures.value)
+      ] in
+    (A, FE.2, F, LL)
+
+pub absorb-returns {𝓁} : needs.absorb-returns-goal {𝓁}
+absorb-returns k =
+    let inv = k.loop-rest.invariant in
+    let H : k.loop-rest.head ≡ absorb k.args.head.old k.args.m.now = elim k.after-loop-rest.branch [
+        inl b ↦ sym (absorb-full k.loop-rest.head k.loop-rest.rest.now (sym inv.2 ∙ b.if-full.is)) ∙ inv.0
+      | inr b ↦
+          let E : k.loop-rest.rest.now ≡ [] = nil-of-len _ (grind (k.split_first.ensures.value, b.in-None.is)) in
+          sym (absorb-nil k.loop-rest.head) ∙ rw (← E) inv.0
+      ] in
+    let L : k.loop-rest.rest.now ≡ left k.args.head.old k.args.m.now = elim k.after-loop-rest.branch [
+        inl b ↦ sym (left-full k.loop-rest.head k.loop-rest.rest.now (sym inv.2 ∙ b.if-full.is)) ∙ inv.3
+      | inr b ↦
+          let E : k.loop-rest.rest.now ≡ [] = nil-of-len _ (grind (k.split_first.ensures.value, b.in-None.is)) in
+          E ∙ sym (left-nil k.loop-rest.head) ∙ rw (← E) inv.3
+      ] in
+    (k.end-head ∙ H, rw (k.end-head, k.end-state) inv.1, rw (k.end-head) inv.2, k.copy.ensures.value ∙ L)
+
+-- ---- Reads ----
+
+abbrev failure : ℕ → Result ℕ io-Errno
+failure m = Err (record { field-0 = m })
+
+pub positive : (z : ℤ) (n : ℕ) → decode Ok failure z ≡ Ok n → z ≡ pos n
+positive (pos k) n h = grind
+positive (negsuc _) _ h = absurd (grind)
+
+pub nonneg : (z : ℤ) → pos 0 ≤ℤ z → z ≡ pos (positive_part z)
+nonneg (pos k) h = refl
+nonneg (negsuc n) h = absurd omega
+
+pub got-bytes : {f size : ℕ} {prev next : List Exchange} {buf : List ℕ} (r : Reads f size prev next) → StartsWith buf r.call
+    → (n : ℕ) → r.call.result ≡ pos n → (count_of r.call ≡ n) × (bytes_read r.call ≡ take n buf)
+got-bytes r start n is =
+    let count : count_of r.call ≡ n = ap (λ (z : ℤ). count_of (record r.call { result = z })) is in
+    (count, grind (start, count))
+
+-- The same read, its size named otherwise; the call is the same term.
+abbrev pub resize : {f m n : ℕ} {prev next : List Exchange} → (r : Reads f m prev next) → m ≡ n → Reads f n prev next
+resize {f} r e = record { call = r.call; is_next = r.is_next; name = r.name; arguments = r.arguments ∙ ap (λ x. f ∷ x ∷ []) e;
+    not_empty = rw (← e) r.not_empty; at_most = rw (← e) r.at_most; has_bytes = r.has_bytes }
+
+pub eagain : (z : ℤ) (e : io-Errno) → decode Ok failure z ≡ Err e → e.field-0 ≡ 11 → z ≡ negsuc 10
+eagain (pos k) e h q = absurd (grind (h))
+eagain (negsuc n) e h q = grind (h, q)
+
+-- ---- grow ----
+
+pub grow-read-always {𝓁} : needs.grow-read-always-goal {𝓁}
+grow-read-always k = own_steps λ _ e. inr (k.io.old, k.args.inbox.old, idle, k.requires.plain.0, k.requires.plain.1, resize e (length-replicate 4096 0))
+
+pub zcount : (z : ℤ) (e : io-Errno) → decode Ok failure z ≡ Err e → elim z [ pos count ↦ count | _ ↦ 0 ] ≡ 0
+zcount (pos k) e h = absurd (grind (h))
+zcount (negsuc n) e h = refl
+
+pub grow-returns-then-k-eq0 {𝓁} : needs.grow-returns-then-k-eq0-goal {𝓁}
+grow-returns-then-k-eq0 k =
+    let (r, start, answer) = k.read.ensures.io in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let gb = got-bytes r start _ is in
+    record { plain = k.end-inbox;
+      io = rw (k.end-inbox) (gone _ _ _ idle k.requires.plain.0 k.requires.plain.1 (resize r (length-replicate 4096 0)) (gb.0 ∙ k.if-k-eq0.is)) }
+
+pub grow-returns {𝓁} : needs.grow-returns-goal {𝓁}
+grow-returns k =
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.args.fd 4096 k.io.old k.read.io = resize r (length-replicate 4096 0) in
+    elim k.match-read.branch [
+        inl b ↦ elim b.if-e-eq11.branch [
+            inl c ↦ rw (b.value-is ∙ c.value-is) (record { plain = λ _. b.end-inbox; io = rw (b.end-inbox)
+                (quiet _ _ _ idle k.requires.plain.0 k.requires.plain.1 r4 (eagain _ _ (sym answer ∙ b.in-Err.is) c.if-e-eq11.is)) })
+          | inr c ↦ rw (b.value-is ∙ c.value-is) (record { plain = b.end-inbox; io = rw (b.end-inbox)
+                (gone _ _ _ idle k.requires.plain.0 k.requires.plain.1 r4 (zcount r.call.result _ (sym answer ∙ b.in-Err.is))) })
+          ]
+      | inr b ↦
+          let is = positive _ _ (sym answer ∙ b.in-Ok.is) in
+          let gb = got-bytes r start _ is in
+          let NEW : k.args.inbox.new ≡ k.args.inbox.old ++ bytes_read r.call =
+            grind (b.extend_from_copies.ensures.value, b.split_at.ensures.front, b.as_slice.ensures.value, gb.1) in
+          rw (b.value-is) (record { plain = λ h. absurd (grind (h)); io = rw (NEW) (grow _ _ _ idle k.requires.plain.0 k.requires.plain.1 r4 (grind (gb.0, b.if-k-eq0.is))) })
+      ]
+
+-- ---- slurp ----
+
+pub slurp-loop-out-init {𝓁} : needs.slurp-loop-out-init-goal {𝓁}
+slurp-loop-out-init k =
+    let (it, gave) = k.openat-raw.ensures.io in
+    let P : it.call.result ≡ pos k.f.result = sym gave.0 ∙ nonneg _ k.if-raw-lt0.is ∙ ap pos (sym k.f.is) in
+    (k.openat-raw.io, (it, P), rw (k.new-out.ensures.value) begun, length-replicate 4096 0)
+
+pub slurp-loop-out-preserved {𝓁} : needs.slurp-loop-out-preserved-goal {𝓁}
+slurp-loop-out-preserved k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let gb = got-bytes r start _ is in
+    let NEW : k.borrow-extend_from_copies.new ≡ k.loop-out.out ++ bytes_read r.call =
+      grind (k.extend_from_copies.ensures.value, k.split_at.ensures.front, k.as_slice.ensures.value, gb.1) in
+    (inv.0, inv.1,
+      rw (NEW) (got _ _ _ inv.2 (grind (k.len.ensures.value, k.loop-out-test.is)) r4 (grind (gb.0, k.if-n-eq0.is))),
+      grind (k.read.ensures.plain.same_length, inv.3))
+
+pub slurp-close-always {𝓁} : needs.slurp-close-always-goal {𝓁}
+slurp-close-always k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    own_steps λ _ e. inr (inr (k.f.result, inv.0, k.loop-out.io, k.read.io, k.loop-out.out, inv.1, inv.2, r4, is ∙ ap pos k.if-n-eq0.is, e))
+
+pub slurp-returns-then-n-eq0 {𝓁} : needs.slurp-returns-then-n-eq0-goal {𝓁}
+slurp-returns-then-n-eq0 k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let (c, gave) = k.close.ensures.io in
+    record { plain = tt; io = (k.f.result, inv.0, k.loop-out.io, k.read.io, inv.1, inv.2, r4, is ∙ ap pos k.if-n-eq0.is, c, sym gave.0 ∙ k.if-close-ne0.is) }
+
+-- ---- next_record ----
+
+pub slurp-returns-then-close-ne0 {𝓁} : needs.slurp-returns-then-close-ne0-goal {𝓁}
+slurp-returns-then-close-ne0 k =
+    let inv = k.loop-out.invariant in
+    let (r, start, answer) = k.read.ensures.io in
+    let r4 : Reads k.f.result 4096 k.loop-out.io k.read.io = resize r inv.3 in
+    let is = positive _ _ (sym answer ∙ k.in-Ok.is) in
+    let (c, gave) = k.close.ensures.io in
+    record { plain = tt; io = (λ h. absurd (grind (h, k.end-gone)),
+      inr (inr (k.f.result, inv.0, k.loop-out.io, k.read.io, k.loop-out.out, inv.1, inv.2, r4, is ∙ ap pos k.if-n-eq0.is, c))) }
+
+pub slurp-openat-raw-requires {𝓁} : needs.slurp-openat-raw-requires-goal {𝓁}
+slurp-openat-raw-requires k = record { plain = record { string_2 = k.requires.plain; may_pass = refl }; io = tt }

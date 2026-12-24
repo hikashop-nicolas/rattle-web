@@ -1,0 +1,524 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Config ⦃this_target : ThisTarget⦄ where
+
+-- Starting up: the clock, /config/rattle.conf, the folders and the certificates.
+-- Proves: the running server's sites are those of the file, no name is given twice (configured-unique), and a
+--   name gets the certificate of its own site (boot-cix).
+-- Leaves to the operator: that the files say what is wanted.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, None, Option
+from native.List use take, drop, get_or, get_elem?
+from Prim.Native.Nat use ◌^◌, suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, Bool, ◌⊎◌
+from Rattle.tls.specs use pem_der, p256_key
+from Rattle.tlsweb.specs use Boot, Site
+from Rattle.tlsweb.specs use Chains, Keys, CLoad, all_certs, cix, cix0, sni_rec, cnone, cdflt, cfile
+from Rattle.http.specs.Site use Hs, Ht, hs_ok, cert_file, site_ix, hfind
+from Rattle.http.specs use trim_dot
+from Rattle.tlsweb.specs use map
+from std.Path use sym, ◌∙◌, ap, subst
+from RattleStatements.Proofs.OwnCalls use own_steps
+from RattleIntegers.Integer use positive_part, ◌≤ℤ◌
+from native.List use replicate
+from Rattle.tlsweb.specs use got, vals
+from Rattle.http.specs use secs_of
+from Rattle.tlsweb.specs use zeros16, clock_bytes, RootOpen, Configured, root_msg, lnone, lmore, HOpen, hnone, hmore, conf_good, ht_names, pconf, p_msg, rcheck
+from Rattle.http.specs.Site use nd_names, all_names
+from Rattle.http.specs.Php use plain
+from Rattle.http.specs.Site use locs_ok, psplit, Lc
+from std.List use append-nil, append_assoc
+from Rattle.http.specs.Site use conf, conf_msg, path_ok
+from Rattle.std.specs.Lemmas.Io use take-drop
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.tlsweb.specs use stay
+from Rattle.tlsweb.specs use snames
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, ◌-◌, ◌+◌
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.h2.specs.Serve use C
+from Rattle.tlsweb.crate.proofs.Handshake use length-vals
+from Rattle.tlsweb.crate.proofs.Steps use hello-closable
+from Rattle.tlsweb.crate.proofs.Table use atleast3, boot-of, booted-mk, configured-certs, hone-same, lg-cfail, lg-cload, lg-conf, one-elem, tag-1
+
+-- ---- The clock ----
+
+-- The clock buffer starts as 16 zeros: afterwards it is what the call gave, over zeros.
+pub tick-io-returns {𝓁} : needs.tick-io-returns-goal {𝓁}
+unfolding native.List.replicate
+tick-io-returns k =
+    let (it, gave) = k.clock_gettime.ensures.io in
+    let got = get_or it.call.received 0 [] in
+    let tk : take (length got) k.borrow-clock_gettime.new ≡ got = gave.1.0.1 in
+    let dr : drop (length got) k.borrow-clock_gettime.new ≡ drop (length got) zeros16 = gave.1.1.0 in
+    let nb : k.borrow-clock_gettime.new ≡ clock_bytes it.call =
+      sym (take-drop (length got) k.borrow-clock_gettime.new) ∙ rw (tk, dr) refl in
+    record { plain = tt; io = (it, k.secs_of.ensures.value ∙ ap secs_of nb) }
+
+-- ---- open_locs: the locations' folders ----
+
+nil-of-lc : (xs : List Lc) → length xs ≡ 0 → xs ≡ []
+nil-of-lc [] h = refl
+nil-of-lc (x ∷ r) h = absurd (grind (h))
+
+pub open_locs-loop-rest-init {𝓁} : needs.open_locs-loop-rest-init-goal {𝓁}
+open_locs-loop-rest-init k = ([], refl, rw (k.new-out.ensures.value) lnone, k.requires.plain)
+
+pub open_locs-loop-rest-preserved {𝓁} : needs.open_locs-loop-rest-preserved-goal {𝓁}
+open_locs-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let OK : locs_ok (X ∷ T) ≡ true = subst (λ r. locs_ok r ≡ true) REST inv.3 in
+    let P : k.as_slice-in-Some.result.now ≡ X.1 ++ [ 0 ] =
+      grind (k.as_slice-in-Some.ensures.value, k.cstr-p.ensures.value, k.as_slice.ensures.value) in
+    let IO = rw (P) at k.openat-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let PU : k.borrow-push.new ≡ k.loop-rest.out ++ [ (psplit X.0, positive_part k.openat-raw.result) ] =
+      grind (k.push.ensures.value, k.psplit.ensures.value, k.as_slice-in-Some-2.ensures.value) in
+    (inv.0 ++ [ X ], inv.1 ∙ rw (REST) (sym (append_assoc inv.0 [ X ] T)),
+      rw (PU) (lmore _ _ inv.0 k.loop-rest.out X (positive_part k.openat-raw.result) inv.2 IO.0 (sym IO.1.0 ∙ A3.0) A3.1),
+      grind (OK))
+
+pub open_locs-returns {𝓁} : needs.open_locs-returns-goal {𝓁}
+open_locs-returns k =
+    let inv = k.loop-rest.invariant in
+    let E : k.loop-rest.rest.now ≡ [] = nil-of-lc _ (grind (k.split_first.ensures.value, k.in-None.is)) in
+    let EQ : k.args.cs.now ≡ inv.0 = inv.1 ∙ ap (λ r. inv.0 ++ r) E ∙ append-nil inv.0 in
+    record { plain = tt; io = rw (EQ) inv.2 }
+
+-- ---- open_hosts: the host sites' folders ----
+
+nil-of-hs : (xs : List Hs) → length xs ≡ 0 → xs ≡ []
+nil-of-hs [] h = refl
+nil-of-hs (x ∷ r) h = absurd (grind (h))
+
+pub open_hosts-loop-rest-init {𝓁} : needs.open_hosts-loop-rest-init-goal {𝓁}
+open_hosts-loop-rest-init k = ([], refl, rw (k.new-out.ensures.value) hnone, k.requires.plain)
+
+-- One host site: its folders.
+pub open_host-openat-raw-requires {𝓁} : needs.open_host-openat-raw-requires-goal {𝓁}
+open_host-openat-raw-requires k =
+    let R : path_ok k.args.h.now.2.0 ≡ true = grind (k.requires.plain, k.if-not-h.is) in
+    record { plain = record { string_2 = grind (k.as_slice-3.ensures.value, k.cstr-p.ensures.string (grind (R, k.as_slice-2.ensures.value))); may_pass = refl }; io = tt }
+
+pub open_host-open_locs-2-always {𝓁} : needs.open_host-open_locs-2-always-goal {𝓁}
+open_host-open_locs-2-always k =
+    let P : k.as_slice-3.result.now ≡ k.args.h.now.2.0 ++ [ 0 ] =
+      grind (k.as_slice-3.ensures.value, k.cstr-p.ensures.value, k.as_slice-2.ensures.value) in
+    let IO = rw (P) at k.openat-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let RT : k.args.h.now.2.1 ≡ true = grind (k.if-not-h.is) in
+    let Q : k.as_slice-4.result.now ≡ k.args.h.now.2.4 = k.as_slice-4.ensures.value in
+    own_steps λ _ e. inr (inl (positive_part k.openat-raw.result, k.openat-raw.io, RT, IO.0, sym IO.1.0 ∙ A3.0, A3.1, rw (Q) at e))
+
+pub open_host-returns-in-None-2 {𝓁} : needs.open_host-returns-in-None-2-goal {𝓁}
+open_host-returns-in-None-2 k =
+    let P : k.as_slice-3.result.now ≡ k.args.h.now.2.0 ++ [ 0 ] =
+      grind (k.as_slice-3.ensures.value, k.cstr-p.ensures.value, k.as_slice-2.ensures.value) in
+    let IO = rw (P) at k.openat-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let RT : k.args.h.now.2.1 ≡ true = grind (k.if-not-h.is) in
+    let Q : k.as_slice-4.result.now ≡ k.args.h.now.2.4 = k.as_slice-4.ensures.value in
+    let LF = rw (Q) at (rw k.in-None-open_locs.is at k.open_locs-2.ensures).io in
+    let M : k.args.msg.new ≡ conf_msg 14 k.borrow-open_locs-2.new = k.end-msg ∙ k.conf_msg-msg-in-None.ensures.value in
+    record { plain = tt; io = inr (inl (positive_part k.openat-raw.result, k.borrow-open_locs-2.new, k.openat-raw.io, RT, IO.0, sym IO.1.0 ∙ A3.0, A3.1, LF, M)) }
+
+pub open_host-returns {𝓁} : needs.open_host-returns-goal {𝓁}
+open_host-returns k =
+    let P : k.as_slice-3.result.now ≡ k.args.h.now.2.0 ++ [ 0 ] =
+      grind (k.as_slice-3.ensures.value, k.cstr-p.ensures.value, k.as_slice-2.ensures.value) in
+    let IO = rw (P) at k.openat-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let RT : k.args.h.now.2.1 ≡ true = grind (k.if-not-h.is) in
+    let Q : k.as_slice-4.result.now ≡ k.args.h.now.2.4 = k.as_slice-4.ensures.value in
+    let LO = rw (Q) at (rw k.in-Some-open_locs.is at k.open_locs-2.ensures).io in
+    let NS : k.borrow-push_all.new ≡ k.args.h.now.0 = grind (k.push_all.ensures.value, k.new-ns.ensures.value, k.as_slice.ensures.value) in
+    let C2 : k.copy-2.result ≡ k.args.h.now.2.2 = k.copy-2.ensures.value ∙ k.as_slice-5.ensures.value in
+    let C3 : k.copy-3.result ≡ k.args.h.now.3 = k.copy-3.ensures.value ∙ k.as_slice-6.ensures.value in
+    record { plain = tt; io = inl (positive_part k.openat-raw.result, k.in-Some-open_locs.field-0, k.openat-raw.io, RT, IO.0, sym IO.1.0 ∙ A3.0, A3.1, LO,
+      rw (NS, C2, C3) refl) }
+
+pub open_hosts-open_host-always {𝓁} : needs.open_hosts-open_host-always-goal {𝓁}
+open_hosts-open_host-always k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let HS : k.args.hs.now ≡ inv.0 ++ (X ∷ T) = inv.1 ∙ ap (λ r. inv.0 ++ r) REST in
+    own_steps λ _ e. (inv.0, T, k.loop-rest.out, k.loop-rest.io, inv.2, inr (X, HS, e))
+
+pub open_hosts-returns-in-None {𝓁} : needs.open_hosts-returns-in-None-goal {𝓁}
+open_hosts-returns-in-None k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let HS : k.args.hs.now ≡ inv.0 ++ (X ∷ T) = inv.1 ∙ ap (λ r. inv.0 ++ r) REST in
+    let HF = (rw k.in-None-open_host.is at k.open_host.ensures).io in
+    record { plain = tt; io = (inv.0, T, k.loop-rest.out, k.loop-rest.io, X, inv.2, HS, rw (k.end-msg) HF) }
+
+pub open_hosts-loop-rest-preserved {𝓁} : needs.open_hosts-loop-rest-preserved-goal {𝓁}
+open_hosts-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let OK : hs_ok (X ∷ T) ≡ true = subst (λ r. hs_ok r ≡ true) REST inv.3 in
+    let W = (rw k.in-Some-open_host.is at k.open_host.ensures).io in
+    let PU : k.borrow-push.new ≡ k.loop-rest.out ++ [ k.in-Some-open_host.field-0 ] = grind (k.push.ensures.value) in
+    (inv.0 ++ [ X ], inv.1 ∙ rw (REST) (sym (append_assoc inv.0 [ X ] T)),
+      rw (PU) (hmore _ _ inv.0 k.loop-rest.out X k.in-Some-open_host.field-0 inv.2 W), grind (OK))
+
+pub open_hosts-returns {𝓁} : needs.open_hosts-returns-goal {𝓁}
+open_hosts-returns k =
+    let inv = k.loop-rest.invariant in
+    let E : k.loop-rest.rest.now ≡ [] = nil-of-hs _ (grind (k.split_first.ensures.value, k.in-None.is)) in
+    let EQ : k.args.hs.now ≡ inv.0 = inv.1 ∙ ap (λ r. inv.0 ++ r) E ∙ append-nil inv.0 in
+    record { plain = tt; io = rw (EQ) inv.2 }
+
+-- The started server's host names are the file's: HOpen copies them (HOSTS-PLAN.md H5).
+ht-snoc : (xs : List Ht) (x : Ht) → ht_names (xs ++ [ x ]) ≡ ht_names xs ++ x.0
+ht-snoc [] x = grind (append-nil x.0)
+ht-snoc (y ∷ ys) x = grind (ht-snoc ys x, append_assoc y.0 (ht_names ys) x.0)
+
+an-snoc : (xs : List Hs) (h : Hs) → all_names (xs ++ [ h ]) ≡ all_names xs ++ h.0
+an-snoc [] h = grind (append-nil h.0)
+an-snoc (y ∷ ys) h = grind (an-snoc ys h, append_assoc y.0 (all_names ys) h.0)
+
+pub hopen-names : {a now : List Exchange} {hs : List Hs} {ts : List Ht} → HOpen a now hs ts → ht_names ts ≡ all_names hs
+hopen-names hnone = refl
+hopen-names (hmore prev next hs ts h t o w) = grind (hopen-names o, ht-snoc ts t, an-snoc hs h, (hone-same w).0)
+
+-- Headline 1 for the running server: no name of its sites is given twice, so pick-unique applies.
+pub configured-unique : (a now : List Exchange) (site : Site) → Configured a now site → nd_names [] (snames site) ≡ true
+configured-unique a now site c = elim c [
+    inl x ↦ rw (x.1) refl
+  | inr x ↦ rw (hopen-names x.11) (grind (x.12))
+  ]
+
+-- ---- configure: the site from /config/rattle.conf ----
+
+pub configure-write-always {𝓁} : needs.configure-write-always-goal {𝓁}
+configure-write-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let NE : eqb (conf k.in-Some.field-0).1 0 ≡ false = grind (C, k.if-c-ne0.is) in
+    let M : k.as_slice-then-c-ne0.result.now ≡ conf_msg (conf k.in-Some.field-0).1 (conf k.in-Some.field-0).2 =
+      grind (C, k.as_slice-then-c-ne0.ensures.value, k.conf_msg-m.ensures.value) in
+    own_steps λ _ e. inr (inr (inl (k.slurp.io, k.as_slice-then-c-ne0.result.now, inl (k.in-Some.field-0, S, NE, M), e)))
+
+-- The PHP lines refused: their own reason on stderr (PHP-PLAN.md P4).
+pub configure-write-then-q-ne0-always {𝓁} : needs.configure-write-then-q-ne0-always-goal {𝓁}
+configure-write-then-q-ne0-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let D : k.pconf-q.result ≡ pconf k.in-Some.field-0 = grind (k.pconf-q.ensures.value, k.as_slice-2.ensures.value) in
+    let NE : eqb (pconf k.in-Some.field-0).1 0 ≡ false = grind (D, k.if-q-ne0.is) in
+    let M : k.as_slice-then-q-ne0.result.now ≡ p_msg (pconf k.in-Some.field-0).1 (pconf k.in-Some.field-0).2 =
+      grind (D, k.as_slice-then-q-ne0.ensures.value, k.p_msg-m.ensures.value) in
+    own_steps λ _ e. inr (inr (inl (k.slurp.io, k.as_slice-then-q-ne0.result.now,
+      inr (inr (inr (inr (inl (k.in-Some.field-0, S, OK, NE, M))))), e)))
+
+-- A redirect loop, or a host site with no root and no redirect of all of it (REDIRECTS-PLAN.md R6, R14).
+pub configure-write-then-z-ne0-always {𝓁} : needs.configure-write-then-z-ne0-always-goal {𝓁}
+configure-write-then-z-ne0-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let D : k.pconf-q.result ≡ pconf k.in-Some.field-0 = grind (k.pconf-q.ensures.value, k.as_slice-2.ensures.value) in
+    let OK2 : eqb (pconf k.in-Some.field-0).1 0 ≡ true = grind (D, k.if-q-ne0.is) in
+    let Z : k.rcheck-z.result ≡ rcheck (conf k.in-Some.field-0) (pconf k.in-Some.field-0) = k.rcheck-z.ensures.value ∙ rw (C, D) refl in
+    let NE : eqb (rcheck (conf k.in-Some.field-0) (pconf k.in-Some.field-0)).0 0 ≡ false = rw (sym Z) (grind only (k.if-z-ne0.is)) in
+    let M : k.as_slice-then-z-ne0.result.now ≡ p_msg (rcheck (conf k.in-Some.field-0) (pconf k.in-Some.field-0)).0 (rcheck (conf k.in-Some.field-0) (pconf k.in-Some.field-0)).1 =
+      k.as_slice-then-z-ne0.ensures.value ∙ k.p_msg-m-then-z-ne0.ensures.value ∙ rw (Z) refl in
+    own_steps λ _ e. inr (inr (inl (k.slurp.io, k.as_slice-then-z-ne0.result.now,
+      inr (inr (inr (inr (inr (k.in-Some.field-0, S, OK, OK2, NE, M))))), e)))
+
+pub configure-openat-raw-requires {𝓁} : needs.configure-openat-raw-requires-goal {𝓁}
+configure-openat-raw-requires k =
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let G : conf_good k.conf-c.result ≡ true = k.conf-c.ensures.ok (grind (k.if-c-ne0.is)) in
+    let R : path_ok k.conf-c.result.3.0 ≡ true = grind (G) in
+    record { plain = record { string_2 = grind (k.as_slice-4.ensures.value, k.cstr-p.ensures.string (grind (R, k.as_slice-3.ensures.value))); may_pass = refl }; io = tt }
+
+pub configure-write-then-raw-gt-always {𝓁} : needs.configure-write-then-raw-gt-always-goal {𝓁}
+configure-write-then-raw-gt-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let P : k.as_slice-4.result.now ≡ (conf k.in-Some.field-0).3.0 ++ [ 0 ] =
+      grind (C, k.as_slice-4.ensures.value, k.cstr-p.ensures.value, k.as_slice-3.ensures.value) in
+    let RO : RootOpen (conf k.in-Some.field-0).3.0 k.slurp.io k.openat-raw.io = rw (P) at k.openat-raw.ensures.io.0 in
+    own_steps λ _ e. inr (inr (inl (k.openat-raw.io, root_msg, inr (inl (k.in-Some.field-0, k.slurp.io, S, OK, RO, refl)), e)))
+
+pub roots_of-loop-rest-preserved {𝓁} : needs.roots_of-loop-rest-preserved-goal {𝓁}
+roots_of-loop-rest-preserved k =
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let P : k.borrow-push-in-Some.new ≡ k.loop-rest.out ++ [ X.2.0 ] =
+      grind (k.push-in-Some.ensures.value, k.copy-in-Some.ensures.value, k.as_slice-in-Some.ensures.value) in
+    rw (P) (append_assoc k.loop-rest.out [ X.2.0 ] (map (λ h. h.2.0) T)) ∙ rw (REST) at k.loop-rest.invariant
+
+pub roots_of-returns {𝓁} : needs.roots_of-returns-goal {𝓁}
+roots_of-returns k =
+    let REST : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    sym (append-nil k.loop-rest.out) ∙ rw (REST) at k.loop-rest.invariant
+
+pub configure-returns {𝓁} : needs.configure-returns-goal {𝓁}
+configure-returns k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let P : k.as_slice-4.result.now ≡ (conf k.in-Some.field-0).3.0 ++ [ 0 ] =
+      grind (C, k.as_slice-4.ensures.value, k.cstr-p.ensures.value, k.as_slice-3.ensures.value) in
+    let IO = rw (P) at k.openat-raw.ensures.io in
+    let A3 = atleast3 _ k.if-raw-lt3.is in
+    let Q : k.as_slice-5.result.now ≡ (conf k.in-Some.field-0).3.4 = grind (C, k.as_slice-5.ensures.value) in
+    let LO = rw (Q) at (rw k.in-Some-open_locs.is at k.open_locs.ensures).io in
+    let Q5 : k.as_slice-6.result.now ≡ (conf k.in-Some.field-0).4 = grind (C, k.as_slice-6.ensures.value) in
+    let HO = rw (Q5) at (rw k.in-Some-open_hosts.is at k.open_hosts.ensures).io in
+    let G : conf_good k.conf-c.result ≡ true = k.conf-c.ensures.ok (grind (k.if-c-ne0.is)) in
+    let D : k.pconf-q.result ≡ pconf k.in-Some.field-0 = grind (k.pconf-q.ensures.value, k.as_slice-2.ensures.value) in
+    let Z : k.rcheck-z.result ≡ rcheck (conf k.in-Some.field-0) (pconf k.in-Some.field-0) = k.rcheck-z.ensures.value ∙ rw (C, D) refl in
+    record { plain = tt; io = inr (k.in-Some.field-0, k.slurp.io, k.openat-raw.io, k.open_locs.io, S, OK, IO.0, sym IO.1.0 ∙ A3.0, A3.1,
+      grind (C, k.copy.ensures.value, k.as_slice-7.ensures.value), LO, HO, rw (C) at G,
+      grind (D, k.if-q-ne0.is), grind (D), rw (sym Z) (grind only (k.if-z-ne0.is))) }
+
+pub configure-write-in-None-always {𝓁} : needs.configure-write-in-None-always-goal {𝓁}
+configure-write-in-None-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let P : k.as_slice-4.result.now ≡ (conf k.in-Some.field-0).3.0 ++ [ 0 ] =
+      grind (C, k.as_slice-4.ensures.value, k.cstr-p.ensures.value, k.as_slice-3.ensures.value) in
+    let RO : RootOpen (conf k.in-Some.field-0).3.0 k.slurp.io k.openat-raw.io = rw (P) at k.openat-raw.ensures.io.0 in
+    let Q : k.as_slice-5.result.now ≡ (conf k.in-Some.field-0).3.4 = grind (C, k.as_slice-5.ensures.value) in
+    let LF = rw (Q) at (rw k.in-None-open_locs.is at k.open_locs.ensures).io in
+    let M : k.as_slice-in-None.result.now ≡ conf_msg 14 k.borrow-open_locs.new =
+      grind (k.as_slice-in-None.ensures.value, k.conf_msg-m-in-None.ensures.value) in
+    own_steps λ _ e. inr (inr (inl (k.open_locs.io, k.as_slice-in-None.result.now,
+      inr (inr (inl (k.in-Some.field-0, k.slurp.io, k.openat-raw.io, k.borrow-open_locs.new, S, OK, RO, LF, M))), e)))
+
+pub configure-open_hosts-always {𝓁} : needs.configure-open_hosts-always-goal {𝓁}
+configure-open_hosts-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let P : k.as_slice-4.result.now ≡ (conf k.in-Some.field-0).3.0 ++ [ 0 ] =
+      grind (C, k.as_slice-4.ensures.value, k.cstr-p.ensures.value, k.as_slice-3.ensures.value) in
+    let RO : RootOpen (conf k.in-Some.field-0).3.0 k.slurp.io k.openat-raw.io = rw (P) at k.openat-raw.ensures.io.0 in
+    let Q : k.as_slice-5.result.now ≡ (conf k.in-Some.field-0).3.4 = grind (C, k.as_slice-5.ensures.value) in
+    let LO = rw (Q) at (rw k.in-Some-open_locs.is at k.open_locs.ensures).io in
+    let Q5 : k.as_slice-6.result.now ≡ (conf k.in-Some.field-0).4 = grind (C, k.as_slice-6.ensures.value) in
+    own_steps λ _ e. inr (inr (inr (inr (k.in-Some.field-0, k.slurp.io, k.openat-raw.io, k.open_locs.io, k.in-Some-open_locs.field-0,
+      S, OK, RO, LO, rw (Q5) at e))))
+
+pub configure-write-in-None-2-always {𝓁} : needs.configure-write-in-None-2-always-goal {𝓁}
+configure-write-in-None-2-always k =
+    let S = (rw k.in-Some.is at k.slurp.ensures).io in
+    let C : k.conf-c.result ≡ conf k.in-Some.field-0 = grind (k.conf-c.ensures.value, k.as_slice.ensures.value) in
+    let OK : eqb (conf k.in-Some.field-0).1 0 ≡ true = grind (C, k.if-c-ne0.is) in
+    let P : k.as_slice-4.result.now ≡ (conf k.in-Some.field-0).3.0 ++ [ 0 ] =
+      grind (C, k.as_slice-4.ensures.value, k.cstr-p.ensures.value, k.as_slice-3.ensures.value) in
+    let RO : RootOpen (conf k.in-Some.field-0).3.0 k.slurp.io k.openat-raw.io = rw (P) at k.openat-raw.ensures.io.0 in
+    let Q : k.as_slice-5.result.now ≡ (conf k.in-Some.field-0).3.4 = grind (C, k.as_slice-5.ensures.value) in
+    let LO = rw (Q) at (rw k.in-Some-open_locs.is at k.open_locs.ensures).io in
+    let Q5 : k.as_slice-6.result.now ≡ (conf k.in-Some.field-0).4 = grind (C, k.as_slice-6.ensures.value) in
+    let HF = rw (Q5) at (rw k.in-None-open_hosts.is at k.open_hosts.ensures).io in
+    own_steps λ _ e. inr (inr (inl (k.open_hosts.io, k.borrow-open_hosts.new,
+      inr (inr (inr (inl (k.in-Some.field-0, k.slurp.io, k.openat-raw.io, k.open_locs.io, k.in-Some-open_locs.field-0, S, OK, RO, LO, HF)))),
+      rw (k.as_slice-in-None-2.ensures.value) at e)))
+
+pub main-configure-always {𝓁} : needs.main-configure-always-goal {𝓁}
+main-configure-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    own_steps λ _ e. lg-conf (boot-of S1 S2 P1 L1 E P2 L2 KK TK) e
+
+pub main-load_certs-requires {𝓁} : needs.main-load_certs-requires-goal {𝓁}
+main-load_certs-requires k =
+    let CF = (rw k.in-Some-configure.is at k.configure.ensures).io in
+    record { plain = (rw (k.as_slice-6.ensures.value) (rw (length-vals _ k.in-Some-with_tickets.field-0) (grind (k.len-2.ensures.value, k.if-len-lt32.is))),
+      rw (k.as_slice-4.ensures.value) (configured-certs _ _ _ CF)); io = tt }
+
+pub main-load_certs-always {𝓁} : needs.main-load_certs-always-goal {𝓁}
+main-load_certs-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    own_steps λ _ e. lg-cload B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at e)
+
+pub main-write-always {𝓁} : needs.main-write-always-goal {𝓁}
+main-write-always k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let TK = (rw k.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+    let B0 = booted-mk (boot-of S1 S2 P1 L1 E P2 L2 KK TK) (rw k.in-Some-configure.is at k.configure.ensures).io in
+    let F = (rw k.in-None-load_certs.is at k.load_certs.ensures).io in
+    own_steps λ _ e. lg-cfail B0 (rw (k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value) at F)
+      (rw (k.as_slice-in-None.ensures.value) at e)
+
+-- ---- load_certs: a pair for each host site (HOSTS-PLAN.md H10) ----
+
+pub vals-split : {A : Type 0} (f : A → ℕ) (n : ℕ) (xs : List A) → vals f (take n xs) ++ vals f (drop n xs) ≡ vals f xs
+vals-split f zero xs = refl
+vals-split f (suc n) [] = refl
+vals-split f (suc n) (x ∷ xs) = grind (vals-split f n xs)
+
+pub map-snoc : {A B : Type 0} (f : A → B) (xs : List A) (x : A) → map f (xs ++ [ x ]) ≡ map f xs ++ [ f x ]
+map-snoc f [] x = refl
+map-snoc f (y ∷ ys) x = grind (map-snoc f ys x)
+
+pub load_certs-split_at-dh-requires {𝓁} : needs.load_certs-split_at-dh-requires-goal {𝓁}
+load_certs-split_at-dh-requires k = rw (length-vals _ k.args.d0.now) at k.requires.plain.0
+
+-- The default entry's secrets are d0 again: its two halves, joined.
+pub load_certs-loop-rest-init {𝓁} : needs.load_certs-loop-rest-init-goal {𝓁}
+load_certs-loop-rest-init k =
+    let C0 : k.borrow-push.new ≡ [ k.args.chain0.now ] =
+      grind (k.push.ensures.value, k.new-chs.ensures.value, k.push_all.ensures.value, k.new-c0.ensures.value) in
+    let J : vals (λ y. y.field-0) k.join_secrets.result ≡ vals (λ y. y.field-0) k.args.d0.now =
+      grind (k.join_secrets.ensures.value, k.split_at-dh.ensures.front, k.split_at-dh.ensures.rest, vals-split (λ y. y.field-0) 32 k.args.d0.now) in
+    let K0 : map (vals (λ y. y.field-0)) k.borrow-push-2.new ≡ [ vals (λ y. y.field-0) k.args.d0.now ] =
+      grind (k.push-2.ensures.value, k.new-ks.ensures.value, J) in
+    ([], refl, rw (C0, K0) cnone, k.requires.plain.1)
+
+pub vals-drop : {A : Type 0} (f : A → ℕ) (n : ℕ) (xs : List A) → vals f (drop n xs) ≡ drop n (vals f xs)
+vals-drop f zero xs = refl
+vals-drop f (suc n) [] = refl
+vals-drop f (suc n) (x ∷ xs) = grind (vals-drop f n xs)
+
+nil-of-ht : (xs : List Ht) → length xs ≡ 0 → xs ≡ []
+nil-of-ht [] h = refl
+nil-of-ht (x ∷ r) h = absurd (grind (h))
+
+-- Each turn adds the next site's pair: the default one when the site names no folder, else its files' (H10).
+pub load_certs-loop-rest-preserved {𝓁} : needs.load_certs-loop-rest-preserved-goal {𝓁}
+load_certs-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let AC : all_certs (X ∷ T) ≡ true = subst (λ r. all_certs r ≡ true) REST inv.3 in
+    let DONE = inv.1 ∙ rw (REST) (sym (append_assoc inv.0 [ X ] T)) in
+    let TK : vals (λ y. y.field-0) k.split_at-dh.result.1.now ≡ drop 32 (vals (λ y. y.field-0) k.args.d0.now) =
+      ap (vals (λ y. y.field-0)) k.split_at-dh.ensures.rest ∙ vals-drop (λ y. y.field-0) 32 k.args.d0.now in
+    elim k.if-len-eq0.branch [
+        inl b ↦
+          let L : length X.4 ≡ 0 = grind (b.if-len-eq0.is, k.len.ensures.value) in
+          let CH : k.if-len-eq0.chs ≡ k.loop-rest.chs ++ [ k.args.chain0.now ] =
+            grind (b.chs-is, b.push-then-len-eq0.ensures.value, b.push_all-then-len-eq0.ensures.value, b.new-cd.ensures.value) in
+          let J : vals (λ y. y.field-0) b.join_secrets-then-len-eq0.result ≡ vals (λ y. y.field-0) k.args.d0.now =
+            grind (b.join_secrets-then-len-eq0.ensures.value, k.split_at-dh.ensures.front, k.split_at-dh.ensures.rest,
+              vals-split (λ y. y.field-0) 32 k.args.d0.now) in
+          let KS : map (vals (λ y. y.field-0)) k.if-len-eq0.ks ≡ map (vals (λ y. y.field-0)) k.loop-rest.ks ++ [ vals (λ y. y.field-0) k.args.d0.now ] =
+            grind (b.ks-is, b.push-then-len-eq0-2.ensures.value, map-snoc (vals (λ y. y.field-0)) k.loop-rest.ks b.join_secrets-then-len-eq0.result, J) in
+          (inv.0 ++ [ X ], DONE, rw (CH, KS, b.io-is) (cdflt _ inv.0 _ _ X inv.2 L), grind (AC))
+      | inr b ↦
+          let L : 0 < length X.4 = grind (b.if-len-eq0.is, k.len.ensures.value) in
+          let S1 = rw (b.as_slice-else-len-eq0.ensures.value, b.cert_file.ensures.value, b.as_slice.ensures.value)
+            at (rw b.in-Some-slurp.is at b.slurp.ensures).io in
+          let S2 = rw (b.as_slice-else-len-eq0-3.ensures.value, b.cert_file-else-len-eq0.ensures.value, b.as_slice-else-len-eq0-2.ensures.value)
+            at (rw b.in-Some-slurp-2.is at b.slurp-else-len-eq0.ensures).io in
+          let P1 : pem_der b.in-Some-slurp.field-0 ≡ Some b.in-Some-pem_der.field-0 =
+            grind (b.pem_der.ensures.value, b.in-Some-pem_der.is, b.as_slice-else-len-eq0-4.ensures.value) in
+          let P2 : pem_der b.in-Some-slurp-2.field-0 ≡ Some b.in-Some-pem_der-2.field-0 =
+            grind (b.pem_der-else-len-eq0.ensures.value, b.in-Some-pem_der-2.is, b.as_slice-else-len-eq0-5.ensures.value) in
+          let L1 : length b.in-Some-pem_der.field-0 ≡ 1 = grind (b.len-else-len-eq0.ensures.value, b.if-len-ne1.is) in
+          let E : get_elem? b.in-Some-pem_der.field-0 0 ≡ Some b.element-value.value = grind (b.element-value.is, b.deref.ensures.value) in
+          let L2 : 0 < length b.in-Some-pem_der-2.field-0 = grind (b.len-else-len-ne1.ensures.value, b.if-len-eq0-else-len-ne1.is) in
+          let KK : p256_key b.element-value.value ≡ Some (vals (λ x. x.field-0) b.in-Some-p256_key.field-0) =
+            grind (b.p256_key.ensures.value, b.in-Some-p256_key.is, b.as_slice-else-len-eq0-6.ensures.value) in
+          let CH : k.if-len-eq0.chs ≡ k.loop-rest.chs ++ [ b.in-Some-pem_der-2.field-0 ] = grind (b.chs-is, b.push-else-len-eq0.ensures.value) in
+          let J : vals (λ y. y.field-0) b.join_secrets-else-len-eq0.result
+              ≡ vals (λ y. y.field-0) b.in-Some-p256_key.field-0 ++ drop 32 (vals (λ y. y.field-0) k.args.d0.now) =
+            grind (b.join_secrets-else-len-eq0.ensures.value, b.as_slice-else-len-eq0-7.ensures.value, TK) in
+          let KS : map (vals (λ y. y.field-0)) k.if-len-eq0.ks ≡ map (vals (λ y. y.field-0)) k.loop-rest.ks
+              ++ [ vals (λ y. y.field-0) b.in-Some-p256_key.field-0 ++ drop 32 (vals (λ y. y.field-0) k.args.d0.now) ] =
+            grind (b.ks-is, b.push-else-len-eq0-2.ensures.value, map-snoc (vals (λ y. y.field-0)) k.loop-rest.ks b.join_secrets-else-len-eq0.result, J) in
+          (inv.0 ++ [ X ], DONE,
+            rw (CH, KS, b.io-is) (cfile _ _ _ inv.0 _ _ X _ _ _ _ _ inv.2 L S1 S2 (P1 ∙ ap Some (one-elem _ _ L1 E)) P2 L2 KK),
+            grind (AC))
+      ]
+
+pub load_certs-returns {𝓁} : needs.load_certs-returns-goal {𝓁}
+load_certs-returns k =
+    let inv = k.loop-rest.invariant in
+    let E : k.loop-rest.rest.now ≡ [] = nil-of-ht _ (grind (k.split_first.ensures.value, k.in-None.is)) in
+    let EQ : k.args.ts.now ≡ inv.0 = inv.1 ∙ ap (λ r. inv.0 ++ r) E ∙ append-nil inv.0 in
+    record { plain = tt; io = rw (EQ) inv.2 }
+
+pub hello_step-returns-in-None-2 {𝓁} : needs.hello_step-returns-in-None-2-goal {𝓁}
+hello_step-returns-in-None-2 k =
+    rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)), λ h. absurd (grind (h)), λ r t. absurd (grind (r, t, k.requires.plain)), λ r e. absurd (grind (r, e)));
+      io = rw (tag-1 k.args.k.old k.requires.plain) (inl (_, _, stay, hello-closable _)) })
+
+-- ---- Headline 3 for the running server (HOSTS-PLAN.md H11, H14) ----
+
+len-snoc : {A : Type 0} (xs : List A) (x : A) → length (xs ++ [ x ]) ≡ suc (length xs)
+len-snoc [] x = refl
+len-snoc (y ∷ ys) x = grind (len-snoc ys x)
+
+-- The loaded lists hold the default site's pair, then one pair per host site, in file order.
+pub cload-len : {ch0 : List (List ℕ)} {d0 : List ℕ} {a now : List Exchange} {ts : List Ht} {chs : Chains} {ks : Keys}
+    → CLoad ch0 d0 a now ts chs ks → (length chs ≡ suc (length ts)) × (length ks ≡ suc (length ts))
+cload-len cnone = (refl, refl)
+cload-len (cdflt now ts chs ks x c l) =
+    let r = cload-len c in
+    (len-snoc chs _ ∙ ap suc r.0 ∙ ap suc (sym (len-snoc ts x)), len-snoc ks _ ∙ ap suc r.1 ∙ ap suc (sym (len-snoc ts x)))
+cload-len (cfile prev mid now ts chs ks x kb cb k dk ch c l s1 s2 p1 p2 l2 kk) =
+    let r = cload-len c in
+    (len-snoc chs _ ∙ ap suc r.0 ∙ ap suc (sym (len-snoc ts x)), len-snoc ks _ ∙ ap suc r.1 ∙ ap suc (sym (len-snoc ts x)))
+
+hfind-le : (w : Bool) (hs : List Ht) (h : List ℕ) (k : ℕ) → hfind w hs h (suc k) ≤ k + length hs
+hfind-le w [] h k = omega
+hfind-le w (x ∷ xs) h k = grind (hfind-le w xs h (suc k))
+
+pub site_ix-le : (hs : List Ht) (h : List ℕ) → site_ix hs h ≤ length hs
+site_ix-le hs h = grind (hfind-le false hs (trim_dot h) 0, hfind-le true hs (trim_dot h) 0)
+
+cix0-le : (site : Site) (rec : List ℕ) → cix0 site rec ≤ length site.3
+cix0-le site rec = go (sni_rec rec) refl
+  where
+    go : (o : Option (List ℕ)) → sni_rec rec ≡ o → cix0 site rec ≤ length site.3
+    go None e = rw (e) omega
+    go (Some n) e = rw (e) (site_ix-le site.3 n)
+
+-- So the handshake never falls back: it takes entry cix0 of the lists, the site site_ix gives for the
+-- server_name (pick-exact, pick-wild, pick-builtin, pick-unknown), and the default site's pair without one.
+pub boot-cix : {ch : Chains} {d : Keys} {site : Site} {now : List Exchange} (rec : List ℕ)
+    → Boot ch d site now → cix ch d site rec ≡ Some (cix0 site rec)
+boot-cix {ch = ch} {d = d} {site = site} rec B =
+    let L = cload-len B.4 in
+    grind (L.0, L.1, cix0-le site rec)

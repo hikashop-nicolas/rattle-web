@@ -1,0 +1,622 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Wake ⦃this_target : ThisTarget⦄ where
+
+-- A slot's turn, and what the sweep does with a slot (wake, advance, settle, wind_up, close_out, h2_end).
+-- Proves: a turn ends with the slot calm (reading, or waiting for the socket) or closed, and a deadline closes
+--   with close_notify or GOAWAY where the protocol has one.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl
+from Prim.Native.Nat use ◌^◌, suc, zero
+from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, eqb, Bool, ◌⊎◌, cond
+from Rattle.tlsweb.specs use Fd, Watched, side, Ups, Same
+from Rattle.tlsweb.specs use Site
+from Rattle.tlsweb.specs use Chains, Keys
+from Rattle.tlsweb.specs use Live, free, live, map
+from Rattle.tlsweb.specs use Keyed, s4, Sound, Calm, Stepped, Turn, TurnPart, Ended
+from Rattle.tlsweb.contracts use Conn-Value
+from std.Path use ◌∙◌, ap
+from RattleStatements.Proofs.OwnCalls use own_steps
+from RattleIntegers.Integer use ◌≤ℤ◌
+from Rattle.tlsweb.specs use vals
+from Rattle.http.specs use rstate
+from Rattle.http.specs.Php use plain
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.tlsweb.specs use fits, Seg, stay, Phase
+from RattleGenerated.Prelude use ltb
+from Rattle.tlsweb.specs use reading, writing, sent
+from Rattle.tlsweb.specs use Waits, Stopping, Sound3, fds, Hung, Broke
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, ◌-◌, ◌+◌
+from Rattle.tlsweb.specs use notify, Shut
+from Rattle.tlsweb.specs use h2idle, q_open
+from RattleGenerated.Prelude use ◌≢◌
+from Rattle.h2.specs.Serve use C
+from Rattle.tlsweb.crate.proofs.H2steps use notify2-shut, notify2-stopped
+from Rattle.tlsweb.crate.proofs.Handshake use notify1-shut, notify1-stopped, same-fd, same-most, same-peer, same-who, tag-4, tag-8
+from Rattle.tlsweb.crate.proofs.Sending use broke-shut, eqb-false, eqb-suc, hanging-stopped, hung-shut, one-of, stepped-shut, stepped-then, stopping-after, stopping-then
+from Rattle.tlsweb.crate.proofs.Serving use stepped-seg
+from Rattle.tlsweb.crate.proofs.Steps use bye-closable, low-closable, seg-trans, shut-trans, stopped-trans, then
+from Rattle.tlsweb.crate.proofs.Table use at-map, ck, cm, cph, cph-high, cph-low, cst
+
+-- ---- A slot's turn ----
+
+pub slot-is-live : (t : ℕ) (fd : Fd) (p : Phase) (ib : List ℕ) → ¬ (t ≡ 0) → cond (eqb t 0) free (live fd p ib) ≡ live fd p ib
+slot-is-live zero fd p ib h = absurd (h refl)
+slot-is-live (suc t) fd p ib h = rw (eqb-suc t) refl
+
+pub slot-free : (t : ℕ) (fd : Fd) (p : Phase) (ib : List ℕ) → t ≡ 0 → cond (eqb t 0) free (live fd p ib) ≡ free
+slot-free t fd p ib e = rw (e) refl
+
+pub part-live : {ch : Chains} {d : Keys} {site : Site} {a now : List Exchange} {t : ℕ} {fd : Fd} {p : Phase} {ib : List ℕ}
+    → ¬ (t ≡ 0) → TurnPart ch d site (live fd p ib) a now → TurnPart ch d site (cond (eqb t 0) free (live fd p ib)) a now
+part-live {t = t} {fd = fd} {p = p} {ib = ib} h q = rw (slot-is-live t fd p ib h) q
+
+pub turn-live : {ch : Chains} {d : Keys} {site : Site} {a now : List Exchange} {t : ℕ} {fd : Fd} {p : Phase} {ib : List ℕ} {l2 : Live}
+    → ¬ (t ≡ 0) → Turn ch d site (live fd p ib) a l2 now → Turn ch d site (cond (eqb t 0) free (live fd p ib)) a l2 now
+turn-live {t = t} {fd = fd} {p = p} {ib = ib} h q = rw (slot-is-live t fd p ib h) q
+
+pub turn-stay : {ch : Chains} {d : Keys} {site : Site} {a : List Exchange} (t : ℕ) (fd : Fd) (p : Phase) (ib : List ℕ)
+    → Turn ch d site (cond (eqb t 0) free (live fd p ib)) a (cond (eqb t 0) free (live fd p ib)) a
+turn-stay zero fd p ib = (refl, refl)
+turn-stay (suc t) fd p ib = rw (eqb-suc t) (inl (_, _, stay, refl))
+
+-- A live slot between events: sound and reading (tags 1 to 4), or waiting for the socket (5 to 8).
+pub calm-live : {t : ℕ} {c s : List ℕ} {cs : ℕ} {head ib wb : List ℕ} {K : Type 0} {ok : Bool} → Calm t c s cs head ib wb K ok → ¬ (t ≡ 0) → t < 9
+    → (Sound t c s cs head K × (fits ib ≡ true)) ⊎ Waits t c s cs wb K
+calm-live q h l = elim q [ inl z ↦ absurd (h (grind (z))) | inr z ↦ elim z [ inl y ↦ inl y | inr y ↦ elim y [ inl x ↦ inr x | inr x ↦ absurd (grind (x.0, l)) ] ] ]
+
+-- A slot's turn, by where its step left it: reading, waiting for the socket, or ended.
+pub turn-read : {ch : Chains} {d : Keys} {site : Site} {a now : List Exchange} {p0 : Phase} (k0 k : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → Seg ch d site (k0.fd, k0.peer) a p0 k0.inbox now (reading (cst k)) k.inbox
+    → ¬ (k.tag ≡ 0) → k.tag ≤ 4 → ◌≡◌ {A = Fd} (k.fd, k.peer) (k0.fd, k0.peer) → Turn ch d site (cm k0) a (cm k) now
+turn-read k0 k h0 e0 s h1 h4 f =
+    rw (slot-is-live k0.tag (k0.fd, k0.peer) (cph k0) k0.inbox h0, e0)
+      (inl (_, _, s, slot-is-live k.tag (k.fd, k.peer) (cph k) k.inbox h1 ∙ ap (λ q. live (k.fd, k.peer) q k.inbox) (cph-low k h4) ∙ ap (λ g. live g (reading (cst k)) k.inbox) f))
+
+pub turn-write : {ch : Chains} {d : Keys} {site : Site} {a now : List Exchange} {p0 : Phase} (k0 k : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → Seg ch d site (k0.fd, k0.peer) a p0 k0.inbox now (writing (cst k) k.wb) k.inbox
+    → ¬ (k.tag ≡ 0) → 5 ≤ k.tag → k.tag ≤ 8 → ◌≡◌ {A = Fd} (k.fd, k.peer) (k0.fd, k0.peer) → Turn ch d site (cm k0) a (cm k) now
+turn-write k0 k h0 e0 s h1 h5 h8 f =
+    rw (slot-is-live k0.tag (k0.fd, k0.peer) (cph k0) k0.inbox h0, e0)
+      (inl (_, _, s, slot-is-live k.tag (k.fd, k.peer) (cph k) k.inbox h1 ∙ ap (λ q. live (k.fd, k.peer) q k.inbox) (cph-high k h5 h8) ∙ ap (λ g. live g (writing (cst k) k.wb) k.inbox) f))
+
+pub turn-end : {ch : Chains} {d : Keys} {site : Site} {a sent now : List Exchange} {p0 : Phase} (k0 k : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → Shut ch d site (k0.fd, k0.peer) a p0 k0.inbox sent → Ended k0.fd sent now → k.tag ≡ 0
+    → Turn ch d site (cm k0) a (cm k) now
+turn-end k0 k h0 e0 s en t = rw (slot-is-live k0.tag (k0.fd, k0.peer) (cph k0) k0.inbox h0, e0) (inr (_, s, en, slot-free k.tag (k.fd, k.peer) (cph k) k.inbox t))
+
+pub part-in : {ch : Chains} {d : Keys} {site : Site} {a now : List Exchange} {p0 : Phase} (k0 : Conn-Value)
+    → ¬ (k0.tag ≡ 0) → cph k0 ≡ p0 → TurnPart ch d site (live (k0.fd, k0.peer) p0 k0.inbox) a now → TurnPart ch d site (cm k0) a now
+part-in k0 h0 e0 q = rw (slot-is-live k0.tag (k0.fd, k0.peer) (cph k0) k0.inbox h0, e0) q
+
+-- ---- wake: the sweep's turn of a streaming handler (D12) ----
+
+-- What Calm and the steps say of a slot's keys and of its list.
+abbrev pub KV : Conn-Value → Type 0
+KV k = Keyed (vals (λ y. y.field-0) k.c) (vals (λ y. y.field-0) k.kc.0) k.kc.1 (map (s4 (λ y. y.field-0)) k.kc.2) k.kc.3.field-0 × Keyed (vals (λ y. y.field-0) k.s) (vals (λ y. y.field-0) k.ks.0) k.ks.1 (map (s4 (λ y. y.field-0)) k.ks.2) k.ks.3.field-0 × Ups k.ph.0 k.most
+
+pub is-3 : (n : ℕ) → (n ≡ 3) ⊎ ¬ (n ≡ 3)
+is-3 (suc (suc (suc zero))) = inl refl
+is-3 zero = inr (λ h. absurd (grind (h)))
+is-3 (suc zero) = inr (λ h. absurd (grind (h)))
+is-3 (suc (suc zero)) = inr (λ h. absurd (grind (h)))
+is-3 (suc (suc (suc (suc n)))) = inr (λ h. absurd (grind (h)))
+
+-- A step that did not end the connection leaves it calm, for the next event.
+pub went : {ch : Chains} {d : Keys} {site : Site} {a now : List Exchange} {p0 : Phase} (v0 v : Conn-Value) (r : ℕ)
+    → ¬ (v0.tag ≡ 0) → cph v0 ≡ p0 → Stepped ch d site (v0.fd, v0.peer) a p0 v0.inbox r now (cst v) v.wb v.inbox → ◌≡◌ {A = Fd} (v.fd, v.peer) (v0.fd, v0.peer) → ¬ (r ≡ 0)
+    → Sound3 r v.tag (vals (λ y. y.field-0) v.c) (vals (λ y. y.field-0) v.s) v.cs v.head v.wb (KV v) → ((v.tag ≡ 3) → v.state ≡ rstate v.head) → (¬ (r ≡ 3) → fits v.inbox ≡ true)
+    → ck v × ¬ (9 ≤ v.tag) × Turn ch d site (cm v0) a (cm v) now
+went {ch = ch} {d = d} {site = site} {a = a} {now = now} v0 v r N P X F N0 S T I = go (is-3 r)
+  where
+    go : (r ≡ 3) ⊎ ¬ (r ≡ 3) → ck v × ¬ (9 ≤ v.tag) × Turn ch d site (cm v0) a (cm v) now
+    go (inl e) =
+      let W = rw (e) at S in
+      ((inr (inr (inl W)), T), λ h. absurd (grind (h, W.2)), turn-write v0 v N P (rw (e) at X).0 (λ h. grind (h, W.1)) W.1 W.2 F)
+    go (inr n) =
+      let W = rw (eqb-false r 3 n) at S in
+      ((inr (inl (W, I n)), T), λ h. absurd (grind (h, W.1)), turn-read v0 v N P (stepped-seg r N0 n X) (λ h. grind (h, W.0)) W.1 F)
+
+pub calm-map : {tag cs : ℕ} {c s head ib wb : List ℕ} {K K2 : Type 0} {ok : Bool} → (K → K2) → Calm tag c s cs head ib wb K ok → Calm tag c s cs head ib wb K2 ok
+calm-map f q = elim q [
+    inl x ↦ inl x
+  | inr x ↦ elim x [
+      inl y ↦ let S = y.0 in inr (inl ((S.0, S.1, (λ e. let z = S.2 e in (z.0, z.1, z.2, z.3, f z.4)), (λ e. let z = S.3 e in (z.0, z.1, z.2, f z.3))), y.1))
+    | inr y ↦ elim y [
+        inl w ↦ inr (inr (inl (w.0, w.1, w.2, λ e. let z = w.3 e in (z.0, z.1, z.2, f z.3))))
+      | inr w ↦ inr (inr (inr (w.0, w.1, w.2, w.3, w.4, f w.5, w.6, w.7))) ] ] ]
+
+-- Its share may shrink to what it has at PHP.
+pub trimmed : (v : Conn-Value) (m : ℕ) → ((length v.ph.0 ≤ v.most) → length v.ph.0 ≤ m) → ck v → ck (record v { most = m })
+trimmed v m f C = (calm-map {head = v.head} {ib = v.inbox} (λ z. (z.0, z.1, (z.2.0, f z.2.1, z.2.2))) C.0, C.1)
+
+pub trim-returns {𝓁} : needs.trim-returns-goal {𝓁}
+trim-returns k = elim k.if-len-most.branch [ inl b ↦ rw (k.end-k, b.k-most-is) refl | inr b ↦ rw (k.end-k, b.k-most-is) refl ]
+
+pub advance-h2_turn-always {𝓁} : needs.advance-h2_turn-always-goal {𝓁}
+advance-h2_turn-always k =
+    let v0 = k.args.k.old in
+    let v = k.if-tag-ge5.k in
+    let R = k.requires.plain in
+    let D : Stepped k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (v0.fd, v0.peer) k.io.old (cph v0) v0.inbox k.if-tag-ge5.r k.if-tag-ge5.io (cst v) v.wb v.inbox × Same v.fd v.most v.peer v0.fd v0.most v0.peer
+        × (¬ (k.if-tag-ge5.r ≡ 0) → Sound3 k.if-tag-ge5.r v.tag (vals (λ y. y.field-0) v.c) (vals (λ y. y.field-0) v.s) v.cs v.head v.wb (KV v) × ((v.tag ≡ 3) → v.state ≡ rstate v.head))
+        × (¬ (k.if-tag-ge5.r ≡ 0) → ¬ (k.if-tag-ge5.r ≡ 3) → fits v.inbox ≡ true) = elim k.if-tag-ge5.branch [
+        inl b ↦ let RP = b.resume-r.ensures.plain.value in
+          rw (b.k-is, b.r-is, b.io-is, cph-high v0 b.if-tag-ge5.is R.1) (b.resume-r.ensures.io, RP.0, RP.2, λ h0 h3. RP.3 (one-of _ RP.1 h0 h3))
+      | inr b ↦ let H4 : v0.tag ≤ 4 = grind (b.if-tag-ge5.is) in
+          rw (b.k-is, b.r-is, b.io-is, cph-low v0 H4) (elim b.if-up.branch [
+            inl c ↦ rw (c.r-is, c.k-is, c.io-is) (elim (calm-live {head = v0.head} {ib = v0.inbox} R.2 R.0 (grind (H4))) [
+                inl z ↦ (stay, refl, λ _. (z.0, R.3), λ _ _. z.1)
+              | inr z ↦ absurd (grind (z.2, H4)) ])
+          | inr c ↦ let RP = c.serve-r.ensures.plain.value in
+              rw (c.r-is, c.k-is, c.io-is) (c.serve-r.ensures.io, RP.0, RP.2, RP.3) ])
+      ] in
+    let NN : ¬ (k.if-tag-ge5.r ≡ 0) × ¬ (k.if-tag-ge5.r ≡ 3) = elim k.after-if-r-eq1-2.branch [ inl b ↦ (λ h. absurd (grind (h, b.if-r-eq1.is)), λ h. absurd (grind (h, b.if-r-eq1.is))) | inr b ↦ (λ h. absurd (grind (h, b.if-r-eq2.is)), λ h. absurd (grind (h, b.if-r-eq2.is))) ] in
+    let SG = stepped-seg k.if-tag-ge5.r NN.0 NN.1 D.0 in
+    own_steps λ _ e. stopped-trans SG (rw (same-fd D.1, same-peer D.1) at e)
+
+pub advance-returns-then-len-gt0 {𝓁} : needs.advance-returns-then-len-gt0-goal {𝓁}
+advance-returns-then-len-gt0 k =
+    let v0 = k.args.k.old in
+    let v = k.if-tag-ge5.k in
+    let R = k.requires.plain in
+    let D : Stepped k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (v0.fd, v0.peer) k.io.old (cph v0) v0.inbox k.if-tag-ge5.r k.if-tag-ge5.io (cst v) v.wb v.inbox × Same v.fd v.most v.peer v0.fd v0.most v0.peer
+        × (¬ (k.if-tag-ge5.r ≡ 0) → Sound3 k.if-tag-ge5.r v.tag (vals (λ y. y.field-0) v.c) (vals (λ y. y.field-0) v.s) v.cs v.head v.wb (KV v) × ((v.tag ≡ 3) → v.state ≡ rstate v.head))
+        × (¬ (k.if-tag-ge5.r ≡ 0) → ¬ (k.if-tag-ge5.r ≡ 3) → fits v.inbox ≡ true) = elim k.if-tag-ge5.branch [
+        inl b ↦ let RP = b.resume-r.ensures.plain.value in
+          rw (b.k-is, b.r-is, b.io-is, cph-high v0 b.if-tag-ge5.is R.1) (b.resume-r.ensures.io, RP.0, RP.2, λ h0 h3. RP.3 (one-of _ RP.1 h0 h3))
+      | inr b ↦ let H4 : v0.tag ≤ 4 = grind (b.if-tag-ge5.is) in
+          rw (b.k-is, b.r-is, b.io-is, cph-low v0 H4) (elim b.if-up.branch [
+            inl c ↦ rw (c.r-is, c.k-is, c.io-is) (elim (calm-live {head = v0.head} {ib = v0.inbox} R.2 R.0 (grind (H4))) [
+                inl z ↦ (stay, refl, λ _. (z.0, R.3), λ _ _. z.1)
+              | inr z ↦ absurd (grind (z.2, H4)) ])
+          | inr c ↦ let RP = c.serve-r.ensures.plain.value in
+              rw (c.r-is, c.k-is, c.io-is) (c.serve-r.ensures.io, RP.0, RP.2, RP.3) ])
+      ] in
+    let NN : ¬ (k.if-tag-ge5.r ≡ 0) × ¬ (k.if-tag-ge5.r ≡ 3) = elim k.after-if-r-eq1-2.branch [ inl b ↦ (λ h. absurd (grind (h, b.if-r-eq1.is)), λ h. absurd (grind (h, b.if-r-eq1.is))) | inr b ↦ (λ h. absurd (grind (h, b.if-r-eq2.is)), λ h. absurd (grind (h, b.if-r-eq2.is))) ] in
+    let SG = stepped-seg k.if-tag-ge5.r NN.0 NN.1 D.0 in
+    let TP = k.h2_turn.ensures.plain.value in
+    record { plain = (TP.0 ∙ D.1, TP.2, TP.3); io = stepped-then k.h2_turn.result SG (rw (same-fd D.1, same-peer D.1) at k.h2_turn.ensures.io) }
+
+pub advance-returns {𝓁} : needs.advance-returns-goal {𝓁}
+advance-returns k =
+    let v0 = k.args.k.old in
+    let v = k.if-tag-ge5.k in
+    let R = k.requires.plain in
+    let D : Stepped k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (v0.fd, v0.peer) k.io.old (cph v0) v0.inbox k.if-tag-ge5.r k.if-tag-ge5.io (cst v) v.wb v.inbox × Same v.fd v.most v.peer v0.fd v0.most v0.peer
+        × (¬ (k.if-tag-ge5.r ≡ 0) → Sound3 k.if-tag-ge5.r v.tag (vals (λ y. y.field-0) v.c) (vals (λ y. y.field-0) v.s) v.cs v.head v.wb (KV v) × ((v.tag ≡ 3) → v.state ≡ rstate v.head))
+        × (¬ (k.if-tag-ge5.r ≡ 0) → ¬ (k.if-tag-ge5.r ≡ 3) → fits v.inbox ≡ true) = elim k.if-tag-ge5.branch [
+        inl b ↦ let RP = b.resume-r.ensures.plain.value in
+          rw (b.k-is, b.r-is, b.io-is, cph-high v0 b.if-tag-ge5.is R.1) (b.resume-r.ensures.io, RP.0, RP.2, λ h0 h3. RP.3 (one-of _ RP.1 h0 h3))
+      | inr b ↦ let H4 : v0.tag ≤ 4 = grind (b.if-tag-ge5.is) in
+          rw (b.k-is, b.r-is, b.io-is, cph-low v0 H4) (elim b.if-up.branch [
+            inl c ↦ rw (c.r-is, c.k-is, c.io-is) (elim (calm-live {head = v0.head} {ib = v0.inbox} R.2 R.0 (grind (H4))) [
+                inl z ↦ (stay, refl, λ _. (z.0, R.3), λ _ _. z.1)
+              | inr z ↦ absurd (grind (z.2, H4)) ])
+          | inr c ↦ let RP = c.serve-r.ensures.plain.value in
+              rw (c.r-is, c.k-is, c.io-is) (c.serve-r.ensures.io, RP.0, RP.2, RP.3) ])
+      ] in
+    rw (k.end-k) (record { plain = (D.1, D.2, D.3); io = D.0 })
+
+pub wake-h2_turn-t-always {𝓁} : needs.wake-h2_turn-t-always-goal {𝓁}
+wake-h2_turn-t-always k =
+    let v0 = k.args.k.old in
+    let H4 : v0.tag ≤ 4 = grind (k.if-tag-eq4.is) in
+    let NZ : ¬ (v0.tag ≡ 0) = λ h. absurd (grind (h, k.if-tag-eq4.is)) in
+    let RP = k.h2_wake-r.ensures.plain.value in
+    let N0 = k.if-r-eq0-then-len-gt0.is in
+    let SG = stepped-seg k.h2_wake-r.result N0 k.if-r-eq3-then-len-gt0.is k.h2_wake-r.ensures.io in
+    own_steps λ _ e. part-in v0 NZ (cph-low v0 H4) (inl (stopped-trans SG (rw (same-fd RP.0, same-peer RP.0) at e)))
+
+pub wake-finish-then-t-eq0-always {𝓁} : needs.wake-finish-then-t-eq0-always-goal {𝓁}
+wake-finish-then-t-eq0-always k =
+    let v0 = k.args.k.old in
+    let H4 : v0.tag ≤ 4 = grind (k.if-tag-eq4.is) in
+    let NZ : ¬ (v0.tag ≡ 0) = λ h. absurd (grind (h, k.if-tag-eq4.is)) in
+    let RP = k.h2_wake-r.ensures.plain.value in
+    let N0 = k.if-r-eq0-then-len-gt0.is in
+    let SG = stepped-seg k.h2_wake-r.result N0 k.if-r-eq3-then-len-gt0.is k.h2_wake-r.ensures.io in
+    let TP = k.h2_turn-t.ensures.plain.value in
+    let FD = TP.0 ∙ RP.0 in
+    let X = stepped-then k.h2_turn-t.result SG (rw (same-fd RP.0, same-peer RP.0) at k.h2_turn-t.ensures.io) in
+    own_steps λ _ e. part-in v0 NZ (cph-low v0 H4) (inr (_, rw (k.if-t-eq0.is) at X, rw (same-fd FD) at e))
+
+pub wake-returns-then-t-eq0 {𝓁} : needs.wake-returns-then-t-eq0-goal {𝓁}
+wake-returns-then-t-eq0 k =
+    let v0 = k.args.k.old in
+    let H4 : v0.tag ≤ 4 = grind (k.if-tag-eq4.is) in
+    let NZ : ¬ (v0.tag ≡ 0) = λ h. absurd (grind (h, k.if-tag-eq4.is)) in
+    let RP = k.h2_wake-r.ensures.plain.value in
+    let N0 = k.if-r-eq0-then-len-gt0.is in
+    let SG = stepped-seg k.h2_wake-r.result N0 k.if-r-eq3-then-len-gt0.is k.h2_wake-r.ensures.io in
+    let TP = k.h2_turn-t.ensures.plain.value in
+    let FD = TP.0 ∙ RP.0 in
+    let X = stepped-then k.h2_turn-t.result SG (rw (same-fd RP.0, same-peer RP.0) at k.h2_turn-t.ensures.io) in
+    let T0 = k.finish-then-t-eq0.ensures.plain.value in
+    record {
+      plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = λ h. absurd (grind (h, T0)); share = (grind (k.finish-then-t-eq0.ensures.plain.share.0, same-most FD), grind (k.finish-then-t-eq0.ensures.plain.share.1, same-peer FD)) };
+      io = turn-end v0 k.args.k.new NZ (cph-low v0 H4) (rw (k.if-t-eq0.is) at X) (rw (same-fd FD) at k.finish-then-t-eq0.ensures.io) T0 }
+
+pub wake-returns-then-len-gt0 {𝓁} : needs.wake-returns-then-len-gt0-goal {𝓁}
+wake-returns-then-len-gt0 k =
+    let v0 = k.args.k.old in
+    let H4 : v0.tag ≤ 4 = grind (k.if-tag-eq4.is) in
+    let NZ : ¬ (v0.tag ≡ 0) = λ h. absurd (grind (h, k.if-tag-eq4.is)) in
+    let RP = k.h2_wake-r.ensures.plain.value in
+    let N0 = k.if-r-eq0-then-len-gt0.is in
+    let SG = stepped-seg k.h2_wake-r.result N0 k.if-r-eq3-then-len-gt0.is k.h2_wake-r.ensures.io in
+    let TP = k.h2_turn-t.ensures.plain.value in
+    let FD = TP.0 ∙ RP.0 in
+    let X = stepped-then k.h2_turn-t.result SG (rw (same-fd RP.0, same-peer RP.0) at k.h2_turn-t.ensures.io) in
+    let v = k.borrow-h2_turn.new in
+    let G = TP.2 k.if-t-eq0.is in
+    let Z = went v0 v k.h2_turn-t.result NZ (cph-low v0 H4) X (same-who FD) k.if-t-eq0.is G.0 G.1 (TP.3 k.if-t-eq0.is) in
+    let TR = k.trim.ensures in
+    let C = trimmed v k.borrow-trim.new.most TR.share.2 Z.0 in
+    let M : (k.borrow-trim.new.most ≤ v0.most) × (k.borrow-trim.new.peer ≡ v0.peer) = (grind (TR.share.0, same-most FD), grind (TR.share.1, same-peer FD)) in
+    rw (k.end-k, TR.value) (record { plain = record { value = C; unnamed-2 = λ h. absurd (Z.1 h); share = (M.0, same-peer FD) }; io = Z.2 })
+
+pub wake-returns {𝓁} : needs.wake-returns-goal {𝓁}
+wake-returns k =
+    let R = k.requires.plain in
+    elim k.after-if-tag-eq4.branch [
+        inl b ↦
+          let H4 : k.args.k.old.tag ≤ 4 = grind (b.if-tag-eq4.is) in
+          let NZ : ¬ (k.args.k.old.tag ≡ 0) = λ h. absurd (grind (h, b.if-tag-eq4.is)) in
+          let RP = b.h2_wake-r.ensures.plain.value in
+          let X = b.h2_wake-r.ensures.io in
+          let Y : b.h2_wake-r.result ≡ 1 = one-of _ RP.1 b.if-r-eq0-then-len-gt0.is b.if-r-eq3-then-len-gt0.is in
+          let G = RP.2 b.if-r-eq0-then-len-gt0.is in
+          let SG = stepped-seg b.h2_wake-r.result b.if-r-eq0-then-len-gt0.is b.if-r-eq3-then-len-gt0.is X in
+          let Z = went k.args.k.old b.borrow-h2_wake.new b.h2_wake-r.result NZ (cph-low k.args.k.old H4) X (same-who RP.0) b.if-r-eq0-then-len-gt0.is G.0 G.1 (λ _. RP.3 Y) in
+          rw (k.end-k, b.k-is, b.io-is) (elim b.after-if-tag-eq4-then-len-gt0-2.branch [
+              inl c ↦ record { plain = record { value = Z.0; unnamed-2 = λ h. absurd (Z.1 h); share = (grind (same-most RP.0), grind (same-peer RP.0)) }; io = Z.2 }
+            | inr c ↦ record { plain = record { value = Z.0; unnamed-2 = λ h. absurd (Z.1 h); share = (grind (same-most RP.0), grind (same-peer RP.0)) }; io = Z.2 } ])
+      | inr b ↦ rw (k.end-k, b.k-is, b.io-is) (record { plain = record { value = R; unnamed-2 = λ h. h; share = (grind tt, refl) }; io = turn-stay _ _ _ _ })
+      ]
+
+-- The interest w for a slot that is not over, 4 more or not.
+watch-w : (w r a b : ℕ) → (w ≡ 3) ⊎ ((w ≡ 0) × (ltb 4 a ≡ ltb 4 b)) ⊎ ((w ≡ 1) × (5 ≤ b)) ⊎ ((w ≡ 2) × (b ≤ 4))
+    → (r ≡ w + 4) ⊎ (r ≡ w) → Watched r a b
+watch-w w r a b h e = elim h [
+    inl x ↦ elim e [ inl y ↦ (λ q. absurd (grind (q, x, y)), λ q. absurd (grind (q, x, y)), λ q. absurd (grind (q, x, y)))
+                   | inr y ↦ (λ q. absurd (grind (q, x, y)), λ q. absurd (grind (q, x, y)), λ q. absurd (grind (q, x, y))) ]
+  | inr h2 ↦ elim h2 [
+      inl x ↦ (λ _. x.1, λ q. absurd (grind (q, x.0, e)), λ q. absurd (grind (q, x.0, e)))
+    | inr h3 ↦ elim h3 [
+        inl x ↦ (λ q. absurd (grind (q, x.0, e)), λ _. x.1, λ q. absurd (grind (q, x.0, e)))
+      | inr x ↦ (λ q. absurd (grind (q, x.0, e)), λ q. absurd (grind (q, x.0, e)), λ _. x.1) ] ] ]
+
+pub on_event-returns-then-tag-ne4 {𝓁} : needs.on_event-returns-then-tag-ne4-goal {𝓁}
+on_event-returns-then-tag-ne4 k = rw (k.end-k) (record { plain = record { value = k.requires.plain; unnamed-2 = λ h. h; waits = λ _ _ _ _ _. refl; watch = λ _ _. (λ _. refl, λ e. absurd (grind (e)), λ e. absurd (grind (e))); limit = λ u. absurd (grind (u, k.if-up.is)); share = (grind tt, refl) }; io = turn-stay _ _ _ _ })
+
+pub on_event-returns {𝓁} : needs.on_event-returns-goal {𝓁}
+on_event-returns k =
+    let NZ = k.if-tag-eq0.is in
+    let NP : (t : ℕ) (p : Bool) → k.if-r-eq0.k.tag ≡ t → k.if-r-eq0.k.park ≡ p → t ≡ 3 → p ≡ true → ⊥ = λ t p T P e f. elim k.not-then-park-2.branch [
+        inl q ↦ absurd (grind (q.if-park-2.is, P, f)) | inr q ↦ q.if-tag-eq3-then-park.is (T ∙ e) ] in
+    let RP = k.advance-r.ensures.plain.value in
+    let X = k.advance-r.ensures.io in
+    elim k.if-r-eq0.branch [
+        inl c ↦
+          let T0 = c.finish.ensures.plain.value in
+          rw (k.end-k, c.k-is, c.io-is) (record {
+            plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = λ h. absurd (grind (h, T0)); waits = λ _ _ _ h. absurd (grind (h, T0)); watch = λ _ h. absurd (h T0); limit = λ _ _ _ t _. absurd (elim t [ inl x ↦ grind (x, T0) | inr x ↦ grind (x, T0) ]); share = (grind (c.finish.ensures.plain.share.0, same-most RP.0), grind (c.finish.ensures.plain.share.1, same-peer RP.0)) };
+            io = turn-end k.args.k.old c.borrow-finish.new NZ refl (rw (c.if-r-eq0.is) at X) (rw (same-fd RP.0) at c.finish.ensures.io) T0 })
+      | inr c ↦
+          let v = k.borrow-advance.new in
+          let G = RP.1 c.if-r-eq0.is in
+          let W = went k.args.k.old v k.advance-r.result NZ refl X (same-who RP.0) c.if-r-eq0.is G.0 G.1 (RP.2 c.if-r-eq0.is) in
+          let TR = c.trim.ensures in
+          let C = trimmed v c.borrow-trim.new.most TR.share.2 W.0 in
+          let M : (c.borrow-trim.new.most ≤ k.args.k.old.most) × (c.borrow-trim.new.peer ≡ k.args.k.old.peer) = (grind (TR.share.0, same-most RP.0), grind (TR.share.1, same-peer RP.0)) in
+          let KT : k.if-r-eq0.k.tag ≡ v.tag = rw (c.k-is, TR.value) refl in
+          let WR : k.writing-writes.result ≡ ltb 4 (side v.tag v.wb) = rw (c.k-is, TR.value) at k.writing-writes.ensures.value in
+          let WI : ¬ (v.tag ≡ 0) → (k.if-paused.w ≡ 3) ⊎ ((k.if-paused.w ≡ 0) × (ltb 4 (side k.args.k.old.tag k.args.k.old.wb) ≡ ltb 4 (side v.tag v.wb))) ⊎ ((k.if-paused.w ≡ 1) × (5 ≤ side v.tag v.wb)) ⊎ ((k.if-paused.w ≡ 2) × (side v.tag v.wb ≤ 4)) =
+            λ h0. elim k.if-paused.branch [
+                inl p ↦ inl p.w-is
+              | inr p ↦ elim p.after-if-tag-eq0.branch [
+                  inl q ↦ elim q.after-if-tag-eq0-else-paused.branch [
+                      inl z ↦ absurd (h0 (rw (KT) at z.if-tag-eq0-else-paused.is))
+                    | inr z ↦ inr (inl (p.w-is ∙ q.w-is, grind (z.if-writes-was.is, k.writing-was.ensures.value, WR))) ]
+                | inr q ↦ elim q.if-writes.branch [
+                      inl z ↦ inr (inr (inl (p.w-is ∙ q.w-is ∙ z.w-is, grind (z.if-writes.is, WR))))
+                    | inr z ↦ inr (inr (inr (p.w-is ∙ q.w-is ∙ z.w-is, grind (z.if-writes.is, WR)))) ] ] ] in
+          let LIM : (k.if-r-eq0.k.tag ≡ 1) ⊎ (k.if-r-eq0.k.tag ≡ 2) → k.after-if-tag-eq3.k-born < 2 ^ 63 → k.after-if-tag-eq3.k-until ≤ k.after-if-tag-eq3.k-born + 30 =
+            λ t b. elim k.after-if-tag-eq3.branch [ inl q ↦ absurd (elim t [ inl x ↦ grind (x, q.if-tag-eq3.is) | inr x ↦ grind (x, q.if-tag-eq3.is) ]) | inr q ↦ elim q.after-if-tag-eq1.branch [
+                inl w ↦ rw (q.k-until-is, q.k-born-is, w.k-until-is, w.k-born-is) (w.cap-until-then-tag-eq2.ensures.value.1 (rw (q.k-born-is, w.k-born-is) at b))
+              | inr w ↦ absurd (elim t [ inl x ↦ w.if-tag-eq1.is x | inr x ↦ w.if-tag-eq2.is x ]) ] ] in
+          rw (k.end-k, c.k-is, c.io-is, TR.value) (record {
+            plain = record { value = C; unnamed-2 = λ h. absurd (W.1 h); waits = λ _ _ _ e f. absurd (NP _ _ (rw (c.k-is, TR.value) refl) (rw (c.k-is, TR.value) refl) e f); watch = λ _ h. watch-w k.if-paused.w _ _ _ (WI h) (elim k.if-r-eq5.branch [ inl x ↦ inl x.value-is | inr x ↦ inr x.value-is ]); limit = λ _ _ _ t b. LIM (rw (KT) t) b; share = (M.0, same-peer RP.0) };
+            io = W.2 }) ]
+
+-- A step that ended a connection, or left it waiting for a socket that takes nothing: what the caller closed then.
+abbrev pub Dropping : ℕ → Conn-Value → List Exchange → List Exchange → Type 0
+Dropping r k now e = ((r ≡ 3) × (((k.tag ≡ 8) × Hung (fds k.ph.0) now [] e) ⊎ (¬ (k.tag ≡ 8) × (e ≡ now)))) ⊎ (¬ (r ≡ 3) × (e ≡ now))
+
+pub waits-end : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now e : List Exchange} {p0 p : Phase} {i0 i : List ℕ} (r : ℕ) (k : Conn-Value)
+    → ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 3)) → ¬ (r ≡ 1) → ((r ≡ 3) → (5 ≤ k.tag) × (k.tag ≤ 8))
+    → Seg ch d site fd x p0 i0 a p i → Stopping ch d site fd a p i r now (cst k) k.wb k.inbox → Dropping r k now e → Shut ch d site fd x p0 i0 e
+waits-end {ch = ch} {d = d} {site = site} {fd = fd} {x = x} {p0 = p0} {i0 = i0} r k q h w s t c = elim c [
+    inl y ↦
+      let T3 = rw (y.0) at t in
+      elim y.1 [
+          inl z ↦ shut-trans s (hung-shut (rw (tag-8 k z.0) at T3).1 z.1)
+        | inr z ↦ let W = w y.0 in rw (z.1) (shut-trans s (broke-shut _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ W.0 W.1 z.0 T3.1)) ]
+  | inr y ↦ rw (y.1) (stepped-shut r q h y.0 s t) ]
+
+-- settle: turn after turn until one ends, reads again, or leaves a record that the socket did not take.
+pub settle-loop-r-init {𝓁} : needs.settle-loop-r-init-goal {𝓁}
+settle-loop-r-init k = (stay, refl, k.requires.plain)
+
+pub settle-resume-r-requires {𝓁} : needs.settle-resume-r-requires-goal {𝓁}
+settle-resume-r-requires k = record { plain = k.loop-r.invariant.2; io = tt }
+
+pub settle-resume-r-always {𝓁} : needs.settle-resume-r-always-goal {𝓁}
+settle-resume-r-always k = let inv = k.loop-r.invariant in own_steps λ _ e. stopped-trans inv.0 (rw (same-fd inv.1, same-peer inv.1) at e)
+
+-- What a turn of settle leaves: a pause is no end, unless close_notify is already out.
+pub paused-end : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x now : List Exchange} {p0 : Phase} {i0 : List ℕ} (k : Conn-Value)
+    → k.tag ≡ 6 → Seg ch d site fd x p0 i0 now (writing (cst k) []) k.inbox → Broke ch d site fd x p0 i0 now k.inbox (cst k)
+paused-end k t s = rw (t) (inl (_, _, rw (t) at s, bye-closable [] refl))
+
+pub settle-returns-then-len-gt0 {𝓁} : needs.settle-returns-then-len-gt0-goal {𝓁}
+settle-returns-then-len-gt0 k =
+    let inv = k.loop-r.invariant in
+    let RP = k.resume-r.ensures.plain.value in
+    rw (k.end-k) (record { plain = (RP.0 ∙ inv.1, RP.1, RP.2, RP.3, RP.4, RP.5); io = stopping-then k.resume-r.result inv.0 (rw (same-fd inv.1, same-peer inv.1) at k.resume-r.ensures.io) (λ r w S. elim k.after-if-r-ne3-2.branch [
+        inl a ↦ elim a.after-if-r-ne3-3.branch [ inl b ↦ absurd (b.if-r-ne3.is r) | inr b ↦ paused-end k.borrow-resume.new b.if-tag-eq6.is (rw (w) at S) ]
+      | inr a ↦ absurd (grind (w, a.if-len-gt0.is, a.len.ensures.value)) ]) })
+
+pub settle-loop-r-preserved {𝓁} : needs.settle-loop-r-preserved-goal {𝓁}
+settle-loop-r-preserved k =
+    let inv = k.loop-r.invariant in
+    let RP = k.resume-r.ensures.plain.value in
+    let R3 : k.resume-r.result ≡ 3 = grind (k.if-r-ne3.is) in
+    (seg-trans inv.0 (rw (R3, same-fd inv.1, same-peer inv.1) at k.resume-r.ensures.io).0, RP.0 ∙ inv.1, (rw (R3) at (RP.2 (λ h. grind (h, R3)))).0)
+
+-- h2_end: GOAWAY at the idle deadline, then what waits, then close_notify.
+pub h2_end-pump-p-always {𝓁} : needs.h2_end-pump-p-always-goal {𝓁}
+h2_end-pump-p-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    own_steps λ _ e. rw (R.0) (stopped-trans (then stay (h2idle _ _ _ _ _ _ _ _ _)) (rw (R.0, H, I) at e))
+
+-- What the pump leaves, after the last turn if it only paused.
+abbrev pub Left : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → Conn-Value → ℕ → List Exchange → Conn-Value → Type 0
+Left ch d site fd x p0 i0 v0 r now v = Stopping ch d site fd x p0 i0 r now (cst v) v.wb v.inbox
+    × Same v.fd v.most v.peer v0.fd v0.most v0.peer × ((r ≡ 0) ⊎ (r ≡ 1) ⊎ (r ≡ 3))
+    × (¬ (r ≡ 0) → Sound3 r v.tag (vals (λ y. y.field-0) v.c) (vals (λ y. y.field-0) v.s) v.cs v.head v.wb (KV v))
+    × ((r ≡ 1) → (v.tag ≡ 4) → ¬ (v.h2.0.0 ≡ 3))
+
+pub h2_end-settle-r-requires {𝓁} : needs.h2_end-settle-r-requires-goal {𝓁}
+h2_end-settle-r-requires k =
+    let P = k.pump-p.ensures.plain.value in
+    record { plain = (rw (k.if-p-eq3.is) at (P.2 (λ h. grind (h, k.if-p-eq3.is)))).0; io = tt }
+
+pub h2_end-settle-r-always {𝓁} : needs.h2_end-settle-r-always-goal {𝓁}
+h2_end-settle-r-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump-p.ensures.io in
+    let P = k.pump-p.ensures.plain.value in
+    let W = rw (k.if-p-eq3.is) at PE in
+    own_steps λ _ e. rw (R.0) (stopped-trans (seg-trans S0 W.0) (rw (same-fd P.0, same-peer P.0) at e))
+
+pub h2_end-notify-always {𝓁} : needs.h2_end-notify-always-goal {𝓁}
+h2_end-notify-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump-p.ensures.io in
+    let P = k.pump-p.ensures.plain.value in
+    let E = k.if-p-eq3 in
+    let Z : Left k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (k.args.k.old.fd, k.args.k.old.peer) k.io.old (reading (cst k.args.k.old)) k.args.k.old.inbox k.args.k.old E.r E.io E.k = elim E.branch [
+        inl b ↦
+          let W = rw (b.if-p-eq3.is) at PE in
+          let Q = b.settle-r.ensures.plain.value in
+          rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-after b.settle-r.result (seg-trans S0 W.0) (rw (same-fd P.0, same-peer P.0) at b.settle-r.ensures.io), Q.0 ∙ P.0, Q.1, (λ h. (Q.2 h).0), Q.5)
+      | inr b ↦ rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-then k.pump-p.result S0 PE (λ h _ _. absurd (b.if-p-eq3.is h)), P.0, P.1, (λ h. (P.2 h).0), P.4) ] in
+    let SP = rw (k.if-r-eq1.is) at Z.0 in
+    own_steps λ _ e. (notify1-stopped E.k k.if-tag-eq3.is SP (rw (same-fd Z.1, same-peer Z.1, k.as_slice-then-tag-eq3.ensures.value) at e))
+
+pub h2_end-notify2-always {𝓁} : needs.h2_end-notify2-always-goal {𝓁}
+h2_end-notify2-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump-p.ensures.io in
+    let P = k.pump-p.ensures.plain.value in
+    let E = k.if-p-eq3 in
+    let Z : Left k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (k.args.k.old.fd, k.args.k.old.peer) k.io.old (reading (cst k.args.k.old)) k.args.k.old.inbox k.args.k.old E.r E.io E.k = elim E.branch [
+        inl b ↦
+          let W = rw (b.if-p-eq3.is) at PE in
+          let Q = b.settle-r.ensures.plain.value in
+          rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-after b.settle-r.result (seg-trans S0 W.0) (rw (same-fd P.0, same-peer P.0) at b.settle-r.ensures.io), Q.0 ∙ P.0, Q.1, (λ h. (Q.2 h).0), Q.5)
+      | inr b ↦ rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-then k.pump-p.result S0 PE (λ h _ _. absurd (b.if-p-eq3.is h)), P.0, P.1, (λ h. (P.2 h).0), P.4) ] in
+    let SP = rw (k.if-r-eq1.is) at Z.0 in
+    own_steps λ _ e. (notify2-stopped (q_open _ _ _ (Z.4 k.if-r-eq1.is k.if-tag-eq4.is)) (rw (tag-4 E.k k.if-tag-eq4.is) at SP) (rw (same-fd Z.1, same-peer Z.1, k.as_slice-then-tag-eq4.ensures.value) at e))
+
+pub h2_end-hang_all-always {𝓁} : needs.h2_end-hang_all-always-goal {𝓁}
+h2_end-hang_all-always k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump-p.ensures.io in
+    let P = k.pump-p.ensures.plain.value in
+    let E = k.if-p-eq3 in
+    let Z : Left k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (k.args.k.old.fd, k.args.k.old.peer) k.io.old (reading (cst k.args.k.old)) k.args.k.old.inbox k.args.k.old E.r E.io E.k = elim E.branch [
+        inl b ↦
+          let W = rw (b.if-p-eq3.is) at PE in
+          let Q = b.settle-r.ensures.plain.value in
+          rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-after b.settle-r.result (seg-trans S0 W.0) (rw (same-fd P.0, same-peer P.0) at b.settle-r.ensures.io), Q.0 ∙ P.0, Q.1, (λ h. (Q.2 h).0), Q.5)
+      | inr b ↦ rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-then k.pump-p.result S0 PE (λ h _ _. absurd (b.if-p-eq3.is h)), P.0, P.1, (λ h. (P.2 h).0), P.4) ] in
+    let W = (rw (k.if-r-eq3.is, tag-8 E.k k.if-tag-eq8.is) at Z.0).1 in
+    own_steps λ _ e. (hanging-stopped W e)
+
+pub h2_end-returns {𝓁} : needs.h2_end-returns-goal {𝓁}
+h2_end-returns k =
+    let R = k.requires.plain in
+    let I = rw (k.replace-g.ensures.value) at k.idle-o.ensures.value in
+    let H = rw (k.as_slice.ensures.value) at k.extend_from_copies.ensures.value in
+    let S0 = then stay (h2idle _ _ _ _ _ k.args.k.old.h2 _ k.args.k.old.head _) in
+    let PE = rw (R.0, H, I) at k.pump-p.ensures.io in
+    let P = k.pump-p.ensures.plain.value in
+    let E = k.if-p-eq3 in
+    let Z : Left k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (k.args.k.old.fd, k.args.k.old.peer) k.io.old (reading (cst k.args.k.old)) k.args.k.old.inbox k.args.k.old E.r E.io E.k = elim E.branch [
+        inl b ↦
+          let W = rw (b.if-p-eq3.is) at PE in
+          let Q = b.settle-r.ensures.plain.value in
+          rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-after b.settle-r.result (seg-trans S0 W.0) (rw (same-fd P.0, same-peer P.0) at b.settle-r.ensures.io), Q.0 ∙ P.0, Q.1, (λ h. (Q.2 h).0), Q.5)
+      | inr b ↦ rw (R.0, b.k-is, b.io-is, b.r-is) (stopping-then k.pump-p.result S0 PE (λ h _ _. absurd (b.if-p-eq3.is h)), P.0, P.1, (λ h. (P.2 h).0), P.4) ] in
+    elim k.if-r-eq1.branch [
+        inl b ↦
+          let SP = rw (b.if-r-eq1.is) at Z.0 in
+          let SD = rw (b.if-r-eq1.is) at (Z.3 (λ h. grind (h, b.if-r-eq1.is))) in
+          elim b.if-tag-eq3.branch [
+              inl c ↦ rw (b.io-is, c.io-is, k.end-k) (record { plain = Z.1;
+                  io = (notify1-shut E.k c.if-tag-eq3.is SP (rw (same-fd Z.1, same-peer Z.1, c.as_slice-then-tag-eq3.ensures.value) at c.notify.ensures.io)) })
+            | inr c ↦ elim c.if-tag-eq4.branch [
+                  inl d ↦ rw (b.io-is, c.io-is, d.io-is, k.end-k) (record { plain = Z.1;
+                      io = (notify2-shut (q_open _ _ _ (Z.4 b.if-r-eq1.is d.if-tag-eq4.is)) (rw (tag-4 E.k d.if-tag-eq4.is) at SP) (rw (same-fd Z.1, same-peer Z.1, d.as_slice-then-tag-eq4.ensures.value) at d.notify2.ensures.io)) })
+                | inr d ↦ rw (b.io-is, c.io-is, d.io-is, k.end-k) (record { plain = Z.1;
+                    io = (inl (_, _, SP, low-closable _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ SD.0 SD.1 c.if-tag-eq3.is d.if-tag-eq4.is)) })
+                ]
+            ]
+      | inr b ↦ rw (b.io-is, k.end-k) (record { plain = Z.1; io = (waits-end E.r E.k Z.2 b.if-r-eq1.is
+          (λ h. let W = rw (h) at (Z.3 (λ z. grind (z, h))) in (W.1, W.2)) stay Z.0 (elim b.if-r-eq3.branch [
+              inl e ↦ inl (e.if-r-eq3.is, elim e.if-tag-eq8.branch [
+                  inl f ↦ inl (f.if-tag-eq8.is, rw (e.io-is, f.io-is) f.hang_all.ensures.io)
+                | inr f ↦ inr (f.if-tag-eq8.is, e.io-is ∙ f.io-is) ])
+            | inr e ↦ inr (e.if-r-eq3.is, e.io-is) ])) })
+      ]
+
+-- close_out: close_notify for a sound slot at its deadline.
+pub close_out-notify-always {𝓁} : needs.close_out-notify-always-goal {𝓁}
+close_out-notify-always k =
+    own_steps λ _ e. notify1-stopped k.args.k.old k.if-tag-eq3.is stay (rw (k.as_slice.ensures.value) at e)
+
+pub close_out-notify-requires {𝓁} : needs.close_out-notify-requires-goal {𝓁}
+close_out-notify-requires k =
+    let R3 = k.requires.plain.2 (rw (k.if-tag-eq3.is) refl) in
+    record { plain = rw (k.as_slice.ensures.value) R3.4.1; io = tt }
+
+pub close_out-returns {𝓁} : needs.close_out-returns-goal {𝓁}
+close_out-returns k =
+    let R = k.requires.plain in
+    elim k.if-tag-eq3.branch [
+        inl b ↦ rw (b.io-is, b.end-k) (record { plain = refl;
+            io = notify1-shut k.args.k.old b.if-tag-eq3.is stay (rw (b.as_slice.ensures.value) at b.notify.ensures.io) })
+      | inr b ↦ elim b.if-tag-eq4.branch [
+            inl c ↦ rw (b.io-is, c.io-is) (record { plain = c.h2_end.ensures.plain.value; io = c.h2_end.ensures.io })
+          | inr c ↦ rw (b.io-is, c.io-is, c.end-k) (record { plain = refl;
+              io = inl (_, _, stay, low-closable _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ R.0 R.1 b.if-tag-eq3.is c.if-tag-eq4.is) })
+          ]
+      ]
+
+-- wind_up: a waiting slot tries the socket once more; then close_out, or nothing is left but PHP's connections.
+pub wind_up-settle-r-requires {𝓁} : needs.wind_up-settle-r-requires-goal {𝓁}
+wind_up-settle-r-requires k = record { plain = k.requires.plain; io = tt }
+
+pub wind_up-hang_all-always {𝓁} : needs.wind_up-hang_all-always-goal {𝓁}
+wind_up-hang_all-always k =
+    let S = (rw (k.if-r-eq3.is, tag-8 k.borrow-settle.new k.if-tag-eq8.is) at k.settle-r.ensures.io).1 in
+    own_steps λ _ e. hanging-stopped S e
+
+pub wind_up-close_out-always {𝓁} : needs.wind_up-close_out-always-goal {𝓁}
+wind_up-close_out-always k =
+    let RP = k.settle-r.ensures.plain.value in
+    own_steps λ _ e. stopped-trans (rw (k.if-r-eq1.is) at k.settle-r.ensures.io) (rw (same-fd RP.0, same-peer RP.0) at e)
+
+pub wind_up-close_out-requires {𝓁} : needs.wind_up-close_out-requires-goal {𝓁}
+wind_up-close_out-requires k =
+    record { plain = rw (k.if-r-eq1.is) at (k.settle-r.ensures.plain.value.2 (λ h. grind (h, k.if-r-eq1.is))).0; io = tt }
+
+pub wind_up-returns {𝓁} : needs.wind_up-returns-goal {𝓁}
+wind_up-returns k =
+    let RP = k.settle-r.ensures.plain.value in
+    elim k.if-r-eq1.branch [
+        inl c ↦ rw (c.io-is) (record { plain = c.close_out.ensures.plain.value ∙ RP.0;
+            io = shut-trans (rw (c.if-r-eq1.is) at k.settle-r.ensures.io) (rw (same-fd RP.0, same-peer RP.0) at c.close_out.ensures.io) })
+      | inr c ↦ rw (c.end-k) (record { plain = RP.0;
+            io = waits-end k.settle-r.result k.borrow-settle.new RP.1 c.if-r-eq1.is (λ h. let W = rw (h) at (RP.2 (λ z. grind (z, h))).0 in (W.1, W.2)) stay k.settle-r.ensures.io (elim c.if-r-eq3.branch [
+                inl e ↦ inl (e.if-r-eq3.is, elim e.if-tag-eq8.branch [
+                    inl f ↦ inl (f.if-tag-eq8.is, rw (c.io-is, e.io-is, f.io-is) f.hang_all.ensures.io)
+                  | inr f ↦ inr (f.if-tag-eq8.is, c.io-is ∙ e.io-is ∙ f.io-is) ])
+              | inr e ↦ inr (e.if-r-eq3.is, c.io-is ∙ e.io-is) ]) }) ]
+
+-- lapse: wind_up or close_out, then finish.
+pub lapse-wind_up-requires {𝓁} : needs.lapse-wind_up-requires-goal {𝓁}
+lapse-wind_up-requires k =
+    let C = calm-live {head = k.args.k.old.head} {ib = k.args.k.old.inbox} {wb = k.args.k.old.wb} k.requires.plain.1 k.if-tag-ne0.is k.requires.plain.0 in
+    record { plain = elim C [ inl z ↦ absurd (grind (z.0.1, k.if-tag-ge5.is)) | inr z ↦ z ]; io = tt }
+
+pub lapse-wind_up-always {𝓁} : needs.lapse-wind_up-always-goal {𝓁}
+lapse-wind_up-always k = own_steps λ _ e. part-in k.args.k.old k.if-tag-ne0.is (cph-high k.args.k.old k.if-tag-ge5.is (grind (k.requires.plain.0))) (inl e)
+
+pub lapse-close_out-requires {𝓁} : needs.lapse-close_out-requires-goal {𝓁}
+lapse-close_out-requires k =
+    let C = calm-live {head = k.args.k.old.head} {ib = k.args.k.old.inbox} {wb = k.args.k.old.wb} k.requires.plain.1 k.if-tag-ne0.is k.requires.plain.0 in
+    record { plain = elim C [ inl z ↦ z.0 | inr z ↦ absurd (grind (z.1, k.if-tag-ge5.is)) ]; io = tt }
+
+pub lapse-close_out-always {𝓁} : needs.lapse-close_out-always-goal {𝓁}
+lapse-close_out-always k = own_steps λ _ e. part-in k.args.k.old k.if-tag-ne0.is (cph-low k.args.k.old (grind (k.if-tag-ge5.is))) (inl e)
+
+pub lapse-finish-always {𝓁} : needs.lapse-finish-always-goal {𝓁}
+lapse-finish-always k =
+    let NZ = k.if-tag-ne0.is in
+    elim k.if-tag-ge5.branch [
+        inl b ↦ own_steps λ _ e. part-in k.args.k.old NZ (cph-high k.args.k.old b.if-tag-ge5.is (grind (k.requires.plain.0)))
+          (inr (_, b.wind_up.ensures.io, rw (b.k-is, b.io-is, same-fd b.wind_up.ensures.plain.value) at e))
+      | inr b ↦ own_steps λ _ e. part-in k.args.k.old NZ (cph-low k.args.k.old (grind (b.if-tag-ge5.is)))
+          (inr (_, b.close_out.ensures.io, rw (b.k-is, b.io-is, same-fd b.close_out.ensures.plain.value) at e))
+      ]
+
+pub lapse-returns {𝓁} : needs.lapse-returns-goal {𝓁}
+lapse-returns k =
+    elim k.after-if-tag-ne0.branch [
+        inl a ↦
+          let T0 = a.finish.ensures.plain.value in
+          let NZ = a.if-tag-ne0.is in
+          let F = a.finish.ensures.plain.share in
+          let E = a.if-tag-ge5 in
+          elim E.branch [
+              inl b ↦
+                let M = b.wind_up.ensures.plain.value in
+                rw (a.io-is) (record { plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = (λ _. T0, inl T0); unnamed-3 = λ h. absurd (grind (h, T0)); share = (grind (F.0, same-most M, ap (λ z. z.most) b.k-is), grind (F.1, same-peer M, ap (λ z. z.peer) b.k-is)) };
+                    io = turn-end k.args.k.old k.args.k.new NZ (cph-high k.args.k.old b.if-tag-ge5.is (grind (k.requires.plain.0))) b.wind_up.ensures.io (rw (b.k-is, b.io-is, same-fd M) at a.finish.ensures.io) T0 })
+            | inr b ↦
+                let M = b.close_out.ensures.plain.value in
+                rw (a.io-is) (record { plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = (λ _. T0, inl T0); unnamed-3 = λ h. absurd (grind (h, T0)); share = (grind (F.0, same-most M, ap (λ z. z.most) b.k-is), grind (F.1, same-peer M, ap (λ z. z.peer) b.k-is)) };
+                    io = turn-end k.args.k.old k.args.k.new NZ (cph-low k.args.k.old (grind (b.if-tag-ge5.is))) b.close_out.ensures.io (rw (b.k-is, b.io-is, same-fd M) at a.finish.ensures.io) T0 })
+            ]
+      | inr a ↦ rw (a.io-is, a.end-k) (record { plain = record { value = (k.requires.plain.1, k.requires.plain.2); unnamed-2 = (λ h.
+          elim a.not-then-tag-ne0.branch [ inl c ↦ c.if-tag-ne0.is | inr c ↦ absurd (grind (h, c.if-until-now.is)) ], inr refl); unnamed-3 = λ h. h; share = (grind tt, refl) }; io = turn-stay _ _ _ _ })
+      ]
+
+
+pub expire-returns {𝓁} : needs.expire-returns-goal {𝓁}
+expire-returns k =
+    elim k.if-tag-lt9.branch [
+        inl a ↦ rw (a.io-is) a.lapse.ensures
+      | inr a ↦
+          let NZ : ¬ (k.args.k.old.tag ≡ 0) = λ h. absurd (grind (h, a.if-tag-lt9.is)) in
+          rw (a.io-is) (elim a.if-until-now.branch [
+              inl b ↦
+                let T0 = b.finish.ensures.plain.value in
+                rw (b.io-is) (record { plain = record { value = (inl (rw (T0) refl), λ h. absurd (grind (h, T0))); unnamed-2 = (λ _. T0, inl T0); unnamed-3 = λ h. absurd (grind (h, T0)); share = (grind (b.finish.ensures.plain.share.0, same-most b.end.ensures.plain.value), grind (b.finish.ensures.plain.share.1, same-peer b.end.ensures.plain.value)) };
+                  io = turn-end k.args.k.old k.args.k.new NZ refl b.end.ensures.io (rw (same-fd b.end.ensures.plain.value) at b.finish.ensures.io) T0 })
+            | inr b ↦ rw (b.io-is, b.end-k) (record { plain = record { value = k.requires.plain; unnamed-2 = (λ h. absurd (grind (h, b.if-until-now.is)), inr refl); unnamed-3 = λ h. h; share = (grind tt, refl) }; io = turn-stay _ _ _ _ })
+            ])
+      ]
+
+pub vacancy-returns-then-tag-eq0 {𝓁} : needs.vacancy-returns-then-tag-eq0-goal {𝓁}
+vacancy-returns-then-tag-eq0 k =
+    let v = k.element-conns.value in
+    (grind (k.loop-i-test.is, k.len.ensures.value),
+     at-map k.args.conns.now k.loop-i.i v cm free k.element-conns.is ∙ slot-free v.tag (v.fd, v.peer) (cph v) v.inbox k.if-tag-eq0.is)
