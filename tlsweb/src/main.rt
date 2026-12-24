@@ -12,7 +12,7 @@ use http1::{parked, req_step, sink_step, share, respond, for_php, answer};
 use http2::{after, has_record, h2_step, h2_turn, h2_start, h2_wake, h2_end};
 use table::{swept, holds, vacancy, place, slot_of, event, enroll, enlist, links, hung, watch, rewatch, resting,
     oldest, data_fd};
-use turns::{welcome, touch, nap, depart};
+use turns::{greet, touch, nap, depart, retire};
 use records::{absorb, take_record, fits, grow, drain, dump};
 
 // A request at PHP-FPM (PHP-PLAN.md).
@@ -29,6 +29,8 @@ mod gz;
 mod files;
 // The listening socket.
 mod listen;
+// Stopping cleanly.
+mod stop;
 // Starting up: the configuration, the folders, the certificates (STATIC-PLAN.md D2, HOSTS-PLAN.md H9, H10).
 mod startup;
 // The TLS handshake of a connection: ClientHello, refusal, Finished (RFC 8446 4).
@@ -805,6 +807,13 @@ fn main() -> u8
     if linux::epoll_ctl_add(ep, 1, server, Some(&event(server))) != 0 {
         return 7;
     }
+    let signals = match stop::open(ep) {
+        None => return 10,
+        Some(q) => q,
+    };
+    let mut door: stop::Door = (Some(server), signals);
+    // When the stop is over; 0 without one.
+    let mut bye: u64 = 0;
     let mut conns: Vec<Conn> = Vec::new();
     while conns.len() < 256 {
         conns.push(vacant());
@@ -820,30 +829,43 @@ fn main() -> u8
         let tock = now != last;
         last = now;
         let mut fresh = false;
+        let mut told = false;
         let mut j: usize = 0;
         while j < 64 && (j as isize) < n {
             let fd = data_fd(&events, j);
-            if fd == server {
+            if fd == signals {
+                told = true;
+            } else if stop::knocks(door, fd) {
                 fresh = true;
             } else {
                 match slot_of(conns.as_slice(), fd) {
                     None => {}
-                    Some(i) => touch(&mut conns, i, fd, hung(&events, j), ep, now, chains.as_slice(), keys.as_slice(), &site, server),
+                    Some(i) => touch(&mut conns, i, fd, hung(&events, j), ep, now, chains.as_slice(), keys.as_slice(), &site, door),
                 }
             }
             j += 1;
         }
         // Last: its descriptor may be one that an event of this batch closed.
-        if fresh { welcome(&mut conns, server, ep, now, chains.as_slice(), keys.as_slice(), &site); }
-        depart(&mut conns, ep, now, chains.as_slice(), keys.as_slice(), &site, server);
+        door = greet(&mut conns, door, told, fresh, &mut bye, ep, now, chains.as_slice(), keys.as_slice(), &site);
+        let leaving = door.0.is_none();
+        let late = bye != 0 && bye <= now;
+        depart(&mut conns, ep, now, chains.as_slice(), keys.as_slice(), &site, door);
         let mut i: usize = 0;
         while i < conns.len() {
             let fd = conns[i].fd;
             let w = wake(&mut conns[i], chains.as_slice(), keys.as_slice(), &site, now, tock);
             rewatch(ep, fd, &conns[i], w);
-            expire(&mut conns[i], chains.as_slice(), keys.as_slice(), &site, now);
+            retire(&mut conns[i], leaving, late, chains.as_slice(), keys.as_slice(), &site, now);
             i += 1;
         }
         swept(conns.as_slice(), now);
+        if late && now != 0 {
+            stop::done(conns.as_slice());
+            return 0;
+        }
+        if leaving && stop::deserted(conns.as_slice()) {
+            stop::done(conns.as_slice());
+            return 0;
+        }
     }
 }

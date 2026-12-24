@@ -11,7 +11,7 @@ from Rattle.std.specs.System.Io use Exchange, Writes
 from RattleGenerated.Prelude use ◌≢◌
 from RattleGenerated.Prelude use true, false, length, take, drop, cond, ◌||◌, ◌≤◌, ◌≡◌, ◌<◌, ◌+◌, ◌*◌
 from RattleGenerated.Prelude use ◌&&◌, Bool, [], ◌∷◌, ◌++◌, ◌-◌
-from RattleGenerated.Prelude use ◌⊎◌, ⊤
+from RattleGenerated.Prelude use ◌⊎◌, ⊤, Option, Some, None
 from native.List use set, replicate
 from native.List use get_or
 from Rattle.tlsweb.specs.Upstream use Up, Hup, Ph
@@ -20,6 +20,7 @@ from Rattle.tlsweb.specs.Conn use Chains, Keys, Phase, Site, Src, Stage, fresh, 
 from Rattle.tlsweb.specs.Requests use Fd, Seg, Stopped, phase_of, sent
 from Rattle.tlsweb.specs.Startup use Boot, Booted, CFailed, CLoading, Certs, Configuring, Loaded, Slurped, Slurping, chain_path, key_path, tk_path
 from Rattle.tlsweb.specs.Listen use Heard, Opening
+from Rattle.tlsweb.specs.Stop use Barred, Signed, Signing, Told
 from Rattle.http.specs use eq_bytes
 from Rattle.http.specs.Addr use net
 
@@ -132,69 +133,87 @@ Vacant l = (i : ℕ) × (get_or l i 1 ≡ 0)
 abbrev pub Taken : List ℕ → Type 0
 Taken l = (j : ℕ) → ¬ (get_or l j 1 ≡ 0)
 
+-- The door (RUNNING-PLAN.md): the listening socket while it is open, then none; and the descriptor of the signals.
+abbrev pub Door : Type 0
+Door = Option ℕ × ℕ
+
 -- One step of the loop. Each connection only makes the calls its own state machine allows. Beside the slots w, the address p
 -- of each slot's client: set when a connection joins, from what accept4 gave, and by nothing else (ACCESS-PLAN.md phase 1).
-pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live → List (List ℕ) → List Exchange → List Live → List (List ℕ) → List Exchange → Type 0 where
+pub data Step (chain : Chains) (d : Keys) (site : Site) (g : Door) (ep : ℕ) : List Live → List (List ℕ) → List Exchange → List Live → List (List ℕ) → List Exchange → Type 0 where
   -- Up to 64 events of 12 bytes, waiting at most a second, or not at all.
   waited : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange) (t : ℕ) → (t ≡ 1000) ⊎ (t ≡ 0)
-    → Appends (syscall "epoll_wait" [ ep,64,t ] []) prev now → Step chain d site s ep w p prev w p now
+    → Appends (syscall "epoll_wait" [ ep,64,t ] []) prev now → Step chain d site g ep w p prev w p now
   clocked : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange)
-    → Appends (syscall "clock_gettime" [ 1 ] []) prev now → Step chain d site s ep w p prev w p now
-  tried : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange)
-    → AcceptCall s prev now → Step chain d site s ep w p prev w p now
+    → Appends (syscall "clock_gettime" [ 1 ] []) prev now → Step chain d site g ep w p prev w p now
+  -- The stop was asked for (TERM or INT).
+  told : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange) → Told g.1 prev now → Step chain d site g ep w p prev w p now
+  -- Only an open door lets anyone in.
+  tried : {p : List (List ℕ)} {s : ℕ} (w : List Live) (prev now : List Exchange)
+    → g.0 ≡ Some s → AcceptCall s prev now → Step chain d site g ep w p prev w p now
   -- A new connection takes a free slot. Its descriptor is in no other, and its client has fewer than the limit.
-  joined : {p : List (List ℕ)} {who : List ℕ} (w : List Live) (i fd : ℕ) (prev mid now : List Exchange) (ev : List ℕ)
-    → get_or w i free ≡ free → i < length w → (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Unheld fd w → fd ≢ ep → Accepted s fd who prev mid
+  joined : {p : List (List ℕ)} {who : List ℕ} {s : ℕ} (w : List Live) (i fd : ℕ) (prev mid now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ free → i < length w → (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Unheld fd w → fd ≢ ep → g.0 ≡ Some s → Accepted s fd who prev mid
     → (it : Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now) → it.call.result ≡ pos 0
-    → Step chain d site s ep w p prev (set w i (live (fd, who) fresh [])) (set p i who) now
+    → Step chain d site g ep w p prev (set w i (live (fd, who) fresh [])) (set p i who) now
   -- Or it is closed at once: no free slot, too many from its address, or epoll refused it.
-  ejected : {p : List (List ℕ)} {who : List ℕ} (w : List Live) (fd : ℕ) (prev mid added now : List Exchange)
-    → Unheld fd w → fd ≢ ep → Accepted s fd who prev mid
+  ejected : {p : List (List ℕ)} {who : List ℕ} {s : ℕ} (w : List Live) (fd : ℕ) (prev mid added now : List Exchange)
+    → Unheld fd w → fd ≢ ep → g.0 ≡ Some s → Accepted s fd who prev mid
     → ((mid ≡ added) ⊎ ((ev : List ℕ) × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid added))
     → Appends (syscall "close" [ fd ] []) added now
-    → Step chain d site s ep w p prev w p now
+    → Step chain d site g ep w p prev w p now
   moved : {p : List (List ℕ)} (w : List Live) (i : ℕ) (fd : Fd) (ph ph2 : Phase) (ib ib2 : List ℕ) (prev now : List Exchange)
     → get_or w i free ≡ live fd ph ib
     → Seg chain d site fd prev ph ib now ph2 ib2
-    → Step chain d site s ep w p prev (set w i (live fd ph2 ib2)) p now
+    → Step chain d site g ep w p prev (set w i (live fd ph2 ib2)) p now
   -- epoll watches a connection for writing (EPOLLOUT) while a record waits, else for reading.
   watched : {p : List (List ℕ)} (w : List Live) (fd : ℕ) (prev now : List Exchange) (ev : List ℕ)
-    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
+    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) prev now → Step chain d site g ep w p prev w p now
   -- epoll watches a slot's connection to PHP-FPM.
   enrolled : {p : List (List ℕ)} {rec ck sk : List ℕ} {cs ss : ℕ} {out pend ib : List ℕ} {k : Bool} {up : Up} (w : List Live) (i : ℕ) (fd : Fd) (prev now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ live fd (reading (php rec ck sk cs ss out k pend up)) ib
-    → Appends (syscall "epoll_ctl_add" [ ep,1,up.0,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
+    → Appends (syscall "epoll_ctl_add" [ ep,1,up.0,1 ] [ ev ]) prev now → Step chain d site g ep w p prev w p now
   -- And one of an HTTP/2 connection's.
   enlisted : {p : List (List ℕ)} {ph : Phase} {ib : List ℕ} (w : List Live) (i : ℕ) (fd : Fd) (f : ℕ) (prev now : List Exchange) (ev : List ℕ)
     → get_or w i free ≡ live fd ph ib → has_fd f (links2 ph) ≡ true
-    → Appends (syscall "epoll_ctl_add" [ ep,1,f,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
+    → Appends (syscall "epoll_ctl_add" [ ep,1,f,1 ] [ ev ]) prev now → Step chain d site g ep w p prev w p now
   -- A connection ends where it may (Shut): shut the write side, then close. The address q beside a free slot means nothing.
   dropped : {p : List (List ℕ)} (q : List ℕ) (w : List Live) (i : ℕ) (fd : Fd) (ph : Phase) (ib : List ℕ) (prev sent shut now : List Exchange)
     → get_or w i free ≡ live fd ph ib
     → Shut chain d site fd prev ph ib sent
     → Appends (syscall "shutdown" [ fd.0,1 ] []) sent shut
     → Appends (syscall "close" [ fd.0 ] []) shut now
-    → Step chain d site s ep w p prev (set w i free) (set p i q) now
+    → Step chain d site g ep w p prev (set w i free) (set p i q) now
 
-pub data Run (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) (w0 : List Live) (p0 : List (List ℕ)) (a : List Exchange) : List Live → List (List ℕ) → List Exchange → Type 0 where
-  origin : Run chain d site s ep w0 p0 a w0 p0 a
+pub data Run (chain : Chains) (d : Keys) (site : Site) (g : Door) (ep : ℕ) (w0 : List Live) (p0 : List (List ℕ)) (a : List Exchange) : List Live → List (List ℕ) → List Exchange → Type 0 where
+  origin : Run chain d site g ep w0 p0 a w0 p0 a
   onward : {p p2 : List (List ℕ)} (w : List Live) (prev : List Exchange) (w2 : List Live) (now : List Exchange)
-    → Run chain d site s ep w0 p0 a w p prev → Step chain d site s ep w p prev w2 p2 now → Run chain d site s ep w0 p0 a w2 p2 now
+    → Run chain d site g ep w0 p0 a w p prev → Step chain d site g ep w p prev w2 p2 now → Run chain d site g ep w0 p0 a w2 p2 now
 
 -- Inside a step of several calls.
-abbrev pub Partway : Chains → Keys → Site → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
-Partway chain d site s ep w prev now =
+abbrev pub Partway : Chains → Keys → Site → Door → ℕ → List Live → List Exchange → List Exchange → Type 0
+Partway chain d site g ep w prev now =
   (prev ≡ now)
   ⊎ ((i : ℕ) × (fd : Fd) × (ph : Phase) × (ib : List ℕ) × (get_or w i free ≡ live fd ph ib) × Stopped chain d site fd prev ph ib now)
   ⊎ ((i : ℕ) × (fd : Fd) × (ph : Phase) × (ib : List ℕ) × (sent : List Exchange) × (get_or w i free ≡ live fd ph ib)
     × Shut chain d site fd prev ph ib sent × Appends (syscall "shutdown" [ fd.0,1 ] []) sent now)
-  ⊎ ((fd : ℕ) × (who : List ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd who prev mid
+  ⊎ ((s fd : ℕ) × (who : List ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (fd ≢ ep) × (g.0 ≡ Some s) × Accepted s fd who prev mid
     × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
-  ⊎ ((fd : ℕ) × (who : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd who prev now)
+  ⊎ ((s fd : ℕ) × (who : List ℕ) × Unheld fd w × (fd ≢ ep) × (g.0 ≡ Some s) × Accepted s fd who prev now)
 
 -- Some steps from (w, a), then partway through one more.
-abbrev pub Within : Chains → Keys → Site → ℕ → ℕ → List Live → List (List ℕ) → List Exchange → List Exchange → Type 0
-Within chain d site s ep w p a now = (w1 : List Live) × (p1 : List (List ℕ)) × (b : List Exchange) × Run chain d site s ep w p a w1 p1 b × Partway chain d site s ep w1 b now
+abbrev pub Within : Chains → Keys → Site → Door → ℕ → List Live → List (List ℕ) → List Exchange → List Exchange → Type 0
+Within chain d site g ep w p a now = (w1 : List Live) × (p1 : List (List ℕ)) × (b : List Exchange) × Run chain d site g ep w p a w1 p1 b × Partway chain d site g ep w1 b now
+
+-- Steps from (w, a), behind the same door, or behind an open one that was then shut: the listening socket is closed, and what
+-- was in the table stays.
+abbrev pub Passed : Chains → Keys → Site → ℕ → Door → List Live → List (List ℕ) → List Exchange → Door → List Live → List (List ℕ) → List Exchange → Type 0
+Passed chain d site ep g w p a g2 w2 p2 now =
+  ((g2 ≡ g) × Run chain d site g ep w p a w2 p2 now)
+  ⊎ ((s : ℕ) × (b : List Exchange) × (g.0 ≡ Some s) × (g2 ≡ (None, g.1)) × Run chain d site g ep w p a w2 p2 b × Barred s b now)
+
+abbrev pub Passing : Chains → Keys → Site → ℕ → Door → List Live → List (List ℕ) → List Exchange → List Exchange → Type 0
+Passing chain d site ep g w p a now = Within chain d site g ep w p a now
+  ⊎ ((g2 : Door) × (w2 : List Live) × (p2 : List (List ℕ)) × Passed chain d site ep g w p a g2 w2 p2 now)
 
 abbrev pub Listening : Chains → Keys → Site → ℕ → List Exchange → Type 0
 Listening chain d site s now = (b : List Exchange) × Boot chain d site b × Heard site.4.4 s b now
@@ -206,6 +225,16 @@ Created chain d site s ep now = (prev : List Exchange) × Listening chain d site
 abbrev pub Polling : Chains → Keys → Site → ℕ → ℕ → List Exchange → Type 0
 Polling chain d site s ep now = (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev
   × (it : Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now) × (it.call.result ≡ pos 0)
+
+-- The signals too: the loop begins.
+abbrev pub Ready : Chains → Keys → Site → ℕ → ℕ → ℕ → List Exchange → Type 0
+Ready chain d site s ep q now = (prev : List Exchange) × Polling chain d site s ep prev × Signed ep q prev now
+
+-- Where the loop is: from the empty table behind the open door, or from what was in the table when the door was shut.
+abbrev pub Began : Chains → Keys → Site → Door → ℕ → List Live → List (List ℕ) → List Exchange → Type 0
+Began chain d site (Some s, q) ep w0 p0 b0 = (w0 ≡ empty) × (p0 ≡ nobody) × Ready chain d site s ep q b0
+Began chain d site (None, q) ep w0 p0 b0 = (s : ℕ) × (b a : List Exchange) × Ready chain d site s ep q b
+  × Run chain d site (Some s, q) ep empty nobody b w0 p0 a × Barred s a b0
 
 -- What the server says when the default key and chain cannot be used.
 abbrev pub pair_msg : List ℕ
@@ -227,5 +256,7 @@ Legal now =
     × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
   ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev
     × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
-  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (b0 : List Exchange) × Polling chain d site s ep b0
-    × (w : List Live) × (p : List (List ℕ)) × (prev : List Exchange) × Run chain d site s ep empty nobody b0 w p prev × Partway chain d site s ep w prev now)
+  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (prev : List Exchange) × Polling chain d site s ep prev × Signing ep prev now)
+  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (g : Door) × (ep : ℕ) × (w0 : List Live) × (p0 : List (List ℕ)) × (b0 : List Exchange)
+    × Began chain d site g ep w0 p0 b0
+    × (w : List Live) × (p : List (List ℕ)) × (prev : List Exchange) × Run chain d site g ep w0 p0 b0 w p prev × Partway chain d site g ep w prev now)

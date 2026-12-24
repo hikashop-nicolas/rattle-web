@@ -1,6 +1,7 @@
 -- RFC 9112 9.5 (idle deadline): a completed sweep of the event loop ends every slot past its deadline.
 -- What is assumed about the clock and the sweep is in HTTP-PLAN.md ("The deadline").
 from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, true
 from RattleGenerated.Prelude use List, [], ◌∷◌, ◌≡◌, ◌<◌, ◌≤◌, ℕ, refl, length, Some, ◌⊎◌, inl, inr, ◌+◌
 from native.List use get_elem?, set
 from std.Path use sym, ◌∙◌
@@ -55,6 +56,26 @@ swept-step conns i now n old e N S L G T K j v lt g u = elim (lt-succ j i (grind
       elim K [ inl z ↦ rw (sym V) z | inr U ↦ rw (sym V) (T (rw (sym U) (rw (V) u))) ]
   ]
 
+-- The same for the end of a stop (RUNNING-PLAN.md D2): from then on, a slot that had its turn is free.
+abbrev pub Over : ℕ → List Conn-Value → Bool → ℕ → Type 0
+Over i conns late now = (j : ℕ) (v : Conn-Value) → j < i → get_elem? conns j ≡ Some v → late ≡ true → ¬ (now ≡ 0) → v.tag ≡ 0
+
+pub over-start : (conns : List Conn-Value) (late : Bool) (now : ℕ) → Over 0 conns late now
+over-start conns late now j v lt = absurd (grind (lt))
+
+pub over-step : (conns : List Conn-Value) (i now n : ℕ) (late : Bool) (e : Conn-Value)
+    → n ≡ i + 1 → Over i conns late now → i < length conns → (late ≡ true → ¬ (now ≡ 0) → e.tag ≡ 0) → Over n (set conns i e) late now
+over-step conns i now n late e N S L T j v lt g l z = elim (lt-succ j i (grind (lt, N))) [
+    inl a ↦ S j v a (sym (get-set-other conns i j e (λ q. absurd (grind (a, q)))) ∙ g) l z
+  | inr q ↦
+      let E : Some e ≡ Some v = sym (get-set-same conns i e L) ∙ rw (q) at g in
+      let V : e ≡ v = grind (E) in
+      rw (sym V) (T l z)
+  ]
+
+pub over-set-at : (conns : List Conn-Value) (i now : ℕ) (late : Bool) (e : Conn-Value) → Over i conns late now → Over i (set conns i e) late now
+over-set-at conns i now late e S j v lt g l z = S j v lt (sym (get-set-other conns i j e (λ q. absurd (grind (lt, q)))) ∙ g) l z
+
 pub every-of : {P : Conn-Value → Type 0} (l : List Conn-Value)
     → ((j : ℕ) (v : Conn-Value) → j < length l → get_elem? l j ≡ Some v → P v) → Every P l
 unfolding Every
@@ -82,3 +103,8 @@ sweep-done conns i now S L j v g u =
 pub none-expired : (conns : List Conn-Value) (i now : ℕ) → Swept i conns now → length conns ≤ i
     → (j : ℕ) (v : Conn-Value) → get_elem? conns j ≡ Some v → ¬ (Expired now v)
 none-expired conns i now S L j v g x = x.0 (sweep-done conns i now S L j v g x.1).0
+
+-- When the stop is over, every slot is free: what main's no-op call `stop::done` requires before it returns.
+pub over-every : (conns : List Conn-Value) (i now : ℕ) (late : Bool) → Over i conns late now → length conns ≤ i → late ≡ true → ¬ (now ≡ 0)
+    → Every (λ k. k.tag ≡ 0) conns
+over-every conns i now late S L l z = every-of conns (λ j v lt g. S j v (grind (lt, L)) g l z)

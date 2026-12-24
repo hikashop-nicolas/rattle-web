@@ -1,0 +1,102 @@
+// A clean stop (RUNNING-PLAN.md D1, D2).
+// Guarantees: TERM and INT wait for the loop to read them, and once the door is shut nobody comes in.
+// Leaves to its caller: ending the connections. Proofs: proofs/Stop.antt.
+use std::io;
+use std::mem::ManuallyDrop;
+use std::os::linux;
+use std::signal::{Signal, Signals};
+use crate::Conn;
+use crate::table::event;
+
+// The listening socket while the door is open, and the descriptor of the signals (specs.Door).
+pub type Door = (Option<u32>, u32);
+
+// How long requests in progress have at a stop, in seconds.
+const LIMIT: u64 = 30;
+
+// The descriptor where TERM and INT arrive, watched by epoll.
+#[never_panics]
+pub fn open(ep: u32) -> Option<u32>
+    always io { specs.Own (specs.Signing ep io.old) io.log }
+    ensures io { elim result [ Some q ↦ specs.Signed ep q io.old io.new | None ↦ ⊤ ] }
+{
+    // Kept open and unused: only the library may block a signal, and it does so for good.
+    let _kept = match Signals::new(&[Signal::Terminate, Signal::Interrupt]) {
+        // A bare _ would drop the whole result, which may close a descriptor.
+        Err(_error) => return None,
+        Ok(s) => ManuallyDrop::new(s),
+    };
+    // Signals 15 and 2, and a read that finds none does not wait.
+    let made = linux::signalfd4(0xffff_ffff, &[2, 64, 0, 0, 0, 0, 0, 0], 8, 0x8_0800);
+    if made < 3 || made > 0x7fff_ffff {
+        return None;
+    }
+    let q = made as u32;
+    if linux::epoll_ctl_add(ep, 1, q, Some(&event(q))) != 0 {
+        return None;
+    }
+    Some(q)
+}
+
+// Takes the signal: which of the two does not matter.
+#[never_panics]
+pub fn hear(q: u32)
+    always io { specs.Own (specs.Told q io.old) io.log }
+    ensures io { specs.Told q io.old io.new }
+{
+    let mut said = [0u8; 128];
+    let _ = io::read(q, &mut said);
+}
+
+// Closes the listening socket. Other copies on the port, if any, take the new connections.
+#[never_panics]
+pub fn bar(s: u32)
+    always io { specs.Own (specs.Barred s io.old) io.log }
+    ensures io { specs.Barred s io.old io.new }
+{
+    // No owning file object exists for this descriptor. Never retry close.
+    unsafe { linux::close(s) };
+}
+
+// When a stop asked for now is over.
+#[total]
+pub fn limit(now: u64) -> u64
+    ensures { (result ≢ 0) × (result ≤ now + 30) }
+{
+    if now < 0xffff_ffff_0000_0000 { now + LIMIT } else { now }
+}
+
+// Whether to shut the door: a stop was asked for, and nobody waits there, or a second has passed.
+#[total]
+pub fn shuts(bye: u64, now: u64, fresh: bool) -> bool
+    ensures { bye ≢ 0 → bye < now + 30 → result ≡ true }
+{
+    bye != 0 && (!fresh || bye <= now || bye - now < LIMIT)
+}
+
+// Whether the event is the open door's.
+#[total]
+pub fn knocks(door: Door, fd: u32) -> bool
+{
+    match door.0 { None => false, Some(s) => s == fd }
+}
+
+// Whether no connection is left.
+#[total]
+pub fn deserted(conns: &[Conn]) -> bool
+    ensures { (result ≡ true) → specs.Every (λ k. k.tag ≡ 0) conns.now }
+{
+    let mut rest = conns;
+    while let Some((k, tail)) = rest.split_first() {
+        if k.tag != 0 { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// Where the server ends: every connection is shut and closed. A no-op; the checker proves its requires.
+#[total]
+pub fn done(conns: &[Conn])
+    requires { specs.Every (λ k. k.tag ≡ 0) conns.now }
+{
+}
