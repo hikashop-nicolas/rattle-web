@@ -1,0 +1,94 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from Rattle.http.specs use find, find2, hexval, ipv6, prefix
+from Rattle.http.specs.Site use decs, digc
+
+-- A visitor's address (IPV6-PLAN.md): 4 bytes for IPv4, 16 for IPv6. Pure.
+
+-- Bytes i to i + 3.
+abbrev pub quad : List ℕ → ℕ → List ℕ
+quad w i = [ get_or w i 0, get_or w (i + 1) 0, get_or w (i + 2) 0, get_or w (i + 3) 0 ]
+
+-- ::ffff:0:0/96, the IPv6 addresses that stand for IPv4 ones (RFC 4291 2.5.5.2).
+abbrev pub v4in6 : List ℕ
+v4in6 = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255 ]
+
+-- An IPv4 address is always its 4 bytes, however it came.
+abbrev pub plain4 : List ℕ → List ℕ
+plain4 a = cond (prefix a v4in6) (drop 12 a) a
+
+-- The address in what accept4 or getsockname wrote: a sockaddr_in6 (family 10) has it in bytes 8 to 23, a sockaddr_in in 4 to 7.
+abbrev pub client : List ℕ → List ℕ
+client w = cond (eqb (get_or w 0 0) 10) (plain4 (quad w 8 ++ (quad w 12 ++ (quad w 16 ++ quad w 20)))) (quad w 4)
+
+-- ---- Read (RFC 4291 2.2) ----
+
+-- The groups between ':', two bytes each; v: the group so far.
+abbrev pub grp : ℕ → List ℕ → List ℕ
+grp v [] = [ v / 256, v % 256 ]
+grp v (c ∷ cs) = cond (eqb c 58) (v / 256 ∷ (v % 256 ∷ grp 0 cs)) (grp (v % 4096 * 16 + hexval c % 16) cs)
+
+abbrev pub grps : List ℕ → List ℕ
+grps xs = cond (eqb (length xs) 0) [] (grp 0 xs)
+
+abbrev pub full : List ℕ → List ℕ
+full a = cond (eqb (length a) 16) a []
+
+abbrev pub dot : List ℕ → Bool
+dot w = elim (find 46 w) [ None ↦ false | Some _ ↦ true ]
+
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+-- "::" is as many zeros as are missing.
+abbrev pub fill : List ℕ → List ℕ → List ℕ
+fill l r = l ++ (zeros (16 - length l - length r) ++ r)
+
+-- The 16 bytes that an IPv6 address in hexadecimal says; none for anything else.
+abbrev pub v6_of : List ℕ → List ℕ
+v6_of xs = cond (not (ipv6 xs) || dot xs) [] (elim (find2 xs) [
+    None ↦ full (grps xs)
+  | Some i ↦ full (fill (grps (take i xs)) (grps (drop (i + 2) xs))) ])
+
+-- ---- Written (RFC 5952) ----
+
+-- A group without zeros in front, in lower case.
+abbrev pub hexs : ℕ → List ℕ
+hexs g = cond (ltb g 16) [ digc g ]
+    (cond (ltb g 256) [ digc (g / 16), digc (g % 16) ]
+      (cond (ltb g 4096) [ digc (g / 256), digc (g / 16 % 16), digc (g % 16) ]
+        [ digc (g / 4096), digc (g / 256 % 16), digc (g / 16 % 16), digc (g % 16) ]))
+
+abbrev pub words6 : List ℕ → List ℕ
+words6 [] = []
+words6 (x ∷ []) = []
+words6 (x ∷ (y ∷ r)) = (x * 256 + y) ∷ words6 r
+
+abbrev pub join6 : List ℕ → List ℕ
+join6 [] = []
+join6 (g ∷ gs) = hexs g ++ cond (eqb (length gs) 0) [] (58 ∷ join6 gs)
+
+-- How many zeros gs starts with.
+abbrev pub zrun : List ℕ → ℕ
+zrun [] = 0
+zrun (g ∷ gs) = cond (eqb g 0) (zrun gs + 1) 0
+
+-- The first of the longest runs of zeros, if it is longer than b.1: (where, how long). i: where gs starts.
+abbrev pub best : ℕ → List ℕ → ℕ × ℕ → ℕ × ℕ
+best i [] b = b
+best i (g ∷ gs) b = best (i + 1) gs (cond (ltb b.1 (zrun (g ∷ gs))) (i, zrun (g ∷ gs)) b)
+
+-- One zero alone stays (RFC 5952 4.2.2), so only a run of two or more becomes "::".
+abbrev pub text6 : List ℕ → List ℕ
+text6 gs = cond (ltb (best 0 gs (0, 1)).1 2) (join6 gs)
+    (join6 (take (best 0 gs (0, 1)).0 gs) ++ (58 ∷ (58 ∷ join6 (drop ((best 0 gs (0, 1)).0 + (best 0 gs (0, 1)).1) gs))))
+
+abbrev pub text4 : List ℕ → List ℕ
+text4 a = decs (get_or a 0 0) ++ (46 ∷ (decs (get_or a 1 0) ++ (46 ∷ (decs (get_or a 2 0) ++ (46 ∷ decs (get_or a 3 0))))))
+
+abbrev pub addr_text : List ℕ → List ℕ
+addr_text a = cond (eqb (length a) 16) (text6 (words6 a)) (text4 a)

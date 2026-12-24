@@ -38,11 +38,17 @@ good("allow /wp-admin/* 203.0.113.0/24", "allow /wp-login.php 203.0.113.0/24", "
 
 # ---- who ----
 for w in ("0.0.0.0", "255.255.255.255", "1.2.3.4 5.6.7.8 10.0.0.0/8", "0.0.0.0/0", "128.0.0.0/1", "10.0.0.2/31", "10.0.0.255/32", "10.20.128.0/17", "all"): good("allow /x " + w)
-who = "allow and deny: who is all, an IPv4 address or a range like 203.0.113.0/24"
+who = "allow and deny: who is all, an address or a range: 203.0.113.0/24, 2001:db8::/32"
 for w in ("1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "1.2.3.04", "1.2.3.", ".1.2.3", "1..2.3", "1.2.3.4x", "0x1.2.3.4", "1.2.3.1000", "1234", "-1.2.3.4",
           "1.2.3.4/", "1.2.3.4/33", "1.2.3.0/024", "1.2.3.0/08", "1.2.3.0/x", "1.2.3.0/2/4", "/24", "example.com", "ALL", "all/0", "1.2.3.4,5.6.7.8", "999999999999999999999.0.0.1"):
     bad(who, "allow /x " + w); bad(who, "deny /x 9.9.9.9 " + w)
-for w in ("::1", "2001:db8::/32", "1.2.3.4:80"): bad("allow and deny: tlsweb listens on IPv4 only, so an IPv6 address never comes", "allow /x " + w)
+for w in ("::1", "::", "::/0", "2001:db8::/32", "2001:DB8::a:b", "2001:db8:1:2:3:4:5:6", "fe80::/10", "2001:db8:0:8000::/49", "2001:db8::1/128", 
+          "::fffe:0:0/95", "64:ff9b::/96", "1.2.3.4 2001:db8::/32 10.0.0.0/8 ::1"): good("allow /x " + w); good("deny /x " + w)
+for w in (":::", ":1", "1:", "2001:db8:::1", "2001::db8::1", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::8", "12345::", "2001:db8::g", "2001:db8::/129", "2001:db8::/", "2001:db8::/032",
+          "2001:db8::/1000", "[::1]", "[2001:db8::1]:443", "fe80::1%eth0", "/::1", "::/0/0"): bad(who, "allow /x " + w); bad(who, "deny /x 9.9.9.9 " + w)
+for w in ("::ffff:1.2.3.4", "::ffff:102:304", "0:0:0:0:0:FFFF:102:304", "::ffff:0:0/96", "::1.2.3.4", "64:ff9b::1.2.3.4", "1.2.3.4:80"):
+    bad("allow and deny: write IPv4 as 203.0.113.7, not inside an IPv6 address", "allow /x " + w)
+for w in ("2001:db8::1/64", "2001:db8::/28", "::1/127", "::1/0", "8000::/0", "2001:db8:0:8000::/48"): bad("allow and deny: the range has bits set after its prefix", "deny /x " + w)
 for w in ("10.0.0.1/24", "128.0.0.1/1", "10.0.0.3/31", "1.2.3.4/0", "10.20.64.0/17"): bad("allow and deny: the range has bits set after its prefix", "deny /x " + w)
 bad("allow: all stands alone", "allow /x all 1.2.3.4"); bad("allow: all stands alone", "allow /x 1.2.3.4 all")
 for l in ("deny /x all", "deny /x 1.2.3.4 all"): bad("deny: to refuse everybody, give the address alone", l)

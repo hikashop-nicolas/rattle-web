@@ -1,0 +1,214 @@
+// A visitor's address (IPV6-PLAN.md): out of a socket address, read from a configuration, written for PHP.
+// 4 bytes are IPv4, 16 are IPv6; an IPv4 address that came as ::ffff:a.b.c.d is its 4 bytes.
+// Guarantees: each function is its spec in specs/Addr.antt (D below); proofs/Addr.antt says what that gives.
+
+use crate::{put, byte_at, find_byte, is_ipv6};
+use crate::target::find2;
+use crate::reading::hexval;
+use crate::sitehead::digc;
+use crate::site::decs;
+
+ghost { use Rattle.http.specs.Addr as D };
+ghost { from native.List use get_or };
+
+const V4IN6: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255];
+
+#[total]
+fn quad(out: &mut Vec<u8>, w: &[u8], i: usize)
+    requires { i ≤ 100 }
+    ensures { out.new ≡ out.old ++ D.quad w.now i }
+{
+    out.push(byte_at(w, i));
+    out.push(byte_at(w, i + 1));
+    out.push(byte_at(w, i + 2));
+    out.push(byte_at(w, i + 3));
+}
+
+#[total]
+fn copied(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// The address in what accept4 or getsockname wrote.
+#[total]
+pub fn client(w: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.client w.now }
+{
+    let mut a: Vec<u8> = Vec::new();
+    if byte_at(w, 0) != 10 {
+        quad(&mut a, w, 4);
+        return a;
+    }
+    quad(&mut a, w, 8);
+    quad(&mut a, w, 12);
+    quad(&mut a, w, 16);
+    quad(&mut a, w, 20);
+    if a.as_slice().starts_with(V4IN6) { copied(a.as_slice().split_at(12).1) } else { a }
+}
+
+// An IPv6 address that stands for an IPv4 one.
+#[total]
+pub fn stands4(a: &[u8]) -> bool
+    ensures { result ≡ specs.prefix a.now D.v4in6 }
+{
+    a.starts_with(V4IN6)
+}
+
+// ---- Read ----
+
+#[total]
+fn grps(xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.grps xs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if xs.len() == 0 { return out; }
+    let mut v: usize = 0;
+    let mut rest = xs;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b':' {
+            out.push((v / 256) as u8);
+            out.push((v % 256) as u8);
+            v = 0;
+        } else {
+            v = v % 4096 * 16 + hexval(c) % 16;
+        }
+        rest = tail;
+    }
+    out.push((v / 256) as u8);
+    out.push((v % 256) as u8);
+    out
+}
+
+#[total]
+fn full(a: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ D.full a }
+{
+    if a.len() == 16 { a } else { Vec::new() }
+}
+
+#[total]
+fn fill(l: Vec<u8>, r: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.fill l r.now }
+{
+    let mut out = l;
+    let mut n: usize = if out.len() < 16 { 16 - out.len() } else { 0 };
+    n = if r.len() < n { n - r.len() } else { 0 };
+    while n > 0 {
+        out.push(0);
+        n -= 1;
+    }
+    put(&mut out, r);
+    out
+}
+
+#[total]
+pub fn dot(w: &[u8]) -> bool
+    ensures { result ≡ D.dot w.now }
+{
+    find_byte(w, b'.').is_some()
+}
+
+// An IPv6 address in hexadecimal, as 16 bytes; empty when it is not one.
+#[total]
+pub fn v6_of(xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.v6_of xs.now }
+{
+    if !is_ipv6(xs) || dot(xs) { return Vec::new(); }
+    match find2(xs) {
+        None => full(grps(xs)),
+        Some(i) => full(fill(grps(xs.split_at(i).0), grps(xs.split_at(i + 2).1).as_slice())),
+    }
+}
+
+// ---- Written ----
+
+#[total]
+fn hexs(out: &mut Vec<u8>, g: usize)
+    requires { g ≤ 65535 }
+    ensures { out.new ≡ out.old ++ D.hexs g }
+{
+    if g >= 4096 { out.push(digc((g / 4096) as u64)); }
+    if g >= 256 { out.push(digc((g / 256 % 16) as u64)); }
+    if g >= 16 { out.push(digc((g / 16 % 16) as u64)); }
+    out.push(digc((g % 16) as u64));
+}
+
+#[total]
+fn join6(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.join6 (D.words6 a.now) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = a;
+    while rest.len() >= 2 {
+        hexs(&mut out, rest[0] as usize * 256 + rest[1] as usize);
+        rest = rest.split_at(2).1;
+        if rest.len() >= 2 { out.push(b':'); }
+    }
+    out
+}
+
+// How many groups of a are zero before the first that is not.
+#[total]
+fn zrun(a: &[u8]) -> usize
+    ensures value { result ≡ D.zrun (D.words6 a.now) }
+    ensures fits { result * 2 ≤ length a.now }
+{
+    let mut n: usize = 0;
+    let mut rest = a;
+    while rest.len() >= 2 {
+        if rest[0] != 0 || rest[1] != 0 { return n; }
+        n += 1;
+        rest = rest.split_at(2).1;
+    }
+    n
+}
+
+#[total]
+fn best(a: &[u8]) -> (usize, usize)
+    ensures value { result ≡ D.best 0 (D.words6 a.now) (0, 1) }
+    ensures fits { 2 ≤ result.1 → (result.0 + result.1) * 2 ≤ length a.now }
+{
+    let mut b: (usize, usize) = (0, 1);
+    let mut i: usize = 0;
+    let mut rest = a;
+    while rest.len() >= 2 {
+        let z = zrun(rest);
+        if z > b.1 { b = (i, z); }
+        i += 1;
+        rest = rest.split_at(2).1;
+    }
+    b
+}
+
+#[total]
+fn text6(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.text6 (D.words6 a.now) }
+{
+    let b = best(a);
+    if b.1 < 2 { return join6(a); }
+    let mut out = join6(a.split_at(b.0 * 2).0);
+    out.push(b':');
+    out.push(b':');
+    put(&mut out, join6(a.split_at((b.0 + b.1) * 2).1).as_slice());
+    out
+}
+
+// As PHP gets it: 203.0.113.7, or 2001:db8::1 (RFC 5952).
+#[total]
+pub fn addr_text(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ D.addr_text a.now }
+{
+    if a.len() == 16 { return text6(a); }
+    let mut v = decs(byte_at(a, 0) as u64);
+    v.push(b'.');
+    put(&mut v, decs(byte_at(a, 1) as u64).as_slice());
+    v.push(b'.');
+    put(&mut v, decs(byte_at(a, 2) as u64).as_slice());
+    v.push(b'.');
+    put(&mut v, decs(byte_at(a, 3) as u64).as_slice());
+    v
+}

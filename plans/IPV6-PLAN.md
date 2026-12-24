@@ -63,4 +63,6 @@ Each gets a negative control and a line in the proof inventory.
 
 ## Progress
 
-- Phase 1: started.
+- Phase 1 (addresses): `http/src/addr.rt`, specs/Addr.antt, proofs/Addr.antt and Addrtext.antt. `allow` and `deny` take IPv6 addresses and ranges, and what PHP gets is
+  written in the short form. Proved: `client-same`, `range-in`, `range-of`, `addr-back`, `run-longest` (`::` stands for the longest run of zeros). An address that says an IPv4 one in IPv6's
+  form is refused in a line, also in hexadecimal, and an IPv6 address with dots in it is refused as well. tlsweb still listens on IPv4 only.

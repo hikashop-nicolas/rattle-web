@@ -2,14 +2,15 @@
 // specs/Access.antt (A below).
 
 use crate::find_byte;
+use crate::addr::{v6_of, dot, stands4};
 use crate::site::segpre;
 use crate::redir::{word, starred, stem, segs_of, from_ok};
 
 ghost { use Rattle.http.specs.Access as A };
 ghost { from native.List use get_or };
 
-// A range of IPv4 addresses: (an address as a number, how many of its first bits count).
-pub type Rg = (usize, usize);
+// A range: (an address of 4 or 16 bytes, how many of its first bits count); no bytes: every address.
+pub type Rg = (Vec<u8>, usize);
 // (PATH's segments, folder, block, who, line).
 pub type Ac = (Vec<Vec<u8>>, bool, bool, Vec<Rg>, usize);
 
@@ -51,10 +52,12 @@ fn pfx_of(v: &[u8]) -> usize
 {
     if v.len() == 1 && dig4(v[0]) { return v[0] as usize - 48; }
     if v.len() == 2 && v[0] >= 49 && v[0] <= 57 && dig4(v[1]) {
-        let n = (v[0] as usize - 48) * 10 + (v[1] as usize - 48);
-        if n <= 32 { return n; }
+        return (v[0] as usize - 48) * 10 + (v[1] as usize - 48);
     }
-    33
+    if v.len() == 3 && v[0] >= 49 && v[0] <= 57 && dig4(v[1]) && dig4(v[2]) {
+        return ((v[0] as usize - 48) * 10 + (v[1] as usize - 48)) * 10 + (v[2] as usize - 48);
+    }
+    1000
 }
 
 // The last k bits of a are zero.
@@ -68,6 +71,36 @@ fn aligned(a: usize, k: usize) -> bool
         if x % 2 != 0 { return false; }
         x = x / 2;
         i -= 1;
+    }
+    true
+}
+
+// n without 8, 0 at the least.
+#[total]
+fn less8(n: usize) -> usize
+    ensures { result ≡ n - 8 }
+{
+    if n > 8 { n - 8 } else { 0 }
+}
+
+// How many bits of a byte come after the first n.
+#[total]
+fn after(n: usize) -> usize
+    ensures { result ≡ 8 - n }
+{
+    if n < 8 { 8 - n } else { 0 }
+}
+
+#[total]
+fn clear(n: usize, a: &[u8]) -> bool
+    ensures { result ≡ A.clear n a.now }
+{
+    let mut k = n;
+    let mut rest = a;
+    while let Some((&x, tail)) = rest.split_first() {
+        if !aligned(x as usize, after(k)) { return false; }
+        k = less8(k);
+        rest = tail;
     }
     true
 }
@@ -87,17 +120,55 @@ fn wh_ip(w: &[u8]) -> &[u8]
 }
 
 #[total]
+fn colon(w: &[u8]) -> bool
+    ensures { result ≡ A.colon w.now }
+{
+    find_byte(w, b':').is_some()
+}
+
+#[total]
+fn four(n: usize) -> Vec<u8>
+    ensures { result ≡ A.four n }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push((n / 16777216 % 256) as u8);
+    v.push((n / 65536 % 256) as u8);
+    v.push((n / 256 % 256) as u8);
+    v.push((n % 256) as u8);
+    v
+}
+
+// The address w says, of either kind; empty when it says none.
+#[total]
+fn ad_of(w: &[u8]) -> Vec<u8>
+    ensures value { result ≡ A.ad_of w.now }
+    ensures size { length result ≤ 16 }
+{
+    if colon(w) { return v6_of(w); }
+    let a = ip_of(w);
+    if a.0 { four(a.1) } else { Vec::new() }
+}
+
+#[total]
 fn wh_n(w: &[u8]) -> usize
     ensures { result ≡ A.wh_n w.now }
 {
-    match find_byte(w, b'/') { None => 32, Some(i) => pfx_of(w.split_at(i + 1).1) }
+    match find_byte(w, b'/') { None => 8 * ad_of(w).len(), Some(i) => pfx_of(w.split_at(i + 1).1) }
 }
 
 #[total]
 fn who_of(w: &[u8]) -> Rg
     ensures { result ≡ A.who_of w.now }
 {
-    if is_all(w) { (0, 0) } else { (ip_of(wh_ip(w)).1, wh_n(w)) }
+    if is_all(w) { (Vec::new(), 0) } else { (ad_of(wh_ip(w)), wh_n(w)) }
+}
+
+// An IPv4 address written as an IPv6 one, or inside one.
+#[total]
+fn as_six(w: &[u8]) -> bool
+    ensures { result ≡ A.as_six w.now }
+{
+    colon(w) && (dot(w) || stands4(v6_of(w).as_slice()))
 }
 
 #[total]
@@ -105,11 +176,11 @@ fn who_err(w: &[u8]) -> u8
     ensures { result ≡ A.who_err w.now }
 {
     if is_all(w) { return 0; }
-    if find_byte(w, b':').is_some() { return 88; }
-    let a = ip_of(wh_ip(w));
+    if as_six(wh_ip(w)) { return 88; }
+    let a = ad_of(wh_ip(w));
     let n = wh_n(w);
-    if !(a.0 && n <= 32) { return 87; }
-    if aligned(a.1, 32 - n) { 0 } else { 89 }
+    if a.len() == 0 || n > 8 * a.len() { return 87; }
+    if clear(n, a.as_slice()) { 0 } else { 89 }
 }
 
 #[total]
@@ -210,21 +281,6 @@ pub fn ac_err(l: &[Ac], d: bool, w: &[Vec<u8>]) -> u8
 
 // ---- Who may come in (A2, A3, A6) ----
 
-#[total]
-fn at(w: &[u8], i: usize) -> usize
-    ensures { (result ≡ get_or w.now i 0) × (result ≤ 255) }
-{
-    if i < w.len() { w[i] as usize } else { 0 }
-}
-
-// The client's address, from the sockaddr_in that accept4 gave.
-#[total]
-pub fn ip4(w: &[u8]) -> usize
-    ensures { result ≡ A.ip4 w.now }
-{
-    ((at(w, 4) * 256 + at(w, 5)) * 256 + at(w, 6)) * 256 + at(w, 7)
-}
-
 // a without its last k bits.
 #[total]
 fn top(a: usize, k: usize) -> usize
@@ -240,16 +296,32 @@ fn top(a: usize, k: usize) -> usize
 }
 
 #[total]
-fn in_rg(v: usize, g: &Rg) -> bool
-    ensures { result ≡ A.in_rg v g.now }
+fn same_bits(n: usize, v: &[u8], g: &[u8]) -> bool
+    ensures { result ≡ A.same_bits n v.now g.now }
 {
-    let k = if g.1 < 32 { 32 - g.1 } else { 0 };
-    top(v, k) == top(g.0, k)
+    let mut k = n;
+    let mut xs = v;
+    let mut ys = g;
+    while let Some((&x, xt)) = xs.split_first() {
+        let Some((&y, yt)) = ys.split_first() else { return true; };
+        if top(x as usize, after(k)) != top(y as usize, after(k)) { return false; }
+        k = less8(k);
+        xs = xt;
+        ys = yt;
+    }
+    true
 }
 
 #[total]
-fn in_rgs(v: usize, gs: &[Rg]) -> bool
-    ensures { result ≡ A.in_rgs v gs.now }
+fn in_rg(v: &[u8], g: &Rg) -> bool
+    ensures { result ≡ A.in_rg v.now g.now }
+{
+    g.0.len() == 0 || (v.len() == g.0.len() && same_bits(g.1, v, g.0.as_slice()))
+}
+
+#[total]
+fn in_rgs(v: &[u8], gs: &[Rg]) -> bool
+    ensures { result ≡ A.in_rgs v.now gs.now }
 {
     let mut rest = gs;
     while let Some((g, tail)) = rest.split_first() {
@@ -267,8 +339,8 @@ fn for_path(a: &Ac, s: &[Vec<u8>]) -> bool
 }
 
 #[total]
-fn blocked(l: &[Ac], v: usize, s: &[Vec<u8>]) -> bool
-    ensures { result ≡ A.blocked l.now v s.now }
+fn blocked(l: &[Ac], v: &[u8], s: &[Vec<u8>]) -> bool
+    ensures { result ≡ A.blocked l.now v.now s.now }
 {
     let mut rest = l;
     while let Some((a, tail)) = rest.split_first() {
@@ -312,8 +384,8 @@ fn key_for<'a>(l: &'a [Ac], s: &[Vec<u8>]) -> Option<&'a Ac>
 
 // Whether the visitor with address v may have what the segments s name.
 #[total]
-pub fn admits(l: &[Ac], v: usize, s: &[Vec<u8>]) -> bool
-    ensures { result ≡ A.admits l.now v s.now }
+pub fn admits(l: &[Ac], v: &[u8], s: &[Vec<u8>]) -> bool
+    ensures { result ≡ A.admits l.now v.now s.now }
 {
     if blocked(l, v, s) { return false; }
     match key_for(l, s) { None => true, Some(a) => in_rgs(v, a.3.as_slice()) }

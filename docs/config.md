@@ -142,7 +142,9 @@ deny /* 198.51.100.7 192.0.2.0/24
 | `deny PATH WHO...` | these visitors may not, everybody else may |
 
 - **`PATH`** is written as `redirect`'s `OLD`: `/x` is that one address, `/x/*` the folder and all that is in it, `/*` the whole site. `/x` also covers `/x/`.
-- **`WHO`** is an IPv4 address or a range such as `203.0.113.0/24`, or several of them. The address after a `/` ends in zeros where the range leaves off.
+- **`WHO`** is an address, IPv4 or IPv6, or a range such as `203.0.113.0/24` or `2001:db8::/32`, or several of them, of both kinds if needed. The address in a range ends in zeros where the range leaves off.
+- **`all` is both kinds.** A line that lists only IPv4 addresses lets no IPv6 visitor in, and `deny` with somebody's IPv4 address does not refuse the same person over IPv6: list both.
+  An IPv4 address is written with dots, never as `::ffff:203.0.113.7`: a visitor who comes that way is treated as the IPv4 address, everywhere.
 - **`deny PATH WHO...` always holds**, there and below, whatever another line allows.
 - **Of the other three, the most specific path decides**: the exact address, else the longest folder. Without any, everybody may come in.
   The order of the lines does not matter, and each `host` block has its own.
@@ -155,8 +157,8 @@ deny /* 198.51.100.7 192.0.2.0/24
 - The 403 is the same whether the file exists or not. When the address itself is refused, nothing is opened and PHP is not asked.
 - Plain HTTP (`port80`) does not read these lines: it holds nothing but redirects to `https://` and certificate challenges.
 
-Refusals at start: `allow and deny: the address is an absolute path without a query, /* only at its end`, `allow and deny: who is all, an IPv4 address or a range like 203.0.113.0/24`,
-`allow and deny: the range has bits set after its prefix`, `allow and deny: tlsweb listens on IPv4 only, so an IPv6 address never comes`, `allow: all stands alone`,
+Refusals at start: `allow and deny: the address is an absolute path without a query, /* only at its end`, `allow and deny: who is all, an address or a range: 203.0.113.0/24, 2001:db8::/32`,
+`allow and deny: the range has bits set after its prefix`, `allow and deny: write IPv4 as 203.0.113.7, not inside an IPv6 address`, `allow: all stands alone`,
 `deny: to refuse everybody, give the address alone`, and `allow and deny: address given twice in a site` for two lines of the kind where the most specific one decides.
 
 ## Extra fields on replies

@@ -1,0 +1,101 @@
+-- A visitor's address (IPV6-PLAN.md): the same however it came, and read back from its text.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.List use append-nil, append_assoc
+from std.Path use sym, subst, ap, ◌∙◌
+from Rattle.http.specs use find, find2, hexval, ipv6, prefix, h16s, h16s_v4, shift
+from Rattle.http.specs.Site use decs, digc
+from Rattle.http.specs.Access use octets, ad_of, colon, four, ip_of
+from Rattle.http.specs.Addr use quad, v4in6, plain4, client, grp, grps, full, dot, zeros, fill, v6_of, hexs, words6, join6, zrun, best, text6, text4, addr_text
+
+-- ---- However it came (client-same) ----
+
+-- The bytes that accept4 writes for a.b.c.d on an IPv4 socket, and on one for both kinds: family, port, address.
+abbrev pub in4 : ℕ → ℕ → List ℕ → List ℕ
+in4 p q a = 2 ∷ (0 ∷ (p ∷ (q ∷ a)))
+
+abbrev pub in6 : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+in6 p q fl a = 10 ∷ (0 ∷ (p ∷ (q ∷ (fl ++ a))))
+
+pub client-same : (p q f0 f1 f2 f3 a b c d : ℕ) (r s : List ℕ)
+    → client (in6 p q [ f0, f1, f2, f3 ] (v4in6 ++ (a ∷ (b ∷ (c ∷ (d ∷ r)))))) ≡ client (in4 p q (a ∷ (b ∷ (c ∷ (d ∷ s)))))
+client-same p q f0 f1 f2 f3 a b c d r s = refl
+
+-- ---- What an address read from a line is ----
+
+octets-app : (xs ys : List ℕ) → octets xs ≡ true → octets ys ≡ true → octets (xs ++ ys) ≡ true
+octets-app [] ys a b = b
+octets-app (x ∷ xs) ys a b = grind (a, octets-app xs ys (grind (a)) b)
+
+octets-zeros : (n : ℕ) → octets (zeros n) ≡ true
+octets-zeros zero = refl
+octets-zeros (suc n) = octets-zeros n
+
+grp-octets : (xs : List ℕ) (v : ℕ) → v ≤ 65535 → octets (grp v xs) ≡ true
+grp-octets [] v h = grind (h)
+grp-octets (c ∷ cs) v h = go (eqb c 58) refl (grp-octets cs 0 (grind)) (grp-octets cs (v % 4096 * 16 + hexval c % 16) (grind))
+  where
+    go : (b : Bool) → eqb c 58 ≡ b → octets (grp 0 cs) ≡ true → octets (grp (v % 4096 * 16 + hexval c % 16) cs) ≡ true → octets (grp v (c ∷ cs)) ≡ true
+    go true e a b = grind (e, h, a)
+    go false e a b = rw (e) b
+
+grps-octets : (xs : List ℕ) → octets (grps xs) ≡ true
+grps-octets xs = grind (grp-octets xs 0 (grind))
+
+full-ok : (a : List ℕ) → octets a ≡ true → (octets (full a) ≡ true) × ((length (full a) ≡ 0) ⊎ (length (full a) ≡ 16))
+full-ok a h = go (eqb (length a) 16) refl
+  where
+    go : (b : Bool) → eqb (length a) 16 ≡ b → (octets (full a) ≡ true) × ((length (full a) ≡ 0) ⊎ (length (full a) ≡ 16))
+    go true e = (rw (e) h, inr (rw (e) (grind (e))))
+    go false e = (rw (e) refl, inl (rw (e) refl))
+
+fill-octets : (l r : List ℕ) → octets l ≡ true → octets r ≡ true → octets (fill l r) ≡ true
+fill-octets l r a b = octets-app l (zeros (16 - length l - length r) ++ r) a
+    (octets-app (zeros (16 - length l - length r)) r (octets-zeros (16 - length l - length r)) b)
+
+abbrev Sized : List ℕ → Type 0
+Sized a = (octets a ≡ true) × ((length a ≡ 0) ⊎ (length a ≡ 16))
+
+v6-sized : (xs : List ℕ) → Sized (v6_of xs)
+v6-sized xs = go (not (ipv6 xs) || dot xs) refl
+  where
+    from : (o : Option ℕ) → Sized (elim o [ None ↦ full (grps xs) | Some i ↦ full (fill (grps (take i xs)) (grps (drop (i + 2) xs))) ])
+    from None = full-ok (grps xs) (grps-octets xs)
+    from (Some i) = full-ok (fill (grps (take i xs)) (grps (drop (i + 2) xs)))
+        (fill-octets (grps (take i xs)) (grps (drop (i + 2) xs)) (grps-octets (take i xs)) (grps-octets (drop (i + 2) xs)))
+    go : (b : Bool) → (not (ipv6 xs) || dot xs) ≡ b → Sized (v6_of xs)
+    go true e = rw (e) (refl, inl refl)
+    go false e = rw (e) (from (find2 xs))
+
+-- Bytes, and 0, 4 or 16 of them.
+abbrev pub Kind : List ℕ → Type 0
+Kind a = (octets a ≡ true) × ((eqb (length a) 0 || eqb (length a) 4 || eqb (length a) 16) ≡ true)
+
+pub ad-size : (w : List ℕ) → Kind (ad_of w)
+ad-size w = go (colon w) (ip_of w).0 refl refl
+  where
+    go : (b c : Bool) → colon w ≡ b → (ip_of w).0 ≡ c
+        → Kind (ad_of w)
+    go true c e f = let V = v6-sized w in rw (e) (V.0, elim V.1 [ inl z ↦ grind (z) | inr z ↦ grind (z) ])
+    go false true e f = rw (e, f) (grind, refl)
+    go false false e f = rw (e, f) (refl, refl)
+
+-- ---- The groups of a part of the bytes ----
+
+pub twice : (k : ℕ) → suc k * 2 ≡ suc (suc (k * 2))
+twice k = grind
+
+pub words6-take : (k : ℕ) (a : List ℕ) → words6 (take (k * 2) a) ≡ take k (words6 a)
+words6-take zero a = refl
+words6-take (suc k) [] = grind
+words6-take (suc k) (x ∷ []) = grind
+words6-take (suc k) (x ∷ (y ∷ r)) = ap (λ n. words6 (take n (x ∷ (y ∷ r)))) (twice k) ∙ ap (λ l. (x * 256 + y) ∷ l) (words6-take k r)
+
+pub words6-drop : (k : ℕ) (a : List ℕ) → words6 (drop (k * 2) a) ≡ drop k (words6 a)
+words6-drop zero a = refl
+words6-drop (suc k) [] = grind
+words6-drop (suc k) (x ∷ []) = grind
+words6-drop (suc k) (x ∷ (y ∷ r)) = ap (λ n. words6 (drop n (x ∷ (y ∷ r)))) (twice k) ∙ words6-drop k r

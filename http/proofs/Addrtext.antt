@@ -1,0 +1,503 @@
+-- An address written for PHP reads back as that address (IPV6-PLAN.md): addr-back, for IPv4 and IPv6.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or
+from std.List use append-nil, append_assoc
+from text.TextBytes use bytes
+from std.Path use sym, subst, ap, ◌∙◌
+from Rattle.http.specs use find, find2, hexval, ipv6, prefix, h16s, h16s_v4, shift, HEXDIG
+from Rattle.http.specs.Site use decs, digc, dgl
+from Rattle.http.specs.Access use octets, ad_of, colon, four, ip_of, iprun, ipend
+from Rattle.http.specs.Addr use grp, grps, full, dot, zeros, fill, v6_of, hexs, words6, join6, zrun, best, text6, text4, addr_text
+from Rattle.http.crate.proofs.Addr use twice
+from Rattle.http.crate.proofs.Head use find-append-none
+
+-- ---- Digits ----
+
+abbrev Hex : ℕ → ℕ → Type 0
+Hex c d = (eqb c 58 ≡ false) × (eqb c 46 ≡ false) × (hexval c ≡ d) × (HEXDIG c ≡ true)
+
+digit : (d : ℕ) → d < 16 → Hex (digc d) d
+digit d h = go (ltb d 10) refl
+  where
+    go : (b : Bool) → ltb d 10 ≡ b → Hex (digc d) d
+    go true e = (grind (e), grind (e), grind (e), grind (e))
+    go false e = (grind (e, h), grind (e, h), grind (e, h), grind (e, h))
+
+abbrev chars : List ℕ → List ℕ
+chars [] = []
+chars (d ∷ ds) = digc d ∷ chars ds
+
+abbrev Low : List ℕ → Type 0
+Low [] = true ≡ true
+Low (d ∷ ds) = (d < 16) × Low ds
+
+abbrev val : ℕ → List ℕ → ℕ
+val v [] = v
+val v (d ∷ ds) = val (v % 4096 * 16 + d) ds
+
+abbrev digs : ℕ → List ℕ
+digs g = cond (ltb g 16) [ g ] (cond (ltb g 256) [ g / 16, g % 16 ]
+    (cond (ltb g 4096) [ g / 256, g / 16 % 16, g % 16 ] [ g / 4096, g / 256 % 16, g / 16 % 16, g % 16 ]))
+
+abbrev Digs : ℕ → List ℕ → Type 0
+Digs g ds = (hexs g ≡ chars ds) × Low ds × (val 0 ds ≡ g) × (1 ≤ length ds) × (length ds ≤ 4)
+
+digs-ok : (g : ℕ) → g ≤ 65535 → Digs g (digs g)
+digs-ok g h = go (ltb g 16) (ltb g 256) (ltb g 4096) refl refl refl
+  where
+    go : (a b c : Bool) → ltb g 16 ≡ a → ltb g 256 ≡ b → ltb g 4096 ≡ c → Digs g (digs g)
+    go true b c p q r = rw (p) (refl, (grind (p), refl), grind (p), grind, grind)
+    go false true c p q r = rw (p, q) (refl, (grind (q), (grind, refl)), grind (q), grind, grind)
+    go false false true p q r = rw (p, q, r) (refl, (grind (r), (grind, (grind, refl))), grind (r), grind, grind)
+    go false false false p q r = rw (p, q, r) (refl, (grind (h), (grind, (grind, (grind, refl)))), grind (h), grind, grind)
+
+-- ---- What reading makes of them ----
+
+grp-chars : (ds r : List ℕ) (v : ℕ) → Low ds → grp v (chars ds ++ r) ≡ grp (val v ds) r
+grp-chars [] r v l = refl
+grp-chars (d ∷ ds) r v l = let H = digit d l.0 in grind (H.0, H.2, l.0, grp-chars ds r (v % 4096 * 16 + d) l.1)
+
+h16-chars : (ds r : List ℕ) (n k : ℕ) → Low ds → k + length ds ≤ 4 → h16s (chars ds ++ r) n k ≡ h16s r n (k + length ds)
+h16-chars [] r n k l h = grind
+h16-chars (d ∷ ds) r n k l h = let H = digit d l.0 in grind (H.0, H.3, h, h16-chars ds r n (k + 1) l.1 (grind (h)))
+
+dot-chars : (ds : List ℕ) → Low ds → find 46 (chars ds) ≡ None
+dot-chars [] l = refl
+dot-chars (d ∷ ds) l = let H = digit d l.0 in grind (H.1, dot-chars ds l.1)
+
+shift0 : (o : Option ℕ) → o ≡ shift 0 o
+shift0 None = refl
+shift0 (Some i) = ap Some (grind)
+
+two-chars : (ds r : List ℕ) → Low ds → find2 (chars ds ++ r) ≡ shift (length ds) (find2 r)
+two-chars [] r l = shift0 (find2 r)
+two-chars (d ∷ ds) r l = let H = digit d l.0 in grind (H.0, two-chars ds r l.1)
+
+-- ---- Groups ----
+
+abbrev Small : List ℕ → Type 0
+Small [] = true ≡ true
+Small (g ∷ gs) = (g ≤ 65535) × Small gs
+
+abbrev pairs : List ℕ → List ℕ
+pairs [] = []
+pairs (g ∷ gs) = g / 256 ∷ (g % 256 ∷ pairs gs)
+
+-- What follows a group.
+abbrev more : List ℕ → List ℕ
+more gs = cond (eqb (length gs) 0) [] (58 ∷ join6 gs)
+
+join-one : (g : ℕ) → Digs g (digs g) → join6 (g ∷ []) ≡ chars (digs g) ++ []
+join-one g D = ap (λ x. x ++ []) D.0
+
+join-two : (g y : ℕ) (ys : List ℕ) → Digs g (digs g) → join6 (g ∷ (y ∷ ys)) ≡ chars (digs g) ++ (58 ∷ join6 (y ∷ ys))
+join-two g y ys D = go (more (y ∷ ys)) (grind) ∙ ap (λ x. x ++ (58 ∷ join6 (y ∷ ys))) D.0
+  where
+    go : (m : List ℕ) → m ≡ 58 ∷ join6 (y ∷ ys) → hexs g ++ more (y ∷ ys) ≡ hexs g ++ (58 ∷ join6 (y ∷ ys))
+    go m e = ap (λ x. hexs g ++ x) (grind)
+
+grp-join : (g : ℕ) (gs : List ℕ) → Small (g ∷ gs) → grp 0 (join6 (g ∷ gs)) ≡ pairs (g ∷ gs)
+grp-join g [] s = let D = digs-ok g s.0 in
+    ap (grp 0) (join-one g D) ∙ grp-chars (digs g) [] 0 D.1 ∙ ap (λ v. grp v []) D.2
+grp-join g (y ∷ ys) s = let D = digs-ok g s.0 in
+    ap (grp 0) (join-two g y ys D) ∙ grp-chars (digs g) (58 ∷ join6 (y ∷ ys)) 0 D.1
+    ∙ ap (λ v. grp v (58 ∷ join6 (y ∷ ys))) D.2 ∙ grind (grp-join y ys s.1)
+
+h16-join : (g : ℕ) (gs : List ℕ) (n : ℕ) → Small (g ∷ gs) → h16s (join6 (g ∷ gs)) n 0 ≡ Some (n + 1 + length gs)
+h16-join g [] n s = let D = digs-ok g s.0 in
+    ap (λ x. h16s x n 0) (join-one g D) ∙ h16-chars (digs g) [] n 0 D.1 (grind (D.4)) ∙ grind (D.3)
+h16-join g (y ∷ ys) n s = let D = digs-ok g s.0 in
+    ap (λ x. h16s x n 0) (join-two g y ys D) ∙ h16-chars (digs g) (58 ∷ join6 (y ∷ ys)) n 0 D.1 (grind (D.4))
+    ∙ grind (D.3, h16-join y ys (n + 1) s.1)
+
+dot-join : (gs : List ℕ) → Small gs → find 46 (join6 gs) ≡ None
+dot-join [] s = refl
+dot-join (g ∷ []) s = let D = digs-ok g s.0 in
+    ap (find 46) (join-one g D) ∙ find-append-none 46 (chars (digs g)) [] (dot-chars (digs g) D.1) refl
+dot-join (g ∷ (y ∷ ys)) s = let D = digs-ok g s.0 in
+    ap (find 46) (join-two g y ys D)
+    ∙ find-append-none 46 (chars (digs g)) (58 ∷ join6 (y ∷ ys)) (dot-chars (digs g) D.1) (grind (dot-join (y ∷ ys) s.1))
+
+-- A text that starts with a digit, so "::" cannot begin on the ':' in front of it.
+solid : (g : ℕ) (gs : List ℕ) → Small (g ∷ gs) → prefix (join6 (g ∷ gs)) [ 58 ] ≡ false
+solid g gs s = go (digs g) (digs-ok g s.0)
+  where
+    go : (ds : List ℕ) → Digs g ds → prefix (join6 (g ∷ gs)) [ 58 ] ≡ false
+    go [] D = absurd (grind (D.3))
+    go (d ∷ ds) D = let H = digit d D.1.0 in ap (λ x. prefix (x ++ more gs) [ 58 ]) D.0 ∙ grind (H.0)
+
+two-none : (gs : List ℕ) → Small gs → find2 (join6 gs) ≡ None
+two-none [] s = refl
+two-none (g ∷ []) s = let D = digs-ok g s.0 in ap find2 (join-one g D) ∙ two-chars (digs g) [] D.1
+two-none (g ∷ (y ∷ ys)) s = let D = digs-ok g s.0 in
+    ap find2 (join-two g y ys D) ∙ two-chars (digs g) (58 ∷ join6 (y ∷ ys)) D.1
+    ∙ grind (solid y ys s.1, two-none (y ∷ ys) s.1)
+
+len-more : (p q : List ℕ) → length (p ++ q) ≡ length p + length q
+len-more [] q = grind
+len-more (x ∷ p) q = grind (len-more p q)
+
+len-chars : (ds : List ℕ) → length (chars ds) ≡ length ds
+len-chars [] = refl
+len-chars (d ∷ ds) = ap suc (len-chars ds)
+
+len-pos : (g : ℕ) (gs : List ℕ) → Small (g ∷ gs) → 1 ≤ length (join6 (g ∷ gs))
+len-pos g gs s = let D = digs-ok g s.0 in grind (D.0, D.3, len-chars (digs g), len-more (hexs g) (more gs))
+
+two-at : (gs r : List ℕ) → Small gs → find2 (join6 gs ++ (58 ∷ (58 ∷ r))) ≡ Some (length (join6 gs))
+two-at [] r s = grind
+two-at (g ∷ []) r s =
+    let D = digs-ok g s.0 in
+    let J : join6 (g ∷ []) ≡ chars (digs g) = join-one g D ∙ append-nil (chars (digs g)) in
+    rw (J) (two-chars (digs g) (58 ∷ (58 ∷ r)) D.1 ∙ grind (len-chars (digs g)))
+two-at (g ∷ (y ∷ ys)) r s =
+    let D = digs-ok g s.0 in
+    let T = 58 ∷ join6 (y ∷ ys) in
+    let P : prefix (join6 (y ∷ ys) ++ (58 ∷ (58 ∷ r))) [ 58 ] ≡ false = solid-more (join6 (y ∷ ys)) (58 ∷ (58 ∷ r)) (len-pos y ys s.1) (solid y ys s.1) in
+    let R = two-at (y ∷ ys) r s.1 in
+    let U : find2 (T ++ (58 ∷ (58 ∷ r))) ≡ Some (length T) = grind (P, R) in
+    rw (join-two g y ys D) (ap find2 (append_assoc (chars (digs g)) T (58 ∷ (58 ∷ r))) ∙ two-chars (digs g) (T ++ (58 ∷ (58 ∷ r))) D.1
+      ∙ rw (U) (grind (len-chars (digs g), len-more (chars (digs g)) T)))
+  where
+    solid-more : (p q : List ℕ) → 1 ≤ length p → prefix p [ 58 ] ≡ false → prefix (p ++ q) [ 58 ] ≡ false
+    solid-more [] q l h = absurd (grind (l))
+    solid-more (x ∷ p) q l h = grind (h)
+
+-- ---- The bytes of a's groups are a ----
+
+abbrev Even : List ℕ → Type 0
+Even a = length (words6 a) * 2 ≡ length a
+
+pairs-words : (a : List ℕ) → octets a ≡ true → Even a → pairs (words6 a) ≡ a
+pairs-words [] o e = refl
+pairs-words (x ∷ []) o e = absurd (grind (e))
+pairs-words (x ∷ (y ∷ r)) o e = grind (o, pairs-words r (grind (o)) (grind (e)))
+
+words-small : (a : List ℕ) → octets a ≡ true → Small (words6 a)
+words-small [] o = refl
+words-small (x ∷ []) o = refl
+words-small (x ∷ (y ∷ r)) o = (grind (o), words-small r (grind (o)))
+
+pairs-app : (p q : List ℕ) → pairs (p ++ q) ≡ pairs p ++ pairs q
+pairs-app [] q = refl
+pairs-app (x ∷ p) q = grind (pairs-app p q)
+
+pairs-zeros : (n : ℕ) → pairs (zeros n) ≡ zeros (n * 2)
+pairs-zeros zero = refl
+pairs-zeros (suc n) = ap (λ l. 0 ∷ (0 ∷ l)) (pairs-zeros n) ∙ ap zeros (sym (twice n))
+
+pairs-len : (gs : List ℕ) → length (pairs gs) ≡ length gs * 2
+pairs-len [] = refl
+pairs-len (g ∷ gs) = grind (pairs-len gs)
+
+small-take : (n : ℕ) (gs : List ℕ) → Small gs → Small (take n gs)
+small-take zero gs s = refl
+small-take (suc n) [] s = refl
+small-take (suc n) (g ∷ gs) s = (s.0, small-take n gs s.1)
+
+small-drop : (n : ℕ) (gs : List ℕ) → Small gs → Small (drop n gs)
+small-drop zero gs s = s
+small-drop (suc n) [] s = refl
+small-drop (suc n) (g ∷ gs) s = small-drop n gs s.1
+
+-- ---- The run of zeros ----
+
+-- b says where n zeros of gs are.
+abbrev Zeros : List ℕ → ℕ × ℕ → Type 0
+Zeros gs b = (gs ≡ take b.0 gs ++ (zeros b.1 ++ drop (b.0 + b.1) gs)) × (b.0 + b.1 ≤ length gs)
+
+abbrev Run : List ℕ → ℕ × ℕ → Type 0
+Run gs b = 2 ≤ b.1 → Zeros gs b
+
+zrun-is : (gs : List ℕ) → (gs ≡ zeros (zrun gs) ++ drop (zrun gs) gs) × (zrun gs ≤ length gs)
+zrun-is [] = (refl, grind)
+zrun-is (g ∷ gs) = go (eqb g 0) refl (zrun-is gs)
+  where
+    go : (b : Bool) → eqb g 0 ≡ b → (gs ≡ zeros (zrun gs) ++ drop (zrun gs) gs) × (zrun gs ≤ length gs)
+        → (g ∷ gs ≡ zeros (zrun (g ∷ gs)) ++ drop (zrun (g ∷ gs)) (g ∷ gs)) × (zrun (g ∷ gs) ≤ length (g ∷ gs))
+    go true e I = let Z : zrun (g ∷ gs) ≡ suc (zrun gs) = grind (e) in
+        rw (Z) (grind (e, I.0), grind (I.1))
+    go false e I = rw (e) (refl, grind)
+
+nil-drop : (n : ℕ) → drop {A = ℕ} n [] ≡ []
+nil-drop zero = refl
+nil-drop (suc n) = refl
+
+drop-more : (i n : ℕ) (gs : List ℕ) → drop n (drop i gs) ≡ drop (i + n) gs
+drop-more zero n gs = grind
+drop-more (suc i) n [] = nil-drop n ∙ sym (nil-drop (suc i + n))
+drop-more (suc i) n (g ∷ gs) = drop-more i n gs ∙ grind
+
+take-drop : (i : ℕ) (gs : List ℕ) → gs ≡ take i gs ++ drop i gs
+take-drop zero gs = refl
+take-drop (suc i) [] = refl
+take-drop (suc i) (x ∷ gs) = ap (λ l. x ∷ l) (take-drop i gs)
+
+len-drop : (i : ℕ) (gs : List ℕ) → length (drop i gs) ≡ length gs - i
+len-drop zero gs = grind
+len-drop (suc i) [] = grind
+len-drop (suc i) (x ∷ gs) = grind (len-drop i gs)
+
+run-here : (i : ℕ) (gs : List ℕ) → i ≤ length gs → Zeros gs (i, zrun (drop i gs))
+run-here i gs h =
+    let Z = zrun-is (drop i gs) in
+    let n = zrun (drop i gs) in
+    (take-drop i gs ∙ ap (λ l. take i gs ++ l) (Z.0 ∙ ap (λ l. zeros n ++ l) (drop-more i n gs)), grind (Z.1, len-drop i gs, h))
+
+-- all: the whole list; ys: what is left of it from place i.
+best-run : (all ys : List ℕ) (i : ℕ) (b : ℕ × ℕ) → ys ≡ drop i all → i ≤ length all → Run all b → Run all (best i ys b)
+best-run all [] i b e h r = r
+best-run all (y ∷ ys) i b e h r =
+    let L = len-drop i all in
+    let E : ys ≡ drop (i + 1) all = ap (drop 1) e ∙ drop-more i 1 all in
+    best-run all ys (i + 1) (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b) E (grind (L, e, h)) (go (ltb b.1 (zrun (y ∷ ys))) refl)
+  where
+    go : (z : Bool) → ltb b.1 (zrun (y ∷ ys)) ≡ z → Run all (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b)
+    go true q = rw (q) (λ t. subst (λ l. Zeros all (i, zrun l)) (sym e) (run-here i all h))
+    go false q = rw (q) r
+
+-- ---- IPv6 ----
+
+h16-any : (gs : List ℕ) → Small gs → h16s (join6 gs) 0 0 ≡ Some (length gs)
+h16-any [] s = refl
+h16-any (g ∷ gs) s = h16-join g gs 0 s ∙ ap Some (grind)
+
+v4-any : (gs : List ℕ) → Small gs → h16s_v4 (join6 gs) ≡ Some (length gs)
+v4-any gs s = rw (dot-join gs s) (h16-any gs s)
+
+grps-join : (gs : List ℕ) → Small gs → grps (join6 gs) ≡ pairs gs
+grps-join [] s = refl
+grps-join (g ∷ gs) s = go (eqb (length (join6 (g ∷ gs))) 0) refl
+  where
+    go : (b : Bool) → eqb (length (join6 (g ∷ gs))) 0 ≡ b → grps (join6 (g ∷ gs)) ≡ pairs (g ∷ gs)
+    go true e = absurd (grind (e, len-pos g gs s))
+    go false e = rw (e) (grp-join g gs s)
+
+full-16 : (a : List ℕ) → length a ≡ 16 → full a ≡ a
+full-16 a h = rw (h) refl
+
+abbrev Back : List ℕ → List ℕ → Type 0
+Back t a = (ipv6 t ≡ true) × (dot t ≡ false) × (v6_of t ≡ a)
+
+-- Without "::": eight groups.
+back-flat : (gs : List ℕ) → Small gs → length gs ≡ 8 → Back (join6 gs) (pairs gs)
+back-flat gs s h =
+    let N = two-none gs s in
+    let I : ipv6 (join6 gs) ≡ true = rw (N, v4-any gs s, h) refl in
+    let D : dot (join6 gs) ≡ false = rw (dot-join gs s) refl in
+    (I, D, rw (I, D, N, grps-join gs s) (full-16 (pairs gs) (pairs-len gs ∙ grind (h))))
+
+take-len : (p q : List ℕ) → take (length p) (p ++ q) ≡ p
+take-len [] q = refl
+take-len (x ∷ p) q = ap (λ l. x ∷ l) (take-len p q)
+
+drop-len : (p q : List ℕ) (n : ℕ) → drop (length p + n) (p ++ q) ≡ drop n q
+drop-len [] q n = grind
+drop-len (x ∷ p) q n = ap (λ m. drop m (x ∷ (p ++ q))) (add-suc (length p) n) ∙ drop-len p q n
+  where
+    add-suc : (a b : ℕ) → suc a + b ≡ suc (a + b)
+    add-suc a b = grind
+
+-- With "::", for n groups of zeros.
+back-split : (l r : List ℕ) (n : ℕ) → Small l → Small r → 2 ≤ n → length l + (n + length r) ≡ 8
+    → Back (join6 l ++ (58 ∷ (58 ∷ join6 r))) (pairs l ++ (zeros (n * 2) ++ pairs r))
+back-split l r n s u m h =
+    let T = join6 l ++ (58 ∷ (58 ∷ join6 r)) in
+    let N : find2 T ≡ Some (length (join6 l)) = two-at l (join6 r) s in
+    let A : take (length (join6 l)) T ≡ join6 l = take-len (join6 l) (58 ∷ (58 ∷ join6 r)) in
+    let B : drop (length (join6 l) + 2) T ≡ join6 r = drop-len (join6 l) (58 ∷ (58 ∷ join6 r)) 2 in
+    let C : leb (length l + length r) 7 ≡ true = grind (m, h) in
+    let I : ipv6 T ≡ true = rw (N, A, B, h16-any l s, v4-any r u) C in
+    let F : find 46 T ≡ None = find-append-none 46 (join6 l) (58 ∷ (58 ∷ join6 r)) (dot-join l s) (grind (dot-join r u)) in
+    let D : dot T ≡ false = rw (F) refl in
+    let Z : 16 - length (pairs l) - length (pairs r) ≡ n * 2 = grind (pairs-len l, pairs-len r, h) in
+    let L : length (pairs l ++ (zeros (n * 2) ++ pairs r)) ≡ 16 = len-more (pairs l) (zeros (n * 2) ++ pairs r)
+        ∙ ap (λ x. length (pairs l) + x) (len-more (zeros (n * 2)) (pairs r)) ∙ grind (pairs-len l, pairs-len r, len-zeros (n * 2), h) in
+    (I, D, rw (I, D, N, A, B, grps-join l s, grps-join r u, Z) (full-16 (pairs l ++ (zeros (n * 2) ++ pairs r)) L))
+  where
+    len-zeros : (n : ℕ) → length (zeros n) ≡ n
+    len-zeros zero = refl
+    len-zeros (suc n) = ap suc (len-zeros n)
+
+len-take : (n : ℕ) (gs : List ℕ) → n ≤ length gs → length (take n gs) ≡ n
+len-take zero gs h = refl
+len-take (suc n) [] h = absurd (grind (h))
+len-take (suc n) (x ∷ gs) h = ap suc (len-take n gs (grind (h)))
+
+back-six : (gs : List ℕ) → Small gs → length gs ≡ 8 → Back (text6 gs) (pairs gs)
+back-six gs s h = go (best 0 gs (0, 1)) refl (best-run gs gs 0 (0, 1) refl (grind) (λ t. absurd (grind (t))))
+  where
+    go : (b : ℕ × ℕ) → best 0 gs (0, 1) ≡ b → Run gs (best 0 gs (0, 1)) → Back (text6 gs) (pairs gs)
+    go b e r = go2 (ltb (best 0 gs (0, 1)).1 2) refl r
+      where
+        go2 : (z : Bool) → ltb (best 0 gs (0, 1)).1 2 ≡ z → Run gs (best 0 gs (0, 1)) → Back (text6 gs) (pairs gs)
+        go2 true q r = rw (q) (back-flat gs s h)
+        go2 false q r =
+            let i = (best 0 gs (0, 1)).0 in
+            let n = (best 0 gs (0, 1)).1 in
+            let Z = r (grind (q)) in
+            let l = take i gs in
+            let u = drop (i + n) gs in
+            let P : pairs gs ≡ pairs l ++ (zeros (n * 2) ++ pairs u) = ap pairs Z.0 ∙ pairs-app l (zeros n ++ u)
+                ∙ ap (λ x. pairs l ++ x) (pairs-app (zeros n) u ∙ ap (λ x. x ++ pairs u) (pairs-zeros n)) in
+            let S = back-split l u n (small-take i gs s) (small-drop (i + n) gs s) (grind (q))
+                (grind (len-take i gs (grind (Z.1)), len-drop (i + n) gs, Z.1, h)) in
+            subst (λ x. Back (text6 gs) x) (sym P) (rw (q) S)
+
+eight : (a : List ℕ) → length a ≡ 16 → (length (words6 a) ≡ 8) × Even a
+eight a h = let E = even8 8 a (h) in (E, grind (E, h))
+  where
+    even8 : (n : ℕ) (a : List ℕ) → length a ≡ n * 2 → length (words6 a) ≡ n
+    even8 zero [] h = refl
+    even8 zero (x ∷ a) h = absurd (grind (h))
+    even8 (suc n) [] h = absurd (grind (h))
+    even8 (suc n) (x ∷ []) h = absurd (grind (h))
+    even8 (suc n) (x ∷ (y ∷ a)) h = ap suc (even8 n a (grind (h)))
+
+find2-colon : (t : List ℕ) → find 58 t ≡ None → find2 t ≡ None
+find2-colon [] h = refl
+find2-colon (x ∷ t) h = grind (h, find2-colon t)
+
+-- ---- IPv4 ----
+
+-- A byte's decimal digits.
+dec-one : (n : ℕ) → n < 10 → decs n ≡ [ 48 + n ]
+dec-one n h = grind (h)
+dec-two : (n : ℕ) → 10 ≤ n → n < 100 → decs n ≡ [ 48 + n / 10, 48 + n % 10 ]
+dec-two n g h = grind (g, h)
+dec-three : (n : ℕ) → 100 ≤ n → n ≤ 255 → decs n ≡ [ 48 + n / 100, 48 + n / 10 % 10, 48 + n % 10 ]
+dec-three n g h = grind (g, h)
+
+-- Reading them: k digits of the number n so far, m numbers done, acc what they say.
+abbrev Reads : ℕ → Type 0
+Reads n = (r : List ℕ) (m acc : ℕ) → iprun (true, m, 0, 0, acc) (decs n ++ r) ≡ iprun (true, m, length (decs n), n, acc) r
+
+reads : (n : ℕ) → n ≤ 255 → (1 ≤ length (decs n)) × (find 58 (decs n) ≡ None) × Reads n
+reads n h = go (ltb n 10) (ltb n 100) refl refl
+  where
+    go : (a b : Bool) → ltb n 10 ≡ a → ltb n 100 ≡ b → (1 ≤ length (decs n)) × (find 58 (decs n) ≡ None) × Reads n
+    go true b p q = rw (dec-one n (grind (p))) (grind, grind (p), λ r m acc. grind (p))
+    go false true p q = rw (dec-two n (grind (p)) (grind (q))) (grind, grind (p, q), λ r m acc. grind (p, q))
+    go false false p q = rw (dec-three n (grind (q)) h) (grind, grind (q, h), λ r m acc. grind (q, h))
+
+four-of : (a b c d : ℕ) → a ≤ 255 → b ≤ 255 → c ≤ 255 → d ≤ 255 → four (((a * 256 + b) * 256 + c) * 256 + d) ≡ [ a, b, c, d ]
+four-of a b c d p q r s = grind (p, q, r, s)
+
+-- The four numbers of a.b.c.d, one after the other.
+back-four : (a b c d : ℕ) → a ≤ 255 → b ≤ 255 → c ≤ 255 → d ≤ 255 → ad_of (text4 [ a, b, c, d ]) ≡ [ a, b, c, d ]
+back-four a b c d p q r s =
+    let A = reads a p in
+    let B = reads b q in
+    let C = reads c r in
+    let D = reads d s in
+    let v2 = a * 256 + b in
+    let v3 = v2 * 256 + c in
+    let t3 = decs d in
+    let t2 = decs c ++ (46 ∷ t3) in
+    let t1 = decs b ++ (46 ∷ t2) in
+    let N : colon (text4 [ a, b, c, d ]) ≡ false = rw (no58 (decs a) t1 A.1 (no58 (decs b) t2 B.1 (no58 (decs c) t3 C.1 D.1))) refl in
+    let S1 : iprun (true, 0, 0, 0, 0) (decs a ++ (46 ∷ t1)) ≡ iprun (true, 1, 0, 0, a) t1 = A.2 (46 ∷ t1) 0 0 ∙ grind (A.0, p) in
+    let S2 : iprun (true, 1, 0, 0, a) t1 ≡ iprun (true, 2, 0, 0, v2) t2 = B.2 (46 ∷ t2) 1 a ∙ grind (B.0, p, q) in
+    let S3 : iprun (true, 2, 0, 0, v2) t2 ≡ iprun (true, 3, 0, 0, v3) t3 = C.2 (46 ∷ t3) 2 v2 ∙ grind (C.0, p, q, r) in
+    let S4 : iprun (true, 3, 0, 0, v3) t3 ≡ (true, 3, length (decs d), d, v3) =
+          ap (iprun (true, 3, 0, 0, v3)) (sym (append-nil (decs d))) ∙ D.2 [] 3 v3 in
+    let E : ipend (true, 3, length (decs d), d, v3) ≡ (true, v3 * 256 + d) = grind (D.0, p, q, r, s) in
+    let I : ip_of (text4 [ a, b, c, d ]) ≡ (true, v3 * 256 + d) = ap ipend (S1 ∙ S2 ∙ S3 ∙ S4) ∙ E in
+    rw (N, I) (four-of a b c d p q r s)
+  where
+    no58 : (x y : List ℕ) → find 58 x ≡ None → find 58 y ≡ None → find 58 (x ++ (46 ∷ y)) ≡ None
+    no58 x y h k = find-append-none 58 x (46 ∷ y) h (grind (k))
+
+-- ---- addr-back ----
+
+-- "::" or eight groups: there is a ':' in it, so it is read as IPv6.
+has-colon : (t : List ℕ) → find 58 t ≡ None → find2 t ≡ None
+has-colon t h = find2-colon t h
+
+h16-flat : (t : List ℕ) (n k : ℕ) → find 58 t ≡ None → (h16s t n k ≡ None) ⊎ (h16s t n k ≡ Some n) ⊎ (h16s t n k ≡ Some (n + 1))
+h16-flat [] n k h = go (eqb n 0 && eqb k 0) (eqb k 0) refl refl
+  where
+    go : (a b : Bool) → (eqb n 0 && eqb k 0) ≡ a → eqb k 0 ≡ b → (h16s [] n k ≡ None) ⊎ (h16s [] n k ≡ Some n) ⊎ (h16s [] n k ≡ Some (n + 1))
+    go true b p q = inr (inl (grind (p)))
+    go false true p q = inl (grind (p, q))
+    go false false p q = inr (inr (grind (p, q)))
+h16-flat (c ∷ t) n k h = go (HEXDIG c && ltb k 4) refl (h16-flat t n (k + 1) (grind (h)))
+  where
+    go : (a : Bool) → (HEXDIG c && ltb k 4) ≡ a → (h16s t n (k + 1) ≡ None) ⊎ (h16s t n (k + 1) ≡ Some n) ⊎ (h16s t n (k + 1) ≡ Some (n + 1))
+        → (h16s (c ∷ t) n k ≡ None) ⊎ (h16s (c ∷ t) n k ≡ Some n) ⊎ (h16s (c ∷ t) n k ≡ Some (n + 1))
+    go true p i = elim i [ inl x ↦ inl (grind (h, p, x)) | inr y ↦ elim y [ inl x ↦ inr (inl (grind (h, p, x))) | inr x ↦ inr (inr (grind (h, p, x))) ] ]
+    go false p i = inl (grind (h, p))
+
+six-colon : (t : List ℕ) → ipv6 t ≡ true → dot t ≡ false → colon t ≡ true
+six-colon t i d = go (find 58 t) refl (find 46 t) refl
+  where
+    go : (o : Option ℕ) → find 58 t ≡ o → (u : Option ℕ) → find 46 t ≡ u → colon t ≡ true
+    go (Some x) e u f = rw (e) refl
+    go None e (Some y) f = absurd (grind (d, f))
+    go None e None f = elim (h16-flat t 0 0 e) [
+        inl x ↦ absurd (grind (i, f, x, has-colon t e))
+      | inr y ↦ elim y [ inl x ↦ absurd (grind (i, f, x, has-colon t e)) | inr x ↦ absurd (grind (i, f, x, has-colon t e)) ] ]
+
+-- addr-back: what PHP gets as REMOTE_ADDR, read as an allow or deny line is, is the visitor's address.
+pub back-v6 : (a : List ℕ) → octets a ≡ true → length a ≡ 16 → ad_of (addr_text a) ≡ a
+back-v6 a o h =
+    let W = eight a h in
+    let B = back-six (words6 a) (words-small a o) W.0 in
+    let C = six-colon (text6 (words6 a)) B.0 B.1 in
+    rw (h, C) (B.2 ∙ pairs-words a o W.1)
+
+pub addr-back : (a : List ℕ) → octets a ≡ true → (length a ≡ 4) ⊎ (length a ≡ 16) → ad_of (addr_text a) ≡ a
+addr-back a o (inr h) = back-v6 a o h
+addr-back (a ∷ (b ∷ (c ∷ (d ∷ [])))) o (inl h) = back-four a b c d (grind (o)) (grind (o)) (grind (o)) (grind (o))
+addr-back [] o (inl h) = absurd (grind (h))
+addr-back (a ∷ []) o (inl h) = absurd (grind (h))
+addr-back (a ∷ (b ∷ [])) o (inl h) = absurd (grind (h))
+addr-back (a ∷ (b ∷ (c ∷ []))) o (inl h) = absurd (grind (h))
+addr-back (a ∷ (b ∷ (c ∷ (d ∷ (e ∷ r))))) o (inl h) = absurd (grind (h))
+
+-- Two visitors with the same text are the same visitor.
+pub addr-apart : (a b : List ℕ) → octets a ≡ true → octets b ≡ true → (length a ≡ 4) ⊎ (length a ≡ 16) → (length b ≡ 4) ⊎ (length b ≡ 16)
+    → addr_text a ≡ addr_text b → a ≡ b
+addr-apart a b p q m n e = sym (addr-back a p m) ∙ ap ad_of e ∙ addr-back b q n
+
+-- ---- The short form (RFC 5952 4.2) ----
+
+most : (all ys : List ℕ) (i : ℕ) (b : ℕ × ℕ) → b.1 ≤ (best i ys b).1
+most all [] i b = grind
+most all (y ∷ ys) i b = let R = most all ys (i + 1) (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b) in go (ltb b.1 (zrun (y ∷ ys))) refl R
+  where
+    go : (z : Bool) → ltb b.1 (zrun (y ∷ ys)) ≡ z → (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b).1 ≤ (best i (y ∷ ys) b).1
+        → b.1 ≤ (best i (y ∷ ys) b).1
+    go true q r = grind (q, r)
+    go false q r = grind (q, r)
+
+-- "::" stands for the longest run of zeros: no other place has a longer one.
+pub run-longest : (ys : List ℕ) (i j : ℕ) (b : ℕ × ℕ) → zrun (drop j ys) ≤ (best i ys b).1
+run-longest [] i j b = rw (nil-drop j) (grind)
+run-longest (y ∷ ys) i zero b = go (ltb b.1 (zrun (y ∷ ys))) refl (most ys ys (i + 1) (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b))
+  where
+    go : (z : Bool) → ltb b.1 (zrun (y ∷ ys)) ≡ z → (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b).1 ≤ (best i (y ∷ ys) b).1
+        → zrun (y ∷ ys) ≤ (best i (y ∷ ys) b).1
+    go true q r = grind (q, r)
+    go false q r = grind (q, r)
+run-longest (y ∷ ys) i (suc j) b = run-longest ys (i + 1) j (cond (ltb b.1 (zrun (y ∷ ys))) (i, zrun (y ∷ ys)) b)
+
+-- ---- Examples (RFC 5952 4.2, 5) ----
+
+ex-doc : addr_text [ 32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 ] ≡ bytes "2001:db8::1"
+ex-doc = refl
+ex-one-zero : addr_text [ 32, 1, 13, 184, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 ] ≡ bytes "2001:db8:0:1:1:1:1:1"
+ex-one-zero = refl
+ex-first-run : addr_text [ 32, 1, 13, 184, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1 ] ≡ bytes "2001:db8::1:0:0:1"
+ex-first-run = refl
+ex-long-run : addr_text [ 32, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 ] ≡ bytes "2001:0:0:1::1"
+ex-long-run = refl
+ex-loop : addr_text [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 ] ≡ bytes "::1"
+ex-loop = refl
+ex-none : addr_text [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ≡ bytes "::"
+ex-none = refl
+ex-v4 : addr_text [ 203, 0, 113, 7 ] ≡ bytes "203.0.113.7"
+ex-v4 = refl
