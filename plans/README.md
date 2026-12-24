@@ -5,7 +5,9 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-None.
+| Plan | What is left |
+|---|---|
+| [RUNNING-PLAN.md](RUNNING-PLAN.md) | decisions D1 to D10 open |
 
 ## Done
 
