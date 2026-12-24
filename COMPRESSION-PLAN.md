@@ -118,7 +118,7 @@ Trusted, new: Rattle's reference decoder (about 500 lines of plain code that fol
   - Z11: every value of `Sec-Fetch-Site`, with and without a cookie;
   - HTTP/2 windows of 1, 29, 100 and 16,384 bytes; many streams at once.
 - The rig with `compress on` on both sites, compared with nginx and `gzip on`: the same content after unpacking, the same fields but for known differences. The browsers go through both sites over both protocols.
-- h2spec and the HTTP Garden with and without the line.
+- h2spec with and without the line. (The HTTP Garden asks the request parser only, which the line does not touch.)
 - One benchmark round on the demo server: requests per second and CPU for a 1 KB file, the post page and the stylesheet, with and without, and the largest delay another visitor sees.
 
 ## Negative controls
@@ -138,7 +138,7 @@ Rows to write again, because there is now more than one representation: S-197 an
 | 2 (done 2026-12-23) | Config line, `Accept-Encoding`, the choice, the fields, the cookie rule | medium | the pure part equals its spec, `only-asked`, `no-guess` |
 | 3 (done 2026-12-24) | Files over both protocols | medium | `unzips-file`, `vary-said` |
 | 4 (done 2026-12-24) | PHP's replies over both protocols | medium | `unzips-php`, `never-twice`, `off-same` |
-| 5 | Controls, conformance, the rig, documentation, benchmark, release check, four green workflows | medium | every control refused, the cost known |
+| 5 (done 2026-12-24) | Controls, conformance, the rig, documentation, benchmark, release check, four green workflows | medium | every control refused, the cost known |
 
 Phase 1 is in [gzip/](gzip): `piece` is the contract of `piece` in [gzip/src/lib.rt](gzip/src/lib.rt), and `joined` is `unpacks` in [gzip/specs/Joined.antt](gzip/specs/Joined.antt). No piece needs to know that it is the last: the end is an empty last block, then the CRC-32 and the length. [tests/gzip_zlib.py](tests/gzip_zlib.py) unpacks the results with zlib. Measured again on the same machine at level 2 with everything included, best of 40 runs: the WordPress post page 115,188 bytes to 22.2 % in 0.9 ms, the Joomla stylesheet 253,151 to 20.6 % in 2.1 ms, components.min.js 1,805,380 to 31.4 % in 18.0 ms.
 
@@ -160,6 +160,23 @@ Phase 4: the rules are asked once, with the request ([`flags` in tlsweb/src/plan
 - Compressed bytes wait for an HTTP/2 window as uncompressed ones do, at most one piece of them, so nothing has to be left uncompressed for a small window (Z14 is about files).
 - PHP's `Content-Length` is still checked against what it sends, and a page that is too short or too long is cut.
 - HEAD gets the fields of the GET.
+
+Phase 5: WordPress and Joomla behind tlsweb with `compress on`, compared with nginx and `gzip on` ([rigs/php](rigs/php/README.md)): 194 requests over each protocol, with and without `Accept-Encoding`. After unpacking, every page and file is the same as nginx's; what differs in the fields is in [known.py](rigs/php/known.py) with its reason. A Chromium went through both sites over both protocols: every step passes, and some 1,310 of 1,360 text replies came compressed. The checklist has the rows of RFC 9110 written again and those of RFC 1952 ([conformance/requirements.md](conformance/requirements.md)). Settled on the way:
+
+- `application/vnd.api+json`, in which Joomla's API answers, is one of the types (O5 says JSON). The comparison found that it was missing.
+- nginx compresses only replies of status 200, 403 and 404. Here PHP's replies of every status are, so an empty redirect of PHP grows by the 20 bytes of an empty gzip file.
+- WordPress's feeds keep their 304 (O7). Behind nginx they are sent whole each time, because WordPress does not know the tag that nginx made weak.
+
+What it costs, on the 4-core demo server, 2026-12-24 ([rigs/php/bench/gzip.sh](rigs/php/bench/gzip.sh)): one core for the server, one worker, 10 requests at a time, files only. CPU time per request over HTTP/1.1 and HTTP/2, in ms, and the bytes sent:
+
+| | without | `compress on` | nginx, level 2 |
+|---|---|---|---|
+| 1 KB of HTML | 0.17 / 0.12, 1,024 bytes | 0.22 / 0.13, 433 bytes | 0.09 / 0.08, 428 bytes |
+| a WordPress post page | 5.5 / 5.3, 115,188 | 3.4 / 2.9, 25,994 | 2.2 / 2.2, 24,035 |
+| Joomla's main stylesheet | 11.4 / 12.0, 253,151 | 6.6 / 6.1, 51,850 | 4.6 / 4.8, 48,010 |
+| `components.min.js` | 82.6 / 86.9, 1,805,380 | 62.2 / 54.1, 564,617 | 40.6 / 38.6, 443,102 |
+
+So the line saves CPU time as well for all but the smallest files: there is a quarter to a third as much to encrypt, and that saves more than compressing costs. The page and the stylesheet go out 1.6 to 2 times as often per second as without it. Another visitor who asks for a small file while four others download the large script waits about as long with the line as without.
 
 Phases 1 and 2 touch different files and can run at the same time. If `joined` turns out much harder than it looks, phase 1 stops and says so before anything is built on it.
 

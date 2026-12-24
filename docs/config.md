@@ -335,6 +335,7 @@ php /run/fpm/php-fpm.sock
 front / /index.php
 static /wp-content/uploads
 index index.php index.html
+compress on
 ```
 
 | Name | Value | Rule |

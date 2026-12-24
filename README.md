@@ -104,13 +104,13 @@ Together those bytes must match the replies to a prefix of the requests received
 
 ### Protocol coverage
 
-The [requirements matrix](conformance/requirements.md) tracks **769 requirements across six RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
+The [requirements matrix](conformance/requirements.md) tracks **777 requirements across seven RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
 
 | Proved | Not applicable | Excluded |
 | ---: | ---: | ---: |
-| 420 | 310 | 39 |
+| 427 | 311 | 39 |
 
-Proofs only help if they notice mistakes. The project keeps [more than 1,100 deliberate bugs](controls.txt), and checks that each one makes the build fail.
+Proofs only help if they notice mistakes. The project keeps [more than 1,700 deliberate bugs](controls.txt), and checks that each one makes the build fail.
 
 Every [release build](WORKING.md#releasing-tlsweb) must pass **146 of 146** [h2spec](conformance/h2spec.md) tests for HTTP/2, on top of the project's own socket tests. [HTTP Garden](docs/garden.md) compares how our HTTP/1.1 parser and five other servers read the same requests. [GitHub Actions](docs/ci.md) runs all of these checks.
 
