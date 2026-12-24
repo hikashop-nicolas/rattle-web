@@ -59,7 +59,7 @@ slot() {
       "${DC[@]}" --profile slot up -d --force-recreate front ;;
     tlsweb)
       local bin="${TLSWEB:-../../out/tlsweb}" conf="${2:-./slot/php.conf}"
-      [ -x "$bin" ] || { echo "no tlsweb binary at $bin: run ../../tlswebverdict.sh, or set TLSWEB" >&2; return 1; }
+      [ -x "$bin" ] || { echo "no tlsweb binary at $bin: run ../../tools/tlswebverdict.sh, or set TLSWEB" >&2; return 1; }
       TLSWEB="$bin" SLOT_CONF="$conf" SLOT_PORT=8443 \
         "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot up -d --force-recreate front
       wait_slot ;;
@@ -102,7 +102,7 @@ up() {
     python3 seed/check_seed.py
     tool snapshot
   fi
-  local slot_msg="the slot is empty: run ../../tlswebverdict.sh, then ./rig.sh slot tlsweb"
+  local slot_msg="the slot is empty: run ../../tools/tlswebverdict.sh, then ./rig.sh slot tlsweb"
   if [ -x "${TLSWEB:-../../out/tlsweb}" ]; then
     slot tlsweb
     slot_msg="slot (tlsweb, slot/php.conf) :18454"

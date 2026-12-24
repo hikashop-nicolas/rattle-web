@@ -22,7 +22,9 @@ log ''; sv "an empty log fails" alpha 0 1 "0 passed"
 log 'PASS a\nPASS b\nPASS c\nFAIL d\n'; sv "a FAIL line fails" alpha 0 1 "1 failed"
 log 'PASS a\nPASS b\nPASS c\n'; sv "a nonzero exit fails" alpha 1 1 "exit 1"
 sv "a suite without a count fails" beta 0 1 "has no count"
-for t in $(sed -n 's/^required="\(.*\)"/\1/p' "$src/release.sh"); do
+required="$(sed -n 's/^required="\(.*\)"/\1/p' "$src/tools/release.sh")"
+[[ -n "$required" ]] || { echo "FAIL no list of required suites in tools/release.sh"; exit 1; }
+for t in $required; do
     grep -qE "^$t [1-9][0-9]*$" "$src/tests/suite-counts.txt" || want "$t has a count" 0 1 "" "a count"
 done
 
@@ -52,7 +54,7 @@ rel() { # a release that passes
 rv() { local o; o="$(ready_verdict "$R" "$A")"; want "ready: $1" "$2" "$?" "$o" "$3"; }
 swap() { sed "$1" "$2" > "$2.n"; mv "$2.n" "$2"; }
 rel; rv "all there" 0 "site test passed"
-rel; rm "$R/evidence.txt"; rv "no evidence" 1 "run ./release.sh"
+rel; rm "$R/evidence.txt"; rv "no evidence" 1 "run tools/release.sh"
 rel; swap 's/^result: PASS/result: FAIL/' "$R/evidence.txt"; rv "failed evidence" 1 "not a pass"
 rel; swap "s/$A/$B/" "$R/evidence.txt"; rv "evidence of another revision" 1 "not a pass of $A"
 rel; swap 's/^controls_summary.*/controls_summary: none/' "$R/evidence.txt"; rv "no negative controls" 1 "cites no negative controls"

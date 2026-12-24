@@ -6,15 +6,15 @@ Start with the [local demo](README.md#try-it-locally). A small contribution coul
 
 Run `bash tests/controls_runner_test.sh` to test the mutation runner with temporary Git repositories and fake trials. It requires Bash, Git, Perl, Python 3 and pgrep. The lightweight GitHub workflow runs these fixtures and syntax checks. It does not check Rattle proofs.
 
-After `./bootstrap.sh` and a successful `./check.sh`, start the optional incremental development container on the same isolated Docker host. Do this once, while no builds are running.
+After `tools/bootstrap.sh` and a successful `tools/check.sh`, start the optional incremental development container on the same isolated Docker host. Do this once, while no builds are running.
 
 ```sh
 docker run -d --name rw-dev --platform linux/amd64 \
   -v rattle-web-local-3237c14:/build rattle-web-check:3237c14 sleep infinity
-./dev.sh
+tools/dev.sh
 ```
 
-See [the build queue](WORKING.md#the-build-queue) before starting additional jobs. Use a single clone with worktrees per Docker daemon. The fast trials share a container. Run the full release from the commit being reviewed.
+See [the build queue](docs/WORKING.md#the-build-queue) before starting additional jobs. Use a single clone with worktrees per Docker daemon. The fast trials share a container. Run the full release from the commit being reviewed.
 
 ## Pull requests
 

@@ -1,0 +1,30 @@
+# Plans
+
+Each larger piece of work starts as a plan with its open decisions. When it is built, its plan moves to `done/`, with what was
+decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`): they are all here.
+
+## Open
+
+| Plan | What is left |
+|---|---|
+| [STRUCTURE-PLAN.md](STRUCTURE-PLAN.md) | cutting the long files, crate by crate |
+
+IPv6 comes next and has no plan yet.
+
+## Done
+
+| Plan | What it brought | Left for later |
+|---|---|---|
+| [MILESTONE-1.md](done/MILESTONE-1.md) | the first server, plain HTTP on the loopback interface | |
+| [HTTP-PLAN.md](done/HTTP-PLAN.md) | HTTP/1.1, and the progress log of the whole project | |
+| [HTTP2-PLAN.md](done/HTTP2-PLAN.md) | HTTP/2 and HPACK | |
+| [BODIES-PLAN.md](done/BODIES-PLAN.md) | request bodies, streamed to a handler | |
+| [STATIC-PLAN.md](done/STATIC-PLAN.md) | a site's static files | |
+| [MAPPINGS-PLAN.md](done/MAPPINGS-PLAN.md) | several folders under one site | |
+| [HOSTS-PLAN.md](done/HOSTS-PLAN.md) | several sites, each with its own certificate | |
+| [FCGI-PLAN.md](done/FCGI-PLAN.md) | the FastCGI library | |
+| [PHP-PLAN.md](done/PHP-PLAN.md) | WordPress and Joomla through PHP-FPM | grouping many small pieces of a page (O23) |
+| [REDIRECTS-PLAN.md](done/REDIRECTS-PLAN.md) | redirect lines in the configuration | |
+| [PORT80-PLAN.md](done/PORT80-PLAN.md) | plain HTTP on port 80: redirects and certificate challenges | |
+| [ACCESS-PLAN.md](done/ACCESS-PLAN.md) | access rules, extra headers, a limit on connections per address | |
+| [COMPRESSION-PLAN.md](done/COMPRESSION-PLAN.md) | gzip for files and PHP pages | |

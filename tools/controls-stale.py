@@ -3,9 +3,9 @@ Takes a second and needs no toolchain, so a stale line fails on its branch, not 
 Usage: python3 tools/controls-stale.py [FILE]   (from the repository's root; the table of prefixes is the one in controls.sh)"""
 import re, sys
 
-files = {m[1]: m[2] for m in re.finditer(r'^(?:targets=\(| +)"(\w*)\|\s+(\S+)\s+\./', open("controls.sh").read(), re.M)}
+files = {m[1]: m[2] for m in re.finditer(r'^(?:targets=\(| +)"(\w*)\|\s+(\S+)\s+tools/', open("tools/controls.sh").read(), re.M)}
 text, stale, seen = {}, 0, 0
-for i, line in enumerate(open(sys.argv[1] if len(sys.argv) > 1 else "controls.txt", newline="", encoding="utf-8"), 1):
+for i, line in enumerate(open(sys.argv[1] if len(sys.argv) > 1 else "conformance/controls.txt", newline="", encoding="utf-8"), 1):
     line = line.rstrip("\n")
     if line.startswith("#") or " ||| " not in line: continue
     m = re.match(r"(\w+)(@[\w-]+)?: ", line)

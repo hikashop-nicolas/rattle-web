@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The site test of a release: WordPress and Joomla (rigs/php) through the tlsweb that release.sh built.
-# Usage: tools/site-test.sh [REV]     after ./release.sh REV; some 7 minutes
+# Usage: tools/site-test.sh [REV]     after tools/release.sh REV; some 7 minutes
 #   Compares every request of the rig with nginx's answer, over HTTP/1.1 and HTTP/2, without and with gzip, then lets a
 #   real browser use both sites over each protocol. Writes out/release/<rev>/site.txt, or site.failed.txt and exits 1.
 #   tools/ready.sh asks for site.txt.
@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 source tools/evidence.sh
 rev="$(git rev-parse --verify "${1:-HEAD}^{commit}")" || exit 2
 dir="$PWD/out/release/$rev"; bin="$dir/tlsweb"
-[[ -f "$dir/evidence.txt" && "$(field result "$dir/evidence.txt")" == PASS ]] || { echo "site-test: no passing release evidence in out/release/$rev; run ./release.sh first" >&2; exit 2; }
+[[ -f "$dir/evidence.txt" && "$(field result "$dir/evidence.txt")" == PASS ]] || { echo "site-test: no passing release evidence in out/release/$rev; run tools/release.sh first" >&2; exit 2; }
 sha="$(sha_of "$bin")"
 [[ "$sha" == "$(field tlsweb_sha256 "$dir/evidence.txt")" ]] || { echo "site-test: tlsweb is not the binary of evidence.txt" >&2; exit 2; }
 # The rig itself comes from this checkout: only as committed, and named in the result.

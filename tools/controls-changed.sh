@@ -4,7 +4,7 @@
 # are left out. Prints nothing when no control changed.
 # Usage: tools/controls-changed.sh [BASE] [FILE]
 set -euo pipefail
-base="${1:-origin/main}"; file="${2:-controls.txt}"
+base="${1:-origin/main}"; file="${2:-conformance/controls.txt}"
 mb="$(git merge-base "$base" HEAD)"
 git diff -U0 "$mb" HEAD -- "$file" | python3 -c '
 import re, sys

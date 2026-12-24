@@ -17,4 +17,4 @@ None. The features the plan leaves out (server push, PRIORITY-driven scheduling,
 
 ## To run again
 
-`./tlswebverdict.sh`, then `tests/tlsweb_h2.sh CERTDIR` with a P-256 key (PKCS#8) and certificate in CERTDIR. The script also checks `curl --http2` (200, 304, 206, 416, 421), the idle deadline (GOAWAY NO_ERROR, then close_notify), one `nghttp -v` trace and `h2load -n 2000 -c 10 -m 10`, runs the byte-level cases of `tests/tlsweb_h2cases.py` (fragmented preface, interleaved streams, a slow reader and others; see `HTTP2-PLAN.md`, H6 status), and fails unless every h2spec case passes.
+`tools/tlswebverdict.sh`, then `tests/tlsweb_h2.sh CERTDIR` with a P-256 key (PKCS#8) and certificate in CERTDIR. The script also checks `curl --http2` (200, 304, 206, 416, 421), the idle deadline (GOAWAY NO_ERROR, then close_notify), one `nghttp -v` trace and `h2load -n 2000 -c 10 -m 10`, runs the byte-level cases of `tests/tlsweb_h2cases.py` (fragmented preface, interleaved streams, a slow reader and others; see `HTTP2-PLAN.md`, H6 status), and fails unless every h2spec case passes.

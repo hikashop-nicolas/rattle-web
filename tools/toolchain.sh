@@ -30,7 +30,7 @@ tc_images() { # [DIR holding Dockerfile.prebuilt and tests/h2tools.Dockerfile] [
     for k in BAZEL_VERSION BAZEL_SHA RATTLE_ARCHIVE_URL RATTLE_ARCHIVE_SHA RATTLE_BINARY_SHA; do
         args+=(--build-arg "$k=${!k}")
     done
-    docker build -q "${args[@]}" -t "$CHECK_IMAGE" - < "$dir/Dockerfile.prebuilt" >/dev/null
+    docker build -q "${args[@]}" -t "$CHECK_IMAGE" - < "$dir/toolchain/Dockerfile.prebuilt" >/dev/null
     if [[ "${2:-}" != --no-h2 ]]; then
         docker build -q -t "$H2_IMAGE" -f "$dir/tests/h2tools.Dockerfile" "$dir/tests" >/dev/null
     fi

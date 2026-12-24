@@ -28,7 +28,7 @@ if spec:
     for p in spec.split(","):
         a, _, b = p.partition("-"); keep.update(range(int(a), int(b or a) + 1))
 n = 0
-for i, l in enumerate(open("controls.txt").read().split("\n"), 1):
+for i, l in enumerate(open("conformance/controls.txt").read().split("\n"), 1):
     if l.strip() and not l.startswith("#") and (keep is None or i in keep): n += 1
 print(n)')
 if [[ "$EVENT" == push && "$REF" != refs/heads/main && -z "$lines" ]]; then count=0; fi

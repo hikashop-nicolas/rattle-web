@@ -19,7 +19,7 @@ The entire page is 15 bytes long. Ask the server for bytes 4 through 9 and you g
 
 Use Git, Bash, Perl, Python 3, tar with `--no-xattrs` support and Docker with Linux amd64 support. Enable amd64 emulation on Apple Silicon. Use an isolated Docker host because the scripts share fixed container and volume names.
 
-The first run downloads dependencies and checks the proofs, which can take a while. The [build image](Dockerfile.prebuilt) uses a checksum-pinned community build of the Rattle compiler and trusts its embedded checker.
+The first run downloads dependencies and checks the proofs, which can take a while. The [build image](toolchain/Dockerfile.prebuilt) uses a checksum-pinned community build of the Rattle compiler and trusts its embedded checker.
 
 </details>
 
@@ -27,12 +27,12 @@ The first run downloads dependencies and checks the proofs, which can take a whi
 git clone https://github.com/hikashop-nicolas/rattle-web.git
 cd rattle-web
 export DOCKER_DEFAULT_PLATFORM=linux/amd64
-./bootstrap.sh
-./check.sh
-./serve.sh
+tools/bootstrap.sh
+tools/check.sh
+tools/serve.sh
 ```
 
-The [plain HTTP demo](src/main.rt) listens on the host's loopback interface. Compare the full page with a slice of it.
+The [plain HTTP demo](web/src/main.rt) listens on the host's loopback interface. Compare the full page with a slice of it.
 
 ```console
 $ curl -sS http://127.0.0.1:18080/
@@ -46,9 +46,9 @@ Add `-i` to the second command to see `206 Partial Content` and `Content-Range: 
 <details>
 <summary><strong>Build and test the HTTPS server</strong></summary>
 
-After bootstrap, run `./release.sh` from a clean Git checkout. It builds the three servers, compares their bytes with the verified outputs and runs the socket suites. Inspect `out/release/<commit>/evidence.txt` for the results.
+After bootstrap, run `tools/release.sh` from a clean Git checkout. It builds the three servers, compares their bytes with the verified outputs and runs the socket suites. Inspect `out/release/<commit>/evidence.txt` for the results.
 
-The HTTPS tests use temporary certificates. Use `localhost` or the example hostname `rattle-web.example.com` for local tests. Keep deployment keys out of the checkout. See the [release procedure](WORKING.md#releasing-tlsweb).
+The HTTPS tests use temporary certificates. Use `localhost` or the example hostname `rattle-web.example.com` for local tests. Keep deployment keys out of the checkout. See the [release procedure](docs/WORKING.md#releasing-tlsweb).
 
 </details>
 
@@ -95,7 +95,7 @@ Together those bytes must match the replies to a prefix of the requests received
 | --- | --- |
 | Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Table.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
 | Can a PHP reply that was cut short look complete? | [Reply and upload proofs](tlsweb/proofs/Streams.antt) |
-| Where does one request body end and the next request begin? | [Framing rules and proofs](BODIES-PLAN.md#status) |
+| Where does one request body end and the next request begin? | [Framing rules and proofs](plans/done/BODIES-PLAN.md#status) |
 | Does a compressed file unpack to exactly the file? | [Compression proofs](tlsweb/proofs/Zipped.antt) |
 | Does a compressed PHP page unpack to exactly what PHP wrote? | [The same for PHP](tlsweb/proofs/ZipPhp.antt) |
 | Can a visitor whom the rules refuse get a file, or reach PHP? | [Access proofs](tlsweb/proofs/Access.antt) · [Which rule decides](http/proofs/Access.antt) |
@@ -112,9 +112,9 @@ The [requirements matrix](conformance/requirements.md) tracks **777 requirements
 | ---: | ---: | ---: |
 | 427 | 311 | 39 |
 
-Proofs only help if they notice mistakes. The project keeps [more than 1,700 deliberate bugs](controls.txt), and checks that each one makes the build fail.
+Proofs only help if they notice mistakes. The project keeps [more than 1,700 deliberate bugs](conformance/controls.txt), and checks that each one makes the build fail.
 
-Every [release build](WORKING.md#releasing-tlsweb) must pass **146 of 146** [h2spec](conformance/h2spec.md) tests for HTTP/2, on top of the project's own socket tests. [HTTP Garden](docs/garden.md) compares how our HTTP/1.1 parser and five other servers read the same requests. [GitHub Actions](docs/ci.md) runs all of these checks.
+Every [release build](docs/WORKING.md#releasing-tlsweb) must pass **146 of 146** [h2spec](conformance/h2spec.md) tests for HTTP/2, on top of the project's own socket tests. [HTTP Garden](docs/garden.md) compares how our HTTP/1.1 parser and five other servers read the same requests. [GitHub Actions](docs/ci.md) runs all of these checks.
 
 Tests exercise a particular build. The proofs establish properties under explicit models and assumptions about the toolchain, Linux and hardware. Neither establishes complete RFC compliance or deployment security.
 
@@ -133,10 +133,10 @@ flowchart TD
 
 The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process, at most 64 of them from one client address unless the [config](docs/config.md) says otherwise. When it is full, the connection idle longest makes room. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
-**Next up** · The [PHP plan](PHP-PLAN.md) is finished. [Redirects](REDIRECTS-PLAN.md) work, and [plain HTTP](PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules and extra headers](ACCESS-PLAN.md) work, and [compression](COMPRESSION-PLAN.md) works for files and for PHP's pages. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+**Next up** · The [PHP plan](plans/done/PHP-PLAN.md) is finished. [Redirects](plans/done/REDIRECTS-PLAN.md) work, and [plain HTTP](plans/done/PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules and extra headers](plans/done/ACCESS-PLAN.md) work, and [compression](plans/done/COMPRESSION-PLAN.md) works for files and for PHP's pages. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 
-[Contributing](CONTRIBUTING.md) · [Security reports](SECURITY.md) · [Development log](HTTP-PLAN.md) · [MIT licence](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+[Contributing](CONTRIBUTING.md) · [Security reports](SECURITY.md) · [Development log](plans/done/HTTP-PLAN.md) · [MIT licence](LICENSE) · [Third-party notices](THIRD_PARTY.md)
 
 Rattle Web is an independent project.

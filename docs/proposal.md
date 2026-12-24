@@ -128,7 +128,7 @@ The third level is the major feasibility test. A proof covering only the first t
 
 ### HTTPS and authentication
 
-The project started with local plaintext HTTP. External TLS termination would add a separate unproved service, and linking a foreign library would turn its functions into axioms on the Rattle side, so in December 2026 TLS 1.3 was written in Rattle instead (see "Decision (2026-12-19)" in [HTTP-PLAN.md](../HTTP-PLAN.md)). Verified implementations such as Project Everest serve as blueprints, not dependencies. It now runs in the live server, with the scope and proofs listed in the status section.
+The project started with local plaintext HTTP. External TLS termination would add a separate unproved service, and linking a foreign library would turn its functions into axioms on the Rattle side, so in December 2026 TLS 1.3 was written in Rattle instead (see "Decision (2026-12-19)" in [HTTP-PLAN.md](../plans/done/HTTP-PLAN.md)). Verified implementations such as Project Everest serve as blueprints, not dependencies. It now runs in the live server, with the scope and proofs listed in the status section.
 
 Apply the same discipline to secure randomness, password handling, session credentials and database authentication. Keep keys, tokens and sensitive content out of logs.
 

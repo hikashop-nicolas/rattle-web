@@ -10,8 +10,8 @@ queue for fast trials. Pushing a rattle-web branch to `origin` is allowed. Never
 | Workflow | When | What |
 |---|---|---|
 | `checks.yml` (Source and runner checks) | every push and pull request | shell and Python syntax, the fixture tests of `tests/`, that [the proof inventory](PROOFS.md) is complete and current (`tools/inventory.py --check`), and that no source file grows past 1,000 lines (`tools/longfiles.py`) (about 1 min) |
-| `release.yml` (Release check) | every push; pull requests from forks | three parallel jobs on the pinned toolchain: the trials (`dev.sh`, `webdev.sh`, `tlsdev.sh`, `h2dev.sh`, `fcgidev.sh`, `tlswebdev.sh`, `port80dev.sh`), `./check.sh`, and `./release.sh --controls none` (verified builds, verdicts, byte-identical binaries, every suite, h2spec, `evidence.txt`) |
-| `controls.yml` (Negative controls) | push to `main`: all of `controls.txt`; push to another branch: only the `controls.txt` lines that branch adds or changes against `main`; on demand: any ref and any lines | `controls.sh --slice K/N` on up to 20 shards, then a `merge` job that fails if a control survived, was refused elsewhere than by the proof it names, hit a harness error, or a shard is missing |
+| `release.yml` (Release check) | every push; pull requests from forks | three parallel jobs on the pinned toolchain: the trials (`dev.sh`, `webdev.sh`, `tlsdev.sh`, `h2dev.sh`, `fcgidev.sh`, `tlswebdev.sh`, `port80dev.sh`), `tools/check.sh`, and `tools/release.sh --controls none` (verified builds, verdicts, byte-identical binaries, every suite, h2spec, `evidence.txt`) |
+| `controls.yml` (Negative controls) | push to `main`: all of `conformance/controls.txt`; push to another branch: only the `conformance/controls.txt` lines that branch adds or changes against `main`; on demand: any ref and any lines | `controls.sh --slice K/N` on up to 20 shards, then a `merge` job that fails if a control survived, was refused elsewhere than by the proof it names, hit a harness error, or a shard is missing |
 | `garden.yml` (HTTP Garden) | push to `main`; a branch push that changes `http/`, `garden/` or the Garden files against `main`; on demand | the `garden/` echo against Garden's reference servers (nginx, Apache httpd, Go, hyper, gunicorn) on the fixed corpus; fails on a discrepancy `conformance/garden-known.tsv` does not triage (see `docs/garden.md`) |
 
 All of them run on the commit that was pushed. Branch pushes cancel the older runs of the same
@@ -21,14 +21,14 @@ branch. Runs on `main` are never cancelled.
 
 `toolchain/pin.env` is the only pin: the Rattle revision, the community compiler build (archive
 and binary sha256), and Bazel 9.3.1 (sha256). It is the same pin as rattle-tls. Docker builds
-`Dockerfile.prebuilt` with these values as build arguments, and every download is checked against
+`toolchain/Dockerfile.prebuilt` with these values as build arguments, and every download is checked against
 them. `tools/toolchain.sh` is the shared entry point for the Mac and the runners. It fetches the
 Rattle tree, builds the images, fills the build volume and starts `rw-dev`.
 
 On a runner, `tools/ci-setup.sh` moves Docker to the large disk. It also archives the warmed build
 volume, which holds the Rattle tree, the compiler, Bazel's install base and repository cache, and
 the checked standard library. The archive is cached under a key made from the hash of `pin.env` and
-`Dockerfile.prebuilt`. Changing either file starts a fresh warm-up, which the first `toolchain`
+`toolchain/Dockerfile.prebuilt`. Changing either file starts a fresh warm-up, which the first `toolchain`
 job saves. The warm-up takes about 16 minutes and produces an archive of about 2.4 GB. A restore
 takes about 1.5 minutes.
 
@@ -51,12 +51,12 @@ release on the Mac, download its summary and pass it in:
 
 ```sh
 gh run download RUN_ID -n controls-summary -D logs/controls-ci-RUN_ID
-./release.sh --controls logs/controls-ci-RUN_ID/summary.txt
+tools/release.sh --controls logs/controls-ci-RUN_ID/summary.txt
 ```
 
 Without `--controls`, `release.sh` takes the newest `logs/controls-*/summary.txt`, and fails if there is
 none. A summary counts only if it is of the very revision being released, holds every control of its
-`controls.txt` and has them all refused; `none` has to be asked for. A suite counts only with at least
+`conformance/controls.txt` and has them all refused; `none` has to be asked for. A suite counts only with at least
 the passes that `tests/suite-counts.txt` asks of it. The rules are in `tools/evidence.sh`, and
 `tests/evidence_test.sh` tests them.
 
@@ -106,7 +106,7 @@ These are wall-clock times from the first runs, on 2026-12-21, at the same sourc
 
 | Check | Mac (one container, behind the lock) | GitHub |
 |---|---|---|
-| `./release.sh` | about 20 min of building and suites, plus however long it waits in the queue (about 50 min with other jobs) | about 10 min for the whole Release check: three parallel jobs (`trials` 6 to 7 min, `check` 5 to 7 min, `release` 10 min) on a cached toolchain; add about 16 min on a branch's first run |
+| `tools/release.sh` | about 20 min of building and suites, plus however long it waits in the queue (about 50 min with other jobs) | about 10 min for the whole Release check: three parallel jobs (`trials` 6 to 7 min, `check` 5 to 7 min, `release` 10 min) on a cached toolchain; add about 16 min on a branch's first run |
 | all 828 controls | hours, with other jobs in the queue between trials | 22 min: 20 shards of 6 to 21 min each, then a merge |
 | controls a branch changed | minutes per control, in the queue | 3 to 4 min for a few controls |
 
@@ -115,7 +115,7 @@ Both hosts built the same `tlsweb` and `web` bytes: `tlsweb` sha256 `793f7d41…
 ## What stays on the Mac
 
 The fast proof loop stays on the Mac: `dev.sh`, `tlsdev.sh` and the other trial scripts in `rw-dev`
-behind `lock.sh`. A run of `./release.sh` before a deploy also stays there, because deploys use the
+behind `lock.sh`. A run of `tools/release.sh` before a deploy also stays there, because deploys use the
 Mac's binaries. Use CI for the long checks. A branch push gives you the full release check. Use
 `controls.yml` for many controls. Neither needs the Mac's queue.
 
@@ -127,8 +127,8 @@ the runners are shared 4-core machines.
 The same scripts work without GitHub:
 
 ```sh
-./controls.sh --slice 3/20                  # one shard's share of controls.txt
-./controls.sh --lines 12,40-55              # some lines
+tools/controls.sh --slice 3/20                  # one shard's share of controls.txt
+tools/controls.sh --lines 12,40-55              # some lines
 tools/controls-merge.sh --expect 2 --out logs/controls-merged logs/controls-a logs/controls-b
 tools/controls-changed.sh origin/main       # the lines CI would run for this branch
 ```

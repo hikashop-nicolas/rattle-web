@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """gzip/ against zlib: gzip_zlib.py GZPROBE [FILE...]
 
-GZPROBE is out/gzprobe (./gzipverdict.sh). Each content is compressed in pieces and unpacked by
+GZPROBE is out/gzprobe (tools/gzipverdict.sh). Each content is compressed in pieces and unpacked by
 Python's zlib, once with the gzip wrapper (CRC-32 and length checked) and once byte by byte."""
 import random, subprocess, sys, zlib
 

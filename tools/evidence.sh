@@ -36,7 +36,7 @@ sha_of() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum 
 # both about the very binary that lies there, and the negative controls are cited.
 ready_verdict() { # DIR, REV
     local e="$1/evidence.txt" t="$1/site.txt" sha
-    [[ -f "$e" ]] || { echo "no $e: run ./release.sh"; return 1; }
+    [[ -f "$e" ]] || { echo "no $e: run tools/release.sh"; return 1; }
     [[ "$(field result "$e")" == PASS && "$(field git_revision "$e")" == "$2" ]] || { echo "$e is not a pass of $2"; return 1; }
     [[ "$(field controls_summary "$e")" == *" refused of "* ]] || { echo "$e cites no negative controls: run release.sh --controls SUMMARY"; return 1; }
     sha="$(sha_of "$1/tlsweb")"

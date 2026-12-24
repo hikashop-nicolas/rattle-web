@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The rules of compress (COMPRESSION-PLAN.md Z1 to Z11) against a second reading of them in Python: zip_rules.py GZPROBE
 
-GZPROBE is out/gzprobe (./gzipverdict.sh). Accept-Encoding follows the grammar of RFC 9110 12.4.2 and 12.5.3 by regular expressions."""
+GZPROBE is out/gzprobe (tools/gzipverdict.sh). Accept-Encoding follows the grammar of RFC 9110 12.4.2 and 12.5.3 by regular expressions."""
 import itertools, random, re, subprocess, sys
 
 probe, rnd = sys.argv[1], random.Random(9110)

@@ -8,7 +8,7 @@ matches the spec. They cannot show that the spec matches the RFC and the rest of
 
 ## What runs
 
-- **Ours:** `garden/`, an echo binary over plain TCP, never deployed (`./garden.sh` builds it with all
+- **Ours:** `garden/`, an echo binary over plain TCP, never deployed (`tools/garden.sh` builds it with all
   goals proved). It follows tlsweb's HTTP/1.1 path with the same `http` functions. It reads with the
   proved reader (`http::advance`) as tlsweb's `absorb` does, sends 100 (Continue) when `http::cont`
   says the head waits for it, and streams `POST`/`PUT /.rattle/sink` through `sink_head`, `sstart` and
@@ -52,7 +52,7 @@ Wall-clock times of the first runs (2026-12-22, ubuntu-24.04 runners; not benchm
 |---|---|---|
 | Toolchain restore (`.github/actions/toolchain`, rw-dev) | about 2 min | the same (it shares `release.yml`'s cache) |
 | Reference images | 2.5 min: 2.6 GB from the cache, then `docker load` | 6 min to build all five from source in parallel, plus the save |
-| Echo (`./garden.sh`, all goals proved) | 1 min | 1 min |
+| Echo (`tools/garden.sh`, all goals proved) | 1 min | 1 min |
 | Start and wait for the servers | 1 min | 1 min |
 | Corpus (214 cases, 0.5 s timeouts, 6 servers) | 4 min | 4 min |
 | Whole job | about 11 min | about 17 min |

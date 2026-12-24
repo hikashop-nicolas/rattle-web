@@ -7,8 +7,8 @@ top="$(mktemp -d "${TMPDIR:-/tmp}/inventory-test.XXXXXX")"; trap 'rm -rf "$top"'
 fails=0; cd "$top"; git init -q .
 new() {
     rm -rf ./*; mkdir -p a/proofs a/specs b/proofs conformance docs tools
-    printf 'targets=("|     a/src/lib.rt   ./dev.sh"\n         "aspec| a/specs/Lib.antt ./dev.sh")\n' > controls.sh
-    printf 'aspec@low: x = 1 ||| x = 2\n' > controls.txt
+    printf 'targets=("|     a/src/lib.rt   tools/dev.sh"\n         "aspec| a/specs/Lib.antt tools/dev.sh")\n' > tools/controls.sh
+    printf 'aspec@low: x = 1 ||| x = 2\n' > conformance/controls.txt
     printf 'from Rattle.a.crate.proofs.Low use low\n\n-- Said of high.\npub high : (n : N)\n    → P n\nhigh n = low n\n\npub local : P 0\nlocal =\n  let low : P 0 = refl in\n  low\n\npub bare : P 1\nbare = refl\n' > a/proofs/High.antt
     printf 'pub low : (n : N) → P n\nlow n = refl\n' > a/proofs/Low.antt
     printf 'pub low : Q\nlow = refl\n\npub other : Q\nother = low\n' > b/proofs/Lib.antt

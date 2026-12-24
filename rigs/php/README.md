@@ -26,7 +26,7 @@ Run them from `rigs/php/`.
 
 | Command | What it does |
 |---|---|
-| `./rig.sh up` | From nothing: writes `.env`, builds the FPM image, starts everything, installs and seeds both sites, checks the seed, takes a snapshot. A few minutes the first time (image build and downloads). Run again, it only restarts what is missing. tlsweb goes in the slot when `../../out/tlsweb` (made by `../../tlswebverdict.sh`) or `TLSWEB=path` exists. |
+| `./rig.sh up` | From nothing: writes `.env`, builds the FPM image, starts everything, installs and seeds both sites, checks the seed, takes a snapshot. A few minutes the first time (image build and downloads). Run again, it only restarts what is missing. tlsweb goes in the slot when `../../out/tlsweb` (made by `../../tools/tlswebverdict.sh`) or `TLSWEB=path` exists. |
 | `./compare.py FRONT_A FRONT_B` | The differential test. FRONT is `nginx-a`, `nginx-b`, `nginx-broken`, `slot` or `HOST:PORT`, optionally with `@h1` or `@h2`. |
 | `./rig.sh selftest` | `nginx-a` against `nginx-b` over HTTP/1.1 and HTTP/2, and each against itself h1 against h2, must give no difference; `nginx-a` against `nginx-broken` must give some over each protocol. |
 | `./rig.sh accept` | `./compare.py --proto both nginx-a slot`, then the same with `--gzip`: the acceptance test, some 4 minutes. |
@@ -214,7 +214,7 @@ From `./rig.sh down` then `./rig.sh up` (6 minutes, image cached) and `./rig.sh 
 
 `./rig.sh slot tlsweb [CONF]` (and `up`, when the binary exists) puts tlsweb built from this repository in the
 `front` service: `slot/tlsweb.yaml` is a compose file layered on `compose.yaml` that runs `../../out/tlsweb`
-(made by `../../tlswebverdict.sh`, or any binary given as `TLSWEB=path`) from a pinned
+(made by `../../tools/tlswebverdict.sh`, or any binary given as `TLSWEB=path`) from a pinned
 `debian:bookworm-slim` as user 65534, read-only, without capabilities, with CONF as
 `/config/rattle.conf`, listening on 8443 (`SLOT_PORT=8443`, mapped to 18454). `./rig.sh slot nginx`
 puts the reference nginx back, `./rig.sh slot stop` removes it, `./rig.sh down` removes it too. A
