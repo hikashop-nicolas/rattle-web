@@ -5,9 +5,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-| Plan | What is left |
-|---|---|
-| [IPV6-PLAN.md](IPV6-PLAN.md) | being built, phase 4 of 4 |
+None.
 
 ## Done
 
@@ -27,3 +25,4 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 | [ACCESS-PLAN.md](done/ACCESS-PLAN.md) | access rules, extra headers, a limit on connections per address | |
 | [COMPRESSION-PLAN.md](done/COMPRESSION-PLAN.md) | gzip for files and PHP pages | |
 | [STRUCTURE-PLAN.md](done/STRUCTURE-PLAN.md) | files of at most 1,000 lines, and the generated proof inventory | |
+| [IPV6-PLAN.md](done/IPV6-PLAN.md) | IPv6 and IPv4 on one port, in rules, in the connection limit and for PHP | listening on one chosen address |

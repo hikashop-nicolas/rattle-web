@@ -3,7 +3,7 @@
 tlsweb and port80 listen on IPv4 only. A visitor with only IPv6 cannot reach them, and a domain with an `AAAA` record fails for
 visitors and for certificate challenges. This plan makes both programs answer on both, with the same proofs as today.
 
-Status: D1 to D8 accepted as recommended on 24 December 2026. What is built is under "Progress".
+Status: built, 24 December 2026, D1 to D8 as recommended; see "Progress". The text above and "Today" describe the state before.
 
 ## Today
 
