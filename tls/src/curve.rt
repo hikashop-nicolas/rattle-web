@@ -1,0 +1,398 @@
+// X25519 (RFC 7748): GF(2^255 - 19) on five 51-bit limbs, and the ladder.
+// Guarantees: the results of specs/Curve.antt. Proofs: proofs/Curve.antt.
+use crate::secret::{Secret8, Secret64, Secret128};
+use crate::sha::{byte_at};
+
+// ---- X25519 field arithmetic: GF(2^255 - 19) on five 51-bit limbs (as ref10, fiat-crypto) ----
+
+pub type Fe = (Secret64, Secret64, Secret64, Secret64, Secret64);
+type Wide = (Secret128, Secret128, Secret128, Secret128, Secret128);
+
+// Five wide columns back to limbs below 2^52, folding 2^255 = 19 (mod p).
+#[total]
+#[inline(always)]
+fn carry(c: Wide) -> Fe
+    requires { (c.0.field-0 < 2 ^ 120) × (c.1.field-0 < 2 ^ 120) × (c.2.field-0 < 2 ^ 120) × (c.3.field-0 < 2 ^ 120) × (c.4.field-0 < 2 ^ 120) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.fev (specs.v5 (λ x. x.field-0) c) % specs.P25519) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+            × (result.0.field-0 < 2 ^ 51) × (result.2.field-0 < 2 ^ 51) × (result.3.field-0 < 2 ^ 51) × (result.4.field-0 < 2 ^ 51)
+    }
+{
+    let c1 = c.1.add(c.0.shr(51));
+    let c2 = c.2.add(c1.shr(51));
+    let c3 = c.3.add(c2.shr(51));
+    let c4 = c.4.add(c3.shr(51));
+    let r0 = c.0.low51().wide().add(c4.shr(51).mul_small(19));
+    (r0.low51(), c1.low51().add(r0.shr(51).low64()), c2.low51(), c3.low51(), c4.low51())
+}
+
+#[total]
+#[inline(always)]
+fn fe_add(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ (specs.fev (specs.v5 (λ x. x.field-0) a) + specs.fev (specs.v5 (λ x. x.field-0) b)) % specs.P25519)
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    carry((a.0.add(b.0).wide(), a.1.add(b.1).wide(), a.2.add(b.2).wide(), a.3.add(b.3).wide(), a.4.add(b.4).wide()))
+}
+
+// a + 4p - b, so no limb goes negative.
+#[total]
+#[inline(always)]
+fn fe_sub(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ (specs.fev (specs.v5 (λ x. x.field-0) a) + 4 * specs.P25519 - specs.fev (specs.v5 (λ x. x.field-0) b)) % specs.P25519)
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let p0 = Secret64::classify(9007199254740916);
+    let pi = Secret64::classify(9007199254740988);
+    carry((a.0.add(p0).sub(b.0).wide(), a.1.add(pi).sub(b.1).wide(), a.2.add(pi).sub(b.2).wide(),
+        a.3.add(pi).sub(b.3).wide(), a.4.add(pi).sub(b.4).wide()))
+}
+
+// One column: five products of a limb below 2^52 and one below 2^57.
+#[total]
+#[inline(always)]
+fn col(x: Fe, y: Fe) -> Secret128
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) x) ≡ true) × (specs.below (2 ^ 57) (specs.v5 (λ x. x.field-0) y) ≡ true) }
+    ensures {
+        (result.field-0 ≡ x.0.field-0 * y.0.field-0 + x.1.field-0 * y.1.field-0 + x.2.field-0 * y.2.field-0
+            + x.3.field-0 * y.3.field-0 + x.4.field-0 * y.4.field-0) × (result.field-0 < 2 ^ 112)
+    }
+{
+    x.0.mul_wide(y.0).add(x.1.mul_wide(y.1)).add(x.2.mul_wide(y.2)).add(x.3.mul_wide(y.3)).add(x.4.mul_wide(y.4))
+}
+
+#[total]
+#[inline(always)]
+fn fe_mul(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ (specs.fev (specs.v5 (λ x. x.field-0) a) * specs.fev (specs.v5 (λ x. x.field-0) b)) % specs.P25519)
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let (b0, b1, b2, b3, b4) = b;
+    let d1 = b1.mul_small(19);
+    let d2 = b2.mul_small(19);
+    let d3 = b3.mul_small(19);
+    let d4 = b4.mul_small(19);
+    let c0 = col(a, (b0, d4, d3, d2, d1));
+    let c1 = col(a, (b1, b0, d4, d3, d2));
+    let c2 = col(a, (b2, b1, b0, d4, d3));
+    let c3 = col(a, (b3, b2, b1, b0, d4));
+    let c4 = col(a, (b4, b3, b2, b1, b0));
+    carry((c0, c1, c2, c3, c4))
+}
+
+// a^2 with 15 products instead of 25: cross terms once, doubled.
+#[total]
+#[inline(always)]
+fn fe_sq(a: Fe) -> Fe
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ (specs.fev (specs.v5 (λ x. x.field-0) a) * specs.fev (specs.v5 (λ x. x.field-0) a)) % specs.P25519)
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let (a0, a1, a2, a3, a4) = a;
+    let d0 = a0.mul_small(2);
+    let d1 = a1.mul_small(2);
+    let d2 = a2.mul_small(2);
+    let d3 = a3.mul_small(2);
+    let e3 = a3.mul_small(19);
+    let e4 = a4.mul_small(19);
+    let c0 = a0.mul_wide(a0).add(d1.mul_wide(e4)).add(d2.mul_wide(e3));
+    let c1 = d0.mul_wide(a1).add(a3.mul_wide(e3)).add(d2.mul_wide(e4));
+    let c2 = d0.mul_wide(a2).add(a1.mul_wide(a1)).add(d3.mul_wide(e4));
+    let c3 = d0.mul_wide(a3).add(d1.mul_wide(a2)).add(a4.mul_wide(e4));
+    let c4 = d0.mul_wide(a4).add(d1.mul_wide(a3)).add(a2.mul_wide(a2));
+    carry((c0, c1, c2, c3, c4))
+}
+
+#[total]
+fn fe_small(x: u64) -> Fe
+    requires { x < 2 ^ 51 }
+    ensures { (specs.fev (specs.v5 (λ x. x.field-0) result) ≡ x) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let z = Secret64::classify(0);
+    (Secret64::classify(x), z, z, z, z)
+}
+
+// acc^2, times a when the public bit is set.
+#[total]
+fn sqmul(acc: Fe, a: Fe, bit: bool) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) acc) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519
+            ≡ specs.fmul (specs.fmul (specs.fev (specs.v5 (λ x. x.field-0) acc) % specs.P25519) (specs.fev (specs.v5 (λ x. x.field-0) acc) % specs.P25519))
+                (cond bit (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) 1))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let s = fe_sq(acc);
+    if bit { fe_mul(s, a) } else { s }
+}
+
+// a^(p - 2) = 1/a (0 for 0), over the public bits of p - 2.
+#[total]
+fn fe_inv(a: Fe) -> Fe
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.pow_list (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) specs.INV_BITS 1)
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let mut acc = fe_small(1);
+    let mut n: u32 = 0;
+    while n < 250 {
+        acc = sqmul(acc, a, true);
+        n += 1;
+    }
+    let acc = sqmul(acc, a, false);
+    let acc = sqmul(acc, a, true);
+    let acc = sqmul(acc, a, false);
+    let acc = sqmul(acc, a, true);
+    sqmul(acc, a, true)
+}
+
+#[total]
+fn fe_wide(a: Fe) -> Wide
+    ensures { (specs.v5 (λ x. x.field-0) result ≡ specs.v5 (λ x. x.field-0) a) }
+{
+    (a.0.wide(), a.1.wide(), a.2.wide(), a.3.wide(), a.4.wide())
+}
+
+// The canonical representative: value below p, limbs below 2^51 (constant time).
+#[total]
+fn freeze(a: Fe) -> Fe
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures { (specs.fev (specs.v5 (λ x. x.field-0) result) ≡ specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) × (specs.below (2 ^ 51) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let f = carry(fe_wide(a));
+    // q = 1 exactly when f + 19 reaches 2^255, that is when f >= p.
+    let q0 = f.0.add(Secret64::classify(19)).shr(51);
+    let q1 = f.1.add(q0).shr(51);
+    let q2 = f.2.add(q1).shr(51);
+    let q3 = f.3.add(q2).shr(51);
+    let q = f.4.add(q3).shr(51);
+    let r0 = f.0.add(q.mul_small(19));
+    let r1 = f.1.add(r0.shr(51));
+    let r2 = f.2.add(r1.shr(51));
+    let r3 = f.3.add(r2.shr(51));
+    let r4 = f.4.add(r3.shr(51));
+    (r0.low51(), r1.low51(), r2.low51(), r3.low51(), r4.low51())
+}
+
+// The value divided by 256, on canonical limbs.
+#[total]
+fn fe_shr8(f: Fe) -> Fe
+    requires { specs.below (2 ^ 51) (specs.v5 (λ x. x.field-0) f) ≡ true }
+    ensures { (specs.fev (specs.v5 (λ x. x.field-0) result) ≡ specs.fev (specs.v5 (λ x. x.field-0) f) / 256) × (specs.below (2 ^ 51) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let k = 8796093022208;
+    (f.0.shr(8).add(f.1.low8().mul_small(k)), f.1.shr(8).add(f.2.low8().mul_small(k)),
+        f.2.shr(8).add(f.3.low8().mul_small(k)), f.3.shr(8).add(f.4.low8().mul_small(k)), f.4.shr(8))
+}
+
+// 5: encodeUCoordinate, 32 bytes little-endian of a canonical value.
+#[total]
+fn fe_bytes(f: Fe) -> Vec<Secret8>
+    requires { specs.below (2 ^ 51) (specs.v5 (λ x. x.field-0) f) ≡ true }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.le_bytes 32 (specs.fev (specs.v5 (λ x. x.field-0) f)) }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut x = f;
+    let mut j: u32 = 0;
+    while j < 32 {
+        out.push(x.0.byte0());
+        x = fe_shr8(x);
+        j += 1;
+    }
+    out
+}
+
+#[total]
+fn fe_byte(b: Secret8) -> Fe
+    ensures { (specs.fev (specs.v5 (λ x. x.field-0) result) ≡ b.field-0) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let z = Secret64::classify(0);
+    (Secret64::from8(b), z, z, z, z)
+}
+
+// 5: decodeUCoordinate, by Horner from the last byte, whose top bit is masked.
+#[total]
+fn fe_decode(u: &[Secret8]) -> Fe
+    ensures { (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.dec_u (specs.vals (λ x. x.field-0) u.now)) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let mut acc = fe_byte(byte_at(u, 31).and(Secret8::classify(127)));
+    let mut j: usize = 31;
+    while j > 0 {
+        acc = fe_add(fe_mul(acc, fe_small(256)), fe_byte(byte_at(u, j - 1)));
+        j -= 1;
+    }
+    acc
+}
+
+// ---- X25519 (RFC 7748 section 5) ----
+
+// The field operations again, stated on reduced values as in the RFC's formulas.
+#[total]
+#[inline(always)]
+fn add_r(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.fadd (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) (specs.fev (specs.v5 (λ x. x.field-0) b) % specs.P25519))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    fe_add(a, b)
+}
+
+#[total]
+#[inline(always)]
+fn sub_r(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.fsub (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) (specs.fev (specs.v5 (λ x. x.field-0) b) % specs.P25519))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    fe_sub(a, b)
+}
+
+#[total]
+#[inline(always)]
+fn mul_r(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.fmul (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) (specs.fev (specs.v5 (λ x. x.field-0) b) % specs.P25519))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    fe_mul(a, b)
+}
+
+#[total]
+#[inline(always)]
+fn sq_r(a: Fe) -> Fe
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.fmul (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519) (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    fe_sq(a)
+}
+
+// 121665 a: five products by the public constant (RFC 7748's (A - 2) / 4).
+#[total]
+#[inline(always)]
+fn mul_a24(a: Fe) -> Fe
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures {
+        (specs.fev (specs.v5 (λ x. x.field-0) result) % specs.P25519 ≡ specs.fmul 121665 (specs.fev (specs.v5 (λ x. x.field-0) a) % specs.P25519))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let c = Secret64::classify(121665);
+    carry((a.0.mul_wide(c), a.1.mul_wide(c), a.2.mul_wide(c), a.3.mul_wide(c), a.4.mul_wide(c)))
+}
+
+// b when the secret bit is 1, else a, limb by limb.
+#[total]
+#[inline(always)]
+pub fn fe_select(a: Fe, b: Fe, bit: Secret64) -> Fe
+    requires { bit.field-0 < 2 }
+    ensures { specs.v5 (λ x. x.field-0) result ≡ cond (eqb bit.field-0 1) (specs.v5 (λ x. x.field-0) b) (specs.v5 (λ x. x.field-0) a) }
+{
+    (Secret64::select(a.0, b.0, bit), Secret64::select(a.1, b.1, bit), Secret64::select(a.2, b.2, bit),
+        Secret64::select(a.3, b.3, bit), Secret64::select(a.4, b.4, bit))
+}
+
+// Bit t of the clamped scalar; byte t / 8 is a public index.
+#[total]
+#[inline(always)]
+fn scalar_bit(k: &[Secret8], t: u32) -> Secret64
+    requires { t < 255 }
+    ensures { result.field-0 ≡ specs.kbit (specs.vals (λ x. x.field-0) k.now) t }
+{
+    let j = (t / 8) as usize;
+    let b = byte_at(k, j);
+    let c = if j == 0 {
+        b.and(Secret8::classify(248))
+    } else if j == 31 {
+        b.and(Secret8::classify(63)).add(Secret8::classify(64))
+    } else {
+        b
+    };
+    c.bit(t % 8)
+}
+
+pub type Ladder = (Fe, Fe, Fe, Fe, Secret64);
+
+#[total]
+fn ladder_step(k: &[Secret8], u: Fe, t: u32, s: Ladder) -> Ladder
+    requires { (t < 255) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) u) ≡ true) × (specs.lbelow (λ x. x.field-0) s ≡ true) × (s.4.field-0 < 2) }
+    ensures {
+        (specs.lv (λ x. x.field-0) (λ x. x.field-0) result ≡ specs.lstep (specs.vals (λ x. x.field-0) k.now) (specs.fev (specs.v5 (λ x. x.field-0) u) % specs.P25519) t (specs.lv (λ x. x.field-0) (λ x. x.field-0) s))
+            × (specs.lbelow (λ x. x.field-0) result ≡ true) × (result.4.field-0 < 2)
+    }
+{
+    let kt = scalar_bit(k, t);
+    let sw = s.4.xor(kt);
+    let x2 = fe_select(s.0, s.2, sw);
+    let z2 = fe_select(s.1, s.3, sw);
+    let x3 = fe_select(s.2, s.0, sw);
+    let z3 = fe_select(s.3, s.1, sw);
+    let a = add_r(x2, z2);
+    let aa = sq_r(a);
+    let b = sub_r(x2, z2);
+    let bb = sq_r(b);
+    let e = sub_r(aa, bb);
+    let c = add_r(x3, z3);
+    let d = sub_r(x3, z3);
+    let da = mul_r(d, a);
+    let cb = mul_r(c, b);
+    let p = add_r(da, cb);
+    let m = sub_r(da, cb);
+    let x3n = sq_r(p);
+    let z3n = mul_r(u, sq_r(m));
+    let x2n = mul_r(aa, bb);
+    let z2n = mul_r(e, add_r(aa, mul_a24(e)));
+    (x2n, z2n, x3n, z3n, kt)
+}
+
+#[total]
+fn ladder(k: &[Secret8], u: Fe) -> Ladder
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) u) ≡ true }
+    ensures {
+        (specs.lv (λ x. x.field-0) (λ x. x.field-0) result ≡ specs.ladder_from 255 (specs.vals (λ x. x.field-0) k.now) (specs.fev (specs.v5 (λ x. x.field-0) u) % specs.P25519)
+            (1, 0, specs.fev (specs.v5 (λ x. x.field-0) u) % specs.P25519, 1, 0))
+            × (specs.lbelow (λ x. x.field-0) result ≡ true) × (result.4.field-0 < 2)
+    }
+{
+    let mut s: Ladder = (fe_small(1), fe_small(0), u, fe_small(1), Secret64::classify(0));
+    let mut t: u32 = 255;
+    while t > 0 {
+        t -= 1;
+        s = ladder_step(k, u, t, s);
+    }
+    s
+}
+
+// X25519(k, u): the shared secret or public key, 32 bytes.
+#[total]
+pub fn x25519(k: &[Secret8], u: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.x25519 (specs.vals (λ x. x.field-0) k.now) (specs.vals (λ x. x.field-0) u.now) }
+{
+    let uf = fe_decode(u);
+    let s = ladder(k, uf);
+    let x = fe_select(s.0, s.2, s.4);
+    let z = fe_select(s.1, s.3, s.4);
+    fe_bytes(freeze(mul_r(x, fe_inv(z))))
+}

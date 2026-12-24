@@ -1,0 +1,267 @@
+// GHASH and AES-128-GCM (SP 800-38D), 96-bit IV.
+// Guarantees: opening gives the plaintext only when the 16-byte tag matches.
+// Leaves to its caller: never using an IV twice under one key. Proofs: proofs/Ghash.antt, proofs/Gcm.antt.
+use crate::secret::{Secret8, Secret32, Secret64, Secret128};
+use crate::aes::{St, aes_k};
+use crate::planes::{tr8, load4, keys4, aes4, push_eo};
+use crate::sha::{byte_at, append};
+
+// ---- GHASH (SP 800-38D 6.3, 6.4) ----
+
+// Carry-less product of two 64-bit words (BearSSL's ghash_ctmul64, with holes of 4 bits):
+// each part keeps every fifth bit, so the sums in the 25 integer products never carry into a kept bit.
+#[total]
+fn clmul64(a: Secret64, b: Secret64) -> Secret128
+    ensures { result.field-0 ≡ specs.clm 64 a.field-0 b.field-0 }
+{
+    let a0 = a.and(Secret64::classify(0x1084_2108_4210_8421));
+    let a1 = a.and(Secret64::classify(0x2108_4210_8421_0842));
+    let a2 = a.and(Secret64::classify(0x4210_8421_0842_1084));
+    let a3 = a.and(Secret64::classify(0x8421_0842_1084_2108));
+    let a4 = a.and(Secret64::classify(0x0842_1084_2108_4210));
+    let b0 = b.and(Secret64::classify(0x1084_2108_4210_8421));
+    let b1 = b.and(Secret64::classify(0x2108_4210_8421_0842));
+    let b2 = b.and(Secret64::classify(0x4210_8421_0842_1084));
+    let b3 = b.and(Secret64::classify(0x8421_0842_1084_2108));
+    let b4 = b.and(Secret64::classify(0x0842_1084_2108_4210));
+    let z0 = a0.mul_wide(b0).xor(a1.mul_wide(b4)).xor(a2.mul_wide(b3)).xor(a3.mul_wide(b2)).xor(a4.mul_wide(b1));
+    let z1 = a0.mul_wide(b1).xor(a1.mul_wide(b0)).xor(a2.mul_wide(b4)).xor(a3.mul_wide(b3)).xor(a4.mul_wide(b2));
+    let z2 = a0.mul_wide(b2).xor(a1.mul_wide(b1)).xor(a2.mul_wide(b0)).xor(a3.mul_wide(b4)).xor(a4.mul_wide(b3));
+    let z3 = a0.mul_wide(b3).xor(a1.mul_wide(b2)).xor(a2.mul_wide(b1)).xor(a3.mul_wide(b0)).xor(a4.mul_wide(b4));
+    let z4 = a0.mul_wide(b4).xor(a1.mul_wide(b3)).xor(a2.mul_wide(b2)).xor(a3.mul_wide(b1)).xor(a4.mul_wide(b0));
+    z0.and(Secret128::classify(0x2108_4210_8421_0842_1084_2108_4210_8421))
+        .xor(z1.and(Secret128::classify(0x4210_8421_0842_1084_2108_4210_8421_0842)))
+        .xor(z2.and(Secret128::classify(0x8421_0842_1084_2108_4210_8421_0842_1084)))
+        .xor(z3.and(Secret128::classify(0x0842_1084_2108_4210_8421_0842_1084_2108)))
+        .xor(z4.and(Secret128::classify(0x1084_2108_4210_8421_0842_1084_2108_4210)))
+}
+
+// Multiplication in GF(2^128): the 256-bit carry-less product from three 64-bit ones (Karatsuba),
+// then the reduction by x^128 = x^7 + x^2 + x + 1, in GCM's reflected bit order.
+#[total]
+fn gf128(x: Secret128, y: Secret128) -> Secret128
+    ensures { result.field-0 ≡ specs.gf128 x.field-0 y.field-0 }
+{
+    let x1 = x.shr(64).low64();
+    let x0 = x.lo64();
+    let y1 = y.shr(64).low64();
+    let y0 = y.lo64();
+    let lo = clmul64(x0, y0);
+    let hi = clmul64(x1, y1);
+    let mid = clmul64(x0.xor(x1), y0.xor(y1)).xor(lo).xor(hi);
+    let h = hi.xor(mid.shr(64));
+    let l = lo.xor(mid.shl(64));
+    let h2 = h.dbl().xor(l.shr(127));
+    let l2 = l.dbl();
+    let ov = l2.shl(127).xor(l2.shl(126)).xor(l2.shl(121));
+    let f = l2.xor(l2.shr(1)).xor(l2.shr(2)).xor(l2.shr(7));
+    let g = ov.xor(ov.shr(1)).xor(ov.shr(2)).xor(ov.shr(7));
+    h2.xor(f).xor(g)
+}
+
+// The 16 bytes of m from position i as a block (0 past the end).
+#[total]
+fn load_block(m: &[Secret8], i: usize) -> Secret128
+    requires { i < 1152921504606846976 }
+    ensures { result.field-0 ≡ specs.be_at (specs.vals (λ x. x.field-0) m.now) i 16 0 }
+{
+    let mut acc = Secret128::classify(0);
+    let mut j: usize = 0;
+    while j < 16 {
+        acc = acc.shl8_add(byte_at(m, i + j));
+        j += 1;
+    }
+    acc
+}
+
+// GHASH of m (zero-padded to whole blocks), continuing from y0.
+#[total]
+fn ghash(y0: Secret128, h: Secret128, m: &[Secret8]) -> Secret128
+    requires { length m.now < 1152921504606846976 }
+    ensures { result.field-0 ≡ specs.ghash_from ((length m.now + 15) / 16) y0.field-0 h.field-0 (specs.vals (λ x. x.field-0) m.now) 0 }
+{
+    let n = (m.len() + 15) / 16;
+    let mut y = y0;
+    let mut b: usize = 0;
+    while b < n {
+        y = gf128(y.xor(load_block(m, b * 16)), h);
+        b += 1;
+    }
+    y
+}
+
+// The 16 bytes of a block, most significant first.
+#[total]
+fn block_bytes(x: Secret128) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.bytes_from 16 x.field-0 }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut j: u32 = 16;
+    while j > 0 {
+        out.push(x.byte(j - 1));
+        j -= 1;
+    }
+    out
+}
+
+// ---- AES-128-GCM (SP 800-38D 7.1, 7.2), 96-bit IV ----
+// The IV and the counter blocks are public, as in TLS; key, data and tag are secret.
+
+#[total]
+pub fn inc32(j: u128) -> u128
+    ensures { result ≡ specs.inc32 j }
+{
+    // Masks, not %: the compiler emits a division for %.
+    let lo = j & 4294967295;
+    j - lo + ((lo + 1) & 4294967295)
+}
+
+#[total]
+fn gcm_j0(iv: &[u8]) -> u128
+    ensures { result ≡ specs.gcm_j0 iv.now }
+{
+    let mut acc: u128 = 0;
+    let mut j: usize = 0;
+    while j < 12 {
+        let b: u8 = if j < iv.len() { iv[j] } else { 0 };
+        acc = acc.wrapping_mul(256).wrapping_add(b as u128);
+        j += 1;
+    }
+    acc.wrapping_mul(4294967296).wrapping_add(1)
+}
+
+#[total]
+pub fn gcm_h(key: &[Secret8], rk: &[St]) -> Secret128
+    requires { specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now) }
+    ensures { result.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now) }
+{
+    let mut z: Vec<Secret8> = Vec::new();
+    z.resize_with_copies(16, Secret8::classify(0));
+    load_block(aes_k(key, rk, z.as_slice()).as_slice(), 0)
+}
+
+// Four blocks per pass of aes4; the last pass keeps only the blocks still wanted.
+#[total]
+fn keystream(key: &[Secret8], rk: &[St], cb0: u128, n: usize) -> Vec<Secret8>
+    requires { n < 1152921504606846976 }
+    requires keys { specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.keystream n (specs.vals (λ x. x.field-0) key.now) cb0 }
+{
+    let kp = keys4(rk);
+    let mut out: Vec<Secret8> = Vec::with_capacity(n * 16);
+    let mut cb = cb0;
+    let mut b: usize = 0;
+    while b < n {
+        let w = tr8(aes4(kp.as_slice(), load4(cb)));
+        push_eo(&mut out, w.0, w.4);
+        if b + 1 < n {
+            push_eo(&mut out, w.1, w.5);
+        }
+        if b + 2 < n {
+            push_eo(&mut out, w.2, w.6);
+        }
+        if b + 3 < n {
+            push_eo(&mut out, w.3, w.7);
+        }
+        cb = inc32(inc32(inc32(inc32(cb))));
+        b += 4;
+    }
+    out
+}
+
+#[total]
+pub fn xor_into(a: &[Secret8], b: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.xorl (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) b.now) 0 }
+{
+    let mut out: Vec<Secret8> = Vec::with_capacity(a.len());
+    let mut rest = a;
+    let mut i: usize = 0;
+    while let Some((&x, tail)) = rest.split_first() {
+        out.push(x.xor(byte_at(b, i)));
+        rest = tail;
+        i += 1;
+    }
+    out
+}
+
+// E(K, J0) for the tag, then the keystream for n bytes of text: one call, so the tag block
+// goes through aes4 with the others.
+#[total]
+fn gcm_ks(key: &[Secret8], rk: &[St], iv: &[u8], n: usize) -> Vec<Secret8>
+    requires { n < 1152921504606846976 }
+    requires keys { specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now) }
+    ensures {
+        specs.vals (λ x. x.field-0) result
+            ≡ specs.aes128 (specs.vals (λ x. x.field-0) key.now) (specs.bytes_from 16 (specs.gcm_j0 iv.now))
+                ++ specs.keystream ((n + 15) / 16) (specs.vals (λ x. x.field-0) key.now) (specs.inc32 (specs.gcm_j0 iv.now))
+    }
+{
+    keystream(key, rk, gcm_j0(iv), (n + 15) / 16 + 1)
+}
+
+// The tag from E(K, J0) (the 16 bytes e): GHASH over a and c, xored with e.
+#[total]
+fn gcm_tag_e(key: &[Secret8], h: Secret128, e: &[Secret8], a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
+    requires { (length a.now < 1152921504606846976) × (length c.now < 1152921504606846976) }
+    requires keys { h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now) }
+    ensures {
+        specs.vals (λ x. x.field-0) result
+            ≡ specs.xorl (specs.vals (λ x. x.field-0) e.now) (specs.bytes_from 16 (specs.gcm_s (specs.vals (λ x. x.field-0) key.now) (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now))) 0
+    }
+{
+    let y = ghash(ghash(Secret128::classify(0), h, a), h, c);
+    let lens: u128 = (a.len() as u128) * 8 * 18446744073709551616 + (c.len() as u128) * 8;
+    let s = gf128(y.xor(Secret128::classify(lens)), h);
+    xor_into(e, block_bytes(s).as_slice())
+}
+
+// Encrypts p and appends the 16-byte tag over aad and the ciphertext.
+#[total]
+pub fn gcm_seal(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], aad: &[Secret8], p: &[Secret8]) -> Vec<Secret8>
+    requires { (length aad.now < 1152921504606846976) × (length p.now < 1152921504606846976) }
+    requires keys { (specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now)) × (h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now)) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.gcm_seal (specs.vals (λ x. x.field-0) key.now) iv.now (specs.vals (λ x. x.field-0) aad.now) (specs.vals (λ x. x.field-0) p.now) }
+{
+    let ks = gcm_ks(key, rk, iv, p.len());
+    let (e, rest) = ks.split_at(16);
+    let c = xor_into(p, rest);
+    let t = gcm_tag_e(key, h, e, aad, c.as_slice());
+    append(c, t.as_slice())
+}
+
+// Sum of the byte differences, in constant time; only whether it is 0 is made public.
+#[total]
+pub fn diff_sum(e: &[Secret8], t: &[Secret8]) -> Secret32
+    requires { length e.now ≤ 64 }
+    ensures { result.field-0 ≡ specs.dsum (specs.vals (λ x. x.field-0) e.now) (specs.vals (λ x. x.field-0) t.now) 0 }
+{
+    let mut acc = Secret32::classify(0);
+    let mut rest = e;
+    let mut i: usize = 0;
+    while let Some((&x, tail)) = rest.split_first() {
+        acc = acc.add(Secret32::from8(x.sub(byte_at(t, i))));
+        rest = tail;
+        i += 1;
+    }
+    acc
+}
+
+// Decrypts c only if tag is the right 16-byte tag over aad and c.
+#[total]
+pub fn gcm_open(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], aad: &[Secret8], c: &[Secret8], tag: &[Secret8]) -> Option<Vec<Secret8>>
+    requires { (length aad.now < 1152921504606846976) × (length c.now < 1152921504606846976) }
+    requires keys { (specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now)) × (h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now)) }
+    ensures {
+        specs.opt_vals (λ x. x.field-0) result
+            ≡ specs.gcm_open (specs.vals (λ x. x.field-0) key.now) iv.now (specs.vals (λ x. x.field-0) aad.now) (specs.vals (λ x. x.field-0) c.now) (specs.vals (λ x. x.field-0) tag.now)
+    }
+{
+    let ks = gcm_ks(key, rk, iv, c.len());
+    let (e, rest) = ks.split_at(16);
+    let t = gcm_tag_e(key, h, e, aad, c);
+    if diff_sum(t.as_slice(), tag).declassify() == 0 && tag.len() == 16 {
+        Some(xor_into(c, rest))
+    } else {
+        None
+    }
+}

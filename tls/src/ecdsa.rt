@@ -1,0 +1,713 @@
+// P-256 and ECDSA signing (SP 800-186, FIPS 186-5) with RFC 6979 nonces.
+// Guarantees: the signature of specs/Ecdsa.antt, or none when eight nonces in a row are rejected. Proofs: proofs/P256.antt.
+use crate::secret::{Secret8, Secret64, Secret128};
+use crate::curve::{Fe, fe_select};
+use crate::sha::{byte_at, append, copy, hmac};
+ghost { from native.List use replicate };
+
+// ---- P-256 arithmetic: five 52-bit limbs, values kept below the modulus ----
+
+// A modulus n: its limbs, the limbs of 2^260 - n, and -1/n mod 2^52.
+pub type Modulus = (Fe, Fe, Secret64);
+
+// x + y + cin: the low 260 bits on 52-bit limbs, and the carry out.
+#[total]
+#[inline(always)]
+fn addc(x: Fe, y: Fe, cin: Secret64) -> (Fe, Secret64)
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) x) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) y) ≡ true) × (cin.field-0 < 2) }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) + result.1.field-0 * 2 ^ 260 ≡ specs.fv52 (specs.v5 (λ x. x.field-0) x) + specs.fv52 (specs.v5 (λ x. x.field-0) y) + cin.field-0)
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result.0) ≡ true) × (result.1.field-0 < 2)
+    }
+{
+    let s0 = x.0.add(y.0).add(cin);
+    let s1 = x.1.add(y.1).add(s0.shr(52));
+    let s2 = x.2.add(y.2).add(s1.shr(52));
+    let s3 = x.3.add(y.3).add(s2.shr(52));
+    let s4 = x.4.add(y.4).add(s3.shr(52));
+    ((s0.low52(), s1.low52(), s2.low52(), s3.low52(), s4.low52()), s4.shr(52))
+}
+
+// x mod n for x < 2n: adding 2^260 - n carries out exactly when x >= n.
+#[total]
+#[inline(always)]
+fn reduce_once(x: Fe, m: Modulus) -> Fe
+    requires {
+        (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) x) ≡ true) × (specs.mod_ok (specs.v5 (λ x. x.field-0) m.0) (specs.v5 (λ x. x.field-0) m.1) m.2.field-0 ≡ true)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) x) < 2 * specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+    }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) x) % specs.fv52 (specs.v5 (λ x. x.field-0) m.0)) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let (t, q) = addc(x, m.1, Secret64::classify(0));
+    fe_select(x, t, q)
+}
+
+// (a + b) mod n.
+#[total]
+#[inline(always)]
+fn mod_add(a: Fe, b: Fe, m: Modulus) -> Fe
+    requires {
+        (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) × (specs.mod_ok (specs.v5 (λ x. x.field-0) m.0) (specs.v5 (λ x. x.field-0) m.1) m.2.field-0 ≡ true)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0)) × (specs.fv52 (specs.v5 (λ x. x.field-0) b) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+    }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ (specs.fv52 (specs.v5 (λ x. x.field-0) a) + specs.fv52 (specs.v5 (λ x. x.field-0) b)) % specs.fv52 (specs.v5 (λ x. x.field-0) m.0)) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let (s, c) = addc(a, b, Secret64::classify(0));
+    reduce_once(s, m)
+}
+
+// (a + n - b) mod n: a + (2^260 - 1 - b) + 1 carries out exactly when a >= b; else n is added back.
+#[total]
+#[inline(always)]
+fn mod_sub(a: Fe, b: Fe, m: Modulus) -> Fe
+    requires {
+        (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) × (specs.mod_ok (specs.v5 (λ x. x.field-0) m.0) (specs.v5 (λ x. x.field-0) m.1) m.2.field-0 ≡ true)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0)) × (specs.fv52 (specs.v5 (λ x. x.field-0) b) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+    }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ (specs.fv52 (specs.v5 (λ x. x.field-0) a) + specs.fv52 (specs.v5 (λ x. x.field-0) m.0) - specs.fv52 (specs.v5 (λ x. x.field-0) b)) % specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+            × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let ones = Secret64::classify(4503599627370495);
+    let nb = (ones.sub(b.0), ones.sub(b.1), ones.sub(b.2), ones.sub(b.3), ones.sub(b.4));
+    let (d, q) = addc(a, nb, Secret64::classify(1));
+    let (e, c) = addc(d, m.0, Secret64::classify(0));
+    fe_select(e, d, q)
+}
+
+type W5 = (Secret128, Secret128, Secret128, Secret128, Secret128);
+
+// The columns of a * b, low five then high five: column k sums a_i b_j with i + j = k (25 products).
+#[total]
+#[inline(always)]
+fn prod(a: Fe, b: Fe) -> (W5, W5)
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) + 2 ^ 260 * specs.fv52 (specs.v5 (λ x. x.field-0) result.1) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) a) * specs.fv52 (specs.v5 (λ x. x.field-0) b))
+            × (specs.below (2 ^ 112) (specs.v5 (λ x. x.field-0) result.0) ≡ true) × (specs.below (2 ^ 112) (specs.v5 (λ x. x.field-0) result.1) ≡ true)
+    }
+{
+    let (a0, a1, a2, a3, a4) = a;
+    let (b0, b1, b2, b3, b4) = b;
+    ((a0.mul_wide(b0), a0.mul_wide(b1).add(a1.mul_wide(b0)), a0.mul_wide(b2).add(a1.mul_wide(b1)).add(a2.mul_wide(b0)),
+        a0.mul_wide(b3).add(a1.mul_wide(b2)).add(a2.mul_wide(b1)).add(a3.mul_wide(b0)),
+        a0.mul_wide(b4).add(a1.mul_wide(b3)).add(a2.mul_wide(b2)).add(a3.mul_wide(b1)).add(a4.mul_wide(b0))),
+     (a1.mul_wide(b4).add(a2.mul_wide(b3)).add(a3.mul_wide(b2)).add(a4.mul_wide(b1)),
+        a2.mul_wide(b4).add(a3.mul_wide(b3)).add(a4.mul_wide(b2)), a3.mul_wide(b4).add(a4.mul_wide(b3)), a4.mul_wide(b4),
+        Secret128::classify(0)))
+}
+
+// The columns of a * a with 15 products: cross terms once, against the doubled limb.
+#[total]
+#[inline(always)]
+fn sq_prod(a: Fe) -> (W5, W5)
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) + 2 ^ 260 * specs.fv52 (specs.v5 (λ x. x.field-0) result.1) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) a) * specs.fv52 (specs.v5 (λ x. x.field-0) a))
+            × (specs.below (2 ^ 112) (specs.v5 (λ x. x.field-0) result.0) ≡ true) × (specs.below (2 ^ 112) (specs.v5 (λ x. x.field-0) result.1) ≡ true)
+    }
+{
+    let (a0, a1, a2, a3, a4) = a;
+    let d0 = a0.add(a0);
+    let d1 = a1.add(a1);
+    let d2 = a2.add(a2);
+    let d3 = a3.add(a3);
+    ((a0.mul_wide(a0), d0.mul_wide(a1), d0.mul_wide(a2).add(a1.mul_wide(a1)), d0.mul_wide(a3).add(d1.mul_wide(a2)),
+        d0.mul_wide(a4).add(d1.mul_wide(a3)).add(a2.mul_wide(a2))),
+     (d1.mul_wide(a4).add(d2.mul_wide(a3)), d2.mul_wide(a4).add(a3.mul_wide(a3)), d3.mul_wide(a4), a4.mul_wide(a4),
+        Secret128::classify(0)))
+}
+
+// One Montgomery round on columns c (and the next column c5): adds q n, with q chosen so that
+// column 0 becomes a multiple of 2^52, then drops column 0. Returns the new columns and q.
+#[total]
+#[inline(always)]
+fn red(c: W5, c5: Secret128, m: Modulus) -> (W5, Secret64)
+    requires { (specs.mod_ok (specs.v5 (λ x. x.field-0) m.0) (specs.v5 (λ x. x.field-0) m.1) m.2.field-0 ≡ true) × (specs.below (2 ^ 114) (specs.v5 (λ x. x.field-0) c) ≡ true) × (c5.field-0 < 2 ^ 114) }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) * 2 ^ 52 ≡ specs.fv52 (specs.v5 (λ x. x.field-0) c) + 2 ^ 260 * c5.field-0 + result.1.field-0 * specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+            × (result.1.field-0 < 2 ^ 52)
+            × (result.0.0.field-0 < c.1.field-0 + 2 ^ 105) × (result.0.1.field-0 < c.2.field-0 + 2 ^ 105) × (result.0.2.field-0 < c.3.field-0 + 2 ^ 105)
+            × (result.0.3.field-0 < c.4.field-0 + 2 ^ 105) × (result.0.4.field-0 ≡ c5.field-0)
+    }
+{
+    let q = c.0.low52().mul_wide(m.2).low52();
+    let s0 = c.0.add(q.mul_wide(m.0.0));
+    ((c.1.add(q.mul_wide(m.0.1)).add(s0.shr(52)), c.2.add(q.mul_wide(m.0.2)), c.3.add(q.mul_wide(m.0.3)),
+        c.4.add(q.mul_wide(m.0.4)), c5), q)
+}
+
+// Columns back to 52-bit limbs, for a value below 2^257.
+#[total]
+#[inline(always)]
+fn norm(c: W5) -> Fe
+    requires { (specs.below (2 ^ 114) (specs.v5 (λ x. x.field-0) c) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) c) < 2 ^ 257) }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) c)) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let c1 = c.1.add(c.0.shr(52));
+    let c2 = c.2.add(c1.shr(52));
+    let c3 = c.3.add(c2.shr(52));
+    let c4 = c.4.add(c3.shr(52));
+    (c.0.low52(), c1.low52(), c2.low52(), c3.low52(), c4.low64())
+}
+
+// Montgomery product: a b / 2^260 mod n.
+#[total]
+fn mont(a: Fe, b: Fe, m: Modulus) -> Fe
+    requires {
+        (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) × (specs.mod_ok (specs.v5 (λ x. x.field-0) m.0) (specs.v5 (λ x. x.field-0) m.1) m.2.field-0 ≡ true)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0)) × (specs.fv52 (specs.v5 (λ x. x.field-0) b) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+    }
+    ensures {
+        ((specs.fv52 (specs.v5 (λ x. x.field-0) result) * 2 ^ 260) % specs.fv52 (specs.v5 (λ x. x.field-0) m.0) ≡ (specs.fv52 (specs.v5 (λ x. x.field-0) a) * specs.fv52 (specs.v5 (λ x. x.field-0) b)) % specs.fv52 (specs.v5 (λ x. x.field-0) m.0))
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) result) < specs.fv52 (specs.v5 (λ x. x.field-0) m.0)) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let (lo, hi) = prod(a, b);
+    let (r1, q0) = red(lo, hi.0, m);
+    let (r2, q1) = red(r1, hi.1, m);
+    let (r3, q2) = red(r2, hi.2, m);
+    let (r4, q3) = red(r3, hi.3, m);
+    let (r5, q4) = red(r4, hi.4, m);
+    reduce_once(norm(r5), m)
+}
+
+// ---- P-256 field: values mod p in Montgomery form ----
+
+#[total]
+fn modp() -> Modulus
+    ensures { (specs.mod_ok (specs.v5 (λ x. x.field-0) result.0) (specs.v5 (λ x. x.field-0) result.1) result.2.field-0 ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) ≡ specs.P256) }
+{
+    ((Secret64::classify(4503599627370495), Secret64::classify(17592186044415), Secret64::classify(0), Secret64::classify(68719476736), Secret64::classify(281474976645120)),
+     (Secret64::classify(1), Secret64::classify(4486007441326080), Secret64::classify(4503599627370495), Secret64::classify(4503530907893759), Secret64::classify(4222124650725375)),
+     Secret64::classify(1))
+}
+
+// A Montgomery round mod p: -1/p mod 2^52 is 1, so q is column 0's low 52 bits; limb 0 of p is
+// 2^52 - 1, so column 0 plus q p0 carries c0 / 2^52 + q; limb 2 is 0. Three products, not six.
+#[total]
+#[inline(always)]
+fn red_p(c: W5, c5: Secret128) -> (W5, Secret64)
+    requires { (specs.below (2 ^ 114) (specs.v5 (λ x. x.field-0) c) ≡ true) × (c5.field-0 < 2 ^ 114) }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) * 2 ^ 52 ≡ specs.fv52 (specs.v5 (λ x. x.field-0) c) + 2 ^ 260 * c5.field-0 + result.1.field-0 * specs.P256)
+            × (result.1.field-0 < 2 ^ 52)
+            × (result.0.0.field-0 < c.1.field-0 + 2 ^ 105) × (result.0.1.field-0 < c.2.field-0 + 2 ^ 105) × (result.0.2.field-0 < c.3.field-0 + 2 ^ 105)
+            × (result.0.3.field-0 < c.4.field-0 + 2 ^ 105) × (result.0.4.field-0 ≡ c5.field-0)
+    }
+{
+    let q = c.0.low52();
+    ((c.1.add(q.mul_wide(Secret64::classify(17592186044415))).add(c.0.shr(52)).add(q.wide()), c.2,
+        c.3.add(q.mul_wide(Secret64::classify(68719476736))), c.4.add(q.mul_wide(Secret64::classify(281474976645120))), c5), q)
+}
+
+// mont for p, with red_p; inputs below 2p are enough.
+#[total]
+#[inline(always)]
+fn mont_p(a: Fe, b: Fe) -> Fe
+    requires {
+        (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < 2 * specs.P256) × (specs.fv52 (specs.v5 (λ x. x.field-0) b) < 2 * specs.P256)
+    }
+    ensures {
+        ((specs.fv52 (specs.v5 (λ x. x.field-0) result) * 2 ^ 260) % specs.P256 ≡ (specs.fv52 (specs.v5 (λ x. x.field-0) a) * specs.fv52 (specs.v5 (λ x. x.field-0) b)) % specs.P256)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) result) < specs.P256) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let (lo, hi) = prod(a, b);
+    let (r1, q0) = red_p(lo, hi.0);
+    let (r2, q1) = red_p(r1, hi.1);
+    let (r3, q2) = red_p(r2, hi.2);
+    let (r4, q3) = red_p(r3, hi.3);
+    let (r5, q4) = red_p(r4, hi.4);
+    reduce_once(norm(r5), modp())
+}
+
+// mont_p for a times a, with sq_prod.
+#[total]
+#[inline(always)]
+fn mont_p_sq(a: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < 2 * specs.P256) }
+    ensures {
+        ((specs.fv52 (specs.v5 (λ x. x.field-0) result) * 2 ^ 260) % specs.P256 ≡ (specs.fv52 (specs.v5 (λ x. x.field-0) a) * specs.fv52 (specs.v5 (λ x. x.field-0) a)) % specs.P256)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) result) < specs.P256) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let (lo, hi) = sq_prod(a);
+    let (r1, q0) = red_p(lo, hi.0);
+    let (r2, q1) = red_p(r1, hi.1);
+    let (r3, q2) = red_p(r2, hi.2);
+    let (r4, q3) = red_p(r3, hi.3);
+    let (r5, q4) = red_p(r4, hi.4);
+    reduce_once(norm(r5), modp())
+}
+
+#[total]
+#[inline(always)]
+fn p_mul(a: Fe, b: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < 2 * specs.P256) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) b) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) b) < 2 * specs.P256) }
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.pm (specs.rp (specs.v5 (λ x. x.field-0) a)) (specs.rp (specs.v5 (λ x. x.field-0) b))) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mont_p(a, b)
+}
+
+#[total]
+#[inline(always)]
+fn p_sq(a: Fe) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < 2 * specs.P256) }
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.pm (specs.rp (specs.v5 (λ x. x.field-0) a)) (specs.rp (specs.v5 (λ x. x.field-0) a))) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mont_p_sq(a)
+}
+
+#[total]
+#[inline(always)]
+fn p_add(a: Fe, b: Fe) -> Fe
+    requires { (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.pa (specs.rp (specs.v5 (λ x. x.field-0) a)) (specs.rp (specs.v5 (λ x. x.field-0) b))) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mod_add(a, b, modp())
+}
+
+// a + b left below 2p, for a product, which reduces it.
+#[total]
+#[inline(always)]
+fn p_addl(a: Fe, b: Fe) -> Fe
+    requires { (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.pa (specs.rp (specs.v5 (λ x. x.field-0) a)) (specs.rp (specs.v5 (λ x. x.field-0) b))) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) result) < 2 * specs.P256) }
+{
+    let (s, c) = addc(a, b, Secret64::classify(0));
+    s
+}
+
+#[total]
+#[inline(always)]
+fn p_sub(a: Fe, b: Fe) -> Fe
+    requires { (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.ps (specs.rp (specs.v5 (λ x. x.field-0) a)) (specs.rp (specs.v5 (λ x. x.field-0) b))) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mod_sub(a, b, modp())
+}
+
+// ---- P-256 points: projective (X : Y : Z), coordinates in Montgomery form ----
+
+pub type Pt3 = (Fe, Fe, Fe);
+
+#[total]
+#[inline(always)]
+fn b_mont() -> Fe
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.B256) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    (Secret64::classify(3929803208777213), Secret64::classify(3562985424476316), Secret64::classify(583760861921372),
+        Secret64::classify(2309067332692983), Secret64::classify(214406409308276))
+}
+
+// Steps 35 to 43 of the addition; x3 and y3 only enter products, so they may be below 2p.
+#[total]
+#[inline(always)]
+fn add_end(t3: Fe, t4: Fe, x3: Fe, z3: Fe, y3: Fe, t0: Fe) -> Pt3
+    requires { (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t3) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t4) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) x3) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) x3) < 2 * specs.P256) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) z3) ≡ true) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) y3) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) y3) < 2 * specs.P256) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t0) ≡ true) }
+    ensures { (specs.rp3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ specs.add_end (specs.rp (specs.v5 (λ x. x.field-0) t3)) (specs.rp (specs.v5 (λ x. x.field-0) t4)) (specs.rp (specs.v5 (λ x. x.field-0) x3)) (specs.rp (specs.v5 (λ x. x.field-0) z3)) (specs.rp (specs.v5 (λ x. x.field-0) y3)) (specs.rp (specs.v5 (λ x. x.field-0) t0))) × (specs.canon3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ true) }
+{
+    (p_sub(p_mul(t3, x3), p_mul(t4, y3)), p_add(p_mul(x3, z3), p_mul(t0, y3)), p_add(p_mul(t4, z3), p_mul(t3, t0)))
+}
+
+// Steps 21 to 34.
+#[total]
+fn add_mid(t0: Fe, t1: Fe, t2: Fe, t3: Fe, t4: Fe, x3: Fe, y3: Fe) -> Pt3
+    requires { (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t0) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t1) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t2) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t3) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) t4) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) x3) ≡ true) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) y3) ≡ true) }
+    ensures { (specs.rp3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ specs.add_mid (specs.rp (specs.v5 (λ x. x.field-0) t0)) (specs.rp (specs.v5 (λ x. x.field-0) t1)) (specs.rp (specs.v5 (λ x. x.field-0) t2)) (specs.rp (specs.v5 (λ x. x.field-0) t3)) (specs.rp (specs.v5 (λ x. x.field-0) t4)) (specs.rp (specs.v5 (λ x. x.field-0) x3)) (specs.rp (specs.v5 (λ x. x.field-0) y3))) × (specs.canon3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ true) }
+{
+    let x3t = p_add(x3, p_add(x3, x3));
+    let t2t = p_add(p_add(t2, t2), t2);
+    let yc = p_sub(p_sub(y3, t2t), t0);
+    add_end(t3, t4, p_addl(t1, x3t), p_sub(t1, x3t), p_addl(p_add(yc, yc), yc), p_sub(p_add(p_add(t0, t0), t0), t2t))
+}
+
+// Renes, Costello, Batina 2016, algorithm 4: complete, so doubling and the point at infinity need no branch.
+#[total]
+fn point_add(p: Pt3, q: Pt3) -> Pt3
+    requires { (specs.canon3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2) ≡ true) × (specs.canon3 (specs.v5 (λ x. x.field-0) q.0, specs.v5 (λ x. x.field-0) q.1, specs.v5 (λ x. x.field-0) q.2) ≡ true) }
+    ensures { (specs.rp3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ specs.ec_add (specs.rp3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2)) (specs.rp3 (specs.v5 (λ x. x.field-0) q.0, specs.v5 (λ x. x.field-0) q.1, specs.v5 (λ x. x.field-0) q.2))) × (specs.canon3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ true) }
+{
+    let t0 = p_mul(p.0, q.0);
+    let t1 = p_mul(p.1, q.1);
+    let t2 = p_mul(p.2, q.2);
+    let y3a = p_sub(p_mul(p_addl(p.0, p.2), p_addl(q.0, q.2)), p_add(t0, t2));
+    let b = b_mont();
+    add_mid(t0, t1, t2, p_sub(p_mul(p_addl(p.0, p.1), p_addl(q.0, q.1)), p_add(t0, t1)),
+        p_sub(p_mul(p_addl(p.1, p.2), p_addl(q.1, q.2)), p_add(t1, t2)), p_sub(y3a, p_mul(b, t2)), p_mul(b, y3a))
+}
+
+// point_add(p, p): the same formulas, with the six products of a value by itself as squarings.
+#[total]
+fn point_dbl(p: Pt3) -> Pt3
+    requires { (specs.canon3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2) ≡ true) }
+    ensures { (specs.rp3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ specs.ec_add (specs.rp3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2)) (specs.rp3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2))) × (specs.canon3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ true) }
+{
+    let t0 = p_sq(p.0);
+    let t1 = p_sq(p.1);
+    let t2 = p_sq(p.2);
+    let y3a = p_sub(p_sq(p_addl(p.0, p.2)), p_add(t0, t2));
+    let b = b_mont();
+    add_mid(t0, t1, t2, p_sub(p_sq(p_addl(p.0, p.1)), p_add(t0, t1)),
+        p_sub(p_sq(p_addl(p.1, p.2)), p_add(t1, t2)), p_sub(y3a, p_mul(b, t2)), p_mul(b, y3a))
+}
+
+// Bit t of a 32-byte big-endian scalar; the byte index is public.
+#[total]
+#[inline(always)]
+fn scalar_bit256(k: &[Secret8], t: u32) -> Secret64
+    requires { t < 256 }
+    ensures { result.field-0 ≡ specs.kbit256 (specs.vals (λ x. x.field-0) k.now) t }
+{
+    byte_at(k, (31 - t / 8) as usize).bit(t % 8)
+}
+
+#[total]
+#[inline(always)]
+fn pt_select(a: Pt3, b: Pt3, bit: Secret64) -> Pt3
+    requires { bit.field-0 < 2 }
+    ensures { specs.v15 (λ x. x.field-0) result ≡ cond (eqb bit.field-0 1) (specs.v15 (λ x. x.field-0) b) (specs.v15 (λ x. x.field-0) a) }
+{
+    (fe_select(a.0, b.0, bit), fe_select(a.1, b.1, bit), fe_select(a.2, b.2, bit))
+}
+
+// k P for a 32-byte big-endian k: double and add always, then keep the sum by a masked select.
+#[total]
+fn point_mul(k: &[Secret8], p: Pt3) -> Pt3
+    requires { specs.canon3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2) ≡ true }
+    ensures { (specs.rp3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ specs.smul_from 256 (specs.vals (λ x. x.field-0) k.now) (specs.rp3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2)) (0, 1, 0)) × (specs.canon3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ true) }
+{
+    let z = Secret64::classify(0);
+    let mut q: Pt3 = ((z, z, z, z, z),
+        (Secret64::classify(16), Secret64::classify(4222124650659840), Secret64::classify(4503599627370495), Secret64::classify(4502500115742719), Secret64::classify(1048575)),
+        (z, z, z, z, z));
+    let mut t: u32 = 256;
+    while t > 0 {
+        t -= 1;
+        let d = point_dbl(q);
+        q = pt_select(d, point_add(d, p), scalar_bit256(k, t));
+    }
+    q
+}
+
+// The bits of p - 2 and n - 2, top first: Fermat inverses.
+const PM2: [u8; 256] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1];
+const NM2: [u8; 256] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1];
+
+#[total]
+fn p_one() -> Fe
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ 1) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    (Secret64::classify(16), Secret64::classify(4222124650659840), Secret64::classify(4503599627370495), Secret64::classify(4502500115742719), Secret64::classify(1048575))
+}
+
+// a^e mod p over the public bits of e.
+#[total]
+fn p_pow(a: Fe, e: &[u8]) -> Fe
+    requires { specs.canon specs.P256 (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures { (specs.rp (specs.v5 (λ x. x.field-0) result) ≡ specs.pow_bits specs.P256 (specs.rp (specs.v5 (λ x. x.field-0) a)) e.now 1) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let mut acc = p_one();
+    let mut rest = e;
+    while let Some((&b, tail)) = rest.split_first() {
+        acc = p_sq(acc);
+        if b == 1 {
+            acc = p_mul(acc, a);
+        }
+        rest = tail;
+    }
+    acc
+}
+
+// ---- Arithmetic mod n, the order of the base point ----
+
+#[total]
+fn modn() -> Modulus
+    ensures { (specs.mod_ok (specs.v5 (λ x. x.field-0) result.0) (specs.v5 (λ x. x.field-0) result.1) result.2.field-0 ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) result.0) ≡ specs.N256) }
+{
+    ((Secret64::classify(2756213597218129), Secret64::classify(3054930678533947), Secret64::classify(4503599622973178), Secret64::classify(68719476735), Secret64::classify(281474976645120)),
+     (Secret64::classify(1747386030152367), Secret64::classify(1448668948836548), Secret64::classify(4397317), Secret64::classify(4503530907893760), Secret64::classify(4222124650725375)),
+     Secret64::classify(502111439731791))
+}
+
+#[total]
+fn n_mul(a: Fe, b: Fe) -> Fe
+    requires { (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures { (specs.rn (specs.v5 (λ x. x.field-0) result) ≡ (specs.rn (specs.v5 (λ x. x.field-0) a) * specs.rn (specs.v5 (λ x. x.field-0) b)) % specs.N256) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mont(a, b, modn())
+}
+
+#[total]
+fn n_add(a: Fe, b: Fe) -> Fe
+    requires { (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) b) ≡ true) }
+    ensures { (specs.rn (specs.v5 (λ x. x.field-0) result) ≡ (specs.rn (specs.v5 (λ x. x.field-0) a) + specs.rn (specs.v5 (λ x. x.field-0) b)) % specs.N256) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mod_add(a, b, modn())
+}
+
+// Into Montgomery form: x 2^260 mod n, so that rn gives x back.
+#[total]
+fn n_in(x: Fe) -> Fe
+    requires { specs.canon specs.N256 (specs.v5 (λ x. x.field-0) x) ≡ true }
+    ensures { (specs.rn (specs.v5 (λ x. x.field-0) result) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) x)) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    mont(x, (Secret64::classify(1631735023256506), Secret64::classify(442692611383428), Secret64::classify(3356093373051323),
+        Secret64::classify(558708054790838), Secret64::classify(247585895471446)), modn())
+}
+
+// Out of Montgomery form.
+#[total]
+fn n_out(x: Fe) -> Fe
+    requires { specs.canon specs.N256 (specs.v5 (λ x. x.field-0) x) ≡ true }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.rn (specs.v5 (λ x. x.field-0) x)) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let z = Secret64::classify(0);
+    mont(x, (Secret64::classify(1), z, z, z, z), modn())
+}
+
+#[total]
+fn p_out(x: Fe) -> Fe
+    requires { specs.canon specs.P256 (specs.v5 (λ x. x.field-0) x) ≡ true }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.rp (specs.v5 (λ x. x.field-0) x)) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let z = Secret64::classify(0);
+    mont(x, (Secret64::classify(1), z, z, z, z), modp())
+}
+
+#[total]
+fn n_one() -> Fe
+    ensures { (specs.rn (specs.v5 (λ x. x.field-0) result) ≡ 1) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    n_in((Secret64::classify(1), Secret64::classify(0), Secret64::classify(0), Secret64::classify(0), Secret64::classify(0)))
+}
+
+#[total]
+fn n_pow(a: Fe, e: &[u8]) -> Fe
+    requires { specs.canon specs.N256 (specs.v5 (λ x. x.field-0) a) ≡ true }
+    ensures { (specs.rn (specs.v5 (λ x. x.field-0) result) ≡ specs.pow_bits specs.N256 (specs.rn (specs.v5 (λ x. x.field-0) a)) e.now 1) × (specs.canon specs.N256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let mut acc = n_one();
+    let mut rest = e;
+    while let Some((&b, tail)) = rest.split_first() {
+        acc = n_mul(acc, acc);
+        if b == 1 {
+            acc = n_mul(acc, a);
+        }
+        rest = tail;
+    }
+    acc
+}
+
+// a 256 + x, exactly.
+#[total]
+fn shl8(a: Fe, x: Secret8) -> Fe
+    requires { (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) a) ≡ true) × (specs.fv52 (specs.v5 (λ x. x.field-0) a) < 2 ^ 248) }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) a) * 256 + x.field-0) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let s0 = a.0.mul_small(256).add(Secret64::from8(x));
+    let s1 = a.1.mul_small(256).add(s0.shr(52));
+    let s2 = a.2.mul_small(256).add(s1.shr(52));
+    let s3 = a.3.mul_small(256).add(s2.shr(52));
+    let s4 = a.4.mul_small(256).add(s3.shr(52));
+    (s0.low52(), s1.low52(), s2.low52(), s3.low52(), s4)
+}
+
+// A big-endian string of at most 32 bytes as limbs.
+#[total]
+fn be_limbs(b: &[Secret8]) -> Fe
+    requires { length b.now ≤ 32 }
+    ensures {
+        (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.bev (specs.vals (λ x. x.field-0) b.now) 0) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true)
+            × (specs.fv52 (specs.v5 (λ x. x.field-0) result) < 2 ^ (8 * length b.now))
+    }
+{
+    let z = Secret64::classify(0);
+    let mut acc: Fe = (z, z, z, z, z);
+    let mut rest = b;
+    while let Some((&x, tail)) = rest.split_first() {
+        acc = shl8(acc, x);
+        rest = tail;
+    }
+    acc
+}
+
+// The value divided by 256.
+#[total]
+fn shr8_52(f: Fe) -> Fe
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) f) ≡ true }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.fv52 (specs.v5 (λ x. x.field-0) f) / 256) × (specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    let k = 17592186044416;
+    (f.0.shr(8).add(f.1.low8().mul_small(k)), f.1.shr(8).add(f.2.low8().mul_small(k)),
+        f.2.shr(8).add(f.3.low8().mul_small(k)), f.3.shr(8).add(f.4.low8().mul_small(k)), f.4.shr(8))
+}
+
+#[total]
+fn le_bytes52(f: Fe) -> Vec<Secret8>
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) f) ≡ true }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.le_bytes 32 (specs.fv52 (specs.v5 (λ x. x.field-0) f)) }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut x = f;
+    let mut j: u32 = 0;
+    while j < 32 {
+        out.push(x.0.byte0());
+        x = shr8_52(x);
+        j += 1;
+    }
+    out
+}
+
+// 32 bytes, big-endian.
+#[total]
+fn be_bytes(f: Fe) -> Vec<Secret8>
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) f) ≡ true }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.int2oct (specs.fv52 (specs.v5 (λ x. x.field-0) f)) }
+{
+    let le = le_bytes52(f);
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut j: usize = 32;
+    while j > 0 {
+        j -= 1;
+        out.push(byte_at(le.as_slice(), j));
+    }
+    out
+}
+
+// ---- ECDSA signing (FIPS 186-5 6.4.1) ----
+
+// The base point G, in Montgomery form.
+#[total]
+fn g_mont() -> Pt3
+    ensures { (specs.rp3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ (specs.GX256, specs.GY256, 1)) × (specs.canon3 (specs.v5 (λ x. x.field-0) result.0, specs.v5 (λ x. x.field-0) result.1, specs.v5 (λ x. x.field-0) result.2) ≡ true) }
+{
+    ((Secret64::classify(859000078943169), Secret64::classify(3465582099921383), Secret64::classify(1726581271406943), Secret64::classify(1625533376047991), Secret64::classify(150658718847861)),
+     (Secret64::classify(1466185490456744), Secret64::classify(1189782786727410), Secret64::classify(597251050482574), Secret64::classify(3805765832181981), Secret64::classify(95794707978373)),
+     (Secret64::classify(16), Secret64::classify(4222124650659840), Secret64::classify(4503599627370495), Secret64::classify(4502500115742719), Secret64::classify(1048575)))
+}
+
+// The affine x of a projective point, out of Montgomery form.
+#[total]
+fn affine_x(p: Pt3) -> Fe
+    requires { specs.canon3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2) ≡ true }
+    ensures { (specs.fv52 (specs.v5 (λ x. x.field-0) result) ≡ specs.ec_x (specs.rp3 (specs.v5 (λ x. x.field-0) p.0, specs.v5 (λ x. x.field-0) p.1, specs.v5 (λ x. x.field-0) p.2))) × (specs.canon specs.P256 (specs.v5 (λ x. x.field-0) result) ≡ true) }
+{
+    p_out(p_mul(p.0, p_pow(p.2, &PM2)))
+}
+
+// 1 when the value is not zero, else 0, without a branch.
+#[total]
+fn fe_nz(f: Fe) -> Secret64
+    requires { specs.below (2 ^ 52) (specs.v5 (λ x. x.field-0) f) ≡ true }
+    ensures { result.field-0 ≡ cond (eqb (specs.fv52 (specs.v5 (λ x. x.field-0) f)) 0) 0 1 }
+{
+    f.0.add(f.1).add(f.2).add(f.3).add(f.4).add(Secret64::classify(36028797018963967)).shr(55)
+}
+
+// The signature r || s for a nonce k in [1, n - 1], or None when r or s is 0.
+#[total]
+fn sign_k(d: &[Secret8], h: &[Secret8], k: &[Secret8]) -> Option<Vec<Secret8>>
+    requires {
+        (length d.now ≡ 32) × (length h.now ≡ 32) × (length k.now ≡ 32) × (specs.bev (specs.vals (λ x. x.field-0) d.now) 0 < specs.N256)
+            × (specs.k_ok (specs.vals (λ x. x.field-0) k.now) ≡ true)
+    }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.sign_k (specs.vals (λ x. x.field-0) d.now) (specs.vals (λ x. x.field-0) h.now) (specs.vals (λ x. x.field-0) k.now) }
+{
+    let n = modn();
+    let r = reduce_once(affine_x(point_mul(k, g_mont())), n);
+    let e = reduce_once(be_limbs(h), n);
+    let kinv = n_pow(n_in(be_limbs(k)), &NM2);
+    let s = n_out(n_mul(kinv, n_add(n_in(e), n_mul(n_in(r), n_in(be_limbs(d))))));
+    let zr = fe_nz(r).declassify();
+    let zs = fe_nz(s).declassify();
+    if zr == 0 || zs == 0 {
+        None
+    } else {
+        Some(append(be_bytes(r), be_bytes(s).as_slice()))
+    }
+}
+
+// n copies of a public byte.
+#[total]
+pub fn fill(n: usize, v: u8) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ replicate n v }
+{
+    let mut z: Vec<Secret8> = Vec::new();
+    z.resize_with_copies(n, Secret8::classify(v));
+    z
+}
+
+// 1 <= k < n. Only the answer is made public.
+#[total]
+pub fn k_valid(c: &[Secret8]) -> bool
+    requires { length c.now ≤ 32 }
+    ensures { result ≡ specs.k_ok (specs.vals (λ x. x.field-0) c.now) }
+{
+    let l = be_limbs(c);
+    let (t, q) = addc(l, modn().1, Secret64::classify(0));
+    let big = q.declassify();
+    let nz = fe_nz(l).declassify();
+    big == 0 && nz == 1
+}
+
+// v || sep || x || ho, the RFC 6979 3.2 d and f messages.
+#[total]
+fn drbg_msg(v: &[Secret8], sep: u8, x: &[Secret8], ho: &[Secret8]) -> Vec<Secret8>
+    requires { (length v.now ≤ 32) × (length x.now ≤ 32) × (length ho.now ≤ 32) }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ ((specs.vals (λ x. x.field-0) v.now ++ (sep ∷ [])) ++ specs.vals (λ x. x.field-0) x.now) ++ specs.vals (λ x. x.field-0) ho.now)
+            × (length result ≤ 97)
+    }
+{
+    let mut m = copy(v);
+    m.push(Secret8::classify(sep));
+    append(append(m, x), ho)
+}
+
+// RFC 6979 3.2 with HMAC-SHA-256: the nonce for private key x and hash h.
+#[total]
+pub fn rfc6979(x: &[Secret8], h: &[Secret8]) -> Option<Vec<Secret8>>
+    requires { (length x.now ≡ 32) × (length h.now ≡ 32) }
+    ensures {
+        (specs.opt_vals (λ x. x.field-0) result ≡ specs.rfc6979 (specs.vals (λ x. x.field-0) x.now) (specs.vals (λ x. x.field-0) h.now)) × (specs.ok_opt (specs.opt_vals (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let ho = be_bytes(reduce_once(be_limbs(h), modn()));
+    let ones = fill(32, 1);
+    let kd = hmac(fill(32, 0).as_slice(), drbg_msg(ones.as_slice(), 0, x, ho.as_slice()).as_slice());
+    let ve = hmac(kd.as_slice(), ones.as_slice());
+    let kf = hmac(kd.as_slice(), drbg_msg(ve.as_slice(), 1, x, ho.as_slice()).as_slice());
+    let vg = hmac(kf.as_slice(), ve.as_slice());
+    let mut kk = kf;
+    let mut v = vg;
+    let mut f: u32 = 8;
+    while f > 0 {
+        f -= 1;
+        let c = hmac(kk.as_slice(), v.as_slice());
+        if k_valid(c.as_slice()) {
+            return Some(c);
+        }
+        let k2 = hmac(kk.as_slice(), append(copy(c.as_slice()), fill(1, 0).as_slice()).as_slice());
+        v = hmac(k2.as_slice(), c.as_slice());
+        kk = k2;
+    }
+    None
+}
+
+// ECDSA P-256 with SHA-256 and RFC 6979 nonces: r || s (64 bytes) for the hash h and private key d in [1, n - 1].
+#[total]
+pub fn ecdsa_sign(d: &[Secret8], h: &[Secret8]) -> Option<Vec<Secret8>>
+    requires { (length d.now ≡ 32) × (length h.now ≡ 32) × (specs.bev (specs.vals (λ x. x.field-0) d.now) 0 < specs.N256) }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.ecdsa_sign (specs.vals (λ x. x.field-0) d.now) (specs.vals (λ x. x.field-0) h.now) }
+{
+    match rfc6979(d, h) {
+        Some(k) => sign_k(d, h, k.as_slice()),
+        None => None,
+    }
+}

@@ -1,0 +1,159 @@
+// Key and certificate files (RFC 7468 PEM, RFC 4648 base64, RFC 5208 and 5915 keys).
+// Leaves out: whether the certificate belongs to the key. Proofs: proofs/Keyfiles.antt.
+use crate::secret::{Secret8};
+use crate::ecdsa::{k_valid};
+use crate::gcm::{diff_sum};
+use crate::schedule::{classify_all};
+
+// ---- Key and certificate files (RFC 7468 PEM, RFC 4648 base64, RFC 5208/5915 key) ----
+// Read once at startup, before any connection: decoded as public bytes, then the key is classified.
+
+const PK8: [u8; 36] = [48, 129, 135, 2, 1, 0, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 4, 109, 48, 107, 2, 1, 1, 4, 32];
+
+#[total]
+fn b64v(c: u8) -> usize
+    ensures { result ≡ specs.b64v c }
+{
+    if c >= 65 && c <= 90 { return (c - 65) as usize; }
+    if c >= 97 && c <= 122 { return (c - 71) as usize; }
+    if c >= 48 && c <= 57 { return (c as usize) + 4; }
+    if c == 43 { return 62; }
+    if c == 47 { return 63; }
+    64
+}
+
+#[total]
+fn b64_end(acc: usize, n: usize, out: Vec<u8>) -> Option<Vec<u8>>
+    requires { (n ≤ 3) × (acc < 64 ^ n) }
+    ensures { result ≡ specs.b64_end acc n out }
+{
+    let mut o = out;
+    if n == 0 { return Some(o); }
+    if n == 2 {
+        o.push((acc / 16) as u8);
+        return Some(o);
+    }
+    if n == 3 {
+        o.push((acc / 1024) as u8);
+        o.push((acc / 4 % 256) as u8);
+        return Some(o);
+    }
+    None
+}
+
+// Base64 to bytes; stops at '=', None on any other non-digit.
+#[total]
+pub fn b64dec(s: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.b64dec s.now }
+{
+    let mut acc: usize = 0;
+    let mut n: usize = 0;
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 61 {
+            return b64_end(acc, n, out);
+        }
+        let v = b64v(c);
+        if v == 64 {
+            return None;
+        }
+        let a = acc * 64 + v;
+        if n == 3 {
+            out.push((a / 65536) as u8);
+            out.push((a / 256 % 256) as u8);
+            out.push((a % 256) as u8);
+            acc = 0;
+            n = 0;
+        } else {
+            acc = a;
+            n += 1;
+        }
+        rest = tail;
+    }
+    b64_end(acc, n, out)
+}
+
+#[total]
+fn has_sp(s: &[u8]) -> bool
+    ensures { result ≡ specs.has_sp s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 32 {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn flush(cur: Vec<u8>, acc: Vec<Vec<u8>>) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.flush cur acc }
+{
+    if cur.len() == 0 || has_sp(cur.as_slice()) {
+        return acc;
+    }
+    let mut a = acc;
+    a.push(cur);
+    a
+}
+
+// The PEM bodies of t, in order.
+#[total]
+fn pem_bodies(t: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.pem_from t.now [] [] }
+{
+    let mut cur: Vec<u8> = Vec::new();
+    let mut acc: Vec<Vec<u8>> = Vec::new();
+    let mut rest = t;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 45 {
+            acc = flush(cur, acc);
+            cur = Vec::new();
+        } else if c != 10 && c != 13 {
+            cur.push(c);
+        }
+        rest = tail;
+    }
+    flush(cur, acc)
+}
+
+// The DER blocks of a PEM file, in order (a chain: leaf first).
+#[total]
+pub fn pem_der(t: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.pem_der t.now }
+{
+    let bodies = pem_bodies(t);
+    let mut acc: Vec<Vec<u8>> = Vec::new();
+    let mut rest = bodies.as_slice();
+    while let Some((b, tail)) = rest.split_first() {
+        match b64dec(b.as_slice()) {
+            None => return None,
+            Some(x) => acc.push(x),
+        }
+        rest = tail;
+    }
+    Some(acc)
+}
+
+// The P-256 private key d of a certbot / OpenSSL PKCS#8 key.
+#[total]
+pub fn p256_key(der: &[u8]) -> Option<Vec<Secret8>>
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.p256_key der.now }
+{
+    if der.len() < 68 {
+        return None;
+    }
+    let (pre, rest) = der.split_at(36);
+    let (d, _) = rest.split_at(32);
+    let dd = classify_all(d);
+    if diff_sum(classify_all(pre).as_slice(), classify_all(&PK8).as_slice()).declassify() != 0 {
+        return None;
+    }
+    if !k_valid(dd.as_slice()) {
+        return None;
+    }
+    Some(dd)
+}

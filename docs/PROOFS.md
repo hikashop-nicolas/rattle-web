@@ -1529,7 +1529,7 @@ Its comment in the source: RFC 6979 A.2.5: P-256, SHA-256, message "sample".
 
 <details><summary>A deliberate bug that the type checker refuses</summary>
 
-  In [tls/src/lib.rt](../tls/src/lib.rt), this line
+  In [tls/src/gcm.rt](../tls/src/gcm.rt), this line
 
   ```text
           acc = acc.add(Secret32::from8(x.sub(byte_at(t, i))));
@@ -1545,7 +1545,7 @@ Its comment in the source: RFC 6979 A.2.5: P-256, SHA-256, message "sample".
 
 <details><summary>A deliberate bug that the type checker refuses</summary>
 
-  In [tls/src/lib.rt](../tls/src/lib.rt), this line
+  In [tls/src/aes.rt](../tls/src/aes.rt), this line
 
   ```text
       let xa7 = a.and(m);

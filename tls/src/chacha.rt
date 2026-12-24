@@ -1,0 +1,370 @@
+// ChaCha20, Poly1305 and their AEAD (RFC 8439): additions, xors, rotations and multiplications only.
+// Guarantees: opening gives the plaintext only when the 16-byte tag matches. Proofs: proofs/Chacha.antt.
+use crate::secret::{Secret8, Secret32, Secret64, Secret128};
+use crate::ecdsa::{fill};
+use crate::gcm::{xor_into, diff_sum};
+use crate::resume::{take_s};
+use crate::schedule::{classify_all, pub_at};
+use crate::sha::{byte_at, append, copy};
+
+// ---- ChaCha20 (RFC 8439 2.1 to 2.4), on Secret32 words: additions, xors and rotations only ----
+
+type Row = (Secret32, Secret32, Secret32, Secret32);
+type Cst = (Row, Row, Row, Row);
+
+// a += b; d ^= a; d <<<= r1; c += d; b ^= c; b <<<= r2.
+#[total]
+fn qhalf(q: Row, r1: u32, r2: u32) -> Row
+    ensures { specs.c4 (λ x. x.field-0) result ≡ specs.qhalf r1 r2 (specs.c4 (λ x. x.field-0) q) }
+{
+    let a = q.0.add(q.1);
+    let d = q.3.xor(a).rotl(r1);
+    let c = q.2.add(d);
+    (a, q.1.xor(c).rotl(r2), c, d)
+}
+
+#[total]
+fn qround(q: Row) -> Row
+    ensures { specs.c4 (λ x. x.field-0) result ≡ specs.qround (specs.c4 (λ x. x.field-0) q) }
+{
+    qhalf(qhalf(q, 16, 12), 8, 7)
+}
+
+#[total]
+fn col_round(s: Cst) -> Cst
+    ensures { specs.s4 (λ x. x.field-0) result ≡ specs.col_round (specs.s4 (λ x. x.field-0) s) }
+{
+    let a = qround((s.0.0, s.1.0, s.2.0, s.3.0));
+    let b = qround((s.0.1, s.1.1, s.2.1, s.3.1));
+    let c = qround((s.0.2, s.1.2, s.2.2, s.3.2));
+    let d = qround((s.0.3, s.1.3, s.2.3, s.3.3));
+    ((a.0, b.0, c.0, d.0), (a.1, b.1, c.1, d.1), (a.2, b.2, c.2, d.2), (a.3, b.3, c.3, d.3))
+}
+
+#[total]
+fn diag_round(s: Cst) -> Cst
+    ensures { specs.s4 (λ x. x.field-0) result ≡ specs.diag_round (specs.s4 (λ x. x.field-0) s) }
+{
+    let x = qround((s.0.0, s.1.1, s.2.2, s.3.3));
+    let y = qround((s.0.1, s.1.2, s.2.3, s.3.0));
+    let z = qround((s.0.2, s.1.3, s.2.0, s.3.1));
+    let w = qround((s.0.3, s.1.0, s.2.1, s.3.2));
+    ((x.0, y.0, z.0, w.0), (w.1, x.1, y.1, z.1), (z.2, w.2, x.2, y.2), (y.3, z.3, w.3, x.3))
+}
+
+// 20 rounds: ten column rounds, each followed by a diagonal round.
+#[total]
+fn rounds20(s: Cst) -> Cst
+    ensures { specs.s4 (λ x. x.field-0) result ≡ specs.drounds 10 (specs.s4 (λ x. x.field-0) s) }
+{
+    let mut t = s;
+    let mut i: u32 = 0;
+    while i < 10 {
+        t = diag_round(col_round(t));
+        i += 1;
+    }
+    t
+}
+
+// The little-endian word of secret bytes at i (0 past the end).
+#[total]
+fn le_word(b: &[Secret8], i: usize) -> Secret32
+    requires { i < 2 ^ 32 }
+    ensures { result.field-0 ≡ specs.le32 (specs.vals (λ x. x.field-0) b.now) i }
+{
+    Secret32::from_le(byte_at(b, i), byte_at(b, i + 1), byte_at(b, i + 2), byte_at(b, i + 3))
+}
+
+// The same for public bytes (the nonce).
+#[total]
+fn le_pub(b: &[u8], i: usize) -> u32
+    requires { i < 2 ^ 32 }
+    ensures { result ≡ specs.le32 b.now i }
+{
+    (pub_at(b, i) as u32) + (pub_at(b, i + 1) as u32) * 256 + (pub_at(b, i + 2) as u32) * 65536 + (pub_at(b, i + 3) as u32) * 16777216
+}
+
+#[total]
+fn cc_init(key: &[Secret8], ctr: u32, nonce: &[u8]) -> Cst
+    ensures { specs.s4 (λ x. x.field-0) result ≡ specs.cc_init (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
+{
+    ((Secret32::classify(1634760805), Secret32::classify(857760878), Secret32::classify(2036477234), Secret32::classify(1797285236)),
+        (le_word(key, 0), le_word(key, 4), le_word(key, 8), le_word(key, 12)),
+        (le_word(key, 16), le_word(key, 20), le_word(key, 24), le_word(key, 28)),
+        (Secret32::classify(ctr), Secret32::classify(le_pub(nonce, 0)), Secret32::classify(le_pub(nonce, 4)), Secret32::classify(le_pub(nonce, 8))))
+}
+
+#[total]
+fn add_row(a: Row, b: Row) -> Row
+    ensures { specs.c4 (λ x. x.field-0) result ≡ specs.add_row (specs.c4 (λ x. x.field-0) a) (specs.c4 (λ x. x.field-0) b) }
+{
+    (a.0.add(b.0), a.1.add(b.1), a.2.add(b.2), a.3.add(b.3))
+}
+
+#[total]
+fn push_word(out: &mut Vec<Secret8>, w: Secret32)
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.le4 w.field-0 }
+{
+    out.push(w.byte(0));
+    out.push(w.byte(1));
+    out.push(w.byte(2));
+    out.push(w.byte(3));
+}
+
+#[total]
+fn push_row(out: &mut Vec<Secret8>, r: Row)
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.row_bytes (specs.c4 (λ x. x.field-0) r) }
+{
+    push_word(out, r.0);
+    push_word(out, r.1);
+    push_word(out, r.2);
+    push_word(out, r.3);
+}
+
+// Appends the block for counter ctr (2.3).
+#[total]
+fn cc_block(out: &mut Vec<Secret8>, key: &[Secret8], ctr: u32, nonce: &[u8])
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.chacha_block (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
+{
+    let s0 = cc_init(key, ctr, nonce);
+    let s = rounds20(s0);
+    push_row(out, add_row(s.0, s0.0));
+    push_row(out, add_row(s.1, s0.1));
+    push_row(out, add_row(s.2, s0.2));
+    push_row(out, add_row(s.3, s0.3));
+}
+
+// n blocks of keystream from counter ctr (2.4).
+#[total]
+fn cc_stream(key: &[Secret8], ctr: u32, nonce: &[u8], n: usize) -> Vec<Secret8>
+    requires { ctr + n < 2 ^ 32 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.cc_stream n (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
+{
+    let mut out: Vec<Secret8> = Vec::with_capacity(64 * n);
+    let mut c = ctr;
+    let mut b: usize = 0;
+    while b < n {
+        cc_block(&mut out, key, c, nonce);
+        c += 1;
+        b += 1;
+    }
+    out
+}
+
+#[total]
+fn chacha20(key: &[Secret8], ctr: u32, nonce: &[u8], p: &[Secret8]) -> Vec<Secret8>
+    requires { (length p.now < 2 ^ 36) × (ctr < 2 ^ 31) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.chacha20 (specs.vals (λ x. x.field-0) key.now) ctr nonce.now (specs.vals (λ x. x.field-0) p.now) }
+{
+    let ks = cc_stream(key, ctr, nonce, (p.len() + 63) / 64);
+    xor_into(p, ks.as_slice())
+}
+
+// ---- Poly1305 (RFC 8439 2.5): numbers mod 2^130 - 5 on three limbs of 44, 44 and 42 bits (as poly1305-donna-64) ----
+
+type P3 = (Secret64, Secret64, Secret64);
+
+// The 16 bytes of m from i, little-endian (0 past the end).
+#[total]
+fn le_block(m: &[Secret8], i: usize) -> Secret128
+    requires { i < 2 ^ 32 }
+    ensures { result.field-0 ≡ specs.le_at (specs.vals (λ x. x.field-0) m.now) i 16 }
+{
+    let lo = Secret64::from_le(byte_at(m, i), byte_at(m, i + 1), byte_at(m, i + 2), byte_at(m, i + 3),
+        byte_at(m, i + 4), byte_at(m, i + 5), byte_at(m, i + 6), byte_at(m, i + 7));
+    let hi = Secret64::from_le(byte_at(m, i + 8), byte_at(m, i + 9), byte_at(m, i + 10), byte_at(m, i + 11),
+        byte_at(m, i + 12), byte_at(m, i + 13), byte_at(m, i + 14), byte_at(m, i + 15));
+    lo.wide().add(hi.wide().shl(64))
+}
+
+#[total]
+fn limbs(x: Secret128) -> P3
+    ensures { (specs.pv3 (specs.v3 (λ y. y.field-0) result) ≡ x.field-0) × (result.0.field-0 < 2 ^ 44) × (result.1.field-0 < 2 ^ 44) × (result.2.field-0 < 2 ^ 40) }
+{
+    (x.low44(), x.shr(44).low44(), x.shr(88).low64())
+}
+
+// r, clamped (2.5): below 2^124, so its top limb is below 2^36.
+#[total]
+fn p_clamp(key: &[Secret8]) -> P3
+    ensures {
+        (specs.pv3 (specs.v3 (λ y. y.field-0) result) ≡ specs.clamp_r (specs.vals (λ x. x.field-0) key.now))
+            × (result.0.field-0 < 2 ^ 44) × (result.1.field-0 < 2 ^ 44) × (result.2.field-0 < 2 ^ 36)
+    }
+{
+    limbs(le_block(key, 0).and(Secret128::classify(21267647620597763993911028882763415551)))
+}
+
+// A whole block and its 1 byte: the 16 bytes from i, plus 2^128.
+#[total]
+fn p_block(m: &[Secret8], i: usize) -> P3
+    requires { i < 2 ^ 32 }
+    ensures {
+        (specs.pv3 (specs.v3 (λ y. y.field-0) result) ≡ specs.le_at (specs.vals (λ x. x.field-0) m.now) i 16 + 2 ^ 128)
+            × (result.0.field-0 < 2 ^ 44) × (result.1.field-0 < 2 ^ 44) × (result.2.field-0 < 2 ^ 41)
+    }
+{
+    let t = limbs(le_block(m, i));
+    (t.0, t.1, t.2.add(Secret64::classify(1099511627776)))
+}
+
+// (h + b) * r, reduced to limbs below 2^44, 2^45 and 2^42 (2^130 = 5 mod p).
+#[total]
+fn p_step(h: P3, b: P3, r: P3) -> P3
+    requires {
+        (h.0.field-0 < 2 ^ 45) × (h.1.field-0 < 2 ^ 45) × (h.2.field-0 < 2 ^ 43)
+            × (b.0.field-0 < 2 ^ 44) × (b.1.field-0 < 2 ^ 44) × (b.2.field-0 < 2 ^ 41)
+            × (r.0.field-0 < 2 ^ 44) × (r.1.field-0 < 2 ^ 44) × (r.2.field-0 < 2 ^ 36)
+    }
+    ensures {
+        (specs.pv3 (specs.v3 (λ y. y.field-0) result) % specs.P1305
+            ≡ ((specs.pv3 (specs.v3 (λ y. y.field-0) h) + specs.pv3 (specs.v3 (λ y. y.field-0) b)) * specs.pv3 (specs.v3 (λ y. y.field-0) r)) % specs.P1305)
+            × (result.0.field-0 < 2 ^ 44) × (result.1.field-0 < 2 ^ 45) × (result.2.field-0 < 2 ^ 42)
+    }
+{
+    let a0 = h.0.add(b.0);
+    let a1 = h.1.add(b.1);
+    let a2 = h.2.add(b.2);
+    let s1 = r.1.mul_small(20);
+    let s2 = r.2.mul_small(20);
+    let d0 = a0.mul_wide(r.0).add(a1.mul_wide(s2)).add(a2.mul_wide(s1));
+    let d1 = a0.mul_wide(r.1).add(a1.mul_wide(r.0)).add(a2.mul_wide(s2));
+    let d2 = a0.mul_wide(r.2).add(a1.mul_wide(r.1)).add(a2.mul_wide(r.0));
+    let e1 = d1.add(d0.shr(44));
+    let e2 = d2.add(e1.shr(44));
+    let g0 = d0.low44().wide().add(e2.shr(42).mul_small(5));
+    (g0.low44(), e1.low44().add(g0.shr(44).low64()), e2.low42())
+}
+
+// The value mod p, in constant time: carry, then subtract p when h + 5 reaches 2^130.
+#[total]
+fn p_full(h: P3) -> P3
+    requires { (h.0.field-0 < 2 ^ 45) × (h.1.field-0 < 2 ^ 45) × (h.2.field-0 < 2 ^ 43) }
+    ensures {
+        (specs.pv3 (specs.v3 (λ y. y.field-0) result) ≡ specs.pv3 (specs.v3 (λ y. y.field-0) h) % specs.P1305)
+            × (result.0.field-0 < 2 ^ 44) × (result.1.field-0 < 2 ^ 45) × (result.2.field-0 < 2 ^ 42)
+    }
+{
+    let t2 = h.2.add(h.1.shr(44));
+    let t0 = h.0.add(t2.shr(42).mul_small(5));
+    let f0 = t0.low44();
+    let f1 = h.1.low44().add(t0.shr(44));
+    let f2 = t2.low42();
+    let g0 = f0.add(Secret64::classify(5));
+    let g1 = f1.add(g0.shr(44));
+    let g2 = f2.add(g1.shr(44));
+    let q = g2.shr(42);
+    (Secret64::select(f0, g0.low44(), q), Secret64::select(f1, g1.low44(), q), Secret64::select(f2, g2.low42(), q))
+}
+
+// The low 16 bytes of x, little-endian.
+#[total]
+fn le16(x: Secret128) -> Vec<Secret8>
+    ensures { specs.vals (λ y. y.field-0) result ≡ specs.le_bytes 16 x.field-0 }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut t = x;
+    let mut j: u32 = 0;
+    while j < 16 {
+        out.push(t.byte(0));
+        t = t.shr(8);
+        j += 1;
+    }
+    out
+}
+
+// (h mod p + s) mod 2^128, as 16 bytes.
+#[total]
+fn p_tag(h: P3, s: Secret128) -> Vec<Secret8>
+    requires { (h.0.field-0 < 2 ^ 45) × (h.1.field-0 < 2 ^ 45) × (h.2.field-0 < 2 ^ 43) }
+    ensures { specs.vals (λ y. y.field-0) result ≡ specs.le_bytes 16 ((specs.pv3 (specs.v3 (λ y. y.field-0) h) % specs.P1305 + s.field-0) % 2 ^ 128) }
+{
+    let u = p_full(h);
+    le16(u.0.wide().add(u.1.wide().shl(44)).wadd(u.2.wide().shl(88)).wadd(s))
+}
+
+// The tag of a message of whole blocks (the AEAD pads its input to 16 bytes).
+#[total]
+fn poly1305(key: &[Secret8], m: &[Secret8]) -> Vec<Secret8>
+    requires { (length m.now % 16 ≡ 0) × (length m.now < 2 ^ 32) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.poly1305 (specs.vals (λ x. x.field-0) key.now) (specs.vals (λ x. x.field-0) m.now) }
+{
+    let r = p_clamp(key);
+    let mut h: P3 = (Secret64::classify(0), Secret64::classify(0), Secret64::classify(0));
+    let mut i: usize = 0;
+    while i < m.len() {
+        h = p_step(h, p_block(m, i), r);
+        i += 16;
+    }
+    p_tag(h, le_block(key, 16))
+}
+
+// ---- AEAD_CHACHA20_POLY1305 (RFC 8439 2.6, 2.8) ----
+
+// n on 8 bytes, little-endian (a public length).
+#[total]
+fn le8(n: u64) -> Vec<u8>
+    ensures { result ≡ specs.le_bytes 8 n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut x = n;
+    let mut j: u32 = 0;
+    while j < 8 {
+        out.push((x % 256) as u8);
+        x = x / 256;
+        j += 1;
+    }
+    out
+}
+
+#[total]
+fn mac_data(a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
+    requires { (length a.now < 2 ^ 28) × (length c.now < 2 ^ 28) }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ specs.mac_data (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now))
+            × (length result % 16 ≡ 0) × (length result < 2 ^ 30)
+    }
+{
+    let mut lens = le8(a.len() as u64);
+    lens.extend_from_copies(le8(c.len() as u64).as_slice());
+    let pa = fill((16 - a.len() % 16) % 16, 0);
+    let pc = fill((16 - c.len() % 16) % 16, 0);
+    append(append(append(append(copy(a), pa.as_slice()), c), pc.as_slice()), classify_all(lens.as_slice()).as_slice())
+}
+
+#[total]
+fn cp_tag(key: &[Secret8], nonce: &[u8], a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
+    requires { (length a.now < 2 ^ 28) × (length c.now < 2 ^ 28) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.cp_tag (specs.vals (λ x. x.field-0) key.now) nonce.now (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now) }
+{
+    let otk = take_s(cc_stream(key, 0, nonce, 1).as_slice(), 32);
+    poly1305(otk.as_slice(), mac_data(a, c).as_slice())
+}
+
+// Encrypts p and appends the 16-byte tag over aad and the ciphertext.
+#[total]
+pub fn cp_seal(key: &[Secret8], nonce: &[u8], aad: &[Secret8], p: &[Secret8]) -> Vec<Secret8>
+    requires { (length aad.now < 2 ^ 28) × (length p.now < 2 ^ 28) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.cp_seal (specs.vals (λ x. x.field-0) key.now) nonce.now (specs.vals (λ x. x.field-0) aad.now) (specs.vals (λ x. x.field-0) p.now) }
+{
+    let c = chacha20(key, 1, nonce, p);
+    let t = cp_tag(key, nonce, aad, c.as_slice());
+    append(c, t.as_slice())
+}
+
+// Decrypts c only if tag is the right 16-byte tag over aad and c.
+#[total]
+pub fn cp_open(key: &[Secret8], nonce: &[u8], aad: &[Secret8], c: &[Secret8], tag: &[Secret8]) -> Option<Vec<Secret8>>
+    requires { (length aad.now < 2 ^ 28) × (length c.now < 2 ^ 28) }
+    ensures {
+        specs.opt_vals (λ x. x.field-0) result
+            ≡ specs.cp_open (specs.vals (λ x. x.field-0) key.now) nonce.now (specs.vals (λ x. x.field-0) aad.now) (specs.vals (λ x. x.field-0) c.now) (specs.vals (λ x. x.field-0) tag.now)
+    }
+{
+    let t = cp_tag(key, nonce, aad, c);
+    if diff_sum(t.as_slice(), tag).declassify() == 0 && tag.len() == 16 {
+        Some(chacha20(key, 1, nonce, c))
+    } else {
+        None
+    }
+}

@@ -1,0 +1,488 @@
+// Handshake messages (RFC 8446 4), ALPN (RFC 7301) and server_name (RFC 6066 3), server side.
+// Guarantees: an extension is read only where it lies whole inside the ClientHello. Proofs: proofs/Messages.antt, proofs/Alpn.antt.
+use crate::conn::{rec_check};
+use crate::resume::{sub};
+use crate::schedule::{pub_at};
+
+// ---- TLS 1.3 handshake messages (RFC 8446 4), server side ----
+
+// The 16-bit big-endian value at i, zeros past the end.
+#[total]
+pub fn be16_at(m: &[u8], i: usize) -> usize
+    requires { i < 2 ^ 32 }
+    ensures { result ≡ specs.b2 m.now i }
+{
+    (pub_at(m, i) as usize) * 256 + (pub_at(m, i + 1) as usize)
+}
+
+// The body of the first extension of type t in m[p0, e), if the list is well formed up to it.
+#[total]
+fn ext_find(m: &[u8], t: usize, p0: usize, e: usize) -> Option<usize>
+    requires { (e < 2 ^ 26) × (length m.now < 2 ^ 24) × (p0 ≤ e) }
+    ensures { (result ≡ specs.ext_find (e - p0) m.now t p0 e) × (specs.obelow result (2 ^ 26) ≡ true) }
+{
+    let mut p = p0;
+    let mut f = e - p0;
+    while f > 0 {
+        f -= 1;
+        if p + 4 > e {
+            return None;
+        }
+        let n = be16_at(m, p + 2);
+        if p + 4 + n > e {
+            return None;
+        }
+        if be16_at(m, p) == t {
+            return Some(p + 4);
+        }
+        p = p + 4 + n;
+    }
+    None
+}
+
+// Does m[p0, e) hold the 16-bit value v at an even offset.
+#[total]
+fn has16(m: &[u8], v: usize, p0: usize, e: usize, fuel: usize) -> bool
+    requires { (e < 2 ^ 26) × (length m.now < 2 ^ 24) × (p0 ≤ e) }
+    ensures { result ≡ specs.has16 fuel m.now v p0 e }
+{
+    let mut p = p0;
+    let mut f = fuel;
+    while f > 0 {
+        f -= 1;
+        if p + 2 > e {
+            return false;
+        }
+        if be16_at(m, p) == v {
+            return true;
+        }
+        p += 2;
+    }
+    false
+}
+
+// The vector at p (a w-byte length, then the items) fits in [p, e) and lists v.
+#[total]
+fn lists16(m: &[u8], w: usize, v: usize, p: usize, e: usize) -> bool
+    requires { (e < 2 ^ 26) × (length m.now < 2 ^ 24) × (p ≤ e) × (w ≤ 2) }
+    ensures { result ≡ specs.lists16 w m.now v p e }
+{
+    let n = if w == 1 { pub_at(m, p) as usize } else { be16_at(m, p) };
+    if p + w + n > e {
+        return false;
+    }
+    has16(m, v, p + w, p + w + n, n)
+}
+
+// ClientHello (RFC 8446 4.1.2): exact frame, session id at most 32 bytes, either of our suites offered, null compression only.
+#[total]
+fn ch_frame(m: &[u8]) -> bool
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.ch_frame m.now }
+{
+    if pub_at(m, 0) != 1 || (pub_at(m, 1) as usize) * 65536 + be16_at(m, 2) + 4 != m.len() || m.len() < 39 || pub_at(m, 38) > 32 {
+        return false;
+    }
+    let cs = 39 + pub_at(m, 38) as usize;
+    let comp = cs + 2 + be16_at(m, cs);
+    let ext = comp + 1 + pub_at(m, comp) as usize;
+    ext + 2 + be16_at(m, ext) == m.len() && (lists16(m, 2, 4865, cs, comp) || lists16(m, 2, 4867, cs, comp))
+        && pub_at(m, comp) == 1 && pub_at(m, comp + 1) == 0
+}
+
+// The suite we answer with (B.4): 3 (ChaCha20-Poly1305) when the client offers it, else 1 (AES-128-GCM).
+#[total]
+pub fn cs_pick(m: &[u8]) -> u8
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.cs_of m.now }
+{
+    let cs = 39 + pub_at(m, 38) as usize;
+    let comp = cs + 2 + be16_at(m, cs);
+    if lists16(m, 2, 4867, cs, comp) { 3 } else { 1 }
+}
+
+// The body of the first ClientHello extension of type t.
+#[total]
+pub fn ext_in(m: &[u8], t: usize) -> Option<usize>
+    requires { length m.now < 2 ^ 24 }
+    ensures { (result ≡ specs.ext_in m.now t) × (specs.ext_ok m.now result ≡ true) }
+{
+    let cs = 39 + pub_at(m, 38) as usize;
+    let comp = cs + 2 + be16_at(m, cs);
+    let ext = comp + 1 + pub_at(m, comp) as usize;
+    let end = ext + 2 + be16_at(m, ext);
+    ext_find(m, t, ext + 2, end)
+}
+
+// supported_versions lists TLS 1.3 and signature_algorithms lists ecdsa_secp256r1_sha256.
+#[total]
+fn ch_ok(m: &[u8]) -> bool
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.ch_ok m.now }
+{
+    if !ch_frame(m) {
+        return false;
+    }
+    let sv = match ext_in(m, 43) {
+        Some(q) => lists16(m, 1, 772, q, q + be16_at(m, q - 2)),
+        None => false,
+    };
+    if !sv {
+        return false;
+    }
+    match ext_in(m, 13) {
+        Some(q) => lists16(m, 2, 1027, q, q + be16_at(m, q - 2)),
+        None => false,
+    }
+}
+
+// key_share: the position of the client's 32-byte X25519 key.
+#[total]
+fn ch_share(m: &[u8]) -> Option<usize>
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.ch_share m.now }
+{
+    match ext_in(m, 51) {
+        None => None,
+        Some(q) => {
+            let l = be16_at(m, q);
+            if q + 2 + l > q + be16_at(m, q - 2) {
+                return None;
+            }
+            match ext_find(m, 29, q + 2, q + 2 + l) {
+                None => None,
+                Some(r) => {
+                    if be16_at(m, r - 2) == 32 { Some(r) } else { None }
+                }
+            }
+        }
+    }
+}
+
+// The position of the client's X25519 key in a ClientHello this server can answer, else None.
+#[total]
+pub fn ch_parse(m: &[u8]) -> Option<usize>
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.ch_parse m.now }
+{
+    if ch_ok(m) { ch_share(m) } else { None }
+}
+
+// ServerHello (RFC 8446 4.1.3) with suite q, our random, the client's session id and our X25519 key.
+#[total]
+pub fn server_hello(q: u8, rnd: &[u8], sid: &[u8], pk: &[u8]) -> Vec<u8>
+    requires { (length rnd.now ≡ 32) × (length sid.now ≤ 32) × (length pk.now ≡ 32) }
+    ensures { result ≡ specs.server_hello_q q rnd.now sid.now pk.now }
+{
+    let mut b: Vec<u8> = Vec::new();
+    b.push(3);
+    b.push(3);
+    b.extend_from_copies(rnd);
+    b.push(sid.len() as u8);
+    b.extend_from_copies(sid);
+    b.push(19);
+    b.push(q);
+    b.extend_from_copies(&[0, 0, 46, 0, 51, 0, 36, 0, 29, 0, 32]);
+    b.extend_from_copies(pk);
+    b.extend_from_copies(&[0, 43, 0, 2, 3, 4]);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(2);
+    out.push(0);
+    out.push(0);
+    out.push(b.len() as u8);
+    out.extend_from_copies(b.as_slice());
+    out
+}
+
+// n as 3 big-endian bytes.
+#[total]
+fn be3(n: usize) -> Vec<u8>
+    requires { n < 2 ^ 24 }
+    ensures { result ≡ specs.be3 n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push((n / 65536) as u8);
+    out.push((n / 256 % 256) as u8);
+    out.push((n % 256) as u8);
+    out
+}
+
+// A handshake message: type, 3-byte length, body.
+#[total]
+pub fn hs_msg(t: u8, b: &[u8]) -> Vec<u8>
+    requires { length b.now < 2 ^ 24 }
+    ensures { result ≡ specs.hs_msg t b.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push(t);
+    out.extend_from_copies(be3(b.len()).as_slice());
+    out.extend_from_copies(b);
+    out
+}
+
+// ---- ALPN (RFC 7301), server side ----
+
+// The name at p is "http/1.1".
+#[total]
+fn is_h11(m: &[u8], p: usize) -> bool
+    requires { p < 2 ^ 26 }
+    ensures { result ≡ specs.is_h11 m.now p }
+{
+    pub_at(m, p) == 8 && pub_at(m, p + 1) == 104 && pub_at(m, p + 2) == 116 && pub_at(m, p + 3) == 116 && pub_at(m, p + 4) == 112
+        && pub_at(m, p + 5) == 47 && pub_at(m, p + 6) == 49 && pub_at(m, p + 7) == 46 && pub_at(m, p + 8) == 49
+}
+
+// The name at p is "h2".
+#[total]
+fn is_h2(m: &[u8], p: usize) -> bool
+    requires { p < 2 ^ 26 }
+    ensures { result ≡ specs.is_h2 m.now p }
+{
+    pub_at(m, p) == 2 && pub_at(m, p + 1) == 104 && pub_at(m, p + 2) == 50
+}
+
+#[total]
+fn alpn_pick(h: bool, g: bool) -> u8
+    ensures { result ≡ specs.alpn_pick h g }
+{
+    if g { 4 } else if h { 1 } else { 2 }
+}
+
+// ProtocolNameList names in m[p0, e): 4 lists h2, 1 http/1.1 and not h2, 2 neither, 3 malformed.
+#[total]
+fn alpn_walk(m: &[u8], p0: usize, e: usize, fuel: usize) -> u8
+    requires { (e < 2 ^ 26) × (length m.now < 2 ^ 24) × (p0 ≤ e) }
+    ensures { result ≡ specs.alpn_walk fuel m.now p0 e false false }
+{
+    let mut p = p0;
+    let mut f = fuel;
+    let mut h = false;
+    let mut g = false;
+    while f > 0 {
+        f -= 1;
+        if p == e {
+            return alpn_pick(h, g);
+        }
+        let n = pub_at(m, p) as usize;
+        if n == 0 || p + 1 + n > e {
+            return 3;
+        }
+        h = h || is_h11(m, p);
+        g = g || is_h2(m, p);
+        p = p + 1 + n;
+    }
+    if p != e {
+        return 3;
+    }
+    alpn_pick(h, g)
+}
+
+// Our protocol for ClientHello m (3.2): 0 no ALPN, 1 http/1.1, 4 h2, 2 none in common, 3 malformed.
+#[total]
+pub fn alpn_of(m: &[u8]) -> u8
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.alpn_of m.now }
+{
+    match ext_in(m, 16) {
+        None => 0,
+        Some(q) => {
+            let l = be16_at(m, q);
+            if l + 2 != be16_at(m, q - 2) || l < 2 {
+                return 3;
+            }
+            alpn_walk(m, q + 2, q + 2 + l, l)
+        }
+    }
+}
+
+// Whether the first record is a ClientHello to refuse with no_application_protocol.
+#[total]
+pub fn alpn_refused(rr: &[u8], rec: &[u8]) -> bool
+    ensures { result ≡ specs.alpn_refused rr.now rec.now }
+{
+    if !rec_check(rr, rec) {
+        return false;
+    }
+    let (_, ch) = rec.split_at(5);
+    ch_ok(ch) && alpn_of(ch) == 2
+}
+
+// Whether the handshake goes on with this choice (0, 1 or 4).
+#[total]
+pub fn alpn_ok(m: &[u8]) -> bool
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.alpn_ok m.now }
+{
+    let a = alpn_of(m);
+    a <= 1 || a == 4
+}
+
+// The choice for the ClientHello in the first record rec.
+#[total]
+pub fn alpn_rec(rec: &[u8]) -> u8
+    ensures { result ≡ specs.alpn_rec rec.now }
+{
+    if rec.len() < 5 || rec.len() > 16645 {
+        return 0;
+    }
+    let (_, ch) = rec.split_at(5);
+    alpn_of(ch)
+}
+
+// ---- server_name (RFC 6066 3), read for tlsweb to choose a certificate (HOSTS-PLAN.md H11) ----
+
+// The host name in ClientHello m: the first entry of the server_name list, when the list fills the
+// extension and that entry is a host_name (type 0) of 1 to 255 bytes that fits the list. Else None.
+#[total]
+fn sni_of(m: &[u8]) -> Option<Vec<u8>>
+    requires { length m.now < 2 ^ 24 }
+    ensures { result ≡ specs.sni_of m.now }
+{
+    match ext_in(m, 0) {
+        None => None,
+        Some(q) => {
+            let l = be16_at(m, q);
+            let n = be16_at(m, q + 3);
+            if l + 2 != be16_at(m, q - 2) || pub_at(m, q + 2) != 0 || n == 0 || n > 255 || n + 3 > l || q + 5 + n > m.len() {
+                return None;
+            }
+            Some(sub(m, q + 5, n))
+        }
+    }
+}
+
+// The host name in the ClientHello of the first record rec (kept by tlsweb for the connection).
+#[total]
+pub fn sni_rec(rec: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sni_rec rec.now }
+{
+    if rec.len() < 5 || rec.len() > 16645 {
+        return None;
+    }
+    let (_, ch) = rec.split_at(5);
+    sni_of(ch)
+}
+
+// The no_application_protocol alert record (RFC 8446 6.2), before any keys.
+#[total]
+pub fn alpn_alert() -> Vec<u8>
+    ensures { result ≡ specs.alpn_alert }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_copies(&[21, 3, 3, 0, 2, 2, 120]);
+    out
+}
+
+// EncryptedExtensions (RFC 8446 4.3.1): empty, or ALPN with http/1.1 or h2 (RFC 7301 3.1).
+#[total]
+pub fn encrypted_extensions(ch: &[u8]) -> Vec<u8>
+    requires { length ch.now < 2 ^ 24 }
+    ensures { (result ≡ specs.encrypted_extensions ch.now) × (length result ≤ 21) }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let a = alpn_of(ch);
+    if a == 1 {
+        out.extend_from_copies(&[8, 0, 0, 17, 0, 15, 0, 16, 0, 11, 0, 9, 8, 104, 116, 116, 112, 47, 49, 46, 49]);
+    } else if a == 4 {
+        out.extend_from_copies(&[8, 0, 0, 11, 0, 9, 0, 16, 0, 5, 0, 3, 2, 104, 50]);
+    } else {
+        out.extend_from_copies(&[8, 0, 0, 2, 0, 0]);
+    }
+    out
+}
+
+// Certificate (RFC 8446 4.4.2): the chain, leaf first, DER encoded.
+#[total]
+pub fn certificate(chain: &[Vec<u8>]) -> Vec<u8>
+    requires { length (specs.cert_entries chain.now) + 4 < 2 ^ 24 }
+    ensures { result ≡ specs.certificate chain.now }
+{
+    let mut es: Vec<u8> = Vec::new();
+    let mut rest = chain;
+    while let Some((c, tail)) = rest.split_first() {
+        es.extend_from_copies(be3(c.len()).as_slice());
+        es.extend_from_copies(c.as_slice());
+        es.push(0);
+        es.push(0);
+        rest = tail;
+    }
+    let mut body: Vec<u8> = Vec::new();
+    body.push(0);
+    body.extend_from_copies(be3(es.len()).as_slice());
+    body.extend_from_copies(es.as_slice());
+    hs_msg(11, body.as_slice())
+}
+
+// The index of the first nonzero byte of x, at most 31.
+#[total]
+fn lead0(x: &[u8]) -> usize
+    ensures { (result ≡ specs.lead0 31 x.now 0) × (result ≤ 31) }
+{
+    let mut i: usize = 0;
+    let mut f: usize = 31;
+    while f > 0 {
+        f -= 1;
+        if pub_at(x, i) != 0 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+// DER INTEGER of a 32-byte big-endian value.
+#[total]
+fn der_int(x: &[u8]) -> Vec<u8>
+    requires { length x.now ≡ 32 }
+    ensures { result ≡ specs.der_int x.now }
+{
+    let k = lead0(x);
+    let (_, body) = x.split_at(k);
+    let mut b: Vec<u8> = Vec::new();
+    if pub_at(x, k) >= 128 {
+        b.push(0);
+    }
+    b.extend_from_copies(body);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(2);
+    out.push(b.len() as u8);
+    out.extend_from_copies(b.as_slice());
+    out
+}
+
+// The DER ECDSA signature from r || s.
+#[total]
+pub fn der_sig(rs: &[u8]) -> Vec<u8>
+    requires { length rs.now ≡ 64 }
+    ensures { result ≡ specs.der_sig rs.now }
+{
+    let (r, s) = rs.split_at(32);
+    let mut b = der_int(r);
+    b.extend_from_copies(der_int(s).as_slice());
+    let mut out: Vec<u8> = Vec::new();
+    out.push(48);
+    out.push(b.len() as u8);
+    out.extend_from_copies(b.as_slice());
+    out
+}
+
+// CertificateVerify with a DER signature.
+#[total]
+pub fn certificate_verify(sig: &[u8]) -> Vec<u8>
+    requires { length sig.now < 256 }
+    ensures { result ≡ specs.certificate_verify sig.now }
+{
+    let mut b: Vec<u8> = Vec::new();
+    b.extend_from_copies(&[4, 3, 0]);
+    b.push(sig.len() as u8);
+    b.extend_from_copies(sig);
+    hs_msg(15, b.as_slice())
+}
+
+#[total]
+pub fn finished(vd: &[u8]) -> Vec<u8>
+    requires { length vd.now ≡ 32 }
+    ensures { result ≡ specs.finished vd.now }
+{
+    hs_msg(20, vd)
+}

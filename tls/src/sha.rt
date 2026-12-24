@@ -1,0 +1,338 @@
+// SHA-256 (FIPS 180-4), HMAC (RFC 2104) and HKDF (RFC 5869).
+// Guarantees: the results of specs/Sha.antt, for any length. Proofs: proofs/Sha.antt.
+use crate::secret::{Secret8, Secret32};
+ghost { from native.List use get_or, replicate };
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian };
+
+// ---- SHA-256 (FIPS 180-4) ----
+
+#[total]
+#[inline(always)]
+fn bsig0(x: Secret32) -> Secret32
+    ensures { result.field-0 ≡ specs.bsig0 x.field-0 }
+{
+    x.rotr(2).xor(x.rotr(13)).xor(x.rotr(22))
+}
+
+#[total]
+#[inline(always)]
+fn bsig1(x: Secret32) -> Secret32
+    ensures { result.field-0 ≡ specs.bsig1 x.field-0 }
+{
+    x.rotr(6).xor(x.rotr(11)).xor(x.rotr(25))
+}
+
+#[total]
+#[inline(always)]
+fn ssig0(x: Secret32) -> Secret32
+    ensures { result.field-0 ≡ specs.ssig0 x.field-0 }
+{
+    x.rotr(7).xor(x.rotr(18)).xor(x.shr(3))
+}
+
+#[total]
+#[inline(always)]
+fn ssig1(x: Secret32) -> Secret32
+    ensures { result.field-0 ≡ specs.ssig1 x.field-0 }
+{
+    x.rotr(17).xor(x.rotr(19)).xor(x.shr(10))
+}
+
+#[total]
+#[inline(always)]
+fn ch(x: Secret32, y: Secret32, z: Secret32) -> Secret32
+    ensures { result.field-0 ≡ specs.ch x.field-0 y.field-0 z.field-0 }
+{
+    x.and(y).xor(x.not().and(z))
+}
+
+#[total]
+#[inline(always)]
+fn maj(x: Secret32, y: Secret32, z: Secret32) -> Secret32
+    ensures { result.field-0 ≡ specs.maj x.field-0 y.field-0 z.field-0 }
+{
+    x.and(y).xor(x.and(z)).xor(y.and(z))
+}
+
+pub type S8 = (Secret32, Secret32, Secret32, Secret32, Secret32, Secret32, Secret32, Secret32);
+pub type W16 = (S8, S8);
+
+#[total]
+#[inline(always)]
+fn round(s: S8, k: u32, w: Secret32) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.round (specs.v8 (λ x. x.field-0) s) k w.field-0 }
+{
+    let t1 = s.7.add(bsig1(s.4)).add(ch(s.4, s.5, s.6)).add(Secret32::classify(k)).add(w);
+    let t2 = bsig0(s.0).add(maj(s.0, s.1, s.2));
+    (t1.add(t2), s.0, s.1, s.2, s.3.add(t1), s.4, s.5, s.6)
+}
+
+#[total]
+#[inline(always)]
+fn rounds16(s0: S8, w: W16, k0: u32, k1: u32, k2: u32, k3: u32, k4: u32, k5: u32, k6: u32, k7: u32, k8: u32, k9: u32, k10: u32, k11: u32, k12: u32, k13: u32, k14: u32, k15: u32) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.compress (specs.v8 (λ x. x.field-0) s0) (specs.v16 (λ x. x.field-0) w) (k0 ∷ k1 ∷ k2 ∷ k3 ∷ k4 ∷ k5 ∷ k6 ∷ k7 ∷ k8 ∷ k9 ∷ k10 ∷ k11 ∷ k12 ∷ k13 ∷ k14 ∷ k15 ∷ []) }
+{
+    let s1 = round(s0, k0, w.0.0);
+    let s2 = round(s1, k1, w.0.1);
+    let s3 = round(s2, k2, w.0.2);
+    let s4 = round(s3, k3, w.0.3);
+    let s5 = round(s4, k4, w.0.4);
+    let s6 = round(s5, k5, w.0.5);
+    let s7 = round(s6, k6, w.0.6);
+    let s8 = round(s7, k7, w.0.7);
+    let s9 = round(s8, k8, w.1.0);
+    let s10 = round(s9, k9, w.1.1);
+    let s11 = round(s10, k10, w.1.2);
+    let s12 = round(s11, k11, w.1.3);
+    let s13 = round(s12, k12, w.1.4);
+    let s14 = round(s13, k13, w.1.5);
+    let s15 = round(s14, k14, w.1.6);
+    let s16 = round(s15, k15, w.1.7);
+    s16
+}
+
+// Sixteen steps of the message schedule at once: the window after sixteen slides.
+#[total]
+#[inline(always)]
+fn sched16(w: W16) -> W16
+    ensures { specs.v16 (λ x. x.field-0) result ≡ specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.slide (specs.v16 (λ x. x.field-0) w)))))))))))))))) }
+{
+    let n0 = ssig1(w.1.6).add(w.1.1).add(ssig0(w.0.1)).add(w.0.0);
+    let n1 = ssig1(w.1.7).add(w.1.2).add(ssig0(w.0.2)).add(w.0.1);
+    let n2 = ssig1(n0).add(w.1.3).add(ssig0(w.0.3)).add(w.0.2);
+    let n3 = ssig1(n1).add(w.1.4).add(ssig0(w.0.4)).add(w.0.3);
+    let n4 = ssig1(n2).add(w.1.5).add(ssig0(w.0.5)).add(w.0.4);
+    let n5 = ssig1(n3).add(w.1.6).add(ssig0(w.0.6)).add(w.0.5);
+    let n6 = ssig1(n4).add(w.1.7).add(ssig0(w.0.7)).add(w.0.6);
+    let n7 = ssig1(n5).add(n0).add(ssig0(w.1.0)).add(w.0.7);
+    let n8 = ssig1(n6).add(n1).add(ssig0(w.1.1)).add(w.1.0);
+    let n9 = ssig1(n7).add(n2).add(ssig0(w.1.2)).add(w.1.1);
+    let n10 = ssig1(n8).add(n3).add(ssig0(w.1.3)).add(w.1.2);
+    let n11 = ssig1(n9).add(n4).add(ssig0(w.1.4)).add(w.1.3);
+    let n12 = ssig1(n10).add(n5).add(ssig0(w.1.5)).add(w.1.4);
+    let n13 = ssig1(n11).add(n6).add(ssig0(w.1.6)).add(w.1.5);
+    let n14 = ssig1(n12).add(n7).add(ssig0(w.1.7)).add(w.1.6);
+    let n15 = ssig1(n13).add(n8).add(ssig0(n0)).add(w.1.7);
+    ((n0, n1, n2, n3, n4, n5, n6, n7), (n8, n9, n10, n11, n12, n13, n14, n15))
+}
+
+// The 64 rounds as four blocks of sixteen, with the window held in registers.
+#[total]
+fn compress(s0: S8, w0: W16) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.compress (specs.v8 (λ x. x.field-0) s0) (specs.v16 (λ x. x.field-0) w0) specs.K256 }
+{
+    let s1 = rounds16(s0, w0, 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174);
+    let w1 = sched16(w0);
+    let s2 = rounds16(s1, w1, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967);
+    let w2 = sched16(w1);
+    let s3 = rounds16(s2, w2, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070);
+    let w3 = sched16(w2);
+    rounds16(s3, w3, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2)
+}
+
+#[total]
+fn add8(s: S8, t: S8) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.add8 (specs.v8 (λ x. x.field-0) s) (specs.v8 (λ x. x.field-0) t) }
+{
+    (s.0.add(t.0), s.1.add(t.1), s.2.add(t.2), s.3.add(t.3),
+        s.4.add(t.4), s.5.add(t.5), s.6.add(t.6), s.7.add(t.7))
+}
+
+// A secret byte at a public position; 0 past the end.
+#[total]
+pub fn byte_at(v: &[Secret8], i: usize) -> Secret8
+    ensures { result.field-0 ≡ get_or (specs.vals (λ x. x.field-0) v.now) i 0 }
+{
+    if i < v.len() { v[i] } else { Secret8::classify(0) }
+}
+
+#[total]
+fn be32(b: &[Secret8], i: usize) -> Secret32
+    requires { i < 64 }
+    ensures { result.field-0 ≡ specs.be32 (specs.vals (λ x. x.field-0) b.now) i }
+{
+    Secret32::from_be(byte_at(b, i), byte_at(b, i + 1), byte_at(b, i + 2), byte_at(b, i + 3))
+}
+
+#[total]
+fn load(b: &[Secret8]) -> W16
+    ensures { specs.v16 (λ x. x.field-0) result ≡ specs.load (specs.vals (λ x. x.field-0) b.now) }
+{
+    ((be32(b, 0), be32(b, 4), be32(b, 8), be32(b, 12), be32(b, 16), be32(b, 20), be32(b, 24), be32(b, 28)),
+        (be32(b, 32), be32(b, 36), be32(b, 40), be32(b, 44), be32(b, 48), be32(b, 52), be32(b, 56), be32(b, 60)))
+}
+
+#[total]
+fn block(s: S8, b: &[Secret8]) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.block (specs.v8 (λ x. x.field-0) s) (specs.vals (λ x. x.field-0) b.now) }
+{
+    add8(s, compress(s, load(b)))
+}
+
+#[total]
+fn digest(s: S8) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.digest (specs.v8 (λ x. x.field-0) s) }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    s.0.push_be(&mut out);
+    s.1.push_be(&mut out);
+    s.2.push_be(&mut out);
+    s.3.push_be(&mut out);
+    s.4.push_be(&mut out);
+    s.5.push_be(&mut out);
+    s.6.push_be(&mut out);
+    s.7.push_be(&mut out);
+    out
+}
+
+// Appends secret bytes; the count is public.
+#[total]
+pub fn append(start: Vec<Secret8>, m: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.vals (λ x. x.field-0) start ++ specs.vals (λ x. x.field-0) m.now }
+{
+    let mut out = start;
+    out.extend_from_copies(m);
+    out
+}
+
+#[total]
+pub fn copy(m: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.vals (λ x. x.field-0) m.now }
+{
+    append(Vec::new(), m)
+}
+
+// The padding of a final piece m of a message of total bytes (5.1.1): m's own zeros, total's length field.
+#[total]
+fn pad_to(m: &[Secret8], total: usize) -> Vec<Secret8>
+    requires { total < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ (specs.vals (λ x. x.field-0) m.now ++ (128 ∷ replicate ((119 - length m.now % 64) % 64) 0)) ++ big_endian 8 (8 * total) }
+{
+    let mut p = copy(m);
+    p.push(Secret8::classify(128));
+    let n = p.len() + (119 - m.len() % 64) % 64;
+    p.resize_with_copies(n, Secret8::classify(0));
+    Secret8::push_u64_be(&mut p, (total as u64) * 8);
+    p
+}
+
+// 5.3.3: the initial hash value.
+#[total]
+pub fn h0() -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.H0 }
+{
+    (Secret32::classify(0x6a09e667), Secret32::classify(0xbb67ae85), Secret32::classify(0x3c6ef372), Secret32::classify(0xa54ff53a), Secret32::classify(0x510e527f), Secret32::classify(0x9b05688c), Secret32::classify(0x1f83d9ab), Secret32::classify(0x5be0cd19))
+}
+
+// The whole 64-byte blocks of m from the state s0; a last partial block is left.
+#[total]
+pub fn run_blocks(s0: S8, m: &[Secret8]) -> S8
+    ensures { specs.v8 (λ x. x.field-0) result ≡ specs.blocks (length m.now / 64) (specs.v8 (λ x. x.field-0) s0) (specs.vals (λ x. x.field-0) m.now) }
+{
+    let mut s = s0;
+    let mut rest: &[Secret8] = m;
+    while rest.len() >= 64 {
+        let (b, r) = rest.split_at(64);
+        s = block(s, b);
+        rest = r;
+    }
+    s
+}
+
+#[total]
+fn pad(m: &[Secret8]) -> Vec<Secret8>
+    requires { length m.now < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.pad (specs.vals (λ x. x.field-0) m.now) }
+{
+    pad_to(m, m.len())
+}
+
+// SHA-256 of a message shorter than 2^60 bytes. Only the length is public.
+#[total]
+pub fn sha256(m: &[Secret8]) -> Vec<Secret8>
+    requires { length m.now < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha256 (specs.vals (λ x. x.field-0) m.now) }
+{
+    digest(run_blocks(h0(), pad(m).as_slice()))
+}
+
+// SHA-256 of p ++ q from s0, the state after the whole blocks of p: a shared prefix is hashed once.
+#[total]
+pub fn sha256_from(s0: S8, p: &[Secret8], q: &[Secret8]) -> Vec<Secret8>
+    requires { (length p.now + length q.now < 1152921504606846976) × (specs.v8 (λ x. x.field-0) s0 ≡ specs.blocks (length p.now / 64) specs.H0 (specs.vals (λ x. x.field-0) p.now)) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha256 (specs.vals (λ x. x.field-0) p.now ++ specs.vals (λ x. x.field-0) q.now) }
+{
+    let (_, r) = p.split_at(p.len() / 64 * 64);
+    let t = append(copy(r), q);
+    digest(run_blocks(s0, pad_to(t.as_slice(), p.len() + q.len()).as_slice()))
+}
+
+// ---- HMAC-SHA-256 (RFC 2104) ----
+
+// Each byte xored with the public constant c.
+#[total]
+fn xor_with(b: &[Secret8], c: u8) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.xorc c (specs.vals (λ x. x.field-0) b.now) }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut rest = b;
+    while let Some((&x, tail)) = rest.split_first() {
+        out.push(x.xor(Secret8::classify(c)));
+        rest = tail;
+    }
+    out
+}
+
+// The key as one 64-byte block: hashed if longer, then padded with zeros.
+#[total]
+fn key_block(key: &[Secret8]) -> Vec<Secret8>
+    requires { length key.now < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.key_block (specs.vals (λ x. x.field-0) key.now) }
+{
+    let mut k = if key.len() <= 64 { copy(key) } else { sha256(key) };
+    k.resize_with_copies(64, Secret8::classify(0));
+    k
+}
+
+#[total]
+pub fn hmac(key: &[Secret8], m: &[Secret8]) -> Vec<Secret8>
+    requires { (length key.now < 1152921504606846976) × (length m.now < 576460752303423488) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.hmac (specs.vals (λ x. x.field-0) key.now) (specs.vals (λ x. x.field-0) m.now) }
+{
+    let k = key_block(key);
+    let inner = append(xor_with(k.as_slice(), 0x36), m);
+    let h = sha256(inner.as_slice());
+    let outer = append(xor_with(k.as_slice(), 0x5c), h.as_slice());
+    sha256(outer.as_slice())
+}
+
+// ---- HKDF (RFC 5869) ----
+
+#[total]
+pub fn hkdf_extract(salt: &[Secret8], ikm: &[Secret8]) -> Vec<Secret8>
+    requires { (length salt.now < 1152921504606846976) × (length ikm.now < 576460752303423488) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.hkdf_extract (specs.vals (λ x. x.field-0) salt.now) (specs.vals (λ x. x.field-0) ikm.now) }
+{
+    hmac(salt, ikm)
+}
+
+#[total]
+pub fn hkdf_expand(prk: &[Secret8], info: &[Secret8], l: usize) -> Vec<Secret8>
+    requires { (length prk.now < 1152921504606846976) × (length info.now < 288230376151711744) × (l ≤ 8160) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.hkdf_expand (specs.vals (λ x. x.field-0) prk.now) (specs.vals (λ x. x.field-0) info.now) l }
+{
+    let n = (l + 31) / 32;
+    let mut out: Vec<Secret8> = Vec::new();
+    let mut prev: Vec<Secret8> = Vec::new();
+    let mut i: usize = 1;
+    while i <= n {
+        let mut msg = append(copy(prev.as_slice()), info);
+        msg.push(Secret8::classify((i % 256) as u8));
+        let t = hmac(prk, msg.as_slice());
+        out = append(out, t.as_slice());
+        prev = t;
+        i += 1;
+    }
+    out.resize_with_copies(l, Secret8::classify(0));
+    out
+}

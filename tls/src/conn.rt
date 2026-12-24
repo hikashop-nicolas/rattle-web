@@ -1,0 +1,307 @@
+// One connection, server side (RFC 8446 2, 5.1 to 5.3, D.4): its keys, and its records under either suite.
+// Leaves to its caller: the sequence numbers. Proofs: proofs/Records.antt.
+use crate::secret::{Secret8, Secret128};
+use crate::aes::{St, rkeys};
+use crate::chacha::{cp_seal, cp_open};
+use crate::curve::{x25519};
+use crate::ecdsa::{k_valid};
+use crate::gcm::{gcm_h};
+use crate::messages::{cs_pick, server_hello};
+use crate::schedule::{L_KEY, L_IV, classify_all, expand_label, declassify_all, pub_at, rec_nonce, rec_header, record_seal, record_open, inner_split};
+use crate::server::{cat, server_keys};
+use crate::sha::{byte_at, append, copy};
+ghost { from native.List use get_or };
+
+// ---- One connection, server side (RFC 8446 2, 5.1 to 5.3, D.4) ----
+
+// legacy_session_id of a framed ClientHello.
+#[total]
+pub fn session_id(ch: &[u8]) -> Vec<u8>
+    requires { (39 ≤ length ch.now) × (get_or ch.now 38 0 + 39 ≤ length ch.now) }
+    ensures { result ≡ specs.sid_of ch.now }
+{
+    let n = pub_at(ch, 38) as usize;
+    let (_, rest) = ch.split_at(39);
+    let (sid, _) = rest.split_at(n);
+    cat(sid, &[])
+}
+
+const U9: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+// Our X25519 public key; public by design.
+#[total]
+pub fn public_key(sk: &[Secret8]) -> Vec<u8>
+    requires { length sk.now ≡ 32 }
+    ensures { result ≡ specs.x_pub (specs.vals (λ x. x.field-0) sk.now) }
+{
+    declassify_all(x25519(sk, classify_all(&U9).as_slice()).as_slice())
+}
+
+#[total]
+pub fn plain_record(ty: u8, m: &[u8]) -> Vec<u8>
+    requires { length m.now ≤ 16384 }
+    ensures { result ≡ specs.plain ty m.now }
+{
+    let n = m.len();
+    let mut r: Vec<u8> = Vec::new();
+    r.push(ty);
+    r.push(3);
+    r.push(3);
+    r.push((n / 256) as u8);
+    r.push((n % 256) as u8);
+    r.extend_from_copies(m);
+    r
+}
+
+// Record keys of a traffic secret: key, IV, and for AES-128-GCM round keys and GHASH key (RFC 8446 7.3).
+pub type Keys = (Vec<Secret8>, Vec<u8>, Vec<St>, Secret128);
+
+// Placeholder keys for a connection that has none yet.
+#[total]
+pub fn no_keys() -> Keys
+{
+    (Vec::new(), Vec::new(), Vec::new(), Secret128::classify(0))
+}
+
+// The record keys of traffic secret s under suite q.
+#[total]
+pub fn traffic_q(q: u8, s: &[Secret8]) -> Keys
+    requires { length s.now ≡ 32 }
+    ensures { specs.Keyed_q q (specs.vals (λ x. x.field-0) s.now) (specs.vals (λ x. x.field-0) result.0) result.1 (specs.map (specs.s4 (λ x. x.field-0)) result.2) result.3.field-0 }
+{
+    let iv = declassify_all(expand_label(s, &L_IV, &[], 12).as_slice());
+    if q == 3 {
+        (expand_label(s, &L_KEY, &[], 32), iv, Vec::new(), Secret128::classify(0))
+    } else {
+        let key = expand_label(s, &L_KEY, &[], 16);
+        let rk = rkeys(key.as_slice());
+        let h = gcm_h(key.as_slice(), rk.as_slice());
+        (key, iv, rk, h)
+    }
+}
+
+// Computed once per connection and direction, from a tagged secret: the suite byte is public (the ServerHello names it).
+#[total]
+pub fn traffic(ts: &[Secret8]) -> Keys
+    requires { length ts.now ≡ 33 }
+    ensures { specs.Keyed (specs.vals (λ x. x.field-0) ts.now) (specs.vals (λ x. x.field-0) result.0) result.1 (specs.map (specs.s4 (λ x. x.field-0)) result.2) result.3.field-0 }
+{
+    let (_, s) = ts.split_at(1);
+    traffic_q(byte_at(ts, 0).declassify(), s)
+}
+
+// One record under keys of either suite: ChaCha20-Poly1305 for a 32-byte key, else AES-128-GCM.
+#[total]
+pub fn seal_k(k: &Keys, seq: u64, ty: u8, m: &[Secret8]) -> Vec<Secret8>
+    requires { length m.now ≤ 16384 }
+    requires keys { specs.KeysOk (specs.vals (λ x. x.field-0) k.now.0) (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.rec_seal_l (specs.vals (λ x. x.field-0) k.now.0) k.now.1 seq ty (specs.vals (λ x. x.field-0) m.now) }
+{
+    if k.0.len() == 32 {
+        record_seal_c(k.0.as_slice(), k.1.as_slice(), seq, ty, m)
+    } else {
+        record_seal(k.0.as_slice(), k.2.as_slice(), k.3, k.1.as_slice(), seq, ty, m)
+    }
+}
+
+#[total]
+pub fn open_k(k: &Keys, seq: u64, hdr: &[u8], body: &[Secret8]) -> Option<Vec<Secret8>>
+    requires keys { specs.KeysOk (specs.vals (λ x. x.field-0) k.now.0) (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.rec_open_l (specs.vals (λ x. x.field-0) k.now.0) k.now.1 seq hdr.now (specs.vals (λ x. x.field-0) body.now) }
+{
+    if k.0.len() == 32 {
+        record_open_c(k.0.as_slice(), k.1.as_slice(), seq, hdr, body)
+    } else {
+        record_open(k.0.as_slice(), k.2.as_slice(), k.3, k.1.as_slice(), seq, hdr, body)
+    }
+}
+
+#[total]
+pub fn app_seal(s: &[Secret8], seq: u64, m: &[u8]) -> Vec<u8>
+    requires { (length s.now ≡ 33) × (length m.now ≤ 16384) }
+    ensures { result ≡ specs.ap_out_t (specs.vals (λ x. x.field-0) s.now) seq m.now }
+{
+    app_seal_k(s, &traffic(s), seq, m)
+}
+
+// The same with the record keys of s computed already.
+#[total]
+pub fn app_seal_k(s: &[Secret8], k: &Keys, seq: u64, m: &[u8]) -> Vec<u8>
+    requires { length m.now ≤ 16384 }
+    requires keys { specs.Keyed (specs.vals (λ x. x.field-0) s.now) (specs.vals (λ x. x.field-0) k.now.0) k.now.1 (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
+    ensures { result ≡ specs.ap_out_t (specs.vals (λ x. x.field-0) s.now) seq m.now }
+{
+    declassify_all(seal_k(k, seq, 23, classify_all(m).as_slice()).as_slice())
+}
+
+// The content is made public once its tag checks: the server reads it as HTTP.
+#[total]
+pub fn app_open(s: &[Secret8], seq: u64, hdr: &[u8], body: &[u8]) -> Option<Vec<u8>>
+    requires { length s.now ≡ 33 }
+    ensures { result ≡ specs.ap_in_t (specs.vals (λ x. x.field-0) s.now) seq hdr.now body.now }
+{
+    app_open_k(s, &traffic(s), seq, hdr, body)
+}
+
+// The same with the record keys of s computed already.
+#[total]
+pub fn app_open_k(s: &[Secret8], k: &Keys, seq: u64, hdr: &[u8], body: &[u8]) -> Option<Vec<u8>>
+    requires keys { specs.Keyed (specs.vals (λ x. x.field-0) s.now) (specs.vals (λ x. x.field-0) k.now.0) k.now.1 (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
+    ensures { result ≡ specs.ap_in_t (specs.vals (λ x. x.field-0) s.now) seq hdr.now body.now }
+{
+    match open_k(k, seq, hdr, classify_all(body).as_slice()) {
+        None => None,
+        Some(inner) => {
+            if inner.len() > 16640 {
+                return None;
+            }
+            let (n, ty) = inner_split(inner.as_slice());
+            if ty != 23 {
+                return None;
+            }
+            let (c, _) = inner.split_at((n - 1) as usize);
+            Some(declassify_all(c))
+        }
+    }
+}
+
+// ---- For the server binary ----
+
+// Bytes as secrets (a fresh private key from the random source).
+#[total]
+pub fn secret_bytes(b: &[u8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ b.now }
+{
+    classify_all(b)
+}
+
+// Two secrets end to end (the certificate key and the ticket secret, for hello_reply).
+#[total]
+pub fn join_secrets(a: &[Secret8], b: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.vals (λ x. x.field-0) a.now ++ specs.vals (λ x. x.field-0) b.now }
+{
+    append(copy(a), b)
+}
+
+// A usable P-256 private key: 32 bytes, 1 <= d < n. Only the answer is made public.
+#[total]
+pub fn key_ok(d: &[Secret8]) -> bool
+    ensures { result ≡ (eqb (length d.now) 32 && specs.k_ok (specs.vals (λ x. x.field-0) d.now)) }
+{
+    if d.len() != 32 {
+        return false;
+    }
+    k_valid(d)
+}
+
+// The certificate chain fits the one-record server flight.
+#[total]
+pub fn chain_ok(chain: &[Vec<u8>]) -> bool
+    ensures { result ≡ ltb (length (specs.cert_entries chain.now) + 4) 16000 }
+{
+    let mut t: usize = 0;
+    let mut rest = chain;
+    while let Some((c, tail)) = rest.split_first() {
+        if c.len() > 16000 {
+            return false;
+        }
+        t = t + c.len() + 5;
+        if t > 16000 {
+            return false;
+        }
+        rest = tail;
+    }
+    t + 4 < 16000
+}
+
+// ---- What the server binary does with one connection ----
+
+// The close_notify alert (6.1) as record seq under the server's traffic secret.
+#[total]
+pub fn alert_seal(s: &[Secret8], seq: u64) -> Vec<u8>
+    requires { length s.now ≡ 33 }
+    ensures { result ≡ specs.ap_alert_t (specs.vals (λ x. x.field-0) s.now) seq }
+{
+    alert_seal_k(s, &traffic(s), seq)
+}
+
+// The same with the record keys of s computed already.
+#[total]
+pub fn alert_seal_k(s: &[Secret8], k: &Keys, seq: u64) -> Vec<u8>
+    requires keys { specs.Keyed (specs.vals (λ x. x.field-0) s.now) (specs.vals (λ x. x.field-0) k.now.0) k.now.1 (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
+    ensures { result ≡ specs.ap_alert_t (specs.vals (λ x. x.field-0) s.now) seq }
+{
+    declassify_all(seal_k(k, seq, 21, classify_all(&[1, 0]).as_slice()).as_slice())
+}
+
+#[total]
+pub fn rec_check(rr: &[u8], rec: &[u8]) -> bool
+    ensures { result ≡ specs.rec_in rr.now rec.now }
+{
+    rr.len() == 64 && rec.len() >= 44 && rec.len() <= 16645 && pub_at(rec, 0) == 22
+}
+
+#[total]
+pub fn hello_check(ch: &[u8], pos: usize) -> bool
+    ensures { result ≡ specs.hello_ok ch.now pos }
+{
+    let n = pub_at(ch, 38) as usize;
+    n + 39 <= ch.len() && n <= 32 && pos <= ch.len() && ch.len() - pos >= 32
+}
+
+#[total]
+pub fn ccs_bytes(sid: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.ccs_for sid.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if sid.len() > 0 {
+        out.extend_from_copies(&[20, 3, 3, 0, 1, 1]);
+    }
+    out
+}
+
+// The ServerHello and the handshake secret, for a ClientHello body that passed the checks.
+#[total]
+pub fn sh_hs(rr: &[u8], ch: &[u8], pos: usize) -> (Vec<u8>, Vec<Secret8>)
+    requires { (length rr.now ≡ 64) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now pos ≡ true) }
+    ensures {
+        (result.0 ≡ specs.sh_of rr.now ch.now) × (specs.vals (λ x. x.field-0) result.1 ≡ specs.sv_hs (drop 32 rr.now) ch.now pos)
+            × (length result.0 < 256) × (length result.1 ≡ 32)
+    }
+{
+    let (rnd, skb) = rr.split_at(32);
+    let sid = session_id(ch);
+    let sk = classify_all(skb);
+    let sh = server_hello(cs_pick(ch), rnd, sid.as_slice(), public_key(sk.as_slice()).as_slice());
+    (sh, server_keys(sk.as_slice(), ch, pos))
+}
+
+// ---- TLS 1.3 records under TLS_CHACHA20_POLY1305_SHA256 (RFC 8446 5.2, 5.3) ----
+
+#[total]
+pub fn record_seal_c(key: &[Secret8], iv: &[u8], seq: u64, ty: u8, m: &[Secret8]) -> Vec<Secret8>
+    requires { length m.now ≤ 16384 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.rec_seal_c (specs.vals (λ x. x.field-0) key.now) iv.now seq ty (specs.vals (λ x. x.field-0) m.now) }
+{
+    let mut inner = copy(m);
+    inner.push(Secret8::classify(ty));
+    let hd = rec_header(m.len() + 17);
+    let body = cp_seal(key, rec_nonce(iv, seq).as_slice(), hd.as_slice(), inner.as_slice());
+    append(hd, body.as_slice())
+}
+
+#[total]
+pub fn record_open_c(key: &[Secret8], iv: &[u8], seq: u64, hdr: &[u8], body: &[Secret8]) -> Option<Vec<Secret8>>
+    ensures {
+        specs.opt_vals (λ x. x.field-0) result ≡ specs.rec_open_c (specs.vals (λ x. x.field-0) key.now) iv.now seq hdr.now (specs.vals (λ x. x.field-0) body.now)
+    }
+{
+    let n = body.len();
+    if hdr.len() == 5 && pub_at(hdr, 0) == 23 && n >= 17 && n <= 16640
+        && n == (pub_at(hdr, 3) as usize) * 256 + (pub_at(hdr, 4) as usize) {
+        let (c, t) = body.split_at(n - 16);
+        cp_open(key, rec_nonce(iv, seq).as_slice(), classify_all(hdr).as_slice(), c, t)
+    } else {
+        None
+    }
+}

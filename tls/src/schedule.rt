@@ -1,0 +1,225 @@
+// The TLS 1.3 key schedule (RFC 8446 7.1) and its records under AES-128-GCM (5.2, 5.3).
+// Leaves to its caller: a sequence number used once per key. Proofs: proofs/Schedule.antt.
+use crate::secret::{Secret8, Secret64, Secret128};
+use crate::aes::{St};
+use crate::gcm::{xor_into, gcm_seal, gcm_open};
+use crate::sha::{append, copy, sha256, hmac, hkdf_extract, hkdf_expand};
+ghost { from native.List use get_or, replicate };
+
+// ---- TLS 1.3 key schedule (RFC 8446 7.1), SHA-256 ----
+const L_DERIVED: [u8; 7] = [100, 101, 114, 105, 118, 101, 100];
+pub const L_C_HS: [u8; 12] = [99, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99];
+pub const L_S_HS: [u8; 12] = [115, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99];
+pub const L_C_AP: [u8; 12] = [99, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99];
+pub const L_S_AP: [u8; 12] = [115, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99];
+pub const L_KEY: [u8; 3] = [107, 101, 121];
+pub const L_IV: [u8; 2] = [105, 118];
+const L_FINISHED: [u8; 8] = [102, 105, 110, 105, 115, 104, 101, 100];
+
+// Public bytes as secrets, for HKDF inputs.
+#[total]
+pub fn classify_all(m: &[u8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ m.now }
+{
+    let mut out: Vec<Secret8> = Vec::with_capacity(m.len());
+    let mut rest = m;
+    while let Some((&c, tail)) = rest.split_first() {
+        out.push(Secret8::classify(c));
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn hkdf_label(l: usize, label: &[u8], ctx: &[Secret8]) -> Vec<Secret8>
+    requires { (l < 65536) × (length label.now ≤ 249) × (length ctx.now ≤ 255) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.hkdf_label l label.now (specs.vals (λ x. x.field-0) ctx.now) }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    out.push(Secret8::classify((l / 256) as u8));
+    out.push(Secret8::classify((l % 256) as u8));
+    out.push(Secret8::classify((label.len() + 6) as u8));
+    let t = append(out, classify_all(&[116, 108, 115, 49, 51, 32]).as_slice());
+    let mut t = append(t, classify_all(label).as_slice());
+    t.push(Secret8::classify(ctx.len() as u8));
+    append(t, ctx)
+}
+
+// HKDF-Expand-Label(secret, label, context, l).
+#[total]
+pub fn expand_label(secret: &[Secret8], label: &[u8], ctx: &[Secret8], l: usize) -> Vec<Secret8>
+    requires { (length secret.now < 1152921504606846976) × (length label.now ≤ 249) × (length ctx.now ≤ 255) × (l ≤ 8160) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.expand_label (specs.vals (λ x. x.field-0) secret.now) label.now (specs.vals (λ x. x.field-0) ctx.now) l }
+{
+    hkdf_expand(secret, hkdf_label(l, label, ctx).as_slice(), l)
+}
+
+// Derive-Secret(secret, label, transcript hash).
+#[total]
+pub fn derive_secret(secret: &[Secret8], label: &[u8], h: &[Secret8]) -> Vec<Secret8>
+    requires { (length secret.now < 1152921504606846976) × (length label.now ≤ 249) × (length h.now ≤ 255) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.derive_secret (specs.vals (λ x. x.field-0) secret.now) label.now (specs.vals (λ x. x.field-0) h.now) }
+{
+    expand_label(secret, label, h, 32)
+}
+
+#[total]
+pub fn zeros32() -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ replicate 32 0 }
+{
+    let mut z: Vec<Secret8> = Vec::new();
+    z.resize_with_copies(32, Secret8::classify(0));
+    z
+}
+
+#[total]
+pub fn empty_hash() -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha256 [] }
+{
+    let e: Vec<Secret8> = Vec::new();
+    sha256(e.as_slice())
+}
+
+// Early Secret = HKDF-Extract(0, PSK).
+#[total]
+pub fn early_secret(psk: &[Secret8]) -> Vec<Secret8>
+    requires { length psk.now < 576460752303423488 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.early_secret (specs.vals (λ x. x.field-0) psk.now) }
+{
+    hkdf_extract(zeros32().as_slice(), psk)
+}
+
+// Handshake Secret = HKDF-Extract(Derive-Secret(early, "derived", ""), (EC)DHE).
+#[total]
+pub fn handshake_secret(early: &[Secret8], dhe: &[Secret8]) -> Vec<Secret8>
+    requires { (length early.now < 1152921504606846976) × (length dhe.now < 576460752303423488) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.handshake_secret (specs.vals (λ x. x.field-0) early.now) (specs.vals (λ x. x.field-0) dhe.now) }
+{
+    let d = derive_secret(early, &L_DERIVED, empty_hash().as_slice());
+    hkdf_extract(d.as_slice(), dhe)
+}
+
+// Master Secret = HKDF-Extract(Derive-Secret(handshake, "derived", ""), 0).
+#[total]
+pub fn master_secret(hs: &[Secret8]) -> Vec<Secret8>
+    requires { length hs.now < 1152921504606846976 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.master_secret (specs.vals (λ x. x.field-0) hs.now) }
+{
+    let d = derive_secret(hs, &L_DERIVED, empty_hash().as_slice());
+    hkdf_extract(d.as_slice(), zeros32().as_slice())
+}
+
+// 4.4.4: HMAC(HKDF-Expand-Label(base, "finished", "", 32), transcript hash).
+#[total]
+pub fn verify_data(base: &[Secret8], h: &[Secret8]) -> Vec<Secret8>
+    requires { (length base.now < 1152921504606846976) × (length h.now < 576460752303423488) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.verify_data (specs.vals (λ x. x.field-0) base.now) (specs.vals (λ x. x.field-0) h.now) }
+{
+    let e: Vec<Secret8> = Vec::new();
+    let fk = expand_label(base, &L_FINISHED, e.as_slice(), 32);
+    hmac(fk.as_slice(), h)
+}
+
+// ---- TLS 1.3 record layer (RFC 8446 5), AES-128-GCM ----
+
+// Makes bytes public: for nonces and ciphertext.
+#[total]
+pub fn declassify_all(m: &[Secret8]) -> Vec<u8>
+    ensures { result ≡ specs.vals (λ x. x.field-0) m.now }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(m.len());
+    let mut rest = m;
+    while let Some((&c, tail)) = rest.split_first() {
+        out.push(c.declassify());
+        rest = tail;
+    }
+    out
+}
+
+// A public byte at a public position; 0 past the end.
+#[total]
+pub fn pub_at(v: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or v.now i 0 }
+{
+    if i < v.len() { v[i] } else { 0 }
+}
+
+// The per-record nonce; the IV is public (GCM does not need it secret).
+#[total]
+pub fn rec_nonce(iv: &[u8], seq: u64) -> Vec<u8>
+    ensures { result ≡ specs.rec_nonce iv.now seq }
+{
+    let mut s: Vec<Secret8> = Vec::new();
+    s.resize_with_copies(4, Secret8::classify(0));
+    Secret8::push_u64_be(&mut s, seq);
+    declassify_all(xor_into(classify_all(iv).as_slice(), s.as_slice()).as_slice())
+}
+
+#[total]
+pub fn rec_header(n: usize) -> Vec<Secret8>
+    requires { n < 65536 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.rec_aad n }
+{
+    let mut out: Vec<Secret8> = Vec::new();
+    out.push(Secret8::classify(23));
+    out.push(Secret8::classify(3));
+    out.push(Secret8::classify(3));
+    out.push(Secret8::classify((n / 256) as u8));
+    out.push(Secret8::classify((n % 256) as u8));
+    out
+}
+
+// The whole record (header and AEAD output) for content m of type ty.
+#[total]
+pub fn record_seal(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], seq: u64, ty: u8, m: &[Secret8]) -> Vec<Secret8>
+    requires { length m.now ≤ 16384 }
+    requires keys { (specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now)) × (h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now)) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.rec_seal (specs.vals (λ x. x.field-0) key.now) iv.now seq ty (specs.vals (λ x. x.field-0) m.now) }
+{
+    let mut inner = copy(m);
+    inner.push(Secret8::classify(ty));
+    let hd = rec_header(m.len() + 17);
+    let body = gcm_seal(key, rk, h, rec_nonce(iv, seq).as_slice(), hd.as_slice(), inner.as_slice());
+    append(hd, body.as_slice())
+}
+
+// The inner plaintext of the record hdr ++ body, or None.
+#[total]
+pub fn record_open(key: &[Secret8], rk: &[St], h: Secret128, iv: &[u8], seq: u64, hdr: &[u8], body: &[Secret8]) -> Option<Vec<Secret8>>
+    requires keys { (specs.map (specs.s4 (λ x. x.field-0)) rk.now ≡ specs.sched (specs.vals (λ x. x.field-0) key.now)) × (h.field-0 ≡ specs.gcm_h (specs.vals (λ x. x.field-0) key.now)) }
+    ensures {
+        specs.opt_vals (λ x. x.field-0) result ≡ specs.rec_open (specs.vals (λ x. x.field-0) key.now) iv.now seq hdr.now (specs.vals (λ x. x.field-0) body.now)
+    }
+{
+    let n = body.len();
+    if hdr.len() == 5 && pub_at(hdr, 0) == 23 && n >= 17 && n <= 16640
+        && n == (pub_at(hdr, 3) as usize) * 256 + (pub_at(hdr, 4) as usize) {
+        let (c, t) = body.split_at(n - 16);
+        gcm_open(key, rk, h, rec_nonce(iv, seq).as_slice(), classify_all(hdr).as_slice(), c, t)
+    } else {
+        None
+    }
+}
+
+// The content length + 1 and the type of an inner plaintext, in constant time (5.4).
+#[total]
+pub fn inner_split(inner: &[Secret8]) -> (u64, u8)
+    requires { length inner.now < 4294967296 }
+    ensures {
+        (result.0 ≡ (specs.last_nz (specs.vals (λ x. x.field-0) inner.now) 0 (0, 0)).0)
+            × (result.1 ≡ (specs.last_nz (specs.vals (λ x. x.field-0) inner.now) 0 (0, 0)).1)
+    }
+{
+    let mut n = Secret64::classify(0);
+    let mut t = Secret64::classify(0);
+    let mut rest = inner;
+    let mut i: u64 = 0;
+    while let Some((&x, tail)) = rest.split_first() {
+        i += 1;
+        let nz = x.nonzero();
+        n = Secret64::select(n, Secret64::classify(i), nz);
+        t = Secret64::select(t, Secret64::from8(x), nz);
+        rest = tail;
+    }
+    (n.declassify(), t.declassify() as u8)
+}

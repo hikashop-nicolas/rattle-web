@@ -5,8 +5,8 @@ our server, the RFC section, the keyword (or "def" where the RFC defines the alg
 keyword: the definition is what we must compute; "advice" where the RFC gives guidance in lower case), the status and the evidence. A separate file so
 the large matrix stays untouched; fold it in when the TLS track gets its own rows.
 
-Evidence names: specs are in `tls/specs/Lib.antt`, theorems and proofs in `tls/proofs/Chacha.antt`
-(the algorithms and the RFC 8439 vectors) and `tls/proofs/Lib.antt` (the suite choice). Every code
+Evidence names: specs are in `tls/specs/` (`Chacha.antt`, `Sealing.antt`, `Server.antt`), theorems and proofs in
+`tls/proofs/Chacha.antt` (the algorithms and the RFC 8439 vectors) and `tls/proofs/Records.antt` (the suite choice). Every code
 function named below is proved equal to the spec of the same name. Hand test: `tests/tlsweb_suites.py`.
 
 ## Counts
