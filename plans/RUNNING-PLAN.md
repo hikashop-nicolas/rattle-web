@@ -3,7 +3,7 @@
 tlsweb can host WordPress and Joomla, but whoever looks after it has little to go by: it says nothing once it runs, it is stopped by force, and a renewed certificate needs a restart.
 This plan adds a clean stop, counters, new certificates without a restart, and a guide.
 
-Status: proposed. D1 to D10 are open.
+Status: D1 to D10 accepted as recommended on 24 December 2026. What is built is under "Progress".
 
 ## Today
 
@@ -86,3 +86,7 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
 - A log of every request (D5), a page or graphs for the counters (D3), numbers per site.
 - Reading `rattle.conf` again without a restart (D7).
 - Obtaining certificates: certbot or lego does that.
+
+## Progress
+
+- Phase 1, the clean stop: started 24 December 2026.
