@@ -27,7 +27,7 @@ The claims in plain words and the lists of assumptions are written by people: th
 | [HTTP/2 flow control](#http2-flow-control) | `window-respected`, `window-debited` | A1 A2 A3 |
 | [Header compression (HPACK)](#header-compression-hpack) | `hpack-encode-roundtrip`, `hpack-bounded`, `huffman-roundtrip` | A1 A2 A3 |
 | [Closing an HTTP/2 connection](#closing-an-http2-connection) | `h2-goaway-then-notify` | A1 A2 A3 A4 |
-| [One client cannot take every place](#one-client-cannot-take-every-place) | `fair`, `peer-kernel`, `oldest-returns` | A1 A2 A3 A4 A6 |
+| [One client cannot take every place](#one-client-cannot-take-every-place) | `fair`, `peer-kernel`, `table-oldest-returns` | A1 A2 A3 A4 A6 |
 | [Deadlines](#deadlines) | `main-swept-requires` | A1 A2 A3 A4 |
 | [The TLS handshake and records](#the-tls-handshake-and-records) | `flight-8448`, `gcm-4-forged` | A1 A2 A3 A5 A6 |
 | [The cryptographic functions](#the-cryptographic-functions) | `spec-abc`, `hkdf-5869-1-okm`, `aes-fips-b`, `chacha20-8439`, `poly1305-8439`, `x25519-1`, `ecdsa-6979-sample` | A1 A2 A3 A5 |
@@ -1237,10 +1237,10 @@ pub peer-kernel : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {b0 : List
 
 </details>
 
-**Theorem** `oldest-returns` in [tlsweb/proofs/Admit.antt](../tlsweb/proofs/Admit.antt)
+**Theorem** `table-oldest-returns` in [tlsweb/proofs/Admit.antt](../tlsweb/proofs/Admit.antt)
 
 ```text
-pub oldest-returns {𝓁} : needs.oldest-returns-goal {𝓁}
+pub table-oldest-returns {𝓁} : needs.table-oldest-returns-goal {𝓁}
 ```
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
