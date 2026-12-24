@@ -13,6 +13,9 @@ pub from RattleGenerated.Prelude use List, ℕ, Bool, eqb, pos, ⊤
 from RattleGenerated.Prelude use true, false, length, ltb, leb, drop, cond, not, Option, Some, None, [], ◌∷◌, ◌++◌, ◌≡◌, ◌≢◌, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌,
     ◌⊎◌, ◌&&◌, ◌||◌
 from RattleIntegers.Integer use negsuc, ℤ
+from RattleGenerated.Prelude use Ok
+from Rattle.std.specs.System.Signals use IsSubscribing, Subscribes
+from Rattle.std.types use signal-Signal as Signal
 from text.TextBytes use bytes
 pub from native.List use get_or, set, replicate
 pub from std.List use map
@@ -395,51 +398,108 @@ Accepted s fd a now = (it : AcceptCall s a now) × (it.call.result ≡ pos fd) �
 abbrev pub next : ℕ → ℕ
 next n = cond (ltb n 18446744073709551615) (n + 1) n
 
+-- ---- A clean stop (RUNNING-PLAN.md D1, D8) ----
+
+-- TERM and INT stay pending until the loop reads them from a descriptor.
+abbrev pub stops : List Signal
+stops = [ Signal.Terminate, Signal.Interrupt ]
+
+abbrev pub Blocked : List Exchange → List Exchange → Type 0
+Blocked b now = (r : ℕ) × Subscribes stops b now (Ok r)
+
+-- The same two signals (15 and 2) as a set, at a descriptor of our own that never makes a read wait (SFD_NONBLOCK).
+abbrev pub Awaited : List Exchange → List Exchange → Type 0
+Awaited prev now = Appends (syscall "signalfd4" [ 4294967295,1,8,526336 ] [ [ 2,64,0,0,0,0,0,0 ] ]) prev now
+
+abbrev pub Signed : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Signed ep q b now = (mid mid2 : List Exchange) × (ev : List ℕ) × Blocked b mid × (at : Awaited mid mid2) × (at.call.result ≡ pos q)
+  × (it : Appends (syscall "epoll_ctl_add" [ ep,1,q,1 ] [ ev ]) mid2 now) × (it.call.result ≡ pos 0)
+
+abbrev pub Signing : ℕ → List Exchange → List Exchange → Type 0
+Signing ep b now = IsSubscribing stops b now
+  ⊎ ((mid : List Exchange) × Blocked b mid × Awaited mid now)
+  ⊎ ((q : ℕ) × (mid mid2 : List Exchange) × (ev : List ℕ) × Blocked b mid × (at : Awaited mid mid2) × (at.call.result ≡ pos q)
+    × Appends (syscall "epoll_ctl_add" [ ep,1,q,1 ] [ ev ]) mid2 now)
+
+abbrev pub Told : ℕ → List Exchange → List Exchange → Type 0
+Told q prev now = Reads q 128 prev now
+
+-- The listening socket is closed.
+abbrev pub Barred : ℕ → List Exchange → List Exchange → Type 0
+Barred s prev now = Appends (syscall "close" [ s ] []) prev now
+
+-- The door: the listening socket while it is open, then none; and the descriptor of the signals.
+abbrev pub Door : Type 0
+Door = Option ℕ × ℕ
+
 -- One step of the loop, from the table w, the last reading t of the clock and the number n of the next connection.
-pub data Step (c : Pn) (d s ep : ℕ) : List Live → ℕ → ℕ → List Exchange → List Live → ℕ → ℕ → List Exchange → Type 0 where
+pub data Step (c : Pn) (d : ℕ) (g : Door) (ep : ℕ) : List Live → ℕ → ℕ → List Exchange → List Live → ℕ → ℕ → List Exchange → Type 0 where
   waited : (w : List Live) (t n : ℕ) (a now : List Exchange)
-    → Appends (syscall "epoll_wait" [ ep,64,1000 ] []) a now → Step c d s ep w t n a w t n now
+    → Appends (syscall "epoll_wait" [ ep,64,1000 ] []) a now → Step c d g ep w t n a w t n now
   clocked : (w : List Live) (t n t2 : ℕ) (a now : List Exchange)
-    → Ticked 1 a now t2 → Step c d s ep w t n a w t2 n now
-  tried : (w : List Live) (t n : ℕ) (a now : List Exchange)
-    → AcceptCall s a now → Step c d s ep w t n a w t n now
+    → Ticked 1 a now t2 → Step c d g ep w t n a w t2 n now
+  -- The stop was asked for (TERM or INT).
+  told : (w : List Live) (t n : ℕ) (a now : List Exchange)
+    → Told g.1 a now → Step c d g ep w t n a w t n now
+  -- Only an open door lets anyone in.
+  tried : {s : ℕ} (w : List Live) (t n : ℕ) (a now : List Exchange)
+    → g.0 ≡ Some s → AcceptCall s a now → Step c d g ep w t n a w t n now
   -- A new connection takes a free place, with 10 s for its head. Its descriptor is in no other.
-  joined : (w : List Live) (t n i fd : ℕ) (a mid now : List Exchange) (ev : List ℕ)
-    → get_or w i free ≡ free → i < length w → Unheld fd w → Accepted s fd a mid
+  joined : {s : ℕ} (w : List Live) (t n i fd : ℕ) (a mid now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ free → i < length w → Unheld fd w → g.0 ≡ Some s → Accepted s fd a mid
     → (it : Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now) → it.call.result ≡ pos 0
-    → Step c d s ep w t n a (set w i (live fd (later t 10) n (head [] false))) t (next n) now
+    → Step c d g ep w t n a (set w i (live fd (later t 10) n (head [] false))) t (next n) now
   -- Or epoll refused it.
-  ejected : (w : List Live) (t n fd : ℕ) (a mid tried now : List Exchange) (ev : List ℕ)
-    → Unheld fd w → Accepted s fd a mid → Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid tried → Close fd tried now
-    → Step c d s ep w t n a w t n now
+  ejected : {s : ℕ} (w : List Live) (t n fd : ℕ) (a mid tried now : List Exchange) (ev : List ℕ)
+    → Unheld fd w → g.0 ≡ Some s → Accepted s fd a mid → Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid tried → Close fd tried now
+    → Step c d g ep w t n a w t n now
   moved : (w : List Live) (t n i fd u b u2 : ℕ) (p p2 : Phase) (a now : List Exchange)
     → get_or w i free ≡ live fd u b p → Moves c d t fd a u p now u2 p2
-    → Step c d s ep w t n a (set w i (live fd u2 b p2)) t n now
+    → Step c d g ep w t n a (set w i (live fd u2 b p2)) t n now
   watched : (w : List Live) (t n fd : ℕ) (a now : List Exchange) (ev : List ℕ)
-    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) a now → Step c d s ep w t n a w t n now
+    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) a now → Step c d g ep w t n a w t n now
   -- A connection that is over is closed.
   closed : (w : List Live) (t n i fd u b : ℕ) (p : Phase) (a mid now : List Exchange)
     → get_or w i free ≡ live fd u b p → Over t fd a u p mid → Close fd mid now
-    → Step c d s ep w t n a (set w i free) t n now
+    → Step c d g ep w t n a (set w i free) t n now
   -- Every place is taken, or the system has no descriptor left: the oldest makes room.
   evicted : (w : List Live) (t n i fd u b : ℕ) (p : Phase) (a now : List Exchange)
     → get_or w i free ≡ live fd u b p → Oldest b w → Close fd a now
-    → Step c d s ep w t n a (set w i free) t n now
+    → Step c d g ep w t n a (set w i free) t n now
 
-pub data Run (c : Pn) (d s ep : ℕ) (w0 : List Live) (t0 n0 : ℕ) (a : List Exchange) : List Live → ℕ → ℕ → List Exchange → Type 0 where
-  origin : Run c d s ep w0 t0 n0 a w0 t0 n0 a
+pub data Run (c : Pn) (d : ℕ) (g : Door) (ep : ℕ) (w0 : List Live) (t0 n0 : ℕ) (a : List Exchange) : List Live → ℕ → ℕ → List Exchange → Type 0 where
+  origin : Run c d g ep w0 t0 n0 a w0 t0 n0 a
   onward : (w : List Live) (t n : ℕ) (b : List Exchange) (w2 : List Live) (t2 n2 : ℕ) (now : List Exchange)
-    → Run c d s ep w0 t0 n0 a w t n b → Step c d s ep w t n b w2 t2 n2 now → Run c d s ep w0 t0 n0 a w2 t2 n2 now
+    → Run c d g ep w0 t0 n0 a w t n b → Step c d g ep w t n b w2 t2 n2 now → Run c d g ep w0 t0 n0 a w2 t2 n2 now
 
 -- Inside a step of several calls.
-abbrev pub Partway : Pn → ℕ → ℕ → ℕ → List Live → ℕ → List Exchange → List Exchange → Type 0
-Partway c d s ep w t a now =
+abbrev pub Partway : Pn → ℕ → Door → ℕ → List Live → ℕ → List Exchange → List Exchange → Type 0
+Partway c d g ep w t a now =
   (now ≡ a)
   ⊎ ((i fd u b : ℕ) × (p : Phase) × (get_or w i free ≡ live fd u b p) × Turning c d t fd a u p now)
-  ⊎ ((fd : ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × Accepted s fd a mid × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
+  ⊎ ((s fd : ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (g.0 ≡ Some s) × Accepted s fd a mid × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
 
-abbrev pub Within : Pn → ℕ → ℕ → ℕ → List Live → ℕ → ℕ → List Exchange → List Exchange → Type 0
-Within c d s ep w t n a now = (w1 : List Live) × (t1 n1 : ℕ) × (b : List Exchange) × Run c d s ep w t n a w1 t1 n1 b × Partway c d s ep w1 t1 b now
+abbrev pub Within : Pn → ℕ → Door → ℕ → List Live → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Within c d g ep w t n a now = (w1 : List Live) × (t1 n1 : ℕ) × (b : List Exchange) × Run c d g ep w t n a w1 t1 n1 b × Partway c d g ep w1 t1 b now
+
+-- The end of a round: the door stays as it is, or it is shut and the table stays as it is.
+abbrev pub Passed : Pn → ℕ → ℕ → Door → List Live → ℕ → ℕ → List Exchange → Door → List Exchange → Type 0
+Passed c d ep g w t n a g2 now =
+  ((g2 ≡ g) × Run c d g ep w t n a w t n now)
+  ⊎ ((s : ℕ) × (b : List Exchange) × (g.0 ≡ Some s) × (g2 ≡ (None, g.1)) × Run c d g ep w t n a w t n b × Barred s b now)
+
+abbrev pub Passing : Pn → ℕ → ℕ → Door → List Live → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Passing c d ep g w t n a now = Within c d g ep w t n a now ⊎ ((g2 : Door) × Passed c d ep g w t n a g2 now)
+
+-- The whole loop so far, from an empty table of m places: behind the open door, and then behind the shut one.
+abbrev pub Held : Pn → ℕ → ℕ → ℕ → ℕ → ℕ → List Exchange → Door → List Live → ℕ → ℕ → List Exchange → Type 0
+Held c d s q ep m a g w t n now =
+  ((g ≡ (Some s, q)) × Run c d g ep (replicate m free) 0 0 a w t n now)
+  ⊎ ((g ≡ (None, q)) × (w1 : List Live) × (t1 n1 : ℕ) × (b b2 : List Exchange)
+    × Run c d (Some s, q) ep (replicate m free) 0 0 a w1 t1 n1 b × Barred s b b2 × Run c d g ep w1 t1 n1 b2 w t n now)
+
+abbrev pub Serving : Pn → ℕ → ℕ → ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Serving c d s q ep m a now = (g : Door) × (w : List Live) × (t n : ℕ) × (b : List Exchange) × Held c d s q ep m a g w t n b × Partway c d g ep w t b now
 
 -- A predicate on every prefix ending at a modeled system call of the program.
 abbrev pub Legal : List Exchange → Type 0
@@ -449,7 +509,8 @@ Legal now =
     × (Limit b now
       ⊎ ((n : ℕ) × (b2 : List Exchange) × Roomed c.2 b b2 n
         × (Starting c.4 c.1 b2 now
-          ⊎ ((s ep : ℕ) × (b3 : List Exchange) × Polling c.4 c.1 s ep b2 b3 × Within c.0 c.3 s ep (replicate n free) 0 0 b3 now)))))
+          ⊎ ((s ep : ℕ) × (b3 : List Exchange) × Polling c.4 c.1 s ep b2 b3
+            × (Signing ep b3 now ⊎ ((q : ℕ) × (b4 : List Exchange) × Signed ep q b3 b4 × Serving c.0 c.3 s q ep n b4 now)))))))
 
 -- ---- What the program holds of a connection ----
 

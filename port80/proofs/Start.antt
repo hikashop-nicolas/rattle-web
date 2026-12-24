@@ -3,7 +3,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Start ⦃this_target : ThisTarget⦄ where
 use Rattle.port80.crate.needs as needs
 pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
-from RattleGenerated.Prelude use List, ℕ, Bool, [], ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌∷◌, inl, inr, refl, Some, None, pos, true, false, length, eqb
+from RattleGenerated.Prelude use List, ℕ, Bool, [], ◌++◌, ◌+◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌∷◌, inl, inr, refl, Some, None, pos, true, false, length, eqb
 from RattleIntegers.Integer use ℤ, ◌≤ℤ◌
 from native.List use replicate, length-replicate
 from std.List use map
@@ -12,9 +12,9 @@ from RattleStatements.Proofs.OwnCalls use own_steps
 from Rattle.std.specs.System.Io use Exchange, Reads, bytes_read
 from Rattle.port80.contracts use Conn-Value
 from Rattle.port80.crate.invariants use cm, Cool, Due
-from Rattle.port80.specs use Slurp, begun, got, Opened, Slurped, conf_path, conf, pconf, rcheck, conf_msg, p_msg, Fair, FolderOpen, Appends, syscall, Bind, addr, addr6, Opted, Reused, Prompt, Binding, Bound, Listening, Created, Run, origin, waited, clocked, watched, Within, free
+from Rattle.port80.specs use Slurp, begun, got, Opened, Slurped, conf_path, conf, pconf, rcheck, conf_msg, p_msg, Fair, FolderOpen, Appends, syscall, Bind, addr, addr6, Opted, Reused, Prompt, Binding, Bound, Listening, Created, Held, Run, Door, Pn, Live, later, told, origin, waited, clocked, watched, Within, free
 from Rattle.port80.crate.proofs.Base use positive, nonneg, atleast3, got-bytes, resize, filled-buf, every-of
-from Rattle.port80.crate.proofs.Table use run-one, run-trans, within-step, within-trans
+from Rattle.port80.crate.proofs.Table use run-one, within-step, held-run, held-passed, held-within, held-passing
 
 -- ---- The file ----
 
@@ -265,101 +265,222 @@ open_port-returns k =
     let (ait, ag) = k.epoll_ctl_add.ensures.io in
     record { plain = tt; io = λ _. (_, _, CR, ait, sym ag.0 ∙ k.if-epoll_ctl_add-ne0.is) }
 
+-- ---- The signals and the door ----
+
+pub signals-signalfd4-made-always {𝓁} : needs.signals-signalfd4-made-always-goal {𝓁}
+signals-signalfd4-made-always k = own_steps λ _ e. inr (inl (_, (_, (rw (k.in-Ok.is) at k.new.ensures).io), e))
+
+pub signals-epoll_ctl_add-always {𝓁} : needs.signals-epoll_ctl_add-always-goal {𝓁}
+signals-epoll_ctl_add-always k =
+    let (at, g) = k.signalfd4-made.ensures.io in
+    own_steps λ _ e. inr (inr (_, _, _, _, (_, (rw (k.in-Ok.is) at k.new.ensures).io), at, sym g.0 ∙ (atleast3 _ k.if-made-lt3.is).0 ∙ ap pos (sym k.q.is), e))
+
+pub signals-returns {𝓁} : needs.signals-returns-goal {𝓁}
+signals-returns k =
+    let (at, h) = k.signalfd4-made.ensures.io in
+    let (it, g) = k.epoll_ctl_add.ensures.io in
+    record { plain = tt; io = (_, _, _, (_, (rw (k.in-Ok.is) at k.new.ensures).io), at, sym h.0 ∙ (atleast3 _ k.if-made-lt3.is).0 ∙ ap pos (sym k.q.is),
+      it, sym g.0 ∙ k.if-epoll_ctl_add-ne0.is) }
+
+later-low : (t k : ℕ) → later t k ≤ t + k
+later-low t k = grind
+
+-- One read of the signal, then perhaps one close of the listening socket; the table takes no part.
+told-run : {c : Pn} {d ep : ℕ} {g : Door} {w : List Live} {t n : ℕ} {a now : List Exchange} → (now ≡ a) ⊎ Reads g.1 128 a now → Run c d g ep w t n a w t n now
+told-run (inl e) = rw (e) origin
+told-run (inr x) = run-one (told _ _ _ _ _ x)
+
+pub leave-read-always {𝓁} : needs.leave-read-always-goal {𝓁}
+unfolding replicate
+leave-read-always k = own_steps λ _ e c d ep w n. inl (within-step (told _ _ _ _ _ e))
+
+pub leave-close-always {𝓁} : needs.leave-close-always-goal {𝓁}
+unfolding replicate
+leave-close-always k =
+    let T : (k.if-told.io ≡ k.io.old) ⊎ Reads k.args.door.1 128 k.io.old k.if-told.io = elim k.if-told.branch [
+        inl b ↦ rw (b.io-is) (inr b.read.ensures.io.0)
+      | inr b ↦ inl b.io-is ] in
+    own_steps λ _ e c d ep w n. inr (_, inr (_, _, k.in-Some.is, refl, told-run T, e))
+
+pub leave-returns-in-Some {𝓁} : needs.leave-returns-in-Some-goal {𝓁}
+unfolding replicate
+leave-returns-in-Some k =
+    let T : (k.if-told.io ≡ k.io.old) ⊎ Reads k.args.door.1 128 k.io.old k.if-told.io = elim k.if-told.branch [
+        inl b ↦ rw (b.io-is) (inr b.read.ensures.io.0)
+      | inr b ↦ inl b.io-is ] in
+    record { plain = record { 
+        ends = λ s z. elim k.if-told.branch [
+            inl b ↦ elim b.if-bye-eq0.branch [
+                inl c ↦ rw (k.end-bye, b.bye-is, c.bye-is, c.later-bye.ensures.value) (later-low k.args.t 5)
+              | inr c ↦ absurd (c.if-bye-eq0.is z) ]
+          | inr b ↦ absurd (grind (s, b.if-told.is)) ];
+        kept = λ n. elim k.if-told.branch [
+            inl b ↦ elim b.if-bye-eq0.branch [
+                inl c ↦ absurd (n c.if-bye-eq0.is)
+              | inr c ↦ k.end-bye ∙ b.bye-is ∙ c.bye-is ]
+          | inr b ↦ k.end-bye ∙ b.bye-is ] }; io = λ c d ep w n. inr (_, _, k.in-Some.is, refl, told-run T, k.close.ensures.io.0) }
+
+pub leave-returns {𝓁} : needs.leave-returns-goal {𝓁}
+unfolding replicate
+leave-returns k =
+    let T : (k.if-told.io ≡ k.io.old) ⊎ Reads k.args.door.1 128 k.io.old k.if-told.io = elim k.if-told.branch [
+        inl b ↦ rw (b.io-is) (inr b.read.ensures.io.0)
+      | inr b ↦ inl b.io-is ] in
+    record { plain = record { 
+        ends = λ s z. elim k.if-told.branch [
+            inl b ↦ elim b.if-bye-eq0.branch [
+                inl c ↦ rw (k.end-bye, b.bye-is, c.bye-is, c.later-bye.ensures.value) (later-low k.args.t 5)
+              | inr c ↦ absurd (c.if-bye-eq0.is z) ]
+          | inr b ↦ absurd (grind (s, b.if-told.is)) ];
+        kept = λ n. elim k.if-told.branch [
+            inl b ↦ elim b.if-bye-eq0.branch [
+                inl c ↦ absurd (n c.if-bye-eq0.is)
+              | inr c ↦ k.end-bye ∙ b.bye-is ∙ c.bye-is ]
+          | inr b ↦ k.end-bye ∙ b.bye-is ] }; io = λ c d ep w n. inl (refl, told-run T) }
+
 -- ---- The loop ----
 
-pub serve-loop-events-init {𝓁} : needs.serve-loop-events-init-goal {𝓁}
-serve-loop-events-init k = let T = k.table-conns.ensures.value in (rw (T.0) origin, T.1, every-of _ (λ i v g u. absurd (grind (u))))
+pub serve-loop-bye-init {𝓁} : needs.serve-loop-bye-init-goal {𝓁}
+serve-loop-bye-init k = let T = k.table-conns.ensures.value in (inl (refl, rw (T.0) origin), T.1, every-of _ (λ i v g u. absurd (grind (u))))
 
 pub serve-epoll_wait-got-always {𝓁} : needs.serve-epoll_wait-got-always-goal {𝓁}
-serve-epoll_wait-got-always k = own_steps λ _ e. within-trans k.loop-events.invariant.0 (within-step (waited _ _ _ _ _ e))
+serve-epoll_wait-got-always k = own_steps λ _ e. held-within k.loop-bye.invariant.0 (within-step (waited _ _ _ _ _ e))
 
 pub serve-tick-t-always {𝓁} : needs.serve-tick-t-always-goal {𝓁}
 serve-tick-t-always k = own_steps λ _ e.
-    within-trans (run-trans k.loop-events.invariant.0 (run-one (waited _ _ _ _ _ k.epoll_wait-got.ensures.io.0))) (within-step (clocked _ _ _ _ _ _ (e, refl)))
+    held-within (held-run k.loop-bye.invariant.0 (run-one (waited _ _ _ _ _ k.epoll_wait-got.ensures.io.0))) (within-step (clocked _ _ _ _ _ _ (e, refl)))
 
 pub serve-loop-j-init {𝓁} : needs.serve-loop-j-init-goal {𝓁}
 serve-loop-j-init k =
-    let I = k.loop-events.invariant in
-    (run-trans (run-trans I.0 (run-one (waited _ _ _ _ _ k.epoll_wait-got.ensures.io.0))) (run-one (clocked _ _ _ _ _ _ k.tick-t.ensures.io)),
+    let I = k.loop-bye.invariant in
+    (held-run (held-run I.0 (run-one (waited _ _ _ _ _ k.epoll_wait-got.ensures.io.0))) (run-one (clocked _ _ _ _ _ _ k.tick-t.ensures.io)),
       I.1, λ e. rw (e) I.2)
 
 pub serve-touch-always {𝓁} : needs.serve-touch-always-goal {𝓁}
-serve-touch-always k = own_steps λ _ e. within-trans k.loop-j.invariant.0 (e k.args.server k.loop-events.count)
+serve-touch-always k = own_steps λ _ e. held-within k.loop-j.invariant.0 (e k.loop-bye.door k.loop-bye.count)
 
 pub serve-loop-j-preserved {𝓁} : needs.serve-loop-j-preserved-goal {𝓁}
 serve-loop-j-preserved k =
     let I = k.loop-j.invariant in
     let E = k.touch.ensures in
-    (run-trans I.0 (E.io k.args.server k.loop-events.count), E.plain.value.0, λ e. E.plain.due (I.2 e))
+    (held-run I.0 (E.io k.loop-bye.door k.loop-bye.count), E.plain.value.0, λ e. E.plain.due (I.2 e))
+
+pub serve-admit-k-requires {𝓁} : needs.serve-admit-k-requires-goal {𝓁}
+serve-admit-k-requires k = record { plain = record { unnamed-1 = k.loop-j.invariant.1; held = k.in-Some.is }; io = tt }
 
 pub serve-admit-k-always {𝓁} : needs.serve-admit-k-always-goal {𝓁}
-serve-admit-k-always k = own_steps λ _ e. within-trans k.loop-j.invariant.0 (e k.args.c.now k.args.d)
+serve-admit-k-always k = own_steps λ _ e. held-within k.loop-j.invariant.0 (e k.args.c.now k.args.d)
 
 pub serve-epoll_ctl_mod-always {𝓁} : needs.serve-epoll_ctl_mod-always-goal {𝓁}
 serve-epoll_ctl_mod-always k = own_steps λ _ e.
-    within-trans (run-trans k.loop-j.invariant.0 (k.admit-k.ensures.io k.args.c.now k.args.d)) (within-step (watched _ _ _ _ _ _ _ e))
+    held-within (held-run k.loop-j.invariant.0 (k.admit-k.ensures.io k.args.c.now k.args.d)) (within-step (watched _ _ _ _ _ _ _ e))
 
 -- F: the table after a new connection, whether or not accepting pauses.
 pub serve-sweep-always {𝓁} : needs.serve-sweep-always-goal {𝓁}
 serve-sweep-always k =
     let I = k.loop-j.invariant in
-    let F : Run k.args.c.now k.args.d k.args.server k.args.ep (replicate k.args.n free) 0 0 k.io.old (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
-        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-events.last) → Due k.if-fresh.conns k.tick-t.result) =
+    let F : Held k.args.c.now k.args.d k.args.server k.args.q k.args.ep k.args.n k.io.old k.loop-bye.door (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
+        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-bye.last) → Due k.if-fresh.conns k.tick-t.result) =
       elim k.if-fresh.branch [
-          inl b ↦
-            let E = b.admit-k.ensures in
-            let R = run-trans I.0 (E.io k.args.c.now k.args.d) in
-            rw (b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
-                inl p ↦ rw (p.io-is) (run-trans R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
-              | inr p ↦ rw (p.io-is) R
-              ], E.plain.value.0, λ e. E.plain.due (I.2 e))
+          inl z ↦ elim z.after-match-door.branch [
+              inr y ↦ rw (z.conns-is, z.count-is, z.io-is, y.conns-is, y.count-is, y.io-is) I
+            | inl b ↦
+              let E = b.admit-k.ensures in
+              let R = held-run I.0 (E.io k.args.c.now k.args.d) in
+              rw (z.conns-is, z.count-is, z.io-is, b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
+                  inl p ↦ rw (p.io-is) (held-run R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
+                | inr p ↦ rw (p.io-is) R
+                ], E.plain.value.0, λ e. E.plain.due (I.2 e)) ]
         | inr b ↦ rw (b.conns-is, b.count-is, b.io-is) I
         ] in
-    own_steps λ _ e. within-trans F.0 (e k.args.c.now k.args.d k.args.server k.args.ep k.if-fresh.count)
+    own_steps λ _ e. held-within F.0 (e k.args.c.now k.args.d k.loop-bye.door k.args.ep k.if-fresh.count)
 
-pub serve-epoll_ctl_mod-then-paused-always {𝓁} : needs.serve-epoll_ctl_mod-then-paused-always-goal {𝓁}
-serve-epoll_ctl_mod-then-paused-always k =
+pub serve-epoll_ctl_mod-in-Some-always {𝓁} : needs.serve-epoll_ctl_mod-in-Some-always-goal {𝓁}
+serve-epoll_ctl_mod-in-Some-always k =
     let I = k.loop-j.invariant in
-    let F : Run k.args.c.now k.args.d k.args.server k.args.ep (replicate k.args.n free) 0 0 k.io.old (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
-        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-events.last) → Due k.if-fresh.conns k.tick-t.result) =
+    let F : Held k.args.c.now k.args.d k.args.server k.args.q k.args.ep k.args.n k.io.old k.loop-bye.door (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
+        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-bye.last) → Due k.if-fresh.conns k.tick-t.result) =
       elim k.if-fresh.branch [
-          inl b ↦
-            let E = b.admit-k.ensures in
-            let R = run-trans I.0 (E.io k.args.c.now k.args.d) in
-            rw (b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
-                inl p ↦ rw (p.io-is) (run-trans R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
-              | inr p ↦ rw (p.io-is) R
-              ], E.plain.value.0, λ e. E.plain.due (I.2 e))
+          inl z ↦ elim z.after-match-door.branch [
+              inr y ↦ rw (z.conns-is, z.count-is, z.io-is, y.conns-is, y.count-is, y.io-is) I
+            | inl b ↦
+              let E = b.admit-k.ensures in
+              let R = held-run I.0 (E.io k.args.c.now k.args.d) in
+              rw (z.conns-is, z.count-is, z.io-is, b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
+                  inl p ↦ rw (p.io-is) (held-run R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
+                | inr p ↦ rw (p.io-is) R
+                ], E.plain.value.0, λ e. E.plain.due (I.2 e)) ]
         | inr b ↦ rw (b.conns-is, b.count-is, b.io-is) I
         ] in
-    let S = k.sweep.ensures.io k.args.c.now k.args.d k.args.server k.args.ep k.if-fresh.count in
-    own_steps λ _ e. within-trans (run-trans F.0 S) (within-step (watched _ _ _ _ _ _ _ e))
+    let S = k.sweep.ensures.io k.args.c.now k.args.d k.loop-bye.door k.args.ep k.if-fresh.count in
+    own_steps λ _ e. held-within (held-run F.0 S) (within-step (watched _ _ _ _ _ _ _ e))
 
-pub serve-loop-events-preserved {𝓁} : needs.serve-loop-events-preserved-goal {𝓁}
-serve-loop-events-preserved k =
+-- G: the table after the sweep.
+pub serve-leave-door-always {𝓁} : needs.serve-leave-door-always-goal {𝓁}
+serve-leave-door-always k =
     let I = k.loop-j.invariant in
-    let F : Run k.args.c.now k.args.d k.args.server k.args.ep (replicate k.args.n free) 0 0 k.io.old (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
-        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-events.last) → Due k.if-fresh.conns k.tick-t.result) =
+    let F : Held k.args.c.now k.args.d k.args.server k.args.q k.args.ep k.args.n k.io.old k.loop-bye.door (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
+        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-bye.last) → Due k.if-fresh.conns k.tick-t.result) =
       elim k.if-fresh.branch [
-          inl b ↦
-            let E = b.admit-k.ensures in
-            let R = run-trans I.0 (E.io k.args.c.now k.args.d) in
-            rw (b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
-                inl p ↦ rw (p.io-is) (run-trans R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
-              | inr p ↦ rw (p.io-is) R
-              ], E.plain.value.0, λ e. E.plain.due (I.2 e))
+          inl z ↦ elim z.after-match-door.branch [
+              inr y ↦ rw (z.conns-is, z.count-is, z.io-is, y.conns-is, y.count-is, y.io-is) I
+            | inl b ↦
+              let E = b.admit-k.ensures in
+              let R = held-run I.0 (E.io k.args.c.now k.args.d) in
+              rw (z.conns-is, z.count-is, z.io-is, b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
+                  inl p ↦ rw (p.io-is) (held-run R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
+                | inr p ↦ rw (p.io-is) R
+                ], E.plain.value.0, λ e. E.plain.due (I.2 e)) ]
         | inr b ↦ rw (b.conns-is, b.count-is, b.io-is) I
         ] in
-    elim k.if-t-last.branch [
+    let G : Held k.args.c.now k.args.d k.args.server k.args.q k.args.ep k.args.n k.io.old k.loop-bye.door (map cm k.if-t-last.conns) k.tick-t.result k.if-fresh.count k.if-t-last.io
+        × Cool k.if-t-last.conns × Due k.if-t-last.conns k.tick-t.result × (k.if-t-last.last ≡ k.tick-t.result) =
+      elim k.if-t-last.branch [
         inl b ↦
           let S = b.sweep.ensures in
-          let R = run-trans F.0 (S.io k.args.c.now k.args.d k.args.server k.args.ep k.if-fresh.count) in
+          let R = held-run F.0 (S.io k.args.c.now k.args.d k.loop-bye.door k.args.ep k.if-fresh.count) in
           rw (b.conns-is, b.last-is, b.io-is) (elim b.if-paused.branch [
-              inl p ↦ rw (p.io-is) (run-trans R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod-then-paused.ensures.io.0)))
+              inl p ↦ rw (p.io-is) (elim p.after-match-door-then-paused.branch [
+                  inr y ↦ rw (y.io-is) R
+                | inl y ↦ rw (y.io-is) (held-run R (run-one (watched _ _ _ _ _ _ _ y.epoll_ctl_mod-in-Some.ensures.io.0))) ])
             | inr p ↦ rw (p.io-is) R
-            ], S.plain.value.0, S.plain.due)
-      | inr b ↦ rw (b.conns-is, b.last-is, b.io-is, sym b.if-t-last.is) (F.0, F.1, F.2 b.if-t-last.is)
-      ]
+            ], S.plain.value.0, S.plain.due, refl)
+      | inr b ↦ rw (b.conns-is, b.last-is, b.io-is) (F.0, F.1, F.2 b.if-t-last.is, sym b.if-t-last.is)
+      ] in
+    own_steps λ _ e. held-passing G.0 (e k.args.c.now k.args.d k.args.ep (map cm k.if-t-last.conns) k.if-fresh.count)
+
+pub serve-loop-bye-preserved {𝓁} : needs.serve-loop-bye-preserved-goal {𝓁}
+serve-loop-bye-preserved k =
+    let I = k.loop-j.invariant in
+    let F : Held k.args.c.now k.args.d k.args.server k.args.q k.args.ep k.args.n k.io.old k.loop-bye.door (map cm k.if-fresh.conns) k.tick-t.result k.if-fresh.count k.if-fresh.io
+        × Cool k.if-fresh.conns × ((k.tick-t.result ≡ k.loop-bye.last) → Due k.if-fresh.conns k.tick-t.result) =
+      elim k.if-fresh.branch [
+          inl z ↦ elim z.after-match-door.branch [
+              inr y ↦ rw (z.conns-is, z.count-is, z.io-is, y.conns-is, y.count-is, y.io-is) I
+            | inl b ↦
+              let E = b.admit-k.ensures in
+              let R = held-run I.0 (E.io k.args.c.now k.args.d) in
+              rw (z.conns-is, z.count-is, z.io-is, b.conns-is, b.count-is, b.io-is) (elim b.if-p.branch [
+                  inl p ↦ rw (p.io-is) (held-run R (run-one (watched _ _ _ _ _ _ _ p.epoll_ctl_mod.ensures.io.0)))
+                | inr p ↦ rw (p.io-is) R
+                ], E.plain.value.0, λ e. E.plain.due (I.2 e)) ]
+        | inr b ↦ rw (b.conns-is, b.count-is, b.io-is) I
+        ] in
+    let G : Held k.args.c.now k.args.d k.args.server k.args.q k.args.ep k.args.n k.io.old k.loop-bye.door (map cm k.if-t-last.conns) k.tick-t.result k.if-fresh.count k.if-t-last.io
+        × Cool k.if-t-last.conns × Due k.if-t-last.conns k.tick-t.result × (k.if-t-last.last ≡ k.tick-t.result) =
+      elim k.if-t-last.branch [
+        inl b ↦
+          let S = b.sweep.ensures in
+          let R = held-run F.0 (S.io k.args.c.now k.args.d k.loop-bye.door k.args.ep k.if-fresh.count) in
+          rw (b.conns-is, b.last-is, b.io-is) (elim b.if-paused.branch [
+              inl p ↦ rw (p.io-is) (elim p.after-match-door-then-paused.branch [
+                  inr y ↦ rw (y.io-is) R
+                | inl y ↦ rw (y.io-is) (held-run R (run-one (watched _ _ _ _ _ _ _ y.epoll_ctl_mod-in-Some.ensures.io.0))) ])
+            | inr p ↦ rw (p.io-is) R
+            ], S.plain.value.0, S.plain.due, refl)
+      | inr b ↦ rw (b.conns-is, b.last-is, b.io-is) (F.0, F.1, F.2 b.if-t-last.is, sym b.if-t-last.is)
+      ] in
+    rw (G.3) (held-passed G.0 (k.leave-door.ensures.io k.args.c.now k.args.d k.args.ep (map cm k.if-t-last.conns) k.if-fresh.count), G.1, G.2)
 
 -- ---- The program ----
 
@@ -372,4 +493,10 @@ pub main-serve-always {𝓁} : needs.main-serve-always-goal {𝓁}
 main-serve-always k =
     let C = (rw k.in-Some.is at k.configure.ensures).io in
     let P = k.open_port-p.ensures.io k.if-p-ne0.is in
-    own_steps λ _ e. inr (_, _, C, inr (_, _, k.room-n.ensures.io, inr (_, _, _, P, e)))
+    own_steps λ _ e. inr (_, _, C, inr (_, _, k.room-n.ensures.io, inr (_, _, _, P, inr (_, _, (rw k.in-Some-signals.is at k.signals.ensures).io, e))))
+
+pub main-signals-always {𝓁} : needs.main-signals-always-goal {𝓁}
+main-signals-always k =
+    let C = (rw k.in-Some.is at k.configure.ensures).io in
+    let P = k.open_port-p.ensures.io k.if-p-ne0.is in
+    own_steps λ _ e. inr (_, _, C, inr (_, _, k.room-n.ensures.io, inr (_, _, _, P, inl e)))

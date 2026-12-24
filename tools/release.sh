@@ -45,7 +45,7 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip tlsweb_turns"
 # Run by their own steps below, just as necessary.
-others="tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="stop.py tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_ipv6 tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -163,6 +163,11 @@ suite tlsweb_ipv6 tlsweb cert "$image" "--cap-add=NET_ADMIN" python3 /t/tests/tl
 # Plain HTTP (PORT80-PLAN.md): ports below 1024 refused to its user, and a small TCP send buffer.
 suite port80 port80 none "$image" "--sysctl=net.ipv4.ip_unprivileged_port_start=1024
 --sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/port80.py /rel/port80
+# The clean stop (RUNNING-PLAN.md phase 1), of both programs; --init, so that what the suite starts is not process 1.
+suite stop tlsweb cert "$image" "--init
+--sysctl=net.ipv4.ip_unprivileged_port_start=1024
+-v
+$abs/$dir/port80:/rel/port80:ro" python3 /t/tests/stop.py /rel/tlsweb /rel/port80
 # HTTP/2: curl, idle GOAWAY, tests/tlsweb_h2cases.py, nghttp, h2load and h2spec, with a small TCP
 # send buffer as tests/tlsweb_h2.sh has. A "KNOWN LIMIT" line is neither PASS nor FAIL.
 suite tlsweb_h2 tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" bash /t/tests/tlsweb_h2_run.sh /rel/tlsweb
@@ -231,7 +236,7 @@ fi
 
 # Every field must be there before the evidence counts.
 for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 port80_sha256 controls_summary \
-         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite h2_redirects" "suite h2_access" "suite h2_headers" "suite h2_gzip" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" "suite port80" "suite port80_acme" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite h2_redirects" "suite h2_access" "suite h2_headers" "suite h2_gzip" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" "suite stop" "suite port80" "suite port80_acme" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
     grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
 done
 if [[ $fail -ne 0 ]]; then

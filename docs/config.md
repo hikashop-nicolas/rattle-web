@@ -78,6 +78,11 @@ sites. A file without a `host` line serves exactly as before.
 The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
 config. Certificates are read only at start: renew them outside (certbot, lego), then restart the server.
 
+**Stopping.** `docker stop`, systemd and Ctrl-C (the signals TERM and INT) end both programs cleanly, with exit code 0. tlsweb takes no new connection from then on
+(another copy on the same port, if there is one, gets them), closes connections that wait for nothing, and lets requests in progress finish for up to 30 seconds. What is left
+then is cut, and its client sees that the reply is not whole. Docker itself waits only 10 seconds before it kills a program, so give it more: `--stop-timeout 35` with
+`docker run`, `stop_grace_period: 35s` in a compose file. `port80` stops the same way and takes 5 seconds at most. If Linux refuses the descriptor for these signals, the start stops with exit code 10.
+
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
 

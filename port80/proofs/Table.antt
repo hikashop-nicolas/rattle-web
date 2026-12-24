@@ -14,7 +14,7 @@ from Rattle.std.specs.System.Io use Exchange
 from Rattle.std.specs.System.Linux use Appends, request as syscall
 from Rattle.port80.contracts use Conn-Value
 from Rattle.port80.crate.invariants use cm, Cool, Due, Swept, Best
-from Rattle.port80.specs use Pn, Phase, head, Live, free, live, place, phase_of, Calm, Every, Unheld, Oldest, Eldest, Evicted, Run, origin, onward, Step, tried, joined, ejected, moved, watched, closed, evicted, Within, Evicting,
+from Rattle.port80.specs use Pn, Door, Held, Passed, Passing, Serving, Within, told, Phase, head, Live, free, live, place, phase_of, Calm, Every, Unheld, Oldest, Eldest, Evicted, Run, origin, onward, Step, tried, joined, ejected, moved, watched, closed, evicted, Evicting,
     AcceptCall, Accepted, Close, Moves, still, Turned, Turning, Over, later, next
 from Rattle.port80.crate.proofs.Base use atleast3, lt-or-ge, below-succ, at-map, past-map, get-set-same, get-set-other, get-some-lt, every-set, every-push, every-at, every-of
 from Rattle.port80.crate.proofs.Conn use later-le
@@ -188,33 +188,57 @@ oldest-returns k = best-done k.args.conns.now k.loop-i.i k.loop-i.best k.loop-i.
 
 -- ---- Runs ----
 
-pub run-one : {c : Pn} {d s ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange}
+pub run-one : {c : Pn} {d : ℕ} {s : Door} {ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange}
     → Step c d s ep w t n a w2 t2 n2 now → Run c d s ep w t n a w2 t2 n2 now
 run-one st = onward _ _ _ _ _ _ _ _ origin st
 
-pub run-trans : {c : Pn} {d s ep t n t1 n1 : ℕ} {w w1 : List Live} {a b : List Exchange} {w2 : List Live} {t2 n2 : ℕ} {e : List Exchange}
+pub run-trans : {c : Pn} {d : ℕ} {s : Door} {ep t n t1 n1 : ℕ} {w w1 : List Live} {a b : List Exchange} {w2 : List Live} {t2 n2 : ℕ} {e : List Exchange}
     → Run c d s ep w t n a w1 t1 n1 b → Run c d s ep w1 t1 n1 b w2 t2 n2 e → Run c d s ep w t n a w2 t2 n2 e
 run-trans r origin = r
 run-trans r (onward w3 t3 n3 x w4 t4 n4 y q st) = onward w3 t3 n3 x w4 t4 n4 y (run-trans r q) st
 
-pub run-to : {c : Pn} {d s ep t n t1 n1 : ℕ} {w w1 w2 : List Live} {a b : List Exchange} → w1 ≡ w2
+pub run-to : {c : Pn} {d : ℕ} {s : Door} {ep t n t1 n1 : ℕ} {w w1 w2 : List Live} {a b : List Exchange} → w1 ≡ w2
     → Run c d s ep w t n a w1 t1 n1 b → Run c d s ep w t n a w2 t1 n1 b
 run-to e r = rw (sym e) r
 
-pub within-trans : {c : Pn} {d s ep t n t1 n1 : ℕ} {w w1 : List Live} {a b now : List Exchange}
+pub within-trans : {c : Pn} {d : ℕ} {s : Door} {ep t n t1 n1 : ℕ} {w w1 : List Live} {a b now : List Exchange}
     → Run c d s ep w t n a w1 t1 n1 b → Within c d s ep w1 t1 n1 b now → Within c d s ep w t n a now
 within-trans r x = (x.0, x.1, x.2, x.3, run-trans r x.4, x.5)
 
-pub within-step : {c : Pn} {d s ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange}
+pub within-step : {c : Pn} {d : ℕ} {s : Door} {ep t n t2 n2 : ℕ} {w w2 : List Live} {a now : List Exchange}
     → Step c d s ep w t n a w2 t2 n2 now → Within c d s ep w t n a now
 within-step st = (_, _, _, _, run-one st, inl refl)
 
-evicted-run : {c : Pn} {d s ep t n : ℕ} {l l2 : List Conn-Value} {a now : List Exchange}
+-- The whole loop, behind an open door and then a shut one (RUNNING-PLAN.md).
+pub held-run : {c : Pn} {d s q ep m t n t2 n2 : ℕ} {a : List Exchange} {g : Door} {w w2 : List Live} {b now : List Exchange}
+    → Held c d s q ep m a g w t n b → Run c d g ep w t n b w2 t2 n2 now → Held c d s q ep m a g w2 t2 n2 now
+held-run (inl H) R = inl (H.0, run-trans H.1 R)
+held-run (inr H) R = inr (H.0, H.1, H.2, H.3, H.4, H.5, H.6, H.7, run-trans H.8 R)
+
+pub held-passed : {c : Pn} {d s q ep m t n : ℕ} {a : List Exchange} {g g2 : Door} {w : List Live} {b now : List Exchange}
+    → Held c d s q ep m a g w t n b → Passed c d ep g w t n b g2 now → Held c d s q ep m a g2 w t n now
+held-passed H (inl P) = rw (P.0) (held-run H P.1)
+held-passed {s = s} (inl H) (inr P) =
+    let T : P.0 ≡ s = grind (P.2, H.0) in
+    let Q = P.3 ∙ ap (λ g. (None, g.1)) H.0 in
+    rw (Q) (inr (refl, _, _, _, _, _, rw (H.0) at (run-trans H.1 P.4), rw (T) at P.5, origin))
+held-passed (inr H) (inr P) = absurd (grind (P.2, H.0))
+
+pub held-within : {c : Pn} {d s q ep m t n : ℕ} {a : List Exchange} {g : Door} {w : List Live} {b now : List Exchange}
+    → Held c d s q ep m a g w t n b → Within c d g ep w t n b now → Serving c d s q ep m a now
+held-within H x = (_, _, _, _, _, held-run H x.4, x.5)
+
+pub held-passing : {c : Pn} {d s q ep m t n : ℕ} {a : List Exchange} {g : Door} {w : List Live} {b now : List Exchange}
+    → Held c d s q ep m a g w t n b → Passing c d ep g w t n b now → Serving c d s q ep m a now
+held-passing H (inl x) = held-within H x
+held-passing H (inr x) = (_, _, _, _, _, held-passed H x.1, inl refl)
+
+evicted-run : {c : Pn} {d : ℕ} {s : Door} {ep t n : ℕ} {l l2 : List Conn-Value} {a now : List Exchange}
     → ((now ≡ a) × (l2 ≡ l)) ⊎ Evicted (map cm l) a (map cm l2) now → Run c d s ep (map cm l) t n a (map cm l2) t n now
 evicted-run (inl x) = rw (x.0, x.1) origin
 evicted-run (inr x) = rw (x.8) (run-one (evicted _ _ _ _ _ _ _ _ _ _ x.5 x.6 x.7))
 
-evicting-within : {c : Pn} {d s ep t n : ℕ} {w : List Live} {a now : List Exchange} → Evicting w a now → Within c d s ep w t n a now
+evicting-within : {c : Pn} {d : ℕ} {s : Door} {ep t n : ℕ} {w : List Live} {a now : List Exchange} → Evicting w a now → Within c d s ep w t n a now
 evicting-within x = within-step (evicted _ _ _ _ _ _ _ _ _ _ x.5 x.6 x.7)
 
 -- ---- A new connection ----
@@ -228,30 +252,30 @@ admit-returns-in-None k =
     rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t }; io = λ c d. evicted-run k.spare.ensures.io })
 
 pub admit-accept4_no_address-r-always {𝓁} : needs.admit-accept4_no_address-r-always-goal {𝓁}
-admit-accept4_no_address-r-always k = own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (within-step (tried _ _ _ _ _ e))
+admit-accept4_no_address-r-always k = own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (within-step (tried _ _ _ _ _ k.requires.plain.held e))
 
 pub admit-evict-e-always {𝓁} : needs.admit-evict-e-always-goal {𝓁}
 admit-evict-e-always k = own_steps λ _ e c d.
-    within-trans (run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0))) (evicting-within e)
+    within-trans (run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.requires.plain.held k.accept4_no_address-r.ensures.io.0))) (evicting-within e)
 
 pub admit-returns-then-r-eq {𝓁} : needs.admit-returns-then-r-eq-goal {𝓁}
 admit-returns-then-r-eq k =
     let P = k.spare.ensures.plain in
     let Q = k.evict-e.ensures.plain in
     record { plain = record { value = (Q.value.0, Q.value.1 ∙ P.value.1); due = λ h. Q.due k.args.t (P.due k.args.t h) };
-      io = λ c d. run-trans (run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0))) (evicted-run k.evict-e.ensures.io) }
+      io = λ c d. run-trans (run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.requires.plain.held k.accept4_no_address-r.ensures.io.0))) (evicted-run k.evict-e.ensures.io) }
 
 pub admit-returns-then-r-gt {𝓁} : needs.admit-returns-then-r-gt-goal {𝓁}
 admit-returns-then-r-gt k =
     let P = k.spare.ensures.plain in
     rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t };
-      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0)) })
+      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.requires.plain.held k.accept4_no_address-r.ensures.io.0)) })
 
 pub admit-returns-then-holds {𝓁} : needs.admit-returns-then-holds-goal {𝓁}
 admit-returns-then-holds k =
     let P = k.spare.ensures.plain in
     rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t };
-      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.accept4_no_address-r.ensures.io.0)) })
+      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (tried _ _ _ _ _ k.requires.plain.held k.accept4_no_address-r.ensures.io.0)) })
 
 accepted-of : {s fd : ℕ} {a b : List Exchange} (it : AcceptCall s a b) (r : ℤ) → r ≡ it.call.result → pos 3 ≤ℤ r → fd ≡ positive_part r → ¬ (fd ≡ s)
     → Accepted s fd a b
@@ -262,14 +286,14 @@ admit-epoll_ctl_add-always k =
     let A = k.accept4_no_address-r.ensures.io in
     let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (_, _, _, _, origin, inr (inr (_, _, _, U, AC, e)))
+    own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (_, _, _, _, origin, inr (inr (_, _, _, _, U, k.requires.plain.held, AC, e)))
 
 pub admit-close-always {𝓁} : needs.admit-close-always-goal {𝓁}
 admit-close-always k =
     let A = k.accept4_no_address-r.ensures.io in
     let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (within-step (ejected _ _ _ _ _ _ _ _ _ U AC k.epoll_ctl_add.ensures.io.0 e))
+    own_steps λ _ e c d. within-trans (evicted-run k.spare.ensures.io) (within-step (ejected _ _ _ _ _ _ _ _ _ U k.requires.plain.held AC k.epoll_ctl_add.ensures.io.0 e))
 
 pub admit-returns-then-epoll_ctl_add-ne0 {𝓁} : needs.admit-returns-then-epoll_ctl_add-ne0-goal {𝓁}
 admit-returns-then-epoll_ctl_add-ne0 k =
@@ -278,7 +302,7 @@ admit-returns-then-epoll_ctl_add-ne0 k =
     let AC = accepted-of A.0 _ A.1.0 k.if-r-lt3.is k.fd.is k.if-fd-server.is in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
     rw (k.end-conns) (record { plain = record { value = P.value; due = P.due k.args.t };
-      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (ejected _ _ _ _ _ _ _ _ _ U AC k.epoll_ctl_add.ensures.io.0 k.close.ensures.io.0)) })
+      io = λ c d. run-trans (evicted-run k.spare.ensures.io) (run-one (ejected _ _ _ _ _ _ _ _ _ U k.requires.plain.held AC k.epoll_ctl_add.ensures.io.0 k.close.ensures.io.0)) })
 
 pub admit-returns {𝓁} : needs.admit-returns-goal {𝓁}
 admit-returns k =
@@ -301,7 +325,7 @@ admit-returns k =
     let DK : K.until < k.args.t → K.tag ≡ 0 = λ h. absurd (grind (rw (NB.2) at h, later-le k.args.t 10)) in
     record { plain = record { value = (rw (C) (every-set l i K P.value.0 CK), ap length C ∙ length-set l i K ∙ P.value.1);
         due = λ h. rw (C) (every-set l i K (P.due k.args.t h) DK) };
-      io = λ c d. let J = joined _ _ _ i _ _ _ _ _ F.1 (rw (length-map l cm) F.0) U AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+      io = λ c d. let J = joined _ _ _ i _ _ _ _ _ F.1 (rw (length-map l cm) F.0) U k.requires.plain.held AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
         rw (k.next.ensures.value) (run-to W (run-trans (evicted-run k.spare.ensures.io) (run-one J))) }
 
 -- ---- An event for a place ----
@@ -333,7 +357,7 @@ touch-turn-w-always k =
     own_steps λ _ e s n. (_, _, _, _, origin, inr (inl (_, _, _, _, _, G, e)))
 
 -- The moves of the connection at i, then its close when it is over.
-ended-run : {c : Pn} {d s ep t n i fd u b : ℕ} {p : Phase} {w : List Live} {a mid : List Exchange}
+ended-run : {c : Pn} {d : ℕ} {s : Door} {ep t n i fd u b : ℕ} {p : Phase} {w : List Live} {a mid : List Exchange}
     → get_or w i free ≡ live fd u b p → i < length w
     → (E : (m : List Exchange) × (u1 : ℕ) × (p1 : Phase) × Moves c d t fd a u p m u1 p1 × Over t fd m u1 p1 mid)
     → (now : List Exchange) → Close fd mid now → Run c d s ep w t n a (set w i free) t n now
@@ -371,7 +395,7 @@ touch-returns-then-w-eq0 k =
         due = λ h. rw (C) (every-set l i K h (due-free K k.args.t Z)) };
       io = λ s n. run-to (sym (set-free l i K Z) ∙ ap (map cm) (sym C)) (ended-run G L T _ (rw (F) at k.close.ensures.io.0)) }
 
-turned-run : {c : Pn} {d s ep t n i : ℕ} {l l2 : List Conn-Value} {v v2 : Conn-Value} {a now : List Exchange}
+turned-run : {c : Pn} {d : ℕ} {s : Door} {ep t n i : ℕ} {l l2 : List Conn-Value} {v v2 : Conn-Value} {a now : List Exchange}
     → get_elem? l i ≡ Some v → ¬ (v.tag ≡ 0) → l2 ≡ set l i v2 → (v2.fd ≡ v.fd) × (v2.born ≡ v.born) × (¬ (v2.tag ≡ 0))
     → Moves c d t v.fd a v.until (phase_of v.tag v.head v.more v.out v.n) now v2.until (phase_of v2.tag v2.head v2.more v2.out v2.n)
     → Run c d s ep (map cm l) t n a (map cm l2) t n now
@@ -412,7 +436,7 @@ touch-returns k =
 pub sweep-loop-i-init {𝓁} : needs.sweep-loop-i-init-goal {𝓁}
 sweep-loop-i-init k = (λ c d s ep n. origin, k.requires.plain, refl, λ j v lt. absurd (grind (lt)))
 
-expired-run : {c : Pn} {d s ep t n i : ℕ} {l : List Conn-Value} {v : Conn-Value} {a now : List Exchange}
+expired-run : {c : Pn} {d : ℕ} {s : Door} {ep t n i : ℕ} {l : List Conn-Value} {v : Conn-Value} {a now : List Exchange}
     → get_elem? l i ≡ Some v → ¬ (v.tag ≡ 0) → v.until ≤ t → Close v.fd a now → Run c d s ep (map cm l) t n a (set (map cm l) i free) t n now
 expired-run {i = i} {l = l} {v = v} g T u cl = run-one (closed _ _ _ i _ _ _ _ _ _ _ (live-at l i v g T) (inl (refl, inl u)) cl)
 

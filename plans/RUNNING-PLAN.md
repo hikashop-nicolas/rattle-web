@@ -89,4 +89,6 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
 
 ## Progress
 
-- Phase 1, the clean stop: started 24 December 2026.
+- Phase 1, the clean stop: built 24 December 2026, in both programs. `tests/stop.py` runs it. Decided on the way: an idle connection less than 2
+  seconds old is not ended at once, because its first request may be on its way (nginx lets those finish too); port80 gets 5 seconds, not 30, because its
+  replies take milliseconds. Known limit: an HTTP/2 client that keeps opening requests is served until the 30 seconds are over, since it is not told earlier.

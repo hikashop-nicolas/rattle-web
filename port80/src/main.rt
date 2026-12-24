@@ -3,13 +3,20 @@
 #![targets("x86_64-linux")]
 
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::linux;
+use std::signal::{Signal, Signals};
 
 // The names and server_port, http_port, http_connections, the challenge folder's descriptor (0: none).
 type Set = (http::plain::Pn, usize, usize, u32, bool);
 
 // The event data of the listening socket; a connection's is its place in the table.
 const LISTENER: usize = 0xffff_ffff;
+// And that of the signals.
+const SIGNALS: usize = 0xffff_fffe;
+
+// The listening socket while the door is open, and the descriptor of the signals (specs.Door).
+type Door = (Option<u32>, u32);
 
 #[total]
 fn copy(v: &[u8]) -> Vec<u8>
@@ -510,12 +517,13 @@ fn next(n: u64) -> u64
 // One new connection, the n-th. Gives the next one's number, and whether to stop accepting for a while: the system has no
 // descriptor or memory left, and no connection could be closed for it.
 #[never_panics]
-fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, t: u64, n: u64) -> (u64, bool)
+fn admit(conns: &mut Vec<Conn>, server: u32, door: Door, ep: u32, t: u64, n: u64) -> (u64, bool)
     requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
-    always io { specs.Own (λ now. (c : specs.Pn) → (d : ℕ) → specs.Within c d server ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
+    requires held { door.0 ≡ Some server }
+    always io { specs.Own (λ now. (c : specs.Pn) → (d : ℕ) → specs.Within c d door ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
     ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
     ensures due { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
-    ensures io { (c : specs.Pn) → (d : ℕ) → specs.Run c d server ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t result.0 io.new }
+    ensures io { (c : specs.Pn) → (d : ℕ) → specs.Run c d door ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t result.0 io.new }
 {
     let i = match spare(conns) {
         None => return (n, false),
@@ -542,10 +550,10 @@ fn admit(conns: &mut Vec<Conn>, server: u32, ep: u32, t: u64, n: u64) -> (u64, b
 #[never_panics]
 fn touch(conns: &mut Vec<Conn>, i: usize, c: &http::plain::Pn, d: u32, ep: u32, t: u64)
     requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
-    always io { specs.Own (λ now. (s n : ℕ) → specs.Within c.now d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
+    always io { specs.Own (λ now. (s : specs.Door) → (n : ℕ) → specs.Within c.now d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
     ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
     ensures due { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
-    ensures io { (s n : ℕ) → specs.Run c.now d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t n io.new }
+    ensures io { (s : specs.Door) → (n : ℕ) → specs.Run c.now d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t n io.new }
 {
     if i >= conns.len() { return; }
     if conns[i].tag == 0 { return; }
@@ -564,10 +572,10 @@ fn touch(conns: &mut Vec<Conn>, i: usize, c: &http::plain::Pn, d: u32, ep: u32, 
 #[never_panics]
 fn sweep(conns: &mut Vec<Conn>, t: u64)
     requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
-    always io { specs.Own (λ now. (c : specs.Pn) → (d s ep n : ℕ) → specs.Within c d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
+    always io { specs.Own (λ now. (c : specs.Pn) → (d : ℕ) → (s : specs.Door) → (ep n : ℕ) → specs.Within c d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old now) io.log }
     ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
     ensures due { specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
-    ensures io { (c : specs.Pn) → (d s ep n : ℕ) → specs.Run c d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t n io.new }
+    ensures io { (c : specs.Pn) → (d : ℕ) → (s : specs.Door) → (ep n : ℕ) → specs.Run c d s ep (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) t n io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) t n io.new }
 {
     let mut i: usize = 0;
     while i < conns.len() {
@@ -677,34 +685,97 @@ fn open_port(six: bool, p: usize) -> (u8, u32, u32)
     (0, server, ep)
 }
 
-// Every connection, for ever, at most n at once.
+// ---- A clean stop (RUNNING-PLAN.md D1, D8) ----
+
+// The descriptor where TERM and INT arrive, watched by epoll.
 #[never_panics]
-fn serve(c: &http::plain::Pn, d: u32, server: u32, ep: u32, n: usize) -> u8
-    always io { specs.Own (specs.Within c.now d server ep (specs.replicate n specs.free) 0 0 io.old) io.log }
+fn signals(ep: u32) -> Option<u32>
+    always io { specs.Own (specs.Signing ep io.old) io.log }
+    ensures io { elim result [ Some q ↦ specs.Signed ep q io.old io.new | None ↦ Unit ] }
+{
+    // Kept open and unused: only the library may block a signal, and it does so for good.
+    let _kept = match Signals::new(&[Signal::Terminate, Signal::Interrupt]) {
+        // A bare _ would drop the whole result, which may close a descriptor.
+        Err(_error) => return None,
+        Ok(s) => ManuallyDrop::new(s),
+    };
+    // Signals 15 and 2, and a read that finds none does not wait.
+    let made = linux::signalfd4(0xffff_ffff, &[2, 64, 0, 0, 0, 0, 0, 0], 8, 0x8_0800);
+    if made < 3 || made > 0x7fff_ffff { return None; }
+    let q = made as u32;
+    if linux::epoll_ctl_add(ep, 1, q, Some(&event(1, SIGNALS))) != 0 { return None; }
+    Some(q)
+}
+
+// The end of a round. After a stop was asked for, the door is shut as soon as nobody waits there, at most a second later.
+// bye: when the stop is over, 5 seconds after it was asked for (a reply takes milliseconds); 0 without one.
+#[never_panics]
+fn leave(door: Door, told: bool, fresh: bool, bye: &mut u64, t: u64) -> Door
+    always io { specs.Own (λ now. (c : specs.Pn) → (d ep : ℕ) → (w : specs.List specs.Live) → (n : ℕ) → specs.Passing c d ep door w t n io.old now) io.log }
+    ensures ends { (told ≡ true) → (bye.old ≡ 0) → (bye.new ≤ t + 5) }
+    ensures kept { (bye.old ≢ 0) → bye.new ≡ bye.old }
+    ensures io { (c : specs.Pn) → (d ep : ℕ) → (w : specs.List specs.Live) → (n : ℕ) → specs.Passed c d ep door w t n io.old result io.new }
+{
+    if told {
+        let mut said = [0u8; 128];
+        let _ = io::read(door.1, &mut said);
+        if *bye == 0 { *bye = later(t, 5); }
+    }
+    if *bye != 0 && (!fresh || *bye <= later(t, 4)) {
+        if let Some(s) = door.0 {
+            // No owning file object exists for this descriptor. Never retry close.
+            unsafe { linux::close(s) };
+            return (None, door.1);
+        }
+    }
+    door
+}
+
+#[total]
+fn deserted(conns: &[Conn]) -> bool
+{
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag != 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Every connection, at most n at once, until a stop. What is still open then ends with the program.
+#[never_panics]
+fn serve(c: &http::plain::Pn, d: u32, server: u32, q: u32, ep: u32, n: usize) -> u8
+    always io { specs.Own (specs.Serving c.now d server q ep n io.old) io.log }
 {
     let mut conns = table(n);
     let mut events = [0u8; 768];
     let mut last: u64 = 0;
     let mut count: u64 = 0;
     let mut paused = false;
+    let mut door: Door = (Some(server), q);
+    let mut bye: u64 = 0;
     loop {
         let got = linux::epoll_wait(ep, &mut events, 64, 1000);
         let t = tick(1);
         let mut fresh = false;
+        let mut told = false;
         let mut j: usize = 0;
         while j < 64 && (j as isize) < got {
             let i = data(&events, j);
             if i == LISTENER { fresh = true; }
+            if i == SIGNALS { told = true; }
             touch(&mut conns, i, c, d, ep, t);
             j += 1;
         }
         // Last: its place may be one that an event of this batch freed.
         if fresh {
-            let (k, p) = admit(&mut conns, server, ep, t, count);
-            count = k;
-            if p {
-                paused = true;
-                linux::epoll_ctl_mod(ep, 3, server, Some(&event(0, LISTENER)));
+            if let Some(s) = door.0 {
+                let (k, p) = admit(&mut conns, s, door, ep, t, count);
+                count = k;
+                if p {
+                    paused = true;
+                    linux::epoll_ctl_mod(ep, 3, s, Some(&event(0, LISTENER)));
+                }
             }
         }
         if t != last {
@@ -712,10 +783,12 @@ fn serve(c: &http::plain::Pn, d: u32, server: u32, ep: u32, n: usize) -> u8
             last = t;
             if paused {
                 paused = false;
-                linux::epoll_ctl_mod(ep, 3, server, Some(&event(1, LISTENER)));
+                if let Some(s) = door.0 { linux::epoll_ctl_mod(ep, 3, s, Some(&event(1, LISTENER))); }
             }
         }
         swept(conns.as_slice(), t);
+        door = leave(door, told, fresh, &mut bye, t);
+        if bye != 0 && (bye <= t || deserted(conns.as_slice())) { return 0; }
     }
 }
 
@@ -730,5 +803,9 @@ fn main() -> u8
     let n = room(c.2);
     let p = open_port(c.4, c.1);
     if p.0 != 0 { return p.0; }
-    serve(&c.0, c.3, p.1, p.2, n)
+    let q = match signals(p.2) {
+        None => return 10,
+        Some(q) => q,
+    };
+    serve(&c.0, c.3, p.1, q, p.2, n)
 }
