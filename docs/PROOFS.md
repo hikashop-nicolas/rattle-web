@@ -1457,13 +1457,13 @@ Its comment in the source: The visitors of a round, and the shutting of the door
   It makes this very theorem fail. In [tlsweb/specs/Table.antt](../tlsweb/specs/Table.antt), this line
 
   ```text
-  (g.0 ≡ Some s) × (g2 ≡ (None, g.1))
+  g.0 ep w p a n w2 p2 b × Barred s b now)
   ```
 
   is changed to
 
   ```text
-  (g.0 ≡ Some s) × (g2 ≡ g)
+  g.0 ep w p a n w2 p2 b × Barred s a now)
   ```
 
 </details>
