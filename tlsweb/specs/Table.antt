@@ -18,7 +18,10 @@ from Rattle.tlsweb.specs.Upstream use Up, Hup, Ph
 from Rattle.tlsweb.specs.Closing use Shut, has_fd
 from Rattle.tlsweb.specs.Conn use Chains, Keys, Phase, Site, Src, Stage, fresh, h2s, php, reading, writing
 from Rattle.tlsweb.specs.Requests use Fd, Seg, Stopped, phase_of, sent
-from Rattle.tlsweb.specs.Startup use Boot, Booted, Bound, CFailed, CLoading, Certs, Configuring, Loaded, Opted, Prompt, Reused, Slurped, Slurping, Sock, addr, chain_path, key_path, tk_path
+from Rattle.tlsweb.specs.Startup use Boot, Booted, CFailed, CLoading, Certs, Configuring, Loaded, Slurped, Slurping, chain_path, key_path, tk_path
+from Rattle.tlsweb.specs.Listen use Heard, Opening
+from Rattle.http.specs use eq_bytes
+from Rattle.http.specs.Addr use net
 
 -- ---- Many connections in one thread (epoll) ----
 
@@ -27,9 +30,9 @@ from Rattle.tlsweb.specs.Startup use Boot, Booted, Bound, CFailed, CLoading, Cer
 abbrev pub AcceptCall : ℕ → List Exchange → List Exchange → Type 0
 AcceptCall s prev now = Appends (syscall "accept4" [ s,1,2048 ] [ [ 128,0,0,0 ] ]) prev now
 
--- The client's address (a sockaddr_in, 16 bytes): what accept4 wrote, over a buffer of 128 zeros.
+-- The client's address (a sockaddr_in6, 28 bytes, or a sockaddr_in and zeros): what accept4 wrote, over a buffer of 128 zeros.
 abbrev pub peer_of : List ℕ → List ℕ
-peer_of ws = take 16 (ws ++ drop (length ws) (replicate 128 0))
+peer_of ws = take 28 (ws ++ drop (length ws) (replicate 128 0))
 
 -- Then our own address on it (getsockname, whatever it answers; PHP-PLAN.md D11).
 abbrev pub Accepted : ℕ → ℕ → List ℕ → List Exchange → List Exchange → Type 0
@@ -92,10 +95,10 @@ links2 (reading (h2s c s cs ss g buf out p)) = p.0
 links2 (writing (h2s c s cs ss g buf out p) wb) = p.0
 links2 _ = []
 
--- The same client: bytes 4 to 7 of a sockaddr_in are the IPv4 address.
+-- The same client (IPV6-PLAN.md D4): the first 64 bits of an IPv6 address, which a home or a server has to itself, or the
+-- whole IPv4 address.
 abbrev pub same_host : List ℕ → List ℕ → Bool
-same_host p q = eqb (get_or p 4 0) (get_or q 4 0) && eqb (get_or p 5 0) (get_or q 5 0) && eqb (get_or p 6 0) (get_or q 6 0)
-    && eqb (get_or p 7 0) (get_or q 7 0)
+same_host p q = eq_bytes (net p) (net q)
 
 -- How many live connections are the client's (ACCESS-PLAN.md C1): a slot counts 1 or 0.
 abbrev pub ours : List ℕ → Live → List ℕ → ℕ
@@ -194,8 +197,7 @@ abbrev pub Within : Chains → Keys → Site → ℕ → ℕ → List Live → L
 Within chain d site s ep w p a now = (w1 : List Live) × (p1 : List (List ℕ)) × (b : List Exchange) × Run chain d site s ep w p a w1 p1 b × Partway chain d site s ep w1 b now
 
 abbrev pub Listening : Chains → Keys → Site → ℕ → List Exchange → Type 0
-Listening chain d site s now = (b before : List Exchange) × Boot chain d site b × Bound s b before
-  × (it : Appends (syscall "listen" [ s,128 ] []) before now) × (it.call.result ≡ pos 0)
+Listening chain d site s now = (b : List Exchange) × Boot chain d site b × Heard site.4.4 s b now
 
 abbrev pub Created : Chains → Keys → Site → ℕ → ℕ → List Exchange → Type 0
 Created chain d site s ep now = (prev : List Exchange) × Listening chain d site s prev
@@ -220,15 +222,7 @@ Legal now =
       × (CLoading chain0 d0 site.3 t4 now
         ⊎ ((mid : List Exchange) × (msg : List ℕ) × CFailed chain0 d0 site.3 t4 mid msg × Writes 2 msg mid now))))
   ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (b : List Exchange) × Boot chain d site b
-    × (Appends (syscall "socket" [ 2,1,0 ] []) b now
-      ⊎ ((s : ℕ) × (prev : List Exchange) × Sock s b prev
-        × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
-      ⊎ ((s : ℕ) × (prev : List Exchange) × Opted s b prev
-        × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
-      ⊎ ((s : ℕ) × (prev : List Exchange) × Reused s b prev
-        × Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
-      ⊎ ((s : ℕ) × (prev : List Exchange) × Prompt s b prev × Appends (syscall "bind" [ s,1,16 ] [ addr ]) prev now)
-      ⊎ ((s : ℕ) × (prev : List Exchange) × Bound s b prev × Appends (syscall "listen" [ s,128 ] []) prev now)))
+    × Opening site.4.4 b now)
   ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s : ℕ) × (prev : List Exchange) × Listening chain d site s prev
     × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
   ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev

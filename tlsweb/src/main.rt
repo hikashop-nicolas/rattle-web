@@ -6,7 +6,7 @@ use std::io;
 use std::os::linux;
 use tls::secret::Secret8;
 use files::{probe, piece};
-use startup::{slurp, with_tickets, load_certs, configure, address, bad_pair};
+use startup::{slurp, with_tickets, load_certs, configure, bad_pair};
 use handshake::{conn_names, hello_step, fin_step};
 use http1::{parked, req_step, sink_step, share, respond, for_php, answer};
 use http2::{after, has_record, h2_step, h2_turn, h2_start, h2_wake, h2_end};
@@ -27,6 +27,8 @@ mod plan;
 mod gz;
 // A site's files: the lookup, and the pieces, call by call (STATIC-PLAN.md D4, D5).
 mod files;
+// The listening socket.
+mod listen;
 // Starting up: the configuration, the folders, the certificates (STATIC-PLAN.md D2, HOSTS-PLAN.md H9, H10).
 mod startup;
 // The TLS handshake of a connection: ClientHello, refusal, Finished (RFC 8446 4).
@@ -46,8 +48,9 @@ mod records;
 // name, and locations as (prefix segments, folder descriptor) (MAPPINGS-PLAN.md M5), then the host sites
 // as (names, root descriptor, index, locations) (HOSTS-PLAN.md H5), then every site's PHP options (block 0
 // the default site's), server_port and every site's
-// root folder as a path (PHP-PLAN.md D1, D11, D30), and connections_per_address (ACCESS-PLAN.md C1).
-type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize));
+// root folder as a path (PHP-PLAN.md D1, D11, D30), connections_per_address (ACCESS-PLAN.md C1), and whether to
+// listen on IPv6 (IPV6-PLAN.md D3).
+type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool));
 
 // The test sink (BODIES-PLAN.md D16): what its handlers take a second per connection, what it holds at once.
 const SINK_RATE: u64 = 1048576;
@@ -787,28 +790,10 @@ fn main() -> u8
         }
         Some(p) => p,
     };
-    let raw = linux::socket(2, 1, 0);
-    if raw < 3 || raw > 0x7fff_ffff {
-        return 1;
-    }
-    let server = raw as u32;
-    if linux::setsockopt_reuseaddr(server, 1, 2, Some(&[1,0,0,0]), 4) != 0 {
-        return 2;
-    }
-    // Several copies may share the port; the kernel spreads connections over them.
-    if linux::setsockopt_reuseport(server, 1, 15, Some(&[1,0,0,0]), 4) != 0 {
-        return 8;
-    }
-    // A small write goes out at once, not after the client's ACK; accepted sockets inherit the option.
-    if linux::setsockopt_nodelay(server, 6, 1, Some(&[1,0,0,0]), 4) != 0 {
-        return 9;
-    }
-    if linux::bind(server, Some(&address()), 16) != 0 {
-        return 3;
-    }
-    if linux::listen(server, 128) != 0 {
-        return 4;
-    }
+    let server = match listen::open(site.4.4) {
+        Err(e) => return e,
+        Ok(s) => s,
+    };
     let made = linux::epoll_create1(0x80000);
     if made < 3 || made > 0x7fff_ffff {
         return 5;

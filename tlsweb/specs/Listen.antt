@@ -1,0 +1,75 @@
+-- The listening socket, port 8443 on any address (IPV6-PLAN.md D1, D2): one IPv6 socket that takes IPv4 visitors too, or
+-- an IPv4 one, when the configuration says ipv6 off or the kernel has no IPv6.
+from RattleGenerated.Prelude use
+    Bool, List, cond, false, pos, true, ℕ, ◌≡◌, ◌≤◌, ◌∷◌, [], ◌⊎◌
+from RattleIntegers.Integer use negsuc
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange
+
+-- sockaddr_in and sockaddr_in6: the family, port 8443 in network byte order, zeros.
+abbrev pub addr : List ℕ
+addr = [ 2,0,32,251,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub addr6 : List ℕ
+addr6 = [ 10,0,32,251,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub Call6 : List Exchange → List Exchange → Type 0
+Call6 b now = Appends (syscall "socket" [ 10,1,0 ] []) b now
+
+abbrev pub Call4 : List Exchange → List Exchange → Type 0
+Call4 b now = Appends (syscall "socket" [ 2,1,0 ] []) b now
+
+-- IPV6_V6ONLY off, whatever the system's default: IPv4 visitors come to the same socket.
+abbrev pub Both : ℕ → List Exchange → List Exchange → Type 0
+Both s prev now = Appends (syscall "setsockopt_ipv6_v6only" [ s,41,26,1,4 ] [ [ 0,0,0,0 ] ]) prev now
+
+-- Nothing asked before the IPv4 socket, or an IPv6 one that the kernel does not have (EAFNOSUPPORT, 97).
+abbrev pub Without : Bool → List Exchange → List Exchange → Type 0
+Without six b mid = ((six ≡ false) × (mid ≡ b)) ⊎ ((six ≡ true) × (it : Call6 b mid) × (it.call.result ≡ negsuc 96))
+
+-- six: what the configuration says; v6: what the socket is.
+abbrev pub Sock : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Sock six v6 s b now =
+    ((v6 ≡ true) × (six ≡ true) × (mid : List Exchange) × (it : Call6 b mid) × (it.call.result ≡ pos s) × (3 ≤ s)
+      × (on : Both s mid now) × (on.call.result ≡ pos 0))
+  ⊎ ((v6 ≡ false) × (mid : List Exchange) × Without six b mid × (it : Call4 mid now) × (it.call.result ≡ pos s) × (3 ≤ s))
+
+abbrev pub Socketing : Bool → List Exchange → List Exchange → Type 0
+Socketing six b now = ((six ≡ true) × Call6 b now)
+  ⊎ ((six ≡ true) × (s : ℕ) × (mid : List Exchange) × (it : Call6 b mid) × (it.call.result ≡ pos s) × (3 ≤ s) × Both s mid now)
+  ⊎ ((mid : List Exchange) × Without six b mid × Call4 mid now)
+
+abbrev pub Opted : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Opted six v6 s b now = (prev : List Exchange) × Sock six v6 s b prev
+  × (it : Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+-- SO_REUSEPORT: other copies of the server may listen on the same port (one process per core).
+abbrev pub Reused : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Reused six v6 s b now = (prev : List Exchange) × Opted six v6 s b prev
+  × (it : Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+-- TCP_NODELAY: a small write does not wait for the client's ACK of the one before (accepted sockets inherit it).
+abbrev pub Prompt : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Prompt six v6 s b now = (prev : List Exchange) × Reused six v6 s b prev
+  × (it : Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+-- The address goes with the socket's kind.
+abbrev pub Bind : Bool → ℕ → List Exchange → List Exchange → Type 0
+Bind v6 s prev now = Appends (syscall "bind" [ s,1,cond v6 28 16 ] [ cond v6 addr6 addr ]) prev now
+
+abbrev pub Bound : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Bound six v6 s b now = (prev : List Exchange) × Prompt six v6 s b prev × (it : Bind v6 s prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Heard : Bool → ℕ → List Exchange → List Exchange → Type 0
+Heard six s b now = (v6 : Bool) × (prev : List Exchange) × Bound six v6 s b prev
+  × (it : Appends (syscall "listen" [ s,128 ] []) prev now) × (it.call.result ≡ pos 0)
+
+-- Partway: one call of the row, after the ones before it answered well.
+abbrev pub Opening : Bool → List Exchange → List Exchange → Type 0
+Opening six b now = Socketing six b now
+  ⊎ ((v6 : Bool) × (s : ℕ) × (prev : List Exchange)
+    × ((Sock six v6 s b prev × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+      ⊎ (Opted six v6 s b prev × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+      ⊎ (Reused six v6 s b prev × Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+      ⊎ (Prompt six v6 s b prev × Bind v6 s prev now)
+      ⊎ (Bound six v6 s b prev × Appends (syscall "listen" [ s,128 ] []) prev now)))

@@ -17,8 +17,8 @@ pub type Sp = (Vec<u8>, usize);
 // allow and deny lines, header lines, (the level of compress, its line)).
 pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>, Vec<Ac>, Vec<Hd>, (u8, usize));
 // What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line),
-// then connections_per_address and its line, which is tlsweb's (ACCESS-PLAN.md C1).
-pub type Px = (usize, usize, Vec<u8>, usize, usize, usize, usize, usize);
+// then connections_per_address and its line, which is tlsweb's (ACCESS-PLAN.md C1), and ipv6 and its line (IPV6-PLAN.md D3).
+pub type Px = (usize, usize, Vec<u8>, usize, usize, usize, usize, usize, bool, usize);
 // (lines read, error, line of the error, blocks closed, current block, server_port, its line, plain HTTP's).
 pub type Pc = (usize, u8, usize, Vec<Pb>, Pb, usize, usize, Px);
 // What serves a request: (how, segments, PATH_INFO or index name, step).
@@ -459,6 +459,25 @@ fn p_per(s: &mut Pc, w: &[Vec<u8>])
     s.7.7 = s.0;
 }
 
+// 1 for on, 2 for off, 0 for anything else.
+#[total]
+fn onoff(v: &[u8]) -> u8
+    ensures { result ≡ P.onoff v.now }
+{
+    if v == b"on" { 1 } else if v == b"off" { 2 } else { 0 }
+}
+
+#[total]
+fn p_six(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_six s.old w.now }
+{
+    let v = onoff(word(w, 1));
+    let e = xerr(s, w, 104, s.7.9, if v == 0 { 104 } else { 0 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.8 = v == 1;
+    s.7.9 = s.0;
+}
+
 #[total]
 fn p_x(s: &mut Pc, w: &[Vec<u8>])
     ensures { s.new ≡ P.p_x s.old w.now }
@@ -468,6 +487,7 @@ fn p_x(s: &mut Pc, w: &[Vec<u8>])
     if d == b"acme_webroot" { return p_acme(s, w); }
     if d == b"http_connections" { return p_conns(s, w); }
     if d == b"connections_per_address" { return p_per(s, w); }
+    if d == b"ipv6" { return p_six(s, w); }
 }
 
 #[total]
@@ -567,7 +587,7 @@ fn pconf_all(b: &[u8]) -> Pc
     ensures { result ≡ P.pconf b.now }
 {
     let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new(), (0, 0)), 443, 0,
-        (8080, 0, Vec::new(), 0, 512, 0, 64, 0));
+        (8080, 0, Vec::new(), 0, 512, 0, 64, 0, true, 0));
     let mut cur: Vec<u8> = Vec::new();
     let mut rest = b;
     while let Some((&c, tail)) = rest.split_first() {
@@ -700,6 +720,14 @@ fn p_reason(e: u8) -> &'static [u8]
     else { b"front, static and body_max need a php line in the same site" }
 }
 
+#[total]
+fn why(e: u8) -> &'static [u8]
+    ensures { result.now ≡ P.why e }
+{
+    if e < 104 { return p_reason(e); }
+    if e == 104 { b"ipv6: on or off" } else if e == 105 { b"ipv6: given twice" } else { b"ipv6: before the first host line" }
+}
+
 // The message for refused PHP lines: rattle.conf:LINE: REASON and a newline.
 #[total]
 pub fn p_msg(e: u8, line: usize) -> Vec<u8>
@@ -709,7 +737,7 @@ pub fn p_msg(e: u8, line: usize) -> Vec<u8>
     put(&mut m, b"rattle.conf:");
     put(&mut m, crate::site::decs(line as u64).as_slice());
     put(&mut m, b": ");
-    put(&mut m, p_reason(e));
+    put(&mut m, why(e));
     m.push(10);
     m
 }

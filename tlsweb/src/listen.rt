@@ -1,0 +1,96 @@
+// The listening socket, port 8443 (IPV6-PLAN.md D1 to D3): IPv6 and IPv4 visitors on one socket, or IPv4 alone when the
+// configuration says so or the kernel has no IPv6.
+// Guarantees: the calls and their order are specs/Listen.antt (Opening, Heard); proofs/Listen.antt.
+
+use std::os::linux;
+
+#[total]
+fn address() -> [u8; 16]
+    ensures { result ≡ specs.addr }
+{
+    [2,0,32,251,0,0,0,0,0,0,0,0,0,0,0,0]
+}
+
+#[total]
+fn address6() -> [u8; 28]
+    ensures { result ≡ specs.addr6 }
+{
+    [10,0,32,251,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+}
+
+// The IPv4 socket.
+#[never_panics]
+fn plain() -> Option<u32>
+    always io { specs.Own (specs.Call4 io.old) io.log }
+    ensures io { elim result [ Some s ↦ (it : specs.Call4 io.old io.new) × (it.call.result ≡ pos s) × (3 ≤ s) | None ↦ Unit ] }
+{
+    let raw = linux::socket(2, 1, 0);
+    if raw < 3 || raw > 0x7fff_ffff {
+        return None;
+    }
+    Some(raw as u32)
+}
+
+// A socket, and whether it is an IPv6 one. Without IPv6 in the kernel (EAFNOSUPPORT) IPv4 does; any other error stops.
+#[never_panics]
+fn socket(six: bool) -> Option<(u32, bool)>
+    always io { specs.Own (specs.Socketing six io.old) io.log }
+    ensures io { elim result [ Some r ↦ specs.Sock six r.1 r.0 io.old io.new | None ↦ Unit ] }
+{
+    if !six {
+        return match plain() { None => None, Some(s) => Some((s, false)) };
+    }
+    let raw = linux::socket(10, 1, 0);
+    if raw == -97 {
+        return match plain() { None => None, Some(s) => Some((s, false)) };
+    }
+    if raw < 3 || raw > 0x7fff_ffff {
+        return None;
+    }
+    let s = raw as u32;
+    if linux::setsockopt_ipv6_v6only(s, 41, 26, Some(&[0,0,0,0]), 4) != 0 {
+        return None;
+    }
+    Some((s, true))
+}
+
+#[never_panics]
+fn bound(s: u32, v6: bool) -> bool
+    always io { specs.Own (specs.Bind v6 s io.old) io.log }
+    ensures io { result ≡ true → (it : specs.Bind v6 s io.old io.new) × (it.call.result ≡ pos 0) }
+{
+    if v6 {
+        return linux::bind(s, Some(&address6()), 28) == 0;
+    }
+    linux::bind(s, Some(&address()), 16) == 0
+}
+
+// The socket, listening; else the server's exit code.
+#[never_panics]
+pub fn open(six: bool) -> Result<u32, u8>
+    always io { specs.Own (specs.Opening six io.old) io.log }
+    ensures io { elim result [ Ok s ↦ specs.Heard six s io.old io.new | Err _ ↦ Unit ] }
+{
+    let (server, v6) = match socket(six) {
+        None => return Err(1),
+        Some(p) => p,
+    };
+    if linux::setsockopt_reuseaddr(server, 1, 2, Some(&[1,0,0,0]), 4) != 0 {
+        return Err(2);
+    }
+    // Several copies may share the port; the kernel spreads connections over them.
+    if linux::setsockopt_reuseport(server, 1, 15, Some(&[1,0,0,0]), 4) != 0 {
+        return Err(8);
+    }
+    // A small write goes out at once, not after the client's ACK; accepted sockets inherit the option.
+    if linux::setsockopt_nodelay(server, 6, 1, Some(&[1,0,0,0]), 4) != 0 {
+        return Err(9);
+    }
+    if !bound(server, v6) {
+        return Err(3);
+    }
+    if linux::listen(server, 128) != 0 {
+        return Err(4);
+    }
+    Ok(server)
+}
