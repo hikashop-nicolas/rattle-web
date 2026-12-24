@@ -104,3 +104,6 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
   Not checked, at a start either: that a certificate belongs to the key beside it. nginx refuses such a pair. It needs the public key of the certificate, so it is work of its own.
 - Phase 5, the guide and the day: `docs/running.md`, whose Docker and systemd halves were followed step by step on a fresh Debian 13. `tests/whole_day.py` runs two copies for a
   minute with visitors, uploads, slow downloads and an HTTP/2 connection while certificates change and copies are replaced: nothing is lost. It found the busy client that held up a stop (phase 1).
+  Speed before the plan and after it, on the test server, CPU time per request, mean of 3 runs: a 1 KB file over HTTP/1.1 164 and 166 µs, over HTTP/2 95 and 101 µs; a new
+  connection 1,757 and 1,728 µs. Runs of one program differ by about 5%, so only HTTP/2 may have become a little slower.
+- D10, the download: `tools/download.sh` packs the two programs of a checked release with their evidence, the guide and the licences. The first one waits for approval.

@@ -85,6 +85,9 @@ fresh certificate (add it to `empty_certs` in `release.sh` if it makes its own, 
 it must never be missing). One that needs a server already running goes in `not_alone` and is called
 from a runner script such as `tests/tlsweb_h2_run.sh`, which takes the binary path.
 
+A download for others: `tools/download.sh VERSION REVISION` packs `tlsweb` and `port80` of a revision that is ready, with their evidence, the guide and the licences, in
+`out/download/`. It publishes nothing.
+
 ## Rotating the ticket key
 
 tlsweb reads `/certs/ticketkey` at start and on the signal HUP: 32 bytes (the current key) or 64 (the current key, then the
