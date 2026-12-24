@@ -13,7 +13,8 @@ use Rattle.fcgi.specs.Up as E
 from Rattle.fcgi.specs.Cgi use fields_of
 from Rattle.fcgi.specs.Client use STDIN_MAX, opening, stdin, stdins, stdin_end, joined, pieces_ok, streamed
 from Rattle.h2.specs.Close use bool-cases
-from Rattle.tlsweb.specs.Upstream use Hup, Note, PhpAct, awrote, afull, adeaf, aheard, aquiet, anext, ahead
+from Rattle.tlsweb.crate.proofs.Cases use next-keeps, head-keeps2
+from Rattle.tlsweb.specs.Upstream use Hup, Note, Empty, PhpAct, awrote, afull, adeaf, aheard, aquiet, anext, apack, ahead
 use Rattle.tlsweb.specs.Php as P
 from Rattle.tlsweb.specs.Php use Slot
 from Rattle.tlsweb.specs.Plan use start, Dec
@@ -70,8 +71,10 @@ pub data Reply2 (u0 : Slot) : List Resp → List ℕ → Bool → Slot → Type 
   r2shut : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.shut u)
   r2content : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.content u m)
   r2heard : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply2 u0 r b hd u → Reply2 u0 r b hd (P.heard u m)
-  r2next : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → (hd ≡ true) ⊎ ((P.next u).0.2 ≡ [])
+  r2next : (r : List Resp) (b : List ℕ) (hd : Bool) (u : Slot) → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → (hd ≡ true) ⊎ ((P.next u).0.2 ≡ []) → Empty hd u
     → Reply2 u0 r b hd u → Reply2 u0 r (b ++ (P.next u).0.2) hd (P.next u).1
+  r2pack : (r : List Resp) (b : List ℕ) (u : Slot) (y : List ℕ) → 0 < length (P.raw u) → P.Piece u y
+    → Reply2 u0 r b true u → Reply2 u0 r (b ++ P.sent u y) true (P.packed u)
   r2head : (u : Slot) (t : ℕ) → (P.next u).0.0 ≡ 2 → (P.head2 t (P.next u).1 (P.next u).0.2).0.0 ≡ 1 → Reply2 u0 [] [] false u
     → Reply2 u0 ((P.head2 t (P.next u).1 (P.next u).0.2).0.3 ∷ []) (P.head2 t (P.next u).1 (P.next u).0.2).0.2 true (P.head2 t (P.next u).1 (P.next u).0.2).1
 
@@ -90,7 +93,8 @@ none-yet (r2wrote _ _ _ _ _ R) e = none-yet R e
 none-yet (r2shut _ _ _ _ R) e = none-yet R e
 none-yet (r2content _ _ _ _ _ R) e = none-yet R e
 none-yet (r2heard _ _ _ _ _ R) e = none-yet R e
-none-yet (r2next r b hd u _ N R) e = let I = none-yet R e in elim N [ inl t ↦ absurd (grind (t, e)) | inr n ↦ (I.0, rw (n, I.1) refl) ]
+none-yet (r2pack _ _ _ _ _ _ _) e = absurd (grind (e))
+none-yet (r2next r b hd u _ N _ R) e = let I = none-yet R e in elim N [ inl t ↦ absurd (grind (t, e)) | inr n ↦ (I.0, rw (n, I.1) refl) ]
 none-yet (r2head _ _ _ _ _) e = absurd (grind (e))
 
 act-reply : {f : ℕ} {a b : List Exchange} {d o : List ℕ} {hd : Bool} {u0 u : Slot} {o2 : List ℕ} {hd2 : Bool} {u2 : Slot} {ts : List ℕ} {r : List Resp}
@@ -100,7 +104,8 @@ act-reply (afull _ _ _ _ _ _ _) e R = R
 act-reply (adeaf _ _ _ _ _ _ _) e R = r2shut _ _ _ _ R
 act-reply (aheard _ _ _ _ _ _ _) e R = r2heard _ _ _ _ _ R
 act-reply (aquiet _ _ _ _ _ _ _) e R = R
-act-reply {d = d} (anext _ o _ u K B) e R = rw (← append_assoc d o (P.next u).0.2) (r2next _ _ _ _ K B R)
+act-reply {d = d} (anext _ o _ u K B M) e R = rw (← append_assoc d o (P.next u).0.2) (r2next _ _ _ _ K B M R)
+act-reply {d = d} (apack _ o u y L Y) e R = rw (← append_assoc d o (P.sent u y)) (r2pack _ _ _ _ L Y R)
 act-reply (ahead _ _ _ _ _ _ _) e R = absurd (grind (e))
 
 -- reply-exact, no-truncated-reply: the DATA bytes a stream's client got are the start of PHP's body, in order and
@@ -233,6 +238,9 @@ fed-content {m = m} {u = u} c (inr (a, b, d, S)) =
     let Z = still (u.0 - length (take u.0 c), u.1 ++ take u.0 c, u.2, u.3, u.4, u.5) (grind (a)) (rw (T, b) refl) d in
     rw (T, append-nil m) (inr (rw (T) at Z.0, rw (T) at Z.1, rw (T) at Z.2, S))
 
+pub fed-same : {ps held W m : List ℕ} {n : ℕ} {u v : Slot} → (v.0 ≡ u.0) × (v.1 ≡ u.1) × (v.2 ≡ u.2) → Fed2 ps held n u W m → Fed2 ps held n v W m
+fed-same (a, b, c) F = rw (a, b, c) F
+
 fed-act : {f : ℕ} {a b : List Exchange} {ps held W m o : List ℕ} {n : ℕ} {hd : Bool} {u : Slot} {o2 : List ℕ} {hd2 : Bool} {u2 : Slot} {ts : List ℕ}
     → (A : PhpAct f false a o hd u b o2 hd2 u2 ts) → ts ≡ [] → Fed2 ps held n u W m → Fed2 ps held n u2 (W ++ put_of A) m
 fed-act {u = u} (awrote _ _ _ _ _ w) e F = fed-wrote {u = u} (count_of w.call) F
@@ -240,14 +248,15 @@ fed-act {W = W} (afull _ _ _ _ _ _ _) e F = rw (append-nil W) F
 fed-act {W = W} {u = u} (adeaf _ _ _ _ _ _ _) e F = rw (append-nil W) (inr (refl, refl, refl, fed-is {u = u} F))
 fed-act {W = W} (aheard _ _ _ _ _ _ _) e F = rw (append-nil W) F
 fed-act {W = W} (aquiet _ _ _ _ _ _ _) e F = rw (append-nil W) F
-fed-act {W = W} (anext _ _ _ _ _ _) e F = rw (append-nil W) F
+fed-act {W = W} (anext _ _ _ u _ _ _) e F = let (a, b, c, _, _, _) = next-keeps u in rw (append-nil W) (fed-same {u = u} {v = (P.next u).1} (a, b, c) F)
+fed-act {W = W} (apack _ _ _ _ _ _) e F = rw (append-nil W) F
 fed-act (ahead _ _ _ _ _ _ _) e F = absurd (grind (e))
 
 live-none : {ps held : List ℕ} {n : ℕ} {u : Slot} → Live2 ps held n u [] [] → Live2 ps held n (P.content u []) [] []
 live-none {ps = ps} {held = held} {n = n} {u = u} L =
     subst (λ z. Live2 ps held n (P.content u []) [] z) (none-drop u.0).1 (live-content {held = held} {W = []} {m = []} {u = u} [] L)
 
-live-start : (ps held : List ℕ) (n : ℕ) (fl : Bool × Bool × Bool × List Hd) → Live2 ps held n (start ps held n fl []) [] []
+live-start : (ps held : List ℕ) (n : ℕ) (fl : P.Fl) → Live2 ps held n (start ps held n fl []) [] []
 live-start ps held n fl = go (eqb n 0) refl
   where
     B : Live2 ps held n (P.begin ps held n fl) [] []
@@ -258,22 +267,11 @@ live-start ps held n fl = go (eqb n 0) refl
     go true e = subst (λ z. Live2 ps held n (pick z) [] []) (sym e) B
     go false e = subst (λ z. Live2 ps held n (pick z) [] []) (sym e) (live-none {held = held} {u = P.begin ps held n fl} B)
 
--- PHP's head changes nothing of what is sent.
-head-keeps : (t : ℕ) (u : Slot) (b : List ℕ) → ((P.head2 t u b).1.0 ≡ u.0) × ((P.head2 t u b).1.1 ≡ u.1) × ((P.head2 t u b).1.2 ≡ u.2)
-head-keeps t u b = go (fields_of b) refl
-  where
-    go : (q : Option (List (List ℕ × List ℕ))) → fields_of b ≡ q → ((P.head2 t u b).1.0 ≡ u.0) × ((P.head2 t u b).1.1 ≡ u.1) × ((P.head2 t u b).1.2 ≡ u.2)
-    go None e = (grind (e), grind (e), grind (e))
-    go (Some fs) e = (grind (e), grind (e), grind (e))
-
-fed-same : {ps held W m : List ℕ} {n : ℕ} {u v : Slot} → (v.0 ≡ u.0) × (v.1 ≡ u.1) × (v.2 ≡ u.2) → Fed2 ps held n u W m → Fed2 ps held n v W m
-fed-same (a, b, c) F = rw (a, b, c) F
-
 -- Once the stream is over its state says no more.
 abbrev Way : List ℕ → List ℕ → ℕ → Hup → List ℕ → List ℕ → Type 0
 Way ps held n h W m = ((h.3 ≡ false) × Fed2 ps held n h.1.2 W m) ⊎ ((h.3 ≡ true) × Stdin2 ps held n W m)
 
-way : {s f n : ℕ} {ps held : List ℕ} {fl : Bool × Bool × Bool × List Hd} {e : ℕ} {d w m : List ℕ} {r : List Resp} {h : Hup}
+way : {s f n : ℕ} {ps held : List ℕ} {fl : P.Fl} {e : ℕ} {d w m : List ℕ} {r : List Resp} {h : Hup}
     → Trip s f (start ps held n fl []) d r e w m h → Way ps held n h w m
 way {n = n} {ps = ps} {held = held} {fl = fl} (tgo x) = inl (refl, inl (live-start ps held n fl))
 way (tnote h y d r e w m T) = way T
@@ -287,7 +285,7 @@ way {n = n} {ps = ps} {held = held} (tstep g _ _ _ _ _ d r e w m T H) = one H (w
     one (hstop _ _ _ _ _ _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl k)
     one (hact _ _ _ _ _ _ _ _ _ _ _ _ A) (inl k) = rw (append-nil m) (inl (refl, fed-act A refl k.1))
     one (hbody _ _ _ up _ _ _ _ _ _ _) (inl k) = rw (append-nil w) (inl (refl, fed-content {u = up.2} _ k.1))
-    one (hhead _ _ _ _ u _ _ t _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl (refl, fed-same {u = u} {v = (P.head2 t (P.next u).1 (P.next u).0.2).1} (head-keeps t (P.next u).1 (P.next u).0.2) k.1))
+    one (hhead _ _ _ _ u _ _ t _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl (refl, fed-same {u = u} {v = (P.head2 t (P.next u).1 (P.next u).0.2).1} (let (a, b, c, _, _, _) = next-keeps u in let (d, e, f, _, _, _) = head-keeps2 t (P.next u).1 (P.next u).0.2 in (d ∙ a, e ∙ b, f ∙ c)) k.1))
     one (hgive _ _ _ _ _ _ _ _ _ _) (inl k) = rw (append-nil w, append-nil m) (inl k)
     one (hend _ s f u x _ _ _) G = inr (refl, over {h = (s, (f, true, u), [], false, x)} refl G)
     one (hfail _ _ _ s f u _ wt x _ _ _ _ _) G = inr (refl, over {h = (s, (f, false, u), wt, false, x)} refl G)
@@ -302,7 +300,7 @@ way {n = n} {ps = ps} {held = held} (tstep g _ _ _ _ _ d r e w m T H) = one H (w
 
 -- stdin-exact, no-truncated-body: of the n bytes of content still to come after held, PHP-FPM's socket got the records
 -- of what the client sent, in order and nothing else, and the empty record that ends them only after all n.
-pub stdin-exact2 : {s f n e : ℕ} {ps held d w m : List ℕ} {fl : Bool × Bool × Bool × List Hd} {r : List Resp} {h : Hup}
+pub stdin-exact2 : {s f n e : ℕ} {ps held d w m : List ℕ} {fl : P.Fl} {r : List Resp} {h : Hup}
     → Trip s f (start ps held n fl []) d r e w m h → Stdin2 ps held n w m
 stdin-exact2 {h = h} T = elim (way T) [ inl k ↦ fed-is {u = h.1.2} k.1 | inr k ↦ k.1 ]
 

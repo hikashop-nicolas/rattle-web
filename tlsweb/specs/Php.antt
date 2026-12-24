@@ -1,16 +1,37 @@
 -- One request at PHP-FPM, without its system calls (PHP-PLAN.md D13 to D24).
 from RattleGenerated.Prelude use Bool, List, Option, Some, None, ℕ, [], true, false, cond, eqb, ltb, leb, not, length, take, drop,
-    ◌++◌, ◌-◌, ◌&&◌, ◌||◌
+    ◌++◌, ◌+◌, ◌-◌, ◌%◌, ◌&&◌, ◌||◌, ◌≤◌
 use Rattle.fcgi.specs.Up as E
 use Rattle.fcgi.specs.Cgi as G
 use Rattle.http.specs.Prep as H
+use Rattle.http.specs.Zip as Z
+from Rattle.gzip.specs use Opens, crc_run
+use Rattle.gzip.specs as Gz
 from Rattle.http.specs use Resp
 from Rattle.http.specs.Extra use Hd
 
 -- (content bytes the client still owes, content in hand, sending side, reply engine, bytes read from FPM
--- and not used, (HEAD, HTTP/1.1, a 100 owed to the client, the header lines its reply carries)).
+-- and not used, (HEAD, HTTP/1.1, a 100 owed to the client, the header lines its reply carries, what its request says
+-- about compression, the compression of its reply)).
+-- The compression (COMPRESSION-PLAN.md phase 4): (0 none, 1 on, 2 its end is given; how what goes out is framed; the CRC
+-- register, and the length modulo 2^32, of the bytes packed; the bytes PHP wrote that are not packed yet).
+abbrev pub Zs : Type 0
+Zs = ℕ × ℕ × ℕ × ℕ × List ℕ
+
+abbrev pub Fl : Type 0
+Fl = Bool × Bool × Bool × List Hd × Z.Ask × Zs
+
 abbrev pub Slot : Type 0
-Slot = ℕ × List ℕ × E.T × E.R × List ℕ × (Bool × Bool × Bool × List Hd)
+Slot = ℕ × List ℕ × E.T × E.R × List ℕ × Fl
+
+abbrev pub no_ask : Z.Ask
+no_ask = (0, false, false)
+abbrev pub no_zs : Zs
+no_zs = (0, 0, 0, 0, [])
+
+-- The bytes that wait to be packed.
+abbrev pub raw : Slot → List ℕ
+raw u = u.5.5.4
 
 -- (kind, status, bytes for the client). Kinds: 0 more bytes needed, 1 bytes for the client (or none),
 -- 2 PHP's header block, 4 the reply is whole, 5 it failed: the server's own status, or 0 for a cut.
@@ -24,7 +45,7 @@ abbrev pub feed : Slot → Slot
 feed u = cond (ltb 0 (length u.1) && ltb 0 (E.room u.2))
     (ended (u.0, drop 16384 u.1, E.give u.2 (take 16384 u.1), u.3, u.4, u.5)) (ended u)
 
-abbrev pub begin : List ℕ → List ℕ → ℕ → Bool × Bool × Bool × List Hd → Slot
+abbrev pub begin : List ℕ → List ℕ → ℕ → Fl → Slot
 begin ps held left fl = feed (left, held, E.opened ps, E.begin, [], fl)
 
 -- The reply engine holds no more than it may.
@@ -33,19 +54,19 @@ okay u = E.ok u.3
 
 -- No request at PHP.
 abbrev pub idle : Slot
-idle = (0, [], (1, []), E.begin, [], (false, false, false, []))
+idle = (0, [], (1, []), E.begin, [], (false, false, false, [], no_ask, no_zs))
 
 abbrev pub wrote : Slot → ℕ → Slot
 wrote u n = feed (u.0, u.1, E.wrote u.2 n, u.3, u.4, u.5)
 
 abbrev pub shut : Slot → Slot
-shut u = (0, [], (1, []), u.3, u.4, (u.5.0, u.5.1, false, u.5.3))
+shut u = (0, [], (1, []), u.3, u.4, (u.5.0, u.5.1, false, u.5.3, u.5.4, u.5.5))
 
 abbrev pub content : Slot → List ℕ → Slot
 content u m = feed (u.0 - length (take u.0 m), u.1 ++ take u.0 m, u.2, u.3, u.4, u.5)
 
 abbrev pub cont : Slot → Slot
-cont u = (u.0, u.1, u.2, u.3, u.4, (u.5.0, u.5.1, false, u.5.3))
+cont u = (u.0, u.1, u.2, u.3, u.4, (u.5.0, u.5.1, false, u.5.3, u.5.4, u.5.5))
 
 abbrev pub heard : Slot → List ℕ → Slot
 heard u m = (u.0, u.1, u.2, u.3, u.4 ++ m, u.5)
@@ -62,9 +83,41 @@ abbrev pub got : ℕ × ℕ → E.Act → Got
 got f a = cond (eqb a.1 0) (0, a.2, []) (cond (eqb a.1 2) (2, 0, a.3) (cond (eqb a.1 3) (1, 0, framed f a.3)
     (cond (eqb a.1 4) (4, 0, tail f) (a.1, a.2, []))))
 
-abbrev pub next : Slot → Got × Slot
-next u = (got u.3.1 (E.reply u.3 u.4).0,
+abbrev pub gz_head : List ℕ
+gz_head = Gz.head
+abbrev pub gz_tail : ℕ → ℕ → List ℕ
+gz_tail = Gz.tail
+
+abbrev pub with_z : Slot → Zs → Slot
+with_z u z = (u.0, u.1, u.2, u.3, u.4, (u.5.0, u.5.1, u.5.2, u.5.3, u.5.4, z))
+
+-- One record without a word about compression: PHP's bytes as they are.
+abbrev pub plain : Slot → Got × Slot
+plain u = (got u.3.1 (E.reply u.3 u.4).0,
     (u.0, u.1, u.2, (E.reply u.3 u.4).1, cond (eqb (E.reply u.3 u.4).0.1 0) u.4 (drop (E.reply u.3 u.4).0.0 u.4), u.5))
+
+-- Body bytes of a compressed reply wait to be packed. FPM's end gives gzip's end first, then the end of the reply.
+abbrev pub next : Slot → Got × Slot
+next u = cond (eqb u.5.5.0 0) (plain u)
+    (cond (eqb u.5.5.0 2) ((4, 0, tail (u.5.5.1, 0)), u)
+    (cond (eqb (E.reply u.3 u.4).0.1 3)
+      ((1, 0, []), with_z (plain u).1 (1, u.5.5.1, u.5.5.2, u.5.5.3, (E.reply u.3 u.4).0.3))
+    (cond (eqb (E.reply u.3 u.4).0.1 4)
+      ((1, 0, framed (u.5.5.1, 0) (gz_tail u.5.5.2 u.5.5.3)), with_z (plain u).1 (2, u.5.5.1, u.5.5.2, u.5.5.3, []))
+      (plain u))))
+
+-- What waits is packed, at most 16384 bytes at a time (Z12, Z13): y is a piece for them, whichever the compressor chose.
+abbrev pub now_raw : Slot → List ℕ
+now_raw u = take 16384 (raw u)
+
+abbrev pub Piece : Slot → List ℕ → Type 0
+Piece u y = Opens (now_raw u) y × (length y ≤ length (now_raw u) + 10)
+
+abbrev pub packed : Slot → Slot
+packed u = with_z u (u.5.5.0, u.5.5.1, crc_run u.5.5.2 (now_raw u), (u.5.5.3 + length (now_raw u)) % 4294967296, drop 16384 (raw u))
+
+abbrev pub sent : Slot → List ℕ → List ℕ
+sent u y = framed (u.5.5.1, 0) y
 
 -- PHP's fields give no head: a malformed block, or a Content-Length that is not one number (D19, D32).
 abbrev pub unfit : List (List ℕ × List ℕ) → Bool
@@ -76,12 +129,30 @@ frame_of u fs = H.rframe u.5.1 u.5.0 (G.status_of fs) (G.clen_of fs)
 abbrev pub with_r : Slot → E.R → Slot
 with_r u r = (u.0, u.1, u.2, r, u.4, u.5)
 
-abbrev pub head_of : ℕ → Bool → List (List ℕ × List ℕ) → ℕ × ℕ → List Hd → List ℕ
-head_of t keep fs f hs = H.php_head t keep (G.status_of fs) (G.reason_of fs) (G.passed fs) f hs
+-- What goes out of PHP's fields, and whether the body goes out compressed.
+abbrev pub outs : Slot → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+outs u fs = Z.ask_fields u.5.4 (G.status_of fs) (G.clen_of fs) (G.passed fs)
+
+abbrev pub packs : Slot → List (List ℕ × List ℕ) → Bool
+packs u fs = Z.goes_for u.5.4 (G.status_of fs) (G.clen_of fs) (G.passed fs) && not (H.headonly u.5.0 (G.status_of fs))
+
+-- The state after the head; on: its body goes out compressed, framed as w.
+abbrev pub started : Slot → E.Out → Bool → ℕ → Slot
+started u o on w = (u.0, u.1, u.2, o.1, u.4, (u.5.0, u.5.1, u.5.2, u.5.3, u.5.4, cond on (1, w, Gz.crc_start, 0, cond (eqb o.0.1 3) o.0.3 []) u.5.5))
+
+-- A compressed body has no length: it goes out in chunks (Z7).
+abbrev pub wire : Bool → ℕ × ℕ → ℕ × ℕ
+wire on f = cond on (2, 0) f
+
+abbrev pub head_of : ℕ → Bool → Slot → List (List ℕ × List ℕ) → ℕ × ℕ → List ℕ
+head_of t keep u fs f = H.php_head t keep (G.status_of fs) (G.reason_of fs) (outs u fs) f u.5.3
+
+abbrev pub first : Bool → ℕ × ℕ → E.Out → List ℕ
+first on f o = cond on (framed (2, 0) gz_head) (cond (eqb o.0.1 3) (framed f o.0.3) [])
 
 abbrev pub headed : ℕ → Bool → Slot → List (List ℕ × List ℕ) → ℕ × ℕ → E.Out → Got × Slot
 headed t keep u fs f o = cond (eqb o.0.1 5) ((5, 502, []), with_r u o.1)
-    ((1, 0, head_of t keep fs f u.5.3 ++ cond (eqb o.0.1 3) (framed f o.0.3) []), with_r u o.1)
+    ((1, 0, head_of t keep u fs (wire (packs u fs) f) ++ first (packs u fs) f o), started u o (packs u fs) 2)
 
 abbrev pub head : ℕ → Bool → Slot → List ℕ → Got × Slot
 head t keep u b = elim (G.fields_of b) [
@@ -99,7 +170,7 @@ unfit2 = (5, 502, [], ([], [], [], []))
 
 abbrev pub headed2 : ℕ → Slot → List (List ℕ × List ℕ) → E.Out → Got2 × Slot
 headed2 t u fs o = cond (eqb o.0.1 5) (unfit2, with_r u o.1)
-    ((1, 0, cond (eqb o.0.1 3) o.0.3 [], H.php_resp t (G.status_of fs) (G.reason_of fs) (G.passed fs) u.5.3), with_r u o.1)
+    ((1, 0, cond (packs u fs) gz_head (cond (eqb o.0.1 3) o.0.3 []), H.php_resp t (G.status_of fs) (G.reason_of fs) (outs u fs) u.5.3), started u o (packs u fs) 3)
 
 -- Never chunked, whatever the request line says: DATA frames have their own lengths.
 abbrev pub frame2 : Slot → List (List ℕ × List ℕ) → ℕ × ℕ

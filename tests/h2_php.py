@@ -569,7 +569,29 @@ def spec(web):
         if m: print(m.group(0), flush=True)
 
 
-PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "streams": streams, "places": places, "stalled": stalled, "slow": slow, "spec": spec}
+def zipped(web):
+    """COMPRESSION-PLAN.md phase 4."""
+    Z = P.Z
+    def get(path, extra, method, host):
+        r = ask(path, method, host=host, extra=[(n.lower(), v) for n, v in extra])
+        r.whole, r.body = whole(r), bytes(r.body); return r
+    Z.run(check, get)
+    ae = [("accept-encoding", "gzip")]
+    for w in (1, 29, 100, 16384):
+        with H2(window=w) as t:
+            r = t.ask(Z.path(3000), host="zip.example.com", extra=ae); check(f"a window of {w}", whole(r) and Z.unzip(bytes(r.body)) == Z.page(3000), r)
+            check(f"never more than {w} at once", all(n <= w for ty, _, n in r.frames if ty == 0), r.frames[:9])
+    with H2() as t:
+        ns = [(0, 100), (200000, 5000), (70000, 0), (3000, 1), (5, 0), (1000000, 0), (40000, 333)]
+        ss = [t.head(Z.path(n, f=f), host="zip.example.com", extra=ae) for n, f in ns]
+        t.run(lambda: all(t.st[s].over() for s in ss))
+        check("seven at once on one connection", all(whole(t.st[s]) and Z.unzip(bytes(t.st[s].body)) == Z.page(n) for s, (n, f) in zip(ss, ns)), [t.st[s] for s in ss])
+    with H2() as t:
+        s = t.head(Z.path(5000000, r=True), host="zip.example.com", extra=ae); r = t.st[s]; t.run(lambda: len(r.body) > 50000); t.reset(s)
+        q = t.ask(Z.path(3000), host="zip.example.com", extra=ae); check("after a reset the next one is whole", whole(q) and Z.unzip(bytes(q.body)) == Z.page(3000), q)
+
+
+PARTS = {"zipped": zipped, "dispatch": dispatch, "bodies": bodies, "replies": replies, "streams": streams, "places": places, "stalled": stalled, "slow": slow, "spec": spec}
 
 
 if __name__ == "__main__":

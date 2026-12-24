@@ -81,6 +81,10 @@ abbrev pub none_of : List ℕ → Bool
 none_of [] = true
 none_of (f ∷ r) = false
 
+-- Nothing of the body read before waits to be packed.
+abbrev pub Empty : Bool → Slot → Type 0
+Empty hd u = hd ≡ true → P.raw u ≡ []
+
 -- One call on the connection f, or one record of what it gave: from (the bytes that wait for the client,
 -- whether the head is out, the state) to the next, with the clock reading it took.
 pub data PhpAct (f : ℕ) (keep : Bool) : List Exchange → List ℕ → Bool → Slot → List Exchange → List ℕ → Bool → Slot → List ℕ → Type 0 where
@@ -98,8 +102,11 @@ pub data PhpAct (f : ℕ) (keep : Bool) : List Exchange → List ℕ → Bool �
     → PhpAct f keep prev out hd u now out hd u []
   -- A record of the reply: body bytes only after the head.
   anext : (now : List Exchange) (out : List ℕ) (hd : Bool) (u : Slot)
-    → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → (hd ≡ true) ⊎ ((P.next u).0.2 ≡ [])
+    → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → (hd ≡ true) ⊎ ((P.next u).0.2 ≡ []) → Empty hd u
     → PhpAct f keep now out hd u now (out ++ (P.next u).0.2) hd (P.next u).1 []
+  -- A piece of a compressed body (COMPRESSION-PLAN.md phase 4).
+  apack : (now : List Exchange) (out : List ℕ) (u : Slot) (y : List ℕ) → 0 < length (P.raw u) → P.Piece u y
+    → PhpAct f keep now out true u now (out ++ P.sent u y) true (P.packed u) []
   -- The record that ends PHP's header block: our head, at clock reading t.
   ahead : (prev now : List Exchange) (u : Slot) (t : ℕ)
     → Ticked prev now t → (P.next u).0.0 ≡ 2 → (P.head t keep (P.next u).1 (P.next u).0.2).0.0 ≡ 1
@@ -114,8 +121,10 @@ pub data Reply (u0 : Slot) (keep : Bool) (t : ℕ) : List ℕ → Bool → Slot 
   rcontent : (a : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.content u m)
   rcont : (a : List ℕ) (hd : Bool) (u : Slot) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.cont u)
   rheard : (a : List ℕ) (hd : Bool) (u : Slot) (m : List ℕ) → Reply u0 keep t a hd u → Reply u0 keep t a hd (P.heard u m)
-  rnext : (a : List ℕ) (hd : Bool) (u : Slot) → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1)
+  rnext : (a : List ℕ) (hd : Bool) (u : Slot) → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1) → Empty hd u
     → Reply u0 keep t a hd u → Reply u0 keep t (a ++ (P.next u).0.2) hd (P.next u).1
+  rpack : (a : List ℕ) (u : Slot) (y : List ℕ) → 0 < length (P.raw u) → P.Piece u y
+    → Reply u0 keep t a true u → Reply u0 keep t (a ++ P.sent u y) true (P.packed u)
   rhead : (u : Slot) → (P.next u).0.0 ≡ 2 → (P.head t keep (P.next u).1 (P.next u).0.2).0.0 ≡ 1 → Reply u0 keep t [] false u
     → Reply u0 keep t (P.head t keep (P.next u).1 (P.next u).0.2).0.2 true (P.head t keep (P.next u).1 (P.next u).0.2).1
 

@@ -211,7 +211,7 @@ A site with one of these lines takes the longer road for its files, as one with 
 
 ## Compression
 
-`compress on` sends a site's files with gzip to clients that accept it, over HTTP/1.1 and HTTP/2 (COMPRESSION-PLAN.md). `on` is level 2; a higher level makes files smaller and costs more CPU time.
+`compress on` sends a site's files and PHP's pages with gzip to clients that accept it, over HTTP/1.1 and HTTP/2 (COMPRESSION-PLAN.md). `on` is level 2; a higher level makes files smaller and costs more CPU time.
 
 ```
 root /srv/www
@@ -221,8 +221,10 @@ compress on
 - It takes text-like types of 512 bytes and more: HTML, CSS, JavaScript, JSON, XML, SVG, plain text, CSV, WebAssembly, TTF and OTF fonts and icons. Pictures, videos, WOFF fonts and archives are compressed already and go out as they are.
 - Files are compressed again for each request, and nothing is kept on disk.
 - A request with a `Range`, or over HTTP/1.0, gets the file as it is. So does an HTTP/2 stream whose window is below 1,024 bytes.
-- Every reply about such a file says `Vary: Accept-Encoding`, so that a cache keeps both forms apart.
-- Replies from PHP are not compressed yet.
+- Every reply about such a file says `Vary: Accept-Encoding`, so that a cache keeps both forms apart. So does every such reply from PHP.
+- PHP's replies are compressed when their `Content-Type` is one of these types, whatever the status. Not when PHP says that they are shorter than 512 bytes, has compressed them itself, or sends `Cache-Control: no-transform`. What PHP flushes is sent at once, in a piece of its own.
+- A page that may hold a visitor's secret is not compressed when another site asks for it: the request has `Cookie` or `Authorization`, and `Sec-Fetch-Site` says anything but `same-origin` or `none`. Compressed lengths could tell that site something about the page (the BREACH attack).
+- PHP's `ETag: "x"` goes out as `W/"x-gz"` on a compressed page. When the browser sends it back, PHP is told its own `"x"`, so that WordPress still answers 304.
 
 Refusals at start: `compress: on, off or a level from 1 to 9` and `compress: given twice in a site`.
 

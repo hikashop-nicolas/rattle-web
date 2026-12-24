@@ -1,0 +1,391 @@
+from RattleGenerated.Prelude use ThisTarget
+mod ZipPhp ⦃this_target : ThisTarget⦄ where
+-- unzips-php (COMPRESSION-PLAN.md): a complete compressed reply of PHP unpacks to exactly the body bytes of FPM's records, over
+-- HTTP/1.1 and over HTTP/2, and is complete only once FPM ended the request. gunzip is the reference decoder of gzip/specs. And what
+-- the rules of http/specs/Zip.antt promise of PHP's replies, carried to the replies themselves.
+use Rattle.http.specs.Prep as HP
+use Rattle.http.specs.Zip as Z
+from RattleGenerated.Prelude use List, ℕ, [], ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, refl, length, take, drop, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌&&◌, ◌||◌, cond, eqb, leb, ltb, true, false, not, Bool, Option, Some, None
+from std.Path use sym, ap, ◌∙◌, subst
+from std.List use take-append-drop
+from native.List use length-take
+from Rattle.gzip.specs use Opens, Packs, gunzip, crc_start, crc_run
+use Rattle.gzip.specs.Joined as J
+use Rattle.fcgi.specs.Up as E
+use Rattle.fcgi.specs.Cgi as G
+use Rattle.tlsweb.specs.Php as P
+from Rattle.tlsweb.specs.Php use Slot
+from Rattle.tlsweb.specs use cat
+from Rattle.http.specs use Resp, count_named, get_m
+from Rattle.http.specs.Dress use Fd
+from text.TextBytes use bytes
+from Rattle.tlsweb.specs.Upstream use Reply, Empty, rgo, rwrote, rshut, rcontent, rcont, rheard, rnext, rpack, rhead
+from Rattle.tlsweb.crate.proofs.Order use app-nil, app-assoc, len-app
+from Rattle.tlsweb.crate.proofs.Headers use feed-5, start-5
+from Rattle.tlsweb.crate.proofs.Goals use checked-1
+from Rattle.tlsweb.crate.proofs.Cases use next-keeps, head-keeps1, head-keeps2
+from Rattle.tlsweb.specs use Hup, Site, To, cview, brief, h2_brief, is_file
+from Rattle.tlsweb.specs.Plan use Dec, Here, checked, prms, len_of, held_of, owes, flags, gz_version
+from Rattle.http.specs.Php use Pb, Dv, verdict
+from Rattle.http.specs.Plan use Brief, block, locs_of
+from Rattle.h2.specs.Serve use Wq
+from Rattle.tlsweb.crate.proofs.Streams use Trip, Tripped, Reply2, reply-exact2, r2go, r2wrote, r2shut, r2content, r2heard, r2next, r2pack, r2head
+from Rattle.tlsweb.crate.proofs.Zipped use none-packed, cat-app, chunks-app, sized-app, sized
+
+-- ---- What PHP wrote ----
+
+-- The body bytes of the record read next, and 1 when it is FPM's normal end of the request.
+abbrev pub body_in : E.Out → List ℕ
+body_in o = cond (eqb o.0.1 3) o.0.3 []
+
+abbrev pub end_in : E.Out → ℕ
+end_in o = cond (eqb o.0.1 4) 1 0
+
+-- The body bytes that came with the header block b, framed as fr says.
+abbrev pub came_with : (List Fd → ℕ × ℕ) → E.R → List ℕ → List ℕ
+came_with fr r b = elim (G.fields_of b) [ None ↦ [] | Some fs ↦ body_in (E.frame r (fr fs)) ]
+
+-- PHP's body so far in a reply: what FPM's records held after the header block, in order; and how often FPM ended the request.
+abbrev pub php_body : {u0 : Slot} {keep : Bool} {t : ℕ} {a : List ℕ} {hd : Bool} {u : Slot} → Reply u0 keep t a hd u → List ℕ
+php_body rgo = []
+php_body (rwrote _ _ _ _ r) = php_body r
+php_body (rshut _ _ _ r) = php_body r
+php_body (rcontent _ _ _ _ r) = php_body r
+php_body (rcont _ _ _ r) = php_body r
+php_body (rheard _ _ _ _ r) = php_body r
+php_body (rnext _ _ u _ _ r) = php_body r ++ body_in (E.reply u.3 u.4)
+php_body (rpack _ _ _ _ _ r) = php_body r
+php_body (rhead u _ _ r) = came_with (P.frame_of (P.next u).1) (P.next u).1.3 (P.next u).0.2
+
+abbrev pub php_end : {u0 : Slot} {keep : Bool} {t : ℕ} {a : List ℕ} {hd : Bool} {u : Slot} → Reply u0 keep t a hd u → ℕ
+php_end rgo = 0
+php_end (rwrote _ _ _ _ r) = php_end r
+php_end (rshut _ _ _ r) = php_end r
+php_end (rcontent _ _ _ _ r) = php_end r
+php_end (rcont _ _ _ r) = php_end r
+php_end (rheard _ _ _ _ r) = php_end r
+php_end (rnext _ _ u _ _ r) = php_end r + end_in (E.reply u.3 u.4)
+php_end (rpack _ _ _ _ _ r) = php_end r
+php_end (rhead _ _ _ _) = 0
+
+-- The same over HTTP/2.
+abbrev pub php_body2 : {u0 : Slot} {r : List Resp} {b : List ℕ} {hd : Bool} {u : Slot} → Reply2 u0 r b hd u → List ℕ
+php_body2 r2go = []
+php_body2 (r2wrote _ _ _ _ _ r) = php_body2 r
+php_body2 (r2shut _ _ _ _ r) = php_body2 r
+php_body2 (r2content _ _ _ _ _ r) = php_body2 r
+php_body2 (r2heard _ _ _ _ _ r) = php_body2 r
+php_body2 (r2next _ _ _ u _ _ _ r) = php_body2 r ++ body_in (E.reply u.3 u.4)
+php_body2 (r2pack _ _ _ _ _ _ r) = php_body2 r
+php_body2 (r2head u _ _ _ r) = came_with (P.frame2 (P.next u).1) (P.next u).1.3 (P.next u).0.2
+
+abbrev pub php_end2 : {u0 : Slot} {r : List Resp} {b : List ℕ} {hd : Bool} {u : Slot} → Reply2 u0 r b hd u → ℕ
+php_end2 r2go = 0
+php_end2 (r2wrote _ _ _ _ _ r) = php_end2 r
+php_end2 (r2shut _ _ _ _ r) = php_end2 r
+php_end2 (r2content _ _ _ _ _ r) = php_end2 r
+php_end2 (r2heard _ _ _ _ _ r) = php_end2 r
+php_end2 (r2next _ _ _ u _ _ _ r) = php_end2 r + end_in (E.reply u.3 u.4)
+php_end2 (r2pack _ _ _ _ _ _ r) = php_end2 r
+php_end2 (r2head _ _ _ _ _) = 0
+
+-- ---- The compressed body so far ----
+
+-- The pieces cs on the wire: 2 in chunks (HTTP/1.1), else as they are (DATA frames).
+abbrev pub wired : ℕ → List (List ℕ) → List ℕ
+wired w cs = cond (eqb w 2) (HP.chunks cs) (cat cs)
+
+wired-app : (w : ℕ) (cs : List (List ℕ)) (c : List ℕ) → wired w (cs ++ (c ∷ [])) ≡ wired w cs ++ P.framed (w, 0) c
+wired-app w cs c = go (eqb w 2)
+  where
+    go : (x : Bool) → cond x (HP.chunks (cs ++ (c ∷ []))) (cat (cs ++ (c ∷ []))) ≡ cond x (HP.chunks cs) (cat cs) ++ cond x (HP.chunk c) c
+    go true = chunks-app cs c
+    go false = cat-app cs c
+
+-- After the head h, a went out for the body m, and e says whether FPM ended the request: p of it is packed as y, the rest waits.
+abbrev pub Zipping : List ℕ → ℕ → List ℕ → List ℕ → ℕ → P.Zs → Type 0
+Zipping h w a m e z = (z.1 ≡ w) × (cs : List (List ℕ)) × (sized cs ≡ true) × (a ≡ h ++ wired w cs)
+  × (p : List ℕ) × (y : List ℕ) × Packs p y × (m ≡ p ++ z.4) × (z.2 ≡ crc_run crc_start p) × (z.3 ≡ length p % 4294967296)
+  × (((z.0 ≡ 1) × (e ≡ 0) × (cat cs ≡ P.gz_head ++ y)) ⊎ ((z.0 ≡ 2) × (e ≡ 1) × (z.4 ≡ []) × (cat cs ≡ P.gz_head ++ (y ++ P.gz_tail z.2 z.3))))
+
+-- A record that is no body, no end and no header block gives the client nothing.
+got-none : (f : ℕ × ℕ) (a : E.Act) → eqb a.1 3 ≡ false → eqb a.1 4 ≡ false → ((P.got f a).0 ≡ 0) ⊎ ((P.got f a).0 ≡ 1) → (P.got f a).2 ≡ []
+got-none f a x y K = go (eqb a.1 0) refl (eqb a.1 2) refl
+  where
+    go : (p : Bool) → eqb a.1 0 ≡ p → (q : Bool) → eqb a.1 2 ≡ q → (P.got f a).2 ≡ []
+    go true ep q eq = rw (ep) refl
+    go false ep true eq = absurd (elim K [ inl k ↦ grind (rw (ep, eq) at k) | inr k ↦ grind (rw (ep, eq) at k) ])
+    go false ep false eq = rw (ep, eq, x, y) refl
+
+more-out : (h : List ℕ) (w : ℕ) (a : List ℕ) (cs : List (List ℕ)) (c : List ℕ) → a ≡ h ++ wired w cs → a ++ P.framed (w, 0) c ≡ h ++ wired w (cs ++ (c ∷ []))
+more-out h w a cs c e = ap (λ x. x ++ P.framed (w, 0) c) e ∙ app-assoc h (wired w cs) (P.framed (w, 0) c) ∙ ap (λ x. h ++ x) (sym (wired-app w cs c))
+
+zip-next : (h : List ℕ) (w : ℕ) (a m : List ℕ) (e : ℕ) (u : Slot) → Zipping h w a m e u.5.5 → P.raw u ≡ [] → ((P.next u).0.0 ≡ 0) ⊎ ((P.next u).0.0 ≡ 1)
+    → Zipping h w (a ++ (P.next u).0.2) (m ++ body_in (E.reply u.3 u.4)) (e + end_in (E.reply u.3 u.4)) (P.next u).1.5.5
+zip-next h w a m e u (W, cs, k, A, p, y, Q, M, C, L, S) R K = elim S [
+    inr s ↦ absurd (elim K [ inl x ↦ grind (rw (s.0) at x) | inr x ↦ grind (rw (s.0) at x) ])
+  | inl s ↦ on s (eqb (E.reply u.3 u.4).0.1 3) refl (eqb (E.reply u.3 u.4).0.1 4) refl ]
+  where
+    M0 : m ≡ p
+    M0 = M ∙ rw (R) (app-nil p)
+    on : (u.5.5.0 ≡ 1) × (e ≡ 0) × (cat cs ≡ P.gz_head ++ y) → (x : Bool) → eqb (E.reply u.3 u.4).0.1 3 ≡ x → (z : Bool) → eqb (E.reply u.3 u.4).0.1 4 ≡ z
+        → Zipping h w (a ++ (P.next u).0.2) (m ++ body_in (E.reply u.3 u.4)) (e + end_in (E.reply u.3 u.4)) (P.next u).1.5.5
+    on s true ex z ez =
+        let N : eqb (E.reply u.3 u.4).0.1 4 ≡ false = grind (ex) in
+        rw (s.0, ex, N) (W, cs, k, app-nil a ∙ A, p, y, Q, ap (λ q. q ++ (E.reply u.3 u.4).0.3) M0, C, L, inl (refl, rw (s.1) refl, s.2))
+    on s false ex true ez =
+        rw (s.0, ex, ez, W) (refl, cs ++ (P.gz_tail u.5.5.2 u.5.5.3 ∷ []), sized-app cs _ k (grind tt) (grind tt), more-out h w a cs _ A,
+          p, y, Q, app-nil m ∙ M0 ∙ sym (app-nil p), C, L, inr (refl, rw (s.1) refl, refl, cat-app cs _ ∙ ap (λ q. q ++ P.gz_tail u.5.5.2 u.5.5.3) s.2 ∙ app-assoc P.gz_head y _))
+    on s false ex false ez =
+        let N : P.next u ≡ P.plain u = rw (s.0, ex, ez) refl in
+        let F : (P.got u.3.1 (E.reply u.3 u.4).0).2 ≡ [] = got-none u.3.1 (E.reply u.3 u.4).0 ex ez (subst (λ n. (n.0.0 ≡ 0) ⊎ (n.0.0 ≡ 1)) N K) in
+        rw (N, F, ex, ez) (W, cs, k, app-nil a ∙ A, p, y, Q, app-nil m ∙ M, C, L, inl (s.0, rw (s.1) refl, s.2))
+
+zip-pack : (h : List ℕ) (w : ℕ) (a m : List ℕ) (e : ℕ) (u : Slot) (y : List ℕ) → Zipping h w a m e u.5.5 → 0 < length (P.raw u) → P.Piece u y
+    → Zipping h w (a ++ P.sent u y) m e (P.packed u).5.5
+zip-pack h w a m e u d (W, cs, k, A, p, y, Q, M, C, L, S) l (O, B) = elim S [
+    inr s ↦ absurd (grind (s.2, l))
+  | inl s ↦ (W, cs ++ (d ∷ []), sized-app cs d k some small, rw (W) (more-out h w a cs d A), p ++ P.now_raw u, y ++ d, Packs.pmore p y (P.now_raw u) d Q O,
+      M ∙ ap (λ q. p ++ q) (sym (take-append-drop 16384 (P.raw u))) ∙ sym (app-assoc p (P.now_raw u) (drop 16384 (P.raw u))),
+      ap (λ c. crc_run c (P.now_raw u)) C ∙ sym (J.crc_run-append crc_start p (P.now_raw u)),
+      grind (L, len-app p (P.now_raw u)),
+      inl (s.0, s.1, cat-app cs d ∙ ap (λ q. q ++ d) s.2 ∙ app-assoc P.gz_head y d)) ]
+  where
+    N : 0 < length (P.now_raw u)
+    N = grind (length-take 16384 (P.raw u), l)
+    some : 0 < length d
+    some = go d (none-packed (P.now_raw u) d O N)
+      where
+        go : (x : List ℕ) → x ≢ [] → 0 < length x
+        go [] n = absurd (n refl)
+        go (c ∷ x) n = grind tt
+    small : length d ≤ 65535
+    small = grind (B, length-take 16384 (P.raw u))
+
+-- ---- The head ----
+
+-- The slot v and PHP's fields fs whose head came before the compressed body: the request may have one, the fields have none yet, and
+-- the head that went out is h.
+abbrev pub Under : Slot → Slot → List Fd → Type 0
+Under u0 v fs = (v.5.4 ≡ u0.5.4) × (P.packs v fs ≡ true)
+
+one-wired : (w : ℕ) (c : List ℕ) → wired w (c ∷ []) ≡ P.framed (w, 0) c
+one-wired w c = go (eqb w 2)
+  where
+    go : (x : Bool) → cond x (HP.chunks (c ∷ [])) (cat (c ∷ [])) ≡ cond x (HP.chunk c) c
+    go true = app-nil (HP.chunk c)
+    go false = app-nil c
+
+zip-first : (h : List ℕ) (w : ℕ) (o : E.Out) (a : List ℕ) → a ≡ h ++ P.framed (w, 0) P.gz_head → Zipping h w a (body_in o) 0 (1, w, crc_start, 0, body_in o)
+zip-first h w o a e = (refl, P.gz_head ∷ [], refl, e ∙ ap (λ x. h ++ x) (sym (one-wired w P.gz_head)), [], [], Packs.pnil, refl, sym (J.crc_run-none crc_start), refl, inl (refl, refl, refl))
+
+zip-head1 : (t : ℕ) (keep : Bool) (u : Slot) (b : List ℕ) → u.5.5.0 ≡ 0 → (P.head t keep u b).0.0 ≡ 1
+    → ((P.head t keep u b).1.5.5.0 ≡ 0) ⊎ ((fs : List Fd) × (P.packs u fs ≡ true)
+        × Zipping (P.head_of t keep u fs (2, 0)) 2 (P.head t keep u b).0.2 (came_with (P.frame_of u) u.3 b) 0 (P.head t keep u b).1.5.5)
+zip-head1 t keep u b Z = go (G.fields_of b) refl
+  where
+    go : (q : Option (List Fd)) → G.fields_of b ≡ q → (P.head t keep u b).0.0 ≡ 1
+        → ((P.head t keep u b).1.5.5.0 ≡ 0) ⊎ ((fs : List Fd) × (P.packs u fs ≡ true)
+            × Zipping (P.head_of t keep u fs (2, 0)) 2 (P.head t keep u b).0.2 (came_with (P.frame_of u) u.3 b) 0 (P.head t keep u b).1.5.5)
+    go None e H = inl (rw (e) Z)
+    go (Some fs) e H = at (P.unfit fs) refl (eqb (E.frame u.3 (P.frame_of u fs)).0.1 5) refl (P.packs u fs) refl
+      where
+        at : (x : Bool) → P.unfit fs ≡ x → (y : Bool) → eqb (E.frame u.3 (P.frame_of u fs)).0.1 5 ≡ y → (z : Bool) → P.packs u fs ≡ z
+            → ((P.head t keep u b).1.5.5.0 ≡ 0) ⊎ ((fs : List Fd) × (P.packs u fs ≡ true)
+                × Zipping (P.head_of t keep u fs (2, 0)) 2 (P.head t keep u b).0.2 (came_with (P.frame_of u) u.3 b) 0 (P.head t keep u b).1.5.5)
+        at true ex y ey z ez = inl (rw (e, ex) Z)
+        at false ex true ey z ez = inl (rw (e, ex, ey) Z)
+        at false ex false ey false ez = inl (rw (e, ex, ey, ez) Z)
+        at false ex false ey true ez = inr (fs, ez, rw (e, ex, ey, ez) (zip-first (P.head_of t keep u fs (2, 0)) 2 (E.frame u.3 (P.frame_of u fs)) _ refl))
+
+zip-head2 : (t : ℕ) (u : Slot) (b : List ℕ) → u.5.5.0 ≡ 0 → (P.head2 t u b).0.0 ≡ 1
+    → ((P.head2 t u b).1.5.5.0 ≡ 0) ⊎ ((fs : List Fd) × (P.packs u fs ≡ true)
+        × Zipping [] 3 (P.head2 t u b).0.2 (came_with (P.frame2 u) u.3 b) 0 (P.head2 t u b).1.5.5)
+zip-head2 t u b Z = go (G.fields_of b) refl
+  where
+    go : (q : Option (List Fd)) → G.fields_of b ≡ q → (P.head2 t u b).0.0 ≡ 1
+        → ((P.head2 t u b).1.5.5.0 ≡ 0) ⊎ ((fs : List Fd) × (P.packs u fs ≡ true)
+            × Zipping [] 3 (P.head2 t u b).0.2 (came_with (P.frame2 u) u.3 b) 0 (P.head2 t u b).1.5.5)
+    go None e H = inl (rw (e) Z)
+    go (Some fs) e H = at (P.unfit fs) refl (eqb (E.frame u.3 (P.frame2 u fs)).0.1 5) refl (P.packs u fs) refl
+      where
+        at : (x : Bool) → P.unfit fs ≡ x → (y : Bool) → eqb (E.frame u.3 (P.frame2 u fs)).0.1 5 ≡ y → (z : Bool) → P.packs u fs ≡ z
+            → ((P.head2 t u b).1.5.5.0 ≡ 0) ⊎ ((fs : List Fd) × (P.packs u fs ≡ true)
+                × Zipping [] 3 (P.head2 t u b).0.2 (came_with (P.frame2 u) u.3 b) 0 (P.head2 t u b).1.5.5)
+        at true ex y ey z ez = inl (rw (e, ex) Z)
+        at false ex true ey z ez = inl (rw (e, ex, ey) Z)
+        at false ex false ey false ez = inl (rw (e, ex, ey, ez) Z)
+        at false ex false ey true ez = inr (fs, ez, rw (e, ex, ey, ez) (zip-first [] 3 (E.frame u.3 (P.frame2 u fs)) _ refl))
+
+-- ---- The whole way ----
+
+wrote-5 : (u : Slot) (n : ℕ) → (P.wrote u n).5 ≡ u.5
+wrote-5 u n = feed-5 (u.0, u.1, E.wrote u.2 n, u.3, u.4, u.5)
+
+content-5 : (u : Slot) (m : List ℕ) → (P.content u m).5 ≡ u.5
+content-5 u m = feed-5 (u.0 - length (take u.0 m), u.1 ++ take u.0 m, u.2, u.3, u.4, u.5)
+
+-- Without compression a record stays without it.
+next-off : (u : Slot) → u.5.5.0 ≡ 0 → (P.next u).1.5.5.0 ≡ 0
+next-off u Z = rw (Z) refl
+
+-- What no step of a reply changes: what its request said about compression.
+ask-kept : {u0 : Slot} {keep : Bool} {t : ℕ} {a : List ℕ} {hd : Bool} {u : Slot} → Reply u0 keep t a hd u → u.5.4 ≡ u0.5.4
+ask-kept rgo = refl
+ask-kept (rwrote _ _ u n r) = ap (λ f. f.4) (wrote-5 u n) ∙ ask-kept r
+ask-kept (rshut _ _ _ r) = ask-kept r
+ask-kept (rcontent _ _ u m r) = ap (λ f. f.4) (content-5 u m) ∙ ask-kept r
+ask-kept (rcont _ _ _ r) = ask-kept r
+ask-kept (rheard _ _ _ _ r) = ask-kept r
+ask-kept (rnext _ _ u _ _ r) = (next-keeps u).4 ∙ ask-kept r
+ask-kept (rpack _ _ _ _ _ r) = ask-kept r
+ask-kept {keep = keep} {t = t} (rhead u _ _ r) = (head-keeps1 t keep (P.next u).1 (P.next u).0.2).4 ∙ (next-keeps u).4 ∙ ask-kept r
+
+ask-kept2 : {u0 : Slot} {r : List Resp} {b : List ℕ} {hd : Bool} {u : Slot} → Reply2 u0 r b hd u → u.5.4 ≡ u0.5.4
+ask-kept2 r2go = refl
+ask-kept2 (r2wrote _ _ _ u n r) = ap (λ f. f.4) (wrote-5 u n) ∙ ask-kept2 r
+ask-kept2 (r2shut _ _ _ _ r) = ask-kept2 r
+ask-kept2 (r2content _ _ _ u m r) = ap (λ f. f.4) (content-5 u m) ∙ ask-kept2 r
+ask-kept2 (r2heard _ _ _ _ _ r) = ask-kept2 r
+ask-kept2 (r2next _ _ _ u _ _ _ r) = (next-keeps u).4 ∙ ask-kept2 r
+ask-kept2 (r2pack _ _ _ _ _ _ r) = ask-kept2 r
+ask-kept2 (r2head u t _ _ r) = (head-keeps2 t (P.next u).1 (P.next u).0.2).4 ∙ (next-keeps u).4 ∙ ask-kept2 r
+
+-- A reply is not compressed, or its head is out and the body so far is as Zipping says.
+abbrev pub Way1 : Slot → Bool → ℕ → List ℕ → Bool → List ℕ → ℕ → P.Zs → Type 0
+Way1 u0 keep t a hd m e z = (z.0 ≡ 0) ⊎ ((hd ≡ true) × (v : Slot) × (fs : List Fd) × Under u0 v fs × Zipping (P.head_of t keep v fs (2, 0)) 2 a m e z)
+
+abbrev pub Way2 : Slot → List ℕ → Bool → List ℕ → ℕ → P.Zs → Type 0
+Way2 u0 b hd m e z = (z.0 ≡ 0) ⊎ ((hd ≡ true) × (v : Slot) × (fs : List Fd) × Under u0 v fs × Zipping [] 3 b m e z)
+
+way1 : {u0 : Slot} {keep : Bool} {t : ℕ} {a : List ℕ} {hd : Bool} {u : Slot} → u0.5.5.0 ≡ 0 → (R : Reply u0 keep t a hd u) → Way1 u0 keep t a hd (php_body R) (php_end R) u.5.5
+way1 Z rgo = inl Z
+way1 {u0 = u0} {keep = keep} {t = t} Z (rwrote a hd u n r) = subst (λ f. Way1 u0 keep t a hd (php_body r) (php_end r) f.5) (sym (wrote-5 u n)) (way1 Z r)
+way1 Z (rshut _ _ _ r) = way1 Z r
+way1 {u0 = u0} {keep = keep} {t = t} Z (rcontent a hd u m r) = subst (λ f. Way1 u0 keep t a hd (php_body r) (php_end r) f.5) (sym (content-5 u m)) (way1 Z r)
+way1 Z (rcont _ _ _ r) = way1 Z r
+way1 Z (rheard _ _ _ _ r) = way1 Z r
+way1 {keep = keep} {t = t} Z (rnext a hd u K M r) = elim (way1 Z r) [
+    inl z ↦ inl (next-off u z)
+  | inr (h, v, fs, U, I) ↦ inr (h, v, fs, U, zip-next (P.head_of t keep v fs (2, 0)) 2 a (php_body r) (php_end r) u I (M h) K) ]
+way1 {keep = keep} {t = t} Z (rpack a u y l Y r) = elim (way1 Z r) [
+    inl z ↦ inl z
+  | inr (h, v, fs, U, I) ↦ inr (h, v, fs, U, zip-pack (P.head_of t keep v fs (2, 0)) 2 a (php_body r) (php_end r) u y I l Y) ]
+way1 {keep = keep} {t = t} Z (rhead u _ H r) = elim (way1 Z r) [
+    inr k ↦ absurd (grind (k.0))
+  | inl z ↦ elim (zip-head1 t keep (P.next u).1 (P.next u).0.2 (next-off u z) H) [
+        inl y ↦ inl y
+      | inr (fs, G, I) ↦ inr (refl, (P.next u).1, fs, ((next-keeps u).4 ∙ ask-kept r, G), I) ] ]
+
+way2 : {u0 : Slot} {rs : List Resp} {b : List ℕ} {hd : Bool} {u : Slot} → u0.5.5.0 ≡ 0 → (R : Reply2 u0 rs b hd u) → Way2 u0 b hd (php_body2 R) (php_end2 R) u.5.5
+way2 Z r2go = inl Z
+way2 {u0 = u0} Z (r2wrote _ b hd u n r) = subst (λ f. Way2 u0 b hd (php_body2 r) (php_end2 r) f.5) (sym (wrote-5 u n)) (way2 Z r)
+way2 Z (r2shut _ _ _ _ r) = way2 Z r
+way2 {u0 = u0} Z (r2content _ b hd u m r) = subst (λ f. Way2 u0 b hd (php_body2 r) (php_end2 r) f.5) (sym (content-5 u m)) (way2 Z r)
+way2 Z (r2heard _ _ _ _ _ r) = way2 Z r
+way2 Z (r2next _ b hd u K _ M r) = elim (way2 Z r) [
+    inl z ↦ inl (next-off u z)
+  | inr (h, v, fs, U, I) ↦ inr (h, v, fs, U, zip-next [] 3 b (php_body2 r) (php_end2 r) u I (M h) K) ]
+way2 Z (r2pack _ b u y l Y r) = elim (way2 Z r) [
+    inl z ↦ inl z
+  | inr (h, v, fs, U, I) ↦ inr (h, v, fs, U, zip-pack [] 3 b (php_body2 r) (php_end2 r) u y I l Y) ]
+way2 Z (r2head u t _ H r) = elim (way2 Z r) [
+    inr k ↦ absurd (grind (k.0))
+  | inl z ↦ elim (zip-head2 t (P.next u).1 (P.next u).0.2 (next-off u z) H) [
+        inl y ↦ inl y
+      | inr (fs, G, I) ↦ inr (refl, (P.next u).1, fs, ((next-keeps u).4 ∙ ask-kept2 r, G), I) ] ]
+
+-- ---- unzips-php ----
+
+-- While pieces are still to come, no record says that the reply is whole.
+not-yet : {A : Type 0} (u : Slot) → u.5.5.0 ≡ 1 → (P.next u).0.0 ≡ 4 → A
+not-yet {A = A} u o K = go (eqb (E.reply u.3 u.4).0.1 3) refl (eqb (E.reply u.3 u.4).0.1 4) refl
+  where
+    go : (x : Bool) → eqb (E.reply u.3 u.4).0.1 3 ≡ x → (y : Bool) → eqb (E.reply u.3 u.4).0.1 4 ≡ y → A
+    go true ex y ey = absurd (grind (rw (o, ex) at K))
+    go false ex true ey = absurd (grind (rw (o, ex, ey) at K))
+    go false ex false ey = absurd (grind (rw (o, ex, ey) at K, ey))
+
+-- Once such a reply is whole: its pieces unpack to m, and FPM ended the request.
+whole : (h : List ℕ) (w : ℕ) (a m : List ℕ) (e : ℕ) (u : Slot) → Zipping h w a m e u.5.5 → (P.next u).0.0 ≡ 4
+    → (cs : List (List ℕ)) × (sized cs ≡ true) × (a ≡ h ++ wired w cs) × (gunzip (cat cs) ≡ Some m) × (e ≡ 1) × ((P.next u).0.2 ≡ P.tail (w, 0))
+whole h w a m e u (W, cs, k, A, p, y, Q, M, C, L, S) K = elim S [
+    inl s ↦ not-yet u s.0 K
+  | inr s ↦
+      let N : m ≡ p = M ∙ rw (s.2) (app-nil p) in
+      (cs, k, A, ap gunzip (s.3 ∙ rw (C, L) refl) ∙ J.unpacks p y Q ∙ ap (λ q. Some q) (sym N), s.1, rw (s.0, W) refl) ]
+
+-- Over HTTP/1.1: after the head for PHP's fields fs the bytes are whole chunks and last-chunk, and the chunks' contents unpack to
+-- PHP's body.
+pub unzips-php1 : {u0 : Slot} {keep : Bool} {t : ℕ} {a : List ℕ} {u : Slot} (R : Reply u0 keep t a true u) → u0.5.5.0 ≡ 0 → u.5.5.0 ≢ 0 → (P.next u).0.0 ≡ 4
+    → (v : Slot) × (fs : List Fd) × Under u0 v fs × (cs : List (List ℕ)) × (sized cs ≡ true)
+      × (a ++ (P.next u).0.2 ≡ P.head_of t keep v fs (2, 0) ++ (HP.chunks cs ++ HP.last_chunk)) × (gunzip (cat cs) ≡ Some (php_body R)) × (php_end R ≡ 1)
+unzips-php1 {u0 = u0} {keep = keep} {t = t} {a = a} {u = u} R Z O K = elim (way1 Z R) [
+    inl z ↦ absurd (O z)
+  | inr (_, v, fs, U, I) ↦
+      let (cs, k, A, g, e, T) = whole (P.head_of t keep v fs (2, 0)) 2 a (php_body R) (php_end R) u I K in
+      (v, fs, U, cs, k, rw (T, A) (app-assoc (P.head_of t keep v fs (2, 0)) (HP.chunks cs) HP.last_chunk), g, e) ]
+
+-- Over HTTP/2, on any connection: once END_STREAM went out on a stream at PHP, the DATA of a compressed reply unpacks to PHP's body.
+pub unzips-php2 : {s f : ℕ} {u0 : Slot} {d w m : List ℕ} {r : List Resp} {h : Hup} → Trip s f u0 d r 1 w m h → u0.5.5.0 ≡ 0
+    → (u : Slot) × (R : Reply2 u0 r d true u) × ((P.next u).0.0 ≡ 4)
+      × ((u.5.5.0 ≡ 0) ⊎ ((v : Slot) × (fs : List Fd) × Under u0 v fs × (gunzip d ≡ Some (php_body2 R)) × (php_end2 R ≡ 1)))
+unzips-php2 {u0 = u0} {d = d} {r = r} {h = h} T Z = elim (reply-exact2 T) [
+    inl k ↦ absurd (grind (k.1))
+  | inr (_, u, z, R, E) ↦ elim E [
+        inl k ↦ absurd (grind (k))
+      | inr (_, n, H, K, _) ↦
+          let R1 : Reply2 u0 r d true u = subst (λ x. Reply2 u0 r x true u) (ap (λ x. d ++ x) n ∙ app-nil d) (subst (λ x. Reply2 u0 r (d ++ z) x u) H R) in
+          (u, R1, K, elim (way2 Z R1) [
+              inl y ↦ inl y
+            | inr (_, v, fs, U, I) ↦ (let (cs, k, A, g, e, _) = whole [] 3 d (php_body2 R1) (php_end2 R1) u I K in inr (v, fs, U, ap gunzip A ∙ g, e)) ]) ] ]
+
+-- ---- What the rules promise ----
+
+and-first : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-first true b e = refl
+and-first false b e = absurd (grind (e))
+
+-- What a request takes to PHP: what it says about compression itself, with the level of its own site, and nothing compressed yet.
+pub to-ask : (w : Here) (k : Pb) (b : Brief) (file : Bool) (v : Dv) (pend : List ℕ) → (checked w k b file v pend).0 ≡ 1
+    → ((checked w k b file v pend).4.5.4 ≡ Z.php_ask k.11.0 (gz_version b.0) b.1) × ((checked w k b file v pend).4.5.5.0 ≡ 0)
+to-ask w k b file v pend one =
+    let T = checked-1 w k b file v pend one in
+    let F = ap (λ u. u.5) T.2 ∙ start-5 (prms w k.11.0 b v (len_of k b)) (held_of k b) (owes (len_of k b) (held_of k b)) (flags k b (owes (len_of k b) (held_of k b)) (held_of k b)) pend in
+    (ap (λ f. f.4) F, ap (λ f. f.5.0) F)
+
+-- The same of a request over HTTP/1.1 as it goes to PHP.
+pub to-asked : (site : Site) {who : List ℕ} (rec h : List ℕ) (e : Dec) → To site who rec h e → e.0 ≡ 1
+    → (b : Brief) × (brief (cview site rec) site.3 h ≡ Some b) × (e.4.5.4 ≡ Z.php_ask (block site.4.0 b.4).11.0 (gz_version b.0) b.1) × (e.4.5.5.0 ≡ 0)
+to-asked site {who = who} rec h e (b, loc, ks, pend, M, _, E) one =
+    let T = to-ask (site.4.1, site.4.2, who, loc) (block site.4.0 b.4) b (is_file site rec h) (verdict (block site.4.0 b.4) (locs_of site.2 site.3 b.3) b.6 b.7 ks) pend (sym (ap (λ d. d.0) E) ∙ one) in
+    (b, M.1, ap (λ d. d.4.5.4) E ∙ T.0, ap (λ d. d.4.5.5.0) E ∙ T.1)
+
+-- And over HTTP/2, for each stream at PHP of any connection (streams-exact): its way (Trip) begins with what its own request says.
+pub to-asked2 : {site : Site} {who : List ℕ} {h : Hup} → Tripped site who h
+    → (wq : Wq) × (b : Brief) × (h2_brief site.3 wq.3 wq.4 ≡ Some b) × (u0 : Slot) × (u0.5.4 ≡ Z.php_ask (block site.4.0 b.4).11.0 (gz_version b.0) b.1) × (u0.5.5.0 ≡ 0)
+      × (d : List ℕ) × (r : List Resp) × (n : ℕ) × (k m : List ℕ) × Trip wq.0 h.1.0 u0 d r n k m h
+to-asked2 {site = site} {who = who} (wq, a, b, inf, e, (br, loc, ks, M, A, N, E), one, d, r, n, k, m, T) =
+    let R = to-ask (site.4.1, site.4.2, who, loc) (block site.4.0 br.4) br (get_m br.0) (verdict (block site.4.0 br.4) (locs_of site.2 site.3 br.3) br.6 br.7 ks) [] (sym (ap (λ d. d.0) E) ∙ one) in
+    (wq, br, M.1, e.4, ap (λ d. d.4.5.4) E ∙ R.0, ap (λ d. d.4.5.5.0) E ∙ R.1, d, r, n, k, m, T)
+
+-- only-asked, no-guess, never-twice: a compressed reply is one to a request, with the fields rq, that takes gzip over HTTP/1.1 or HTTP/2,
+-- that another site did not send with a visitor's secret, on a site with compress, and PHP had not encoded it.
+pub rules-php : (u0 v : Slot) (fs : List Fd) (lv : ℕ) (v11 : Bool) (rq : List Fd) → u0.5.4 ≡ Z.php_ask lv v11 rq → Under u0 v fs
+    → (0 < lv) × (v11 ≡ true) × (Z.accepts rq ≡ true) × (Z.risky rq ≡ false) × (count_named (G.passed fs) (bytes "content-encoding") ≡ 0)
+rules-php u0 v fs lv v11 rq A (B, X) =
+    let H : Z.goes_for (Z.php_ask lv v11 rq) (G.status_of fs) (G.clen_of fs) (G.passed fs) ≡ true = rw (B ∙ A) at (and-first (Z.goes_for v.5.4 (G.status_of fs) (G.clen_of fs) (G.passed fs)) (not (HP.headonly v.5.0 (G.status_of fs))) X) in
+    (grind only (H), grind only (H), grind only (H), grind only (H), grind only (H))
+
+-- vary-said: whether PHP's reply goes out compressed or not, when it could, it says so.
+pub vary-php : (u : Slot) (fs : List Fd) → Z.php_could u.5.4.0 (G.status_of fs) (G.clen_of fs) (G.passed fs) ≡ true
+    → (l : List Fd) × (P.outs u fs ≡ l ++ [ Z.f_vary ])
+vary-php u fs c = (cond goes (Z.shed (Z.retag true (G.passed fs)) ++ [ Z.f_ce ]) (G.passed fs), rw (c) refl)
+  where
+    goes : Bool
+    goes = Z.goes_for u.5.4 (G.status_of fs) (G.clen_of fs) (G.passed fs)
+
+-- off-same: without compress the fields are PHP's own, and every record goes out as before.
+pub off-same-php : (u : Slot) → u.5.4.0 ≡ 0 → u.5.5.0 ≡ 0
+    → (P.next u ≡ P.plain u) × ((fs : List Fd) → (P.outs u fs ≡ G.passed fs) × (P.packs u fs ≡ false))
+off-same-php u l z = (rw (z) refl, λ fs. (rw (l) refl, rw (l) refl))

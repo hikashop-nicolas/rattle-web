@@ -137,7 +137,7 @@ Rows to write again, because there is now more than one representation: S-197 an
 | 1 (done 2026-12-23) | The compressor in our build: copies, pieces, CRC-32, wrapping | large, in proofs; the risk of this plan | `piece`, `joined`; speed measured again |
 | 2 (done 2026-12-23) | Config line, `Accept-Encoding`, the choice, the fields, the cookie rule | medium | the pure part equals its spec, `only-asked`, `no-guess` |
 | 3 (done 2026-12-24) | Files over both protocols | medium | `unzips-file`, `vary-said` |
-| 4 | PHP's replies over both protocols | medium | `unzips-php`, `never-twice`, `off-same` |
+| 4 (done 2026-12-24) | PHP's replies over both protocols | medium | `unzips-php`, `never-twice`, `off-same` |
 | 5 | Controls, conformance, the rig, documentation, benchmark, release check, four green workflows | medium | every control refused, the cost known |
 
 Phase 1 is in [gzip/](gzip): `piece` is the contract of `piece` in [gzip/src/lib.rt](gzip/src/lib.rt), and `joined` is `unpacks` in [gzip/specs/Joined.antt](gzip/specs/Joined.antt). No piece needs to know that it is the last: the end is an empty last block, then the CRC-32 and the length. [tests/gzip_zlib.py](tests/gzip_zlib.py) unpacks the results with zlib. Measured again on the same machine at level 2 with everything included, best of 40 runs: the WordPress post page 115,188 bytes to 22.2 % in 0.9 ms, the Joomla stylesheet 253,151 to 20.6 % in 2.1 ms, components.min.js 1,805,380 to 31.4 % in 18.0 ms.
@@ -153,7 +153,13 @@ Phase 3: a piece read is turned into what goes out in [tlsweb/src/gz.rt](tlsweb/
 
 - A piece is what one read gives today: 16,384 bytes over HTTP/1.1, and 16,356 over HTTP/2, so that with the 28 bytes of Z14 it fits a frame. (O8 said some 16,000.)
 - A file goes out as it is on an HTTP/2 stream whose window is below 1,024 bytes when the reply begins. A compressed piece needs a window of 29 bytes or more, and a client with a tiny one might wait for the window to empty before it opens it again: both would wait for ever. No browser has such a window.
-- Until phase 4, `compress` does nothing to PHP's replies.
+
+Phase 4: the rules are asked once, with the request ([`flags` in tlsweb/src/plan.rt](tlsweb/src/plan.rt)), and again when PHP's head is there ([tlsweb/src/php.rt](tlsweb/src/php.rt)); both protocols share that code. `unzips-php` is `unzips-php1` (HTTP/1.1) and `unzips-php2` (HTTP/2) in [tlsweb/proofs/ZipPhp.antt](tlsweb/proofs/ZipPhp.antt): once last-chunk or END_STREAM went out, the reference decoder gives exactly the body bytes of FPM's records, and FPM ended the request normally. There too: `rules-php` (`only-asked`, `no-guess` and `never-twice`, tied by `to-asked` and `to-asked2` to the request that is answered), `vary-php` and `off-same-php`. [tests/php_gzip_cases.py](tests/php_gzip_cases.py) asks a real PHP-FPM over both protocols and unpacks with zlib; it found that no HTTP/2 request counted as one that may have gzip. Settled on the way:
+
+- A piece is what one record of FPM holds, cut at 16,384 bytes. What PHP flushes goes out at once. Records are not put together: a page of 100,000 one-byte records takes 4 times the CPU time it takes uncompressed, and grows to 7 bytes for each.
+- Compressed bytes wait for an HTTP/2 window as uncompressed ones do, at most one piece of them, so nothing has to be left uncompressed for a small window (Z14 is about files).
+- PHP's `Content-Length` is still checked against what it sends, and a page that is too short or too long is cut.
+- HEAD gets the fields of the GET.
 
 Phases 1 and 2 touch different files and can run at the same time. If `joined` turns out much harder than it looks, phase 1 stops and says so before anything is built on it.
 

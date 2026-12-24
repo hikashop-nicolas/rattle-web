@@ -240,8 +240,13 @@ abbrev pub php_could : ℕ → ℕ → ℕ × ℕ → List Fd → Bool
 php_could lv k c fs = ltb 0 lv && not (eqb k 204 || eqb k 205 || eqb k 206 || eqb k 304) && (not (eqb c.0 1) || leb least c.1)
     && eqb (count_named fs (bytes "content-encoding")) 0 && not (no_change fs) && zips (type_of fs)
 
-abbrev pub php_goes : ℕ → Bool → List Fd → ℕ → ℕ × ℕ → List Fd → Bool
-php_goes lv v11 rq k c fs = php_could lv k c fs && v11 && not (risky rq) && accepts rq
+-- What a request says about it, kept until PHP's head comes: (the level of its site, it may have a compressed reply,
+-- its If-None-Match had a marked tag).
+abbrev pub Ask : Type 0
+Ask = ℕ × Bool × Bool
+
+abbrev pub goes_for : Ask → ℕ → ℕ × ℕ → List Fd → Bool
+goes_for a k c fs = php_could a.0 k c fs && a.1
 
 -- A tag that mark gave, as PHP wrote it; any other value stays (only a value that is one tag is looked at).
 abbrev pub ends_gz : List ℕ → List ℕ → Bool
@@ -260,10 +265,26 @@ unmark t = cond (is_marked t) (cond (ends_gz w_gz t) (drop 2 (cut_gz w_gz t)) (c
 abbrev pub own_tag : ℕ → List ℕ → List ℕ
 own_tag lv v = cond (ltb 0 lv) (unmark v) v
 
+-- The request's fields as PHP reads them.
+abbrev pub own_tags : ℕ → List Fd → List Fd
+own_tags lv [] = []
+own_tags lv (f ∷ fs) = cond (ieq f.0 (bytes "if-none-match")) (f.0, own_tag lv f.1) f ∷ own_tags lv fs
+
+abbrev pub had_mark : List Fd → Bool
+had_mark rq = elim (first_named rq (bytes "if-none-match")) [ None ↦ false | Some v ↦ is_marked v ]
+
+abbrev pub php_ask : ℕ → Bool → List Fd → Ask
+php_ask lv v11 rq = (lv, v11 && not (risky rq) && accepts rq, had_mark rq)
+
+abbrev pub php_goes : ℕ → Bool → List Fd → ℕ → ℕ × ℕ → List Fd → Bool
+php_goes lv v11 rq k c fs = goes_for (php_ask lv v11 rq) k c fs
+
 -- PHP's 304 to a request whose If-None-Match had a marked tag.
-abbrev pub php_kept : ℕ → List Fd → ℕ → Bool
-php_kept lv rq k = ltb 0 lv && eqb k 304 && elim (first_named rq (bytes "if-none-match")) [ None ↦ false | Some v ↦ is_marked v ]
+abbrev pub kept_for : Ask → ℕ → Bool
+kept_for a k = ltb 0 a.0 && eqb k 304 && a.2
+
+abbrev pub ask_fields : Ask → ℕ → ℕ × ℕ → List Fd → List Fd
+ask_fields a k c fs = cond (php_could a.0 k c fs) (pack true (goes_for a k c fs) true fs) (cond (kept_for a k) (pack true true false fs) fs)
 
 abbrev pub php_fields : ℕ → Bool → List Fd → ℕ → ℕ × ℕ → List Fd → List Fd
-php_fields lv v11 rq k c fs = cond (php_could lv k c fs) (pack true (php_goes lv v11 rq k c fs) true fs)
-    (cond (php_kept lv rq k) (pack true true false fs) fs)
+php_fields lv v11 rq k c fs = ask_fields (php_ask lv v11 rq) k c fs

@@ -6,9 +6,18 @@ use http::extra::Hd;
 ghost { use Rattle.tlsweb.specs.Php as P };
 ghost { use Rattle.fcgi.specs.Up as E };
 
+#[total]
+pub fn no_zs() -> Zs
+    ensures { result ≡ P.no_zs }
+{
+    (0, 0, 0, 0, Vec::new())
+}
+
 // (content bytes the client still owes, content in hand, sending side, reply engine, bytes read from FPM and
-// not used, (HEAD, HTTP/1.1, a 100 owed to the client, the header lines its reply carries)): see P.Slot.
-pub type Flags = (bool, bool, bool, Vec<Hd>);
+// not used, (HEAD, HTTP/1.1, a 100 owed to the client, the header lines its reply carries, what its request says about
+// compression, the compression of its reply)): see P.Slot and P.Zs.
+pub type Zs = (u8, u8, u32, u32, Vec<u8>);
+pub type Flags = (bool, bool, bool, Vec<Hd>, http::zip::Ask, Zs);
 pub type U = (usize, Vec<u8>, T, R, Vec<u8>, Flags);
 // (kind, status, bytes for the client): see P.Got.
 pub type Got = (usize, usize, Vec<u8>);
@@ -37,7 +46,7 @@ pub fn begin(ps: &[u8], held: Vec<u8>, left: usize, fl: Flags) -> U
 pub fn idle() -> U
     ensures { result ≡ P.idle }
 {
-    (0, Vec::new(), (1, Vec::new()), fcgi::up::begin(), Vec::new(), (false, false, false, Vec::new()))
+    (0, Vec::new(), (1, Vec::new()), fcgi::up::begin(), Vec::new(), (false, false, false, Vec::new(), (0, false, false), no_zs()))
 }
 
 // One STDIN record once there is room (D15), and the empty one once the content is whole (D16).
@@ -80,7 +89,7 @@ pub fn shut(u: U) -> U
     ensures { result ≡ P.shut u }
 {
     let (left, held, t, r, buf, fl) = u;
-    (0, Vec::new(), (1, Vec::new()), r, buf, (fl.0, fl.1, false, fl.3))
+    (0, Vec::new(), (1, Vec::new()), r, buf, (fl.0, fl.1, false, fl.3, fl.4, fl.5))
 }
 
 // Opened bytes m of the client: its content, never more than it declared.
@@ -102,7 +111,7 @@ pub fn cont(u: U) -> U
     ensures { result ≡ P.cont u }
 {
     let (left, held, t, r, buf, fl) = u;
-    (left, held, t, r, buf, (fl.0, fl.1, false, fl.3))
+    (left, held, t, r, buf, (fl.0, fl.1, false, fl.3, fl.4, fl.5))
 }
 
 // Bytes FPM gave.
@@ -139,13 +148,16 @@ fn tail(f: (u8, usize)) -> Vec<u8>
     out
 }
 
-// The next record of the bytes read.
+// The next record of the bytes read. Body bytes of a compressed reply wait in the state, for pack.
 #[total]
 pub fn next(u: U) -> (Got, U)
     requires { E.ok u.3 ≡ true }
     ensures { result ≡ P.next u }
 {
     let (left, held, t, r, buf, fl) = u;
+    let on = fl.5.0;
+    let w = (fl.5.1, 0);
+    if on == 2 { return ((4, 0, tail(w)), (left, held, t, r, buf, fl)); }
     let f = r.1;
     let (a, r2) = fcgi::up::reply(r, buf.as_slice());
     let (used, k, st, d) = a;
@@ -153,8 +165,51 @@ pub fn next(u: U) -> (Got, U)
         return ((0, st, Vec::new()), (left, held, t, r2, buf, fl));
     }
     let rest = cut_at(buf.as_slice(), used).1;
+    if on != 0 && k == 4 {
+        let z = framed(w, gzip::tail(fl.5.2, fl.5.3));
+        let (hd, v, c, hs, ask, zs) = fl;
+        return ((1, 0, z), (left, held, t, r2, rest, (hd, v, c, hs, ask, (2, zs.1, zs.2, zs.3, Vec::new()))));
+    }
+    if on != 0 && k == 3 {
+        let (hd, v, c, hs, ask, zs) = fl;
+        return ((1, 0, Vec::new()), (left, held, t, r2, rest, (hd, v, c, hs, ask, (1, zs.1, zs.2, zs.3, d))));
+    }
     let g = if k == 2 { (2, 0, d) } else if k == 3 { (1, 0, framed(f, d)) } else if k == 4 { (4, 0, tail(f)) } else { (k, st, Vec::new()) };
     (g, (left, held, t, r2, rest, fl))
+}
+
+// The next piece of what waits, compressed and framed (COMPRESSION-PLAN.md Z12, Z13).
+#[total]
+pub fn pack(u: U) -> (Vec<u8>, U)
+    ensures piece { (y : _) × P.Piece u y × (result.0 ≡ P.sent u y) }
+    ensures state { result.1 ≡ P.packed u }
+{
+    let (left, held, t, r, buf, fl) = u;
+    let (hd, v, c, hs, ask, zs) = fl;
+    let (a, b) = cut_at(zs.4.as_slice(), 16384);
+    let y = gzip::piece(a.as_slice(), ask.0);
+    let crc = gzip::crc(zs.2, a.as_slice());
+    let n = ((zs.3 as u64 + a.len() as u64) % 4294967296) as u32;
+    (framed((zs.1, 0), y), (left, held, t, r, buf, (hd, v, c, hs, ask, (zs.0, zs.1, crc, n, b))))
+}
+
+// The fields that go out of PHP's fs, and whether the body goes out compressed.
+#[total]
+fn outs(u: &U, fs: &[(Vec<u8>, Vec<u8>)]) -> (Vec<(Vec<u8>, Vec<u8>)>, bool)
+    ensures { result ≡ (P.outs u.now fs.now, P.packs u.now fs.now) }
+{
+    let k = fcgi::cgi::status_of(fs);
+    let c = fcgi::cgi::clen_of(fs);
+    let p = fcgi::cgi::passed(fs);
+    let on = http::zip::goes_for(u.5.4, k, c, p.as_slice()) && !http::prep::headonly(u.5.0, k);
+    (http::zip::ask_fields(u.5.4, k, c, p), on)
+}
+
+#[total]
+fn data_in(a: fcgi::up::Act) -> Vec<u8>
+    ensures { result ≡ cond (eqb a.1 3) a.3 [] }
+{
+    if a.1 == 3 { a.3 } else { Vec::new() }
 }
 
 // The reply's head for PHP's header block b at clock reading t, with the body bytes that came with it; 502
@@ -176,26 +231,26 @@ pub fn head(t: u64, keep: bool, u: U, b: &[u8]) -> (Got, U)
 }
 
 #[total]
-fn with_first(h: Vec<u8>, f: (u8, usize), a: fcgi::up::Act) -> Vec<u8>
-    ensures { result ≡ h ++ cond (eqb a.1 3) (P.framed f a.3) [] }
-{
-    if a.1 != 3 { return h; }
-    let mut out = h;
-    out.extend_from_copies(framed(f, a.3).as_slice());
-    out
-}
-
-#[total]
 fn headed(t: u64, keep: bool, u: U, fs: &[(Vec<u8>, Vec<u8>)], f: (u8, usize)) -> (Got, U)
     ensures { result ≡ P.headed t keep u fs.now f (E.frame u.3 f) }
 {
+    let (o, on) = outs(&u, fs);
     let (left, held, s, r, buf, fl) = u;
     let (a, r2) = fcgi::up::frame(r, f);
     if a.1 == 5 {
         return ((5, 502, Vec::new()), (left, held, s, r2, buf, fl));
     }
-    let h = http::prep::php_head(t, keep, fcgi::cgi::status_of(fs), fcgi::cgi::reason_of(fs), fcgi::cgi::passed(fs), f, fl.3.as_slice());
-    ((1, 0, with_first(h, f, a)), (left, held, s, r2, buf, fl))
+    let k = fcgi::cgi::status_of(fs);
+    let some = a.1 == 3;
+    let d = data_in(a);
+    let mut h = http::prep::php_head(t, keep, k, fcgi::cgi::reason_of(fs), o, if on { (2, 0) } else { f }, fl.3.as_slice());
+    if on {
+        h.extend_from_copies(framed((2, 0), gzip::head()).as_slice());
+        let (hd, v, c, hs, ask, _) = fl;
+        return ((1, 0, h), (left, held, s, r2, buf, (hd, v, c, hs, ask, (1, 2, 0xFFFF_FFFF, 0, d))));
+    }
+    if some { h.extend_from_copies(framed(f, d).as_slice()); }
+    ((1, 0, h), (left, held, s, r2, buf, fl))
 }
 
 // ---- Over HTTP/2 (P5) ----
@@ -225,10 +280,15 @@ pub fn head2(t: u64, u: U, b: &[u8]) -> (Got2, U)
     if fcgi::cgi::kind_of(fs.as_slice()).0 == 0 || c.0 == 2 {
         return (unfit2(), u);
     }
+    let (o, on) = outs(&u, fs.as_slice());
     let (left, held, s, r, buf, fl) = u;
     let (a, r2) = fcgi::up::frame(r, http::prep::rframe(false, fl.0, st, c));
-    let u2 = (left, held, s, r2, buf, fl);
-    if a.1 == 5 { return (unfit2(), u2); }
-    let first = if a.1 == 3 { a.3 } else { Vec::new() };
-    ((1, 0, first, http::prep::php_resp(t, st, fcgi::cgi::reason_of(fs.as_slice()), fcgi::cgi::passed(fs.as_slice()), u2.5.3.as_slice())), u2)
+    if a.1 == 5 { return (unfit2(), (left, held, s, r2, buf, fl)); }
+    let d = data_in(a);
+    let h = http::prep::php_resp(t, st, fcgi::cgi::reason_of(fs.as_slice()), o, fl.3.as_slice());
+    if on {
+        let (hd, v, c, hs, ask, _) = fl;
+        return ((1, 0, gzip::head(), h), (left, held, s, r2, buf, (hd, v, c, hs, ask, (1, 3, 0xFFFF_FFFF, 0, d))));
+    }
+    ((1, 0, d, h), (left, held, s, r2, buf, fl))
 }

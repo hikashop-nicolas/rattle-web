@@ -10,6 +10,8 @@ if any fails. Takes about 70 s: the 60 s limit of a silent PHP (504) is one of t
 """
 import hashlib, json, os, re, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.parse
 from urllib.parse import quote
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import php_gzip_cases as Z
 
 FPM = "php:8.4-fpm@sha256:cac1a98c3857bd820ae1d73d09a12e959dfa33fb4c6c1333cf8b2229a52ee25f"
 CHECK = "rattle-web-check:3237c14"
@@ -84,6 +86,7 @@ SCRIPTS = {
     "x.phtml": "<?php $secret = 'SOURCE';",
     "a.inc": "<?php $secret = 'SOURCE';",
     "style.css": "body{}\n",
+    **Z.SCRIPTS,
 }
 
 
@@ -341,7 +344,7 @@ def client(binary, part, parts=None):
                 "host moved.example.com\nroot /srv/www\nphp /run/stub/seen.sock\nfront / /index.php\nlocation /files /srv/files\n"
                 "redirect /hello.php 301 /new\nredirect /old/* 302 /new/*\nredirect /files/f.txt 302 /new\nredirect /style.css 302 /new\n\n"
                 "host stub.example.com\nroot /opt/stub\nphp /run/stub/stub.sock\n\n"
-                "host plain.example.com\nroot /srv/plain\nindex a.html b.html\n")
+                "host plain.example.com\nroot /srv/plain\nindex a.html b.html\n" + Z.SITES)
     for _ in range(200):
         if all(os.path.exists(f"/run/fpm/{n}.sock") for n in ("php", "one", "lazy")): break
         time.sleep(.05)
@@ -613,7 +616,47 @@ def places(web):
         print(f"     {x:.1f} ms against {y:.1f} ms", flush=True)
 
 
-PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "places": places}
+def zipped(web):
+    """COMPRESSION-PLAN.md phase 4."""
+    def get(path, extra, method, host):
+        r = ask(path, method, host=host, extra="".join(f"{n}: {v}\r\n" for n, v in extra))
+        r.whole = not r.cut; return r
+    Z.run(check, get)
+    zip_ = dict(host="zip.example.com", extra="Accept-Encoding: gzip\r\n")
+    with dial() as t:
+        t.sendall(req(Z.path(3000), **zip_) + req("/hello.php") + req(Z.path(3000), "HEAD", **zip_) + req(Z.path(700, f=9), **zip_))
+        a = Reply(t); b = Reply(t, buf=a.more); c = Reply(t, "HEAD", buf=b.more); d = Reply(t, buf=c.more)
+        check("four in a row on one connection", Z.unzip(a.body) == Z.page(3000) and b.body == b"hello from php" and c.body == b"" and Z.unzip(d.body) == Z.page(700), (a.head, b.head, c.head, d.head))
+        check("in chunks", a.get(b"transfer-encoding") == b"chunked", a.head)
+    with dial() as t:
+        t.sendall(req(Z.path(3000), **zip_).replace(b" HTTP/1.1\r\n", b" HTTP/1.0\r\n", 1)); r = Reply(t)
+        check("HTTP/1.0 gets it as it is", r.body == Z.page(3000) and r.get(b"content-encoding") is None and r.get(b"transfer-encoding") is None, r.head)
+    with dial() as t:
+        t0 = time.time(); t.sendall(req("/later.php", **zip_)); b = b""; import zlib
+        while time.time() - t0 < 2 and b.count(b"\r\n") < 12:
+            t.settimeout(2)
+            try: b += t.recv(65536)
+            except (TimeoutError, socket.timeout, ssl.SSLWantReadError): break
+        w = time.time() - t0; t.settimeout(20); r = Reply(t, buf=b)
+        h = b.partition(b"\r\n\r\n")[2]; out, d = b"", zlib.decompressobj(31)
+        while h[:1] and (n := int(h.partition(b"\r\n")[0], 16)): h = h.partition(b"\r\n")[2]; out += d.decompress(h[:n]); h = h[n + 2:]
+        check("what PHP flushed can be read before the page is done", out == b"first " * 1000 and w < 2.5, (len(out), w))
+        check("and the rest comes", Z.unzip(r.body) == b"first " * 1000 + b"last", r.head)
+    # A client that reads slowly gets it all, and the server does not hold it all.
+    m = rss(web.pid)
+    with dial(rcvbuf=4096) as t:
+        t.sendall(req(Z.path(8000000, r=True), **zip_)); time.sleep(1.5); m2 = rss(web.pid); r = Reply(t)
+        check("a slow client: whole, and memory bounded", Z.unzip(r.body) == Z.page(8000000, True) and m2 - m < 4000, (m, m2, r.head))
+    x, y = 1e9, 1e9
+    for _ in range(3):
+        c = cpu(web.pid); r = ask("/tiny.php", host="zipstub.example.com", extra="Accept-Encoding: gzip\r\n"); x = min(x, cpu(web.pid) - c)
+        ok = Z.unzip(r.body) == b"x" * 100000
+        c = cpu(web.pid); ask("/tiny.php", host="stub.example.com"); y = min(y, cpu(web.pid) - c)
+    check("100000 records of one byte: at most 12 times the CPU of the same as they are", ok and x <= 12 * y, f"{x:.1f} ms against {y:.1f} ms")
+    print(f"     {x:.1f} ms against {y:.1f} ms, {len(r.body)} bytes", flush=True)
+
+
+PARTS = {"dispatch": dispatch, "bodies": bodies, "replies": replies, "places": places, "zipped": zipped}
 
 
 if __name__ == "__main__":

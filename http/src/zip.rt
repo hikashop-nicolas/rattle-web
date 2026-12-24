@@ -437,11 +437,14 @@ pub fn php_could(lv: u8, k: usize, c: (usize, usize), fs: &[(Vec<u8>, Vec<u8>)])
         && count_named(fs, b"content-encoding") == 0 && !no_change(fs) && type_zips(fs)
 }
 
+// What a request says about it, kept until PHP's head comes: see Z.Ask.
+pub type Ask = (u8, bool, bool);
+
 #[total]
-pub fn php_goes(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], k: usize, c: (usize, usize), fs: &[(Vec<u8>, Vec<u8>)]) -> bool
-    ensures { result ≡ Z.php_goes lv v11 rq.now k c fs.now }
+pub fn goes_for(a: Ask, k: usize, c: (usize, usize), fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.goes_for a k c fs.now }
 {
-    php_could(lv, k, c, fs) && v11 && !risky(rq) && accepts(rq)
+    php_could(a.0, k, c, fs) && a.1
 }
 
 #[total]
@@ -484,22 +487,57 @@ pub fn own_tag(lv: u8, v: &[u8]) -> Vec<u8>
     if lv > 0 { unmark(v) } else { bytes(v) }
 }
 
+// The request's fields as PHP reads them.
 #[total]
-fn php_kept(lv: u8, rq: &[(Vec<u8>, Vec<u8>)], k: usize) -> bool
-    ensures { result ≡ Z.php_kept lv rq.now k }
+pub fn own_tags(lv: u8, fs: &[(Vec<u8>, Vec<u8>)]) -> Fields
+    ensures { result ≡ Z.own_tags lv fs.now }
 {
-    if lv == 0 || k != 304 { return false; }
+    let mut out: Fields = Vec::new();
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        let v = if ieq(f.0.as_slice(), b"if-none-match") { own_tag(lv, f.1.as_slice()) } else { bytes(f.1.as_slice()) };
+        out.push((bytes(f.0.as_slice()), v));
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn had_mark(rq: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.had_mark rq.now }
+{
     match first_named(rq, b"if-none-match") { None => false, Some(v) => is_marked(v) }
+}
+
+#[total]
+pub fn php_ask(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)]) -> Ask
+    ensures { result ≡ Z.php_ask lv v11 rq.now }
+{
+    (lv, v11 && !risky(rq) && accepts(rq), had_mark(rq))
+}
+
+#[total]
+pub fn ask_fields(a: Ask, k: usize, c: (usize, usize), fs: Fields) -> Fields
+    ensures { result ≡ Z.ask_fields a k c fs }
+{
+    if php_could(a.0, k, c, fs.as_slice()) {
+        let goes = goes_for(a, k, c, fs.as_slice());
+        return pack(true, goes, true, fs);
+    }
+    if a.0 > 0 && k == 304 && a.2 { return pack(true, true, false, fs); }
+    fs
+}
+
+#[total]
+pub fn php_goes(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], k: usize, c: (usize, usize), fs: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ Z.php_goes lv v11 rq.now k c fs.now }
+{
+    goes_for(php_ask(lv, v11, rq), k, c, fs)
 }
 
 #[total]
 pub fn php_fields(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], k: usize, c: (usize, usize), fs: Fields) -> Fields
     ensures { result ≡ Z.php_fields lv v11 rq.now k c fs }
 {
-    if php_could(lv, k, c, fs.as_slice()) {
-        let goes = php_goes(lv, v11, rq, k, c, fs.as_slice());
-        return pack(true, goes, true, fs);
-    }
-    if php_kept(lv, rq, k) { return pack(true, true, false, fs); }
-    fs
+    ask_fields(php_ask(lv, v11, rq), k, c, fs)
 }
