@@ -7,7 +7,8 @@ FRONT is nginx-a, nginx-b, nginx-broken, slot, or HOST:PORT, optionally followed
 to fix its protocol. Each front gets the same requests (cases.py) on a freshly reset rig, then
 the replies are normalised (what legitimately differs between two runs) and compared: status,
 headers, body. With --proto both, each front runs over HTTP/1.1 and HTTP/2: A against B on
-each protocol, and each front's HTTP/1.1 against its own HTTP/2.
+each protocol, and each front's HTTP/1.1 against its own HTTP/2. With --gzip every request accepts
+gzip as a browser does, and a compressed reply is unpacked by zlib before it is compared.
 Writes out/compare-<time>-<A>-vs-<B>/{summary.txt,diff.txt,<run>/}; exit 0 when nothing differs
 and every expectation holds, 1 otherwise.
 """
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.path.join(HERE, ".venv", "bin", "python3")
@@ -92,11 +94,33 @@ REL_TIME = re.compile(r"\b(?:Today|Yesterday), \d{1,2}:\d{2}\s?[ap]m|\b\d+ (?:se
 class Run:
     """One front's replay over one protocol: its address, cookie jars, learned variables and replies."""
 
-    def __init__(self, label, addr, env, proto="h1", host=None):
-        self.label, self.addr, self.env, self.proto, self.host = label, addr, env, proto, host
+    def __init__(self, label, addr, env, proto="h1", host=None, gzip=False):
+        self.label, self.addr, self.env, self.proto, self.host, self.gzip = label, addr, env, proto, host, gzip
+        self.packed = [0, 0, 0]  # compressed replies, their bytes, the bytes they hold
         self.vars = {}
         self.jars = {site: {} for site in riglib.SITES}
         self.results = []  # (case, response or None, error or None, request line)
+
+
+def unpack(run, method, r):
+    """The content of a compressed reply in place of its bytes, or what is wrong with it."""
+    coding = r.header("Content-Encoding")
+    if coding is None:
+        return None
+    if coding != "gzip" or not run.gzip:
+        return f"Content-Encoding {coding!r} was not asked for"
+    if method == "HEAD" or r.status == 304:
+        return "a reply without a body has one" if r.body else None
+    d = zlib.decompressobj(wbits=31)
+    try:
+        data = d.decompress(r.body)
+    except zlib.error as e:
+        return f"gzip: {e}"
+    if not d.eof or d.unused_data:
+        return "gzip: cut short, or followed by other bytes"
+    run.packed = [run.packed[0] + 1, run.packed[1] + len(r.body), run.packed[2] + len(data)]
+    r.body = data
+    return None
 
 
 def run_cases(run, cases):
@@ -123,6 +147,8 @@ def run_cases(run, cases):
                 jar["wordpress_test_cookie"] = "WP%20Cookie%20check"
             if jar:
                 headers.append(("Cookie", "; ".join(f"{k}={v}" for k, v in jar.items())))
+        if run.gzip:
+            headers.append(("Accept-Encoding", "gzip, deflate, br, zstd"))
         method = case.get("method", "GET")
         line = f"{method} {path}"
         try:
@@ -130,6 +156,10 @@ def run_cases(run, cases):
                                proto=run.proto, host=run.host)
         except (OSError, ImportError) as e:
             run.results.append((case, None, f"connection: {e}", line))
+            continue
+        wrong = unpack(run, method, r)
+        if wrong:
+            run.results.append((case, None, wrong, line))
             continue
         if use_jar:
             for sc in r.all("Set-Cookie"):
@@ -245,7 +275,7 @@ def normalise(run, now):
             if k == "content-type" and r.status == 204:
                 continue
             if k == "etag":
-                v = "<etag present>"
+                v = "<weak etag present>" if v.startswith("W/") else "<etag present>"
             elif k == "location":
                 # Relative or absolute, the same target (RFC 9110 10.2.2): tlsweb writes "/wp-admin/".
                 v = normalise_text(urllib.parse.urljoin(f"https://{riglib.SITES[case['site']]}{line.split(' ', 1)[1]}", v),
@@ -255,6 +285,8 @@ def normalise(run, now):
                 if k == "set-cookie":
                     v = MAX_AGE.sub(lambda m: f"Max-Age={round(int(m.group(1)) / 60) * 60}", v)
             hdrs.setdefault(k, []).append(v)
+        # A list, in any order (RFC 9110 5.3): nginx puts its Vary before PHP's, tlsweb after it.
+        hdrs.get("vary", []).sort()
         ctype = r.header("Content-Type") or ""
         if case.get("body_cmp") == "ignore":
             body = "<body written by the front server: not compared>"
@@ -268,13 +300,13 @@ def normalise(run, now):
     return out
 
 
-def expectation(case, n, tlsweb):
+def expectation(case, n, tlsweb, gzip):
     if n.get("error"):
         return n["error"]
-    want = case.get("expect")
-    # Where a rule of known.py gives tlsweb another status, that status is the only one accepted.
-    if tlsweb and known.known_status(case["name"]) is not None:
-        want = known.known_status(case["name"])
+    want = case.get("expect_gzip", case.get("expect")) if gzip else case.get("expect")
+    # Where a rule of known.py gives the two servers different statuses, each must give its own.
+    rule = known.known_status(case["name"], tlsweb, gzip)
+    want = want if rule is None else rule
     if want is None or n["status"] in (want if isinstance(want, tuple) else (want,)):
         return None
     return f"status {n['status']}, expected {want}"
@@ -319,7 +351,7 @@ def compare(cases, a, b, max_lines):
             found = [w for w in ("status", "body") if x[w] != y[w]]
             found += sorted(k for k in set(x["headers"]) | set(y["headers"]) if x["headers"].get(k) != y["headers"].get(k))
             if mixed and found:
-                left = known.explain(c["name"], found, *((y, x) if a["tlsweb"] else (x, y)), used)
+                left = known.explain(c["name"], found, *((y, x) if a["tlsweb"] else (x, y)), used, a["gzip"])
                 allowed += not left
                 found = left
             if "status" in found:
@@ -332,7 +364,7 @@ def compare(cases, a, b, max_lines):
             if "body" in found:
                 what.append("body")
         for label, n, t in ((la, x, a["tlsweb"]), (lb, y, b["tlsweb"])):
-            e = expectation(c, n, t)
+            e = expectation(c, n, t, a["gzip"])
             if e:
                 expects += 1
                 summary.append(f"EXPECT {c['name']} on {label}: {e}  ({n['line']})")
@@ -344,8 +376,8 @@ def compare(cases, a, b, max_lines):
                 ud = ud[:max_lines] + [f"... {len(ud) - max_lines} more lines (see the run dumps)"]
             detail.append(f"=== {la} vs {lb}: {c['name']}  {x['line']}\n" + "\n".join(ud) + "\n")
     if mixed:
-        summary += [f"KNOWN  {rid}: {len(used[rid])} cases ({why})" for rid, _, _, why in known.KNOWN if rid in used]
-        for rid in known.unused(used, [c["name"] for c in cases]):
+        summary += [f"KNOWN  {rid}: {len(used[rid])} cases ({why})" for rid, why in {r[0]: r[3] for r in known.rules(a["gzip"])}.items() if rid in used]
+        for rid in known.unused(used, [c["name"] for c in cases], a["gzip"]):
             diffs += 1
             summary.append(f"STALE  {rid}: a rule of known.py that no case needed")
     head = f"{la} vs {lb}: {len(cases)} requests, {diffs} differ, {expects} expectation failures"
@@ -365,6 +397,9 @@ def info_lines(a, b):
         parts.append(f"{r['label']} {'present' if n == total and total else 'absent' if n == 0 else 'on some'} "
                      f"({n}/{total})")
     out.append("INFO   strict-transport-security: " + ", ".join(parts))
+    if a["gzip"]:
+        out.append("INFO   compressed: " + ", ".join(
+            f"{r['label']} {r['packed'][0]} replies, {r['packed'][2]} bytes sent as {r['packed'][1]}" for r in (a, b)))
     out.append("INFO   etag format: " + ", ".join(f"{r['label']} {r['etag'] or 'none'}" for r in (a, b)))
     return out
 
@@ -390,6 +425,7 @@ def main():
     ap.add_argument("--only", help="fnmatch pattern on case names, e.g. 'wp/*' or '*static*'")
     ap.add_argument("--host-as", action="append", default=[], metavar="FRONT=NAME",
                     help="send NAME as Host and :authority to FRONT (SNI stays the site's)")
+    ap.add_argument("--gzip", action="store_true", help="accept gzip, and compare the unpacked content")
     ap.add_argument("--no-reset", action="store_true", help="do not reset the rig before each run")
     ap.add_argument("--out", help="report folder (default out/compare-<time>-A-vs-B)")
     ap.add_argument("--max-diff-lines", type=int, default=120)
@@ -424,7 +460,7 @@ def main():
     safe = [re.sub(r"[^\w.@#-]", "_", x) for x in labels]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     tag = "-vs-".join(re.sub(r"[^\w.@-]", "_", f) for f in (args.front_a, args.front_b))
-    tag += ("" if args.proto == "h1" else f"-{args.proto}") + ("" if args.set == "all" else f"-{args.set}")
+    tag += ("" if args.proto == "h1" else f"-{args.proto}") + ("" if args.set == "all" else f"-{args.set}") + ("-gzip" if args.gzip else "")
     outdir = args.out or os.path.join(HERE, "out", f"compare-{stamp}-{tag}")
     os.makedirs(outdir, exist_ok=True)
 
@@ -434,7 +470,7 @@ def main():
         name = fronts[i][0]
         if not args.no_reset:
             reset_rig()
-        run = Run(label, riglib.front_addr(name), env, p, hosts.get(name))
+        run = Run(label, riglib.front_addr(name), env, p, hosts.get(name), args.gzip)
         print(f"{label}: {len(cases)} requests")
         run_cases(run, cases)
         replies = [r for _, r, _, _ in run.results if r is not None]
@@ -442,7 +478,7 @@ def main():
         etags = [r.header("ETag") for c, r, _, _ in run.results if r is not None and r.header("ETag")
                  and c["name"].endswith("/static-get")]
         etags += [r.header("ETag") for r in replies if r.header("ETag")]
-        done.append(dict(label=label, norm=normalise(run, now), replies=len(replies),
+        done.append(dict(label=label, gzip=args.gzip, packed=run.packed, norm=normalise(run, now), replies=len(replies),
                          tlsweb=is_tlsweb(replies), hsts=sum(1 for r in replies if r.header("Strict-Transport-Security")),
                          etag=etag_shape(etags[0]) if etags else None))
         os.makedirs(os.path.join(outdir, sub), exist_ok=True)

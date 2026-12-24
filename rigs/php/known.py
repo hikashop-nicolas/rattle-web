@@ -38,10 +38,6 @@ KNOWN = [
       "content-type": ("text/html", "text/plain"), "etag": ("<etag present>", None), "last-modified": ("<NOW>", None),
       "x-frame-options": ("SAMEORIGIN", None), "referrer-policy": ("strict-origin-when-cross-origin", None), "body": "*"},
      "a path with . or .. is a 404 (settled 2026-12-21, STATIC-PLAN.md D3); browsers resolve them before sending; it is refused before the site's header lines are read"),
-    ("lines-416", ["*/static-range-unsatisfiable"],
-     {"cache-control": (["max-age=2592000"] * 2, "no-store"), "x-frame-options": (["SAMEORIGIN"] * 2, "SAMEORIGIN"),
-      "referrer-policy": (["strict-origin-when-cross-origin"] * 2, "strict-origin-when-cross-origin")},
-     "nginx sends the fields of add_header twice on its 416, the caching one too; tlsweb once (field-once, cache-files)"),
     ("static-prefix-404", ["wp/404-upload"],
      {"cache-control": ("no-cache, must-revalidate, max-age=0, no-store, private", "no-store"),
       "content-type": ("text/html; charset=UTF-8", "text/plain"), "expires": ("*", None), "link": ("*", None),
@@ -51,6 +47,51 @@ KNOWN = [
      "each server's own short 403 (ACCESS-PLAN.md A5)"),
     ("server-software", ["wp/admin-permalinks"], {"body": "permalinks"},
      "WordPress shows other advice when SERVER_SOFTWARE is not one it knows (D11 sends rattle-web)"),
+]
+
+# Only in a run without --gzip, and only in a run with it (COMPRESSION-PLAN.md).
+PHP_OTHER = ["wp/path-info", "wp/redirect-*", "wp/protected-unlock", "wp/admin-ajax-anon", "wp/comment-post", "wp/login", "wp/logout",
+             "wp/admin-upload-multipart", "wp/admin-after-logout", "joomla/index-php", "joomla/article-trailing-slash", "joomla/non-sef",
+             "joomla/index-path-info", "joomla/admin-login", "joomla/admin-logout", "joomla/api-anon", "wp/rest-post-anon", "wp/rest-create",
+             "wp/rest-bad-json", "wp/rest-media-upload"]
+REST_OTHER = ["wp/rest-drafts-anon", "wp/rest-draft-anon", "wp/rest-cookie-no-nonce"]
+AE, BOTH = "Accept-Encoding", ["Accept-Encoding", "Origin"]
+OTHER_WHY = "nginx compresses replies of status 200, 403 and 404; tlsweb PHP's replies of every status but 204, 205 and 304"
+OWN = ["wp/dot-segments", "wp/404-upload", "*/static-range-unsatisfiable"]
+OWN_WHY = "tlsweb's own short pages are never compressed (Z5), so they have no Vary"
+REVALIDATED_WHY = "a 304 has the Vary and the ETag of the 200 that it stands for (RFC 9110 15.4.5)"
+RANGES = ["*/static-range-first", "*/static-range-suffix"]
+PLAIN = [
+    ("lines-416", ["*/static-range-unsatisfiable"],
+     {"cache-control": (["max-age=2592000"] * 2, "no-store"), "x-frame-options": (["SAMEORIGIN"] * 2, "SAMEORIGIN"),
+      "referrer-policy": (["strict-origin-when-cross-origin"] * 2, "strict-origin-when-cross-origin")},
+     "nginx sends the fields of add_header twice on its 416, the caching one too; tlsweb once (field-once, cache-files)"),
+    ("other-status", PHP_OTHER, {"vary": (None, AE)}, OTHER_WHY),
+    ("other-status", REST_OTHER, {"vary": ("Origin", BOTH)}, OTHER_WHY),
+    ("own-page-vary", OWN, {"vary": (AE, None)}, OWN_WHY),
+    ("not-modified-vary", NOT_MODIFIED, {"vary": (None, AE)}, REVALIDATED_WHY),
+]
+GZIP = [
+    ("other-status", PHP_OTHER, {"vary": (None, AE), "content-encoding": (None, "gzip")}, OTHER_WHY),
+    ("other-status", REST_OTHER, {"vary": ("Origin", BOTH), "content-encoding": (None, "gzip")}, OTHER_WHY),
+    ("own-page-vary", OWN, {"vary": (AE, None), "content-encoding": ("gzip", None), "etag": ("<weak etag present>", None)}, OWN_WHY),
+    ("not-modified-vary", NOT_MODIFIED, {"vary": (None, AE), "etag": ("<etag present>", "<weak etag present>")}, REVALIDATED_WHY),
+    ("ranges", RANGES,
+     {"status": (200, 206), "content-encoding": ("gzip", None), "content-range": (None, "*"), "etag": ("<weak etag present>", "<etag present>"),
+      "body": "*"},
+     "a request for a part gets the part, uncompressed; nginx sends the whole file compressed (Z3)"),
+    ("ranges", ["*/static-range-unsatisfiable"],
+     {"status": (200, 416), "content-range": (None, "*"), "cache-control": ("max-age=2592000", "no-store"), "content-type": ("text/css", "text/plain"),
+      "last-modified": ("<NOW>", None)},
+     "a request for a part gets the part, uncompressed; nginx sends the whole file compressed (Z3)"),
+    ("if-range-weak", ["*/static-if-range-etag"],
+     {"content-encoding": ("gzip", None), "accept-ranges": (None, "bytes"), "etag": ("<weak etag present>", "<etag present>")},
+     "the tag of a compressed reply is weak, so If-Range fails on both; what asked for a part gets the whole file uncompressed (Z3)"),
+    ("feed-tag", ["wp/feed-unchanged"],
+     {"status": (200, 304), "content-encoding": ("gzip", None), "content-type": ("*", None), "link": ("*", None), "body": "*"},
+     "PHP gets its own tag back, so WordPress answers that nothing changed; behind nginx it does not know the tag (O7)"),
+    ("cross-site", ["wp/asked-cross-site"], {"content-encoding": ("gzip", None)},
+     "a page asked for by another site with the visitor's cookies is not compressed (Z11)"),
 ]
 
 
@@ -76,13 +117,17 @@ def value_ok(want, got):
     return got is not None if want == "*" else got == want
 
 
-def explain(name, what, nginx, tlsweb, used):
+def rules(gzip):
+    return KNOWN + (GZIP if gzip else PLAIN)
+
+
+def explain(name, what, nginx, tlsweb, used, gzip=False):
     """The part of what (differences of one case: "status", "body" or header names) that no rule allows.
 
     nginx and tlsweb are normalised replies; the ids of the rules that applied are added to used."""
     left = []
     for w in what:
-        for rid, cases, allowed, _ in KNOWN:
+        for rid, cases, allowed, _ in rules(gzip):
             if w not in allowed or not any(fnmatch.fnmatch(name, c) for c in cases):
                 continue
             if w == "body":
@@ -99,15 +144,15 @@ def explain(name, what, nginx, tlsweb, used):
     return left
 
 
-def known_status(name):
-    """tlsweb's status for a case where it is known to differ from what the case expects, else None."""
-    for _, cases, allowed, _ in KNOWN:
+def known_status(name, tlsweb, gzip):
+    """The status of that server in a case where the two are known to differ, else None."""
+    for _, cases, allowed, _ in rules(gzip):
         if "status" in allowed and any(fnmatch.fnmatch(name, c) for c in cases):
-            return allowed["status"][1]
+            return allowed["status"][1 if tlsweb else 0]
     return None
 
 
-def unused(used, names):
+def unused(used, names, gzip=False):
     """Rules that found nothing although their cases ran: out of date."""
-    return [rid for rid, cases, _, _ in KNOWN
+    return [rid for rid, cases, _, _ in rules(gzip)
             if rid not in used and any(fnmatch.fnmatch(n, c) for n in names for c in cases)]

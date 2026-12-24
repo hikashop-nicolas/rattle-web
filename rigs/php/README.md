@@ -28,7 +28,7 @@ Run them from `rigs/php/`.
 | `./rig.sh up` | From nothing: writes `.env`, builds the FPM image, starts everything, installs and seeds both sites, checks the seed, takes a snapshot. A few minutes the first time (image build and downloads). Run again, it only restarts what is missing. tlsweb goes in the slot when `../../out/tlsweb` (made by `../../tlswebverdict.sh`) or `TLSWEB=path` exists. |
 | `./compare.py FRONT_A FRONT_B` | The differential test. FRONT is `nginx-a`, `nginx-b`, `nginx-broken`, `slot` or `HOST:PORT`, optionally with `@h1` or `@h2`. |
 | `./rig.sh selftest` | `nginx-a` against `nginx-b` over HTTP/1.1 and HTTP/2, and each against itself h1 against h2, must give no difference; `nginx-a` against `nginx-broken` must give some over each protocol. |
-| `./rig.sh accept` | `./compare.py --proto both nginx-a slot`: the acceptance test. |
+| `./rig.sh accept` | `./compare.py --proto both nginx-a slot`, then the same with `--gzip`: the acceptance test, some 4 minutes. |
 | `./rig.sh browser FRONT [--proto h1\|h2]` | A real Chromium uses both sites through FRONT. See "In a browser". |
 | `./rig.sh slot nginx` / `slot tlsweb [CONF]` / `slot stop` | (Re)starts the slot front: the reference nginx, or `../../out/tlsweb` (or `TLSWEB=path`) with `slot/php.conf` or CONF. See "The slot". |
 | `./rig.sh reset` | Back to the seeded snapshot (both databases and every folder PHP writes to). `compare.py` does it before each front. |
@@ -41,6 +41,9 @@ Run them from `rigs/php/`.
   comparisons: A against B over HTTP/1.1, the same over HTTP/2, and A's and B's own HTTP/1.1
   against their HTTP/2. `nginx-a@h1 nginx-a@h2` compares one front across protocols only.
 - `--set all|static` (default `all`): the full list, or the static-only subset (see "The slot").
+- `--gzip`: every request accepts gzip, as a browser's does. A compressed reply is unpacked by Python's zlib (one that is
+  cut short, or has other bytes after it, is an error) and its content compared. Both fronts compress: `compress on` in `slot/php.conf`,
+  `gzip on` with the same types in `nginx/conf.d/access.conf`. The summary says how many replies were compressed and how much they shrank.
 - `--host-as FRONT=NAME`: send NAME as `Host` (HTTP/1.1) or `:authority` (HTTP/2) to that front,
   SNI unchanged. Only for a server that does not know the sites' names, such as tlsweb with `slot/static.conf`.
 - `--only 'wp/*'` (an fnmatch pattern on case names), `--no-reset`, `--out DIR`,
@@ -97,13 +100,14 @@ exist only for these local throwaway sites. Nothing prints them, and `compare.py
 
 ## The requests (cases.py)
 
-190 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
+194 requests, run in order on each front, each on a new TLS connection, over HTTP/1.1 or HTTP/2
 (one stream per connection, ALPN `h2` required), with a cookie jar per site (cookies sent to
 every path of the site):
 
 - anonymous GET and HEAD of home, posts, pages, child pages, categories, tags, archives,
   authors, search, page 2, RSS and Atom feeds, sitemaps, robots.txt, percent-encoded paths,
   dot segments, PATH_INFO (`/index.php/...`), a query string with encoded characters;
+- a feed asked for again with its own tag (304), and a page asked for by another site, with and without cookies;
 - redirects: `?p=ID` to the permalink, a missing trailing slash (by WordPress, and by the front
   for a directory such as `/wp-admin`), `/index.php` to `/` in Joomla, admin pages to login;
 - configured redirects, the same in `nginx/conf.d/` and `slot/php.conf`: `www` to the main name, a whole old name to one page, old posts,
@@ -137,7 +141,7 @@ Before comparing, each front's replies are normalised for what differs from run 
 
 - headers not compared: `Date`, `Server`, `Connection`, `Keep-Alive`, `Transfer-Encoding`,
   `Content-Length` (framing: the body itself is compared), `Strict-Transport-Security`, `Alt-Svc`.
-  `ETag` is compared for presence only (its format is the front's). `Content-Type` is not
+  `ETag` is compared for presence and for being weak (its format is the front's), `Vary` in any order. `Content-Type` is not
   compared on a 204 (no content: nginx sends one over HTTP/1.1, not over HTTP/2). `Location` is
   resolved against the request URL first, so `/wp-admin/` equals `https://wp.localhost/wp-admin/`
   (tlsweb writes the relative form). `Max-Age` in `Set-Cookie` is rounded to the minute
@@ -234,6 +238,7 @@ The two nginx files in `nginx/conf.d/`, said in `rattle.conf` (docs/config.md):
 | `add_header` with a `map` per field (`conf.d/access.conf`), so that PHP's own field stays and only files are cached | `header [WHERE] NAME VALUE` |
 | the `location ~ [^/]\.php(/\|$)` block | `php /run/fpm/php-fpm.sock` |
 | `location = /old { return 301 /new; }`, a `server` with one `return` | `redirect /old 301 /new`, a `host` without `root` and `redirect /* 301 https://NAME/*` |
+| `gzip on`, `gzip_vary on`, `gzip_types ...` | `compress on` |
 | nothing: nginx runs a `.php` wherever it lies | `static /wp-content/uploads`, `static /images`: never PHP in an upload folder |
 
 `server_port 443` is the port in the sites' addresses. The default site (`localhost`) has an empty folder as its
@@ -241,25 +246,32 @@ root: a site without a `php` line would send `.php` files as they are.
 
 ## What works, and what differs
 
-The state on 2026-12-23, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites work behind tlsweb over HTTP/1.1
+The state on 2026-12-24, WordPress 7.2 and Joomla 6.2.2 on PHP 8.4. **Both sites work behind tlsweb over HTTP/1.1
 and HTTP/2, for visitors and in the admin.** Links with a raw `[` or `]` in their query, which both admins have,
 work since O20 (PHP-PLAN.md).
 
-`./rig.sh accept`: 190 requests over each protocol; 125 replies are the same as nginx's, 65 differ only
-as `known.py` allows, `slot@h1 vs slot@h2` is 0.
+`./rig.sh accept`: 194 requests over each protocol. Without `Accept-Encoding` 102 replies are the same as nginx's and 92 differ only
+as `known.py` allows; with `--gzip` 100 and 94. `slot@h1 vs slot@h2` is 0 in both.
 
 | Rule | Cases | What differs, and why |
 |---|---|---|
 | `file-headers` | 26 | tlsweb's files have `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache` where no `header` line says otherwise; nginx sends neither (STATIC-PLAN.md D6) |
 | `js-type` | 1 | `text/javascript; charset=utf-8`, where nginx says `application/javascript` |
 | `denied-pages` | 9 | each server's own short 403 (ACCESS-PLAN.md A5) |
-| `lines-416` | 2 | nginx sends every field of `add_header` twice on its 416, the caching one too; tlsweb sends its own once |
+| `lines-416` (without `--gzip`) | 2 | nginx sends every field of `add_header` twice on its 416, the caching one too; tlsweb sends its own once |
 | `css-charset`, `html-charset` | 17 | `; charset=utf-8` on text files (STATIC-PLAN.md D6) |
 | `not-modified` | 4 | a 304 has `Cache-Control` and no `Last-Modified`, which is optional there (RFC 9110 15.4.5) |
 | `own-pages` | 7 | the server's own 301, 404 and 416: `text/plain` and `no-store` |
 | `moved-pages` | 16 | the server's own short page of a configured redirect: `text/plain` (REDIRECTS-PLAN.md R13) |
 | `dot-segments` | 1 | `/wp-includes/../readme.html` is a 404 (settled; browsers resolve dot segments themselves) |
 | `static-prefix-404` | 1 | a missing file in an upload folder is the server's own short 404, not the theme's page (PHP-PLAN.md D5) |
+| `other-status` | 27 | nginx compresses replies of status 200, 403 and 404, tlsweb PHP's of every status but 204, 205 and 304, and names `Vary` on them |
+| `own-page-vary` | 4 | tlsweb's own short pages are never compressed (COMPRESSION-PLAN.md Z5) |
+| `not-modified-vary` | 4 | a 304 has the `Vary` and the tag of the 200 it stands for (RFC 9110 15.4.5); nginx leaves `Vary` out |
+| `ranges` (`--gzip`) | 6 | a part of a file is sent as a part, uncompressed; nginx sends the whole file compressed (Z3) |
+| `if-range-weak` (`--gzip`) | 2 | the weak tag of a compressed reply fails in `If-Range` on both; tlsweb then sends the whole file uncompressed |
+| `feed-tag` (`--gzip`) | 1 | WordPress gets its own tag back and answers 304; behind nginx it sends the feed again (O7) |
+| `cross-site` (`--gzip`) | 1 | a page that another site asks for with the visitor's cookies is not compressed (Z11) |
 | `server-software` | 1 | WordPress's permalink settings page: see "Needed by the applications" |
 
 Not in the list of requests, seen by hand: a folder without an index is 404 (nginx 403), `//about/` is 404 (WordPress
@@ -276,7 +288,7 @@ article (TinyMCE), the media manager and the Web Services API at both addresses.
 at 303 and 308 and an upload of 7 MB. Any reply of 400 or more, failed
 request or script error that a step does not expect is a failure.
 
-On 2026-12-23 every step passes on `nginx-a` and on the slot, over both protocols (over HTTP/1.1 the slot may reset the 7 MB upload to a redirected address, REDIRECTS-PLAN.md O11). Before O20
+On 2026-12-24 every step passes on the slot, with `compress on`, as it did on 2026-12-23 on `nginx-a` and on the slot, over both protocols (over HTTP/1.1 the slot may reset the 7 MB upload to a redirected address, REDIRECTS-PLAN.md O11). Before O20
 two failed there: WordPress's Detach link in the media list (`upload.php?...&media[]=15`) and the counters of Joomla's
 category list (`?option=com_content&filter[category_id]=2`).
 
@@ -287,7 +299,6 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 | Need | WordPress | Joomla |
 |---|---|---|
 | Port 80 to HTTPS (tlsweb listens on one port, TLS only; `www` and old addresses are `redirect` lines) | yes | yes |
-| Compression (gzip or br) of files and pages | the block editor's scripts and styles are large | the same |
 | `.htaccess` | never read: rewrite rules and plugins' protections written there do nothing | the same |
 | `SERVER_SOFTWARE` it knows | with `rattle-web`, the ready-made choices of the permalink settings get an `/index.php/` prefix; a custom structure (`/%postname%/`) works, or the filter `got_url_rewrite` returning true | only shown in the system information |
 
@@ -314,7 +325,8 @@ PHP decides the time of a WordPress page, so both fronts give the same within 3 
 to send it. The CPU figures include the warm-up's requests, so they are a little high, for both alike.
 
 `bench/redirects.sh OLD_TLSWEB NEW_TLSWEB` measures what `redirect` lines cost, in the same way; the results are in REDIRECTS-PLAN.md.
-`bench/access.sh OLD_TLSWEB NEW_TLSWEB` does the same for `allow`, `deny` and `header` lines (ACCESS-PLAN.md K4).
+`bench/access.sh OLD_TLSWEB NEW_TLSWEB` does the same for `allow`, `deny` and `header` lines (ACCESS-PLAN.md K4), and
+`bench/gzip.sh TLSWEB FILES` for `compress on`, against nginx (COMPRESSION-PLAN.md, phase 5).
 
 ## Limits
 

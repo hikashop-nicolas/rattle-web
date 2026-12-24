@@ -31,9 +31,14 @@ context.setDefaultTimeout(10000);
 process.on("unhandledRejection", () => {}); // a wait left behind by a step that already failed
 
 let failed = 0;
-const problems = [], expected = [], protocols = {}, dialogs = [];
+const problems = [], expected = [], protocols = {}, dialogs = [], codings = {};
 const watch = (page) => {
   page.on("response", async (r) => {
+    const h = r.headers();
+    if (r.status() === 200 && /^text\/|javascript|json|xml/.test(h["content-type"] ?? "")) {
+      const c = h["content-encoding"] ?? "none";
+      codings[c] = (codings[c] ?? 0) + 1;
+    }
     if (r.status() >= 400) problems.push(`${r.status()} ${r.request().method()} ${r.url()}`);
   });
   page.on("requestfailed", (r) => {
@@ -343,5 +348,6 @@ await step("joomla: log out", async () => {
 await browser.close();
 const bad = [...new Set(problems)].filter((p) => !expected.some((re) => re.test(p)));
 for (const p of bad) console.log(`PROBLEM ${hide(p)}`);
+console.log(`text replies by Content-Encoding: ${JSON.stringify(codings)}`);
 console.log(`${front} over ${proto}: ${failed} steps failed, ${bad.length} other problems`);
 process.exit(failed || bad.length ? 1 : 0);

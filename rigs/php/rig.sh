@@ -6,7 +6,7 @@
 #   selftest  nginx-a against nginx-b over HTTP/1.1 and HTTP/2 (must find nothing, h1 against h2 too),
 #             then nginx-a against nginx-broken over each protocol (must find differences)
 #   slot nginx|tlsweb [CONF]|stop  (re)start the slot front: the reference nginx, or ../../out/tlsweb
-#   accept  nginx-a against the slot over both protocols: only the differences of known.py are allowed
+#   accept  nginx-a against the slot over both protocols, without and with gzip: only the differences of known.py are allowed
 #   browser FRONT [--proto h1|h2]  a real Chromium logs in, publishes and uploads on both sites
 #   status  the containers
 #   down    stop and remove containers and volumes (the .env stays; --all removes it too)
@@ -133,7 +133,11 @@ case "${1:-}" in
     done
     ;;
   slot) shift; slot "$@" ;;
-  accept) ./compare.py --proto both nginx-a slot ;;
+  accept)
+    rc=0
+    ./compare.py --proto both nginx-a slot || rc=1
+    ./compare.py --proto both --gzip nginx-a slot || rc=1
+    exit "$rc" ;;
   browser)
     shift
     # The driver is pinned in browser/package-lock.json; its Chromium goes to Playwright's own cache.
