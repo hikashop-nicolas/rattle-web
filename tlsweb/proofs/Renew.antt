@@ -1,0 +1,86 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Renew ⦃this_target : ThisTarget⦄ where
+
+-- New certificates without a restart (RUNNING-PLAN.md D6): src/renew.rt.
+-- Proves: what comes back was read whole from /certs and the host sites' folders, in the order of the start, and passed the checks of
+--   the start; or nothing comes back, and the server goes on as it was. At any point of the loop's life the pairs in use were read whole
+--   and checked in one go (life-pairs), and a name gets its own site's (life-cix). The loop's side: Count.antt (life-certs), Turns.antt.
+-- Assumes: nothing.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ℕ, ◌≡◌, ◌≤◌, ◌+◌, refl, inl, inr, Some, None, length, true, false
+from RattleGenerated.Prelude use ◌&&◌, eqb, leb
+from native.List use take, drop, get_elem?, length-append, length-take, length-drop
+from Rattle.tls.specs use dsum, PK8, k_ok
+from Rattle.tls.specs use pem_der, p256_key
+from Rattle.tlsweb.specs use Ticketed, vals, Site, Chains, Keys, Door, Arrivals, Live, Life, begins, runs, shuts, renews, remains, Pair, CLoad, cix, cix0
+from Rattle.std.specs.System.Io use Exchange
+from std.Path use sym, ap, ◌∙◌, subst
+from RattleStatements.Proofs.OwnCalls use own_steps
+from Rattle.tlsweb.crate.proofs.Table use boot-of, lg-renew
+from Rattle.tlsweb.crate.proofs.Config use cload-len, cix0-le
+from Rattle.tlsweb.crate.proofs.Handshake use length-vals, bool-cases
+from Rattle.tlsweb.crate.proofs.Count use booked-noted, life-certs
+
+key-len : (k dk : List ℕ) → p256_key k ≡ Some dk → length dk ≡ 32
+key-len k dk e = elim (bool-cases (eqb (dsum (take 36 k) PK8 0) 0 && leb 68 (length k) && k_ok (take 32 (drop 36 k)))) [
+      inl h ↦
+        let L : 68 ≤ length k = grind only (h) in
+        let D : Some dk ≡ Some (take 32 (drop 36 k)) = sym e ∙ rw (h) refl in
+        grind only (D, L, length-take 32 (drop 36 k), length-drop 36 k)
+    | inr h ↦
+        let D : Some dk ≡ None = sym e ∙ rw (h) refl in
+        absurd (grind only (D)) ]
+
+sk-len : {dk sk : List ℕ} {a now : List Exchange} → length dk ≡ 32 → Ticketed dk a now sk → 32 ≤ length sk
+sk-len {dk} L (inl (ts, _, _, e)) = rw (e, length-append dk ts) (grind (L))
+sk-len {dk} L (inr (inl (ts, _, _, e))) = rw (e, length-append dk (ts ++ ts)) (grind (L))
+sk-len {dk} L (inr (inr (_, e))) = rw (e, length-append dk (dk ++ dk)) (grind (L))
+
+pub renew-pair-returns {𝓁} : needs.renew-pair-returns-goal {𝓁}
+renew-pair-returns k =
+    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+    let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
+    let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
+    let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
+    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
+      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    elim k.match-with_tickets.branch [
+      inl b ↦ rw (b.value-is) (record { plain = tt; io = inr (inr (_, _, _, _, S1, S2, inr ((rw b.in-None-with_tickets.is at k.with_tickets.ensures).io))) })
+    | inr b ↦
+        let TK = (rw b.in-Some-with_tickets.is at k.with_tickets.ensures).io in
+        rw (b.value-is) (record { plain = tt; io = (boot-of S1 S2 P1 L1 E P2 L2 KK TK,
+          subst (λ n. 32 ≤ n) (length-vals (λ x. x.field-0) b.in-Some-with_tickets.field-0) (sk-len (key-len k.element-value.value (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) KK) TK)) }) ]
+
+pub main-renew-requires {𝓁} : needs.main-renew-requires-goal {𝓁}
+main-renew-requires k =
+    let (t, B, SN, EV) = k.loop-i.invariant.0 in
+    record { plain = rw (k.as_slice-then-signal-eq1.ensures.value) (life-certs k.greet-met.result.0 B); io = tt }
+
+pub main-renew-always {𝓁} : needs.main-renew-always-goal {𝓁}
+main-renew-always k =
+    let (t, B, SN, EV) = k.loop-i.invariant.0 in
+    let B2 = booked-noted k.greet-met.result.0 SN B (rw (k.as_slice-16.ensures.value) at k.report.ensures.io) in
+    own_steps λ _ e. lg-renew k.greet-met.result.0 B2 (rw (k.as_slice-then-signal-eq1.ensures.value) at e)
+
+-- The pairs in use at any point of the loop's life were read whole and checked, all in one go: at the start, or on a HUP since.
+pub life-pairs : {site : Site} {ep : ℕ} {ch : Chains} {d : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
+    → Life site ep ch d g t w p now
+    → (chain0 : List (List ℕ)) × (d0 : List ℕ) × (a b c e : List Exchange) × Pair chain0 d0 a b × CLoad chain0 d0 c e site.3 ch d
+life-pairs (begins (_, (_, _, (_, (_, (ch0, d0, _, (_, C, _), L), _), _, _, _, _), _, _), _)) = (ch0, d0, _, _, _, _, C, L)
+life-pairs (runs L _) = life-pairs L
+life-pairs (shuts L _) = life-pairs L
+life-pairs (renews _ (ch0, d0, _, _, P, C, _)) = (ch0, d0, _, _, _, _, P, C)
+life-pairs (remains L _) = life-pairs L
+
+-- And a name gets the pair of its own site, after any number of changes.
+pub life-cix : {site : Site} {ep : ℕ} {ch : Chains} {d : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
+    (rec : List ℕ) → Life site ep ch d g t w p now → cix ch d site rec ≡ Some (cix0 site rec)
+life-cix {site = site} rec L =
+    let (_, _, _, _, _, _, _, C) = life-pairs L in
+    let N = cload-len C in
+    grind (N.0, N.1, cix0-le site rec)

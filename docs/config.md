@@ -77,7 +77,19 @@ The lines before the first `host` line are the default site, which answers `loca
 sites. A file without a `host` line serves exactly as before.
 
 The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
-config. Certificates are read only at start: renew them outside (certbot, lego), then restart the server.
+config.
+
+<a id="new-certificates"></a>**New certificates.** Something outside renews them (certbot, lego: [an example](#certificates-that-renew-themselves)). Then the signal HUP makes tlsweb
+read every pair and the ticket key again, without a restart:
+
+```bash
+docker kill -s HUP NAME
+```
+
+If all is good, it writes `tlsweb: new certificates` to its log and gives them to the connections that come next; open connections, downloads included, go on with what
+they began with. If anything is wrong, nothing changes: one line says what, as at a start (`rattle.conf:5: cert: ...` for the site whose `cert` is on line 5, `/certs: ...` for the default
+pair or the ticket key), and the next one says `tlsweb: the old certificates stay`. Send it to every copy. HUP does not read `rattle.conf` again: a new site needs a restart. One thing
+is not checked, now or at a start: that a certificate belongs to the key beside it. So put both files in place first, then send the signal, as the example does.
 
 **Stopping.** `docker stop`, systemd and Ctrl-C (the signals TERM and INT) end both programs cleanly, with exit code 0. tlsweb takes no new connection from then on
 (another copy on the same port, if there is one, gets them), closes connections that wait for nothing, and lets requests in progress finish for up to 30 seconds. What is left
@@ -336,7 +348,7 @@ docker run -d --name port80 --restart unless-stopped -p 80:8080 --cpus 0.25 --us
 ```
 
 A deploy hook, `/etc/letsencrypt/renewal-hooks/deploy/tlsweb.sh`, executable. certbot runs it after every new certificate. It is needed because certbot keeps keys for
-root only, and because tlsweb reads certificates when it starts:
+root only, and because tlsweb reads new certificates only [when it is told to](#new-certificates):
 
 ```sh
 #!/bin/sh
@@ -347,9 +359,8 @@ for f in privkey.pem fullchain.pem; do
   install -o 65532 -g 65532 -m 0400 "$RENEWED_LINEAGE/$f" "$to/$f.new"
   mv "$to/$f.new" "$to/$f"
 done
-# One copy after the other: the others take the new connections meanwhile.
 for c in tlsweb-1 tlsweb-2; do
-  if docker inspect "$c" >/dev/null 2>&1; then docker restart "$c"; sleep 2; fi
+  if docker inspect "$c" >/dev/null 2>&1; then docker kill -s HUP "$c"; fi
 done
 ```
 

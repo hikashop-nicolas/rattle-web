@@ -14,6 +14,7 @@ from RattleGenerated.Prelude use ◌&&◌, Bool, [], ◌∷◌, ◌++◌, Some, 
 from RattleGenerated.Prelude use ◌⊎◌
 from RattleIntegers.Integer use negsuc
 from std.List use map
+from text.TextBytes use bytes
 from Rattle.tlsweb.specs.Conn use Chains, Keys, Site
 
 -- ---- Startup: the key and the certificate chain from certbot's files ----
@@ -70,11 +71,15 @@ Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t
 
 -- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915), then the ticket secret.
 -- d: the P-256 key, then the current and the previous ticket secrets (32 bytes each).
-abbrev pub Certs : List (List ℕ) → List ℕ → List Exchange → Type 0
-Certs chain d now =
-  (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 t2 cb
+abbrev pub Pair : List (List ℕ) → List ℕ → List Exchange → List Exchange → Type 0
+Pair chain d a now =
+  (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path a t1 kb × Slurped chain_path t1 t2 cb
   × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (p256_key k ≡ Some dk)
   × Ticketed dk t2 now d
+
+-- At the start: the first calls of the program.
+abbrev pub Certs : List (List ℕ) → List ℕ → List Exchange → Type 0
+Certs chain d now = Pair chain d [] now
 
 -- ---- The site of static files (STATIC-PLAN.md D2, D4) ----
 
@@ -235,3 +240,38 @@ Booted chain0 d0 site now = (t3 : List Exchange) × Certs chain0 d0 t3 × Config
 abbrev pub Boot : Chains → Keys → Site → List Exchange → Type 0
 Boot chain d site now = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (t4 : List Exchange) × Booted chain0 d0 site t4
     × CLoad chain0 d0 t4 now site.3 chain d
+
+-- ---- New certificates without a restart (RUNNING-PLAN.md D6): on HUP, every pair and the ticket key are read as at the start ----
+
+-- Partway through /certs, or with files that are not one P-256 key, a chain and a ticket key.
+abbrev pub Pairing : List Exchange → List Exchange → Type 0
+Pairing a now = Slurping key_path a now
+  ⊎ ((t1 : List Exchange) × (kb : List ℕ) × Slurped key_path a t1 kb × Slurping chain_path t1 now)
+  ⊎ ((t1 t2 : List Exchange) × (kb cb : List ℕ) × Slurped key_path a t1 kb × Slurped chain_path t1 t2 cb × ((now ≡ t2) ⊎ Slurping tk_path t2 now))
+
+abbrev pub renewed_msg : List ℕ
+renewed_msg = bytes "tlsweb: new certificates\n"
+
+abbrev pub pair_kept : List ℕ
+pair_kept = bytes "/certs: expected one P-256 key in privkey.pem, its chain in fullchain.pem, and a ticketkey of 32 or 64 bytes or none\ntlsweb: the old certificates stay\n"
+
+abbrev pub kept_msg : List ℕ
+kept_msg = bytes "tlsweb: the old certificates stay\n"
+
+-- All good: the new pairs of the default site and of the host sites ts, and the line that says so.
+abbrev pub Renewed : List Ht → List Exchange → List Exchange → Chains → Keys → Type 0
+Renewed ts a now chain d = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (t m : List Exchange) × Pair chain0 d0 a t × CLoad chain0 d0 t m ts chain d
+  × Writes 2 renewed_msg m now
+
+-- Anything wrong: one line says what, and that is all.
+abbrev pub Kept : List Ht → List Exchange → List Exchange → Type 0
+Kept ts a now = ((m : List Exchange) × Pairing a m × Writes 2 pair_kept m now)
+  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (t m : List Exchange) × (msg : List ℕ) × Pair chain0 d0 a t × CFailed chain0 d0 ts t m msg
+    × Writes 2 (msg ++ kept_msg) m now)
+
+-- At any call on the way.
+abbrev pub Renewing : List Ht → List Exchange → List Exchange → Type 0
+Renewing ts a now = Pairing a now
+  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (t : List Exchange) × Pair chain0 d0 a t × CLoading chain0 d0 ts t now)
+  ⊎ Kept ts a now
+  ⊎ ((chain : Chains) × (d : Keys) × Renewed ts a now chain d)

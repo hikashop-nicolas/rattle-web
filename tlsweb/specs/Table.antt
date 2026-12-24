@@ -18,7 +18,7 @@ from Rattle.tlsweb.specs.Upstream use Up, Hup, Ph
 from Rattle.tlsweb.specs.Closing use Shut, has_fd
 from Rattle.tlsweb.specs.Conn use Chains, Keys, Phase, Site, Src, Stage, fresh, h2s, php, reading, writing
 from Rattle.tlsweb.specs.Requests use Fd, Seg, Stopped, phase_of, sent
-from Rattle.tlsweb.specs.Startup use Boot, Booted, CFailed, CLoading, Certs, Configuring, Loaded, Slurped, Slurping, chain_path, key_path, tk_path
+from Rattle.tlsweb.specs.Startup use Boot, Booted, CFailed, CLoading, Certs, Configuring, Kept, Loaded, Renewed, Renewing, Slurped, Slurping, chain_path, key_path, tk_path
 from Rattle.tlsweb.specs.Listen use Heard, Opening
 from Rattle.tlsweb.specs.Stop use Barred, Signed, Signing, Told
 from Rattle.tlsweb.specs.Tally use Nums, Arrivals, cap, note, plus
@@ -283,23 +283,43 @@ Polling chain d site s ep now = (prev : List Exchange) × (ev : List ℕ) × Cre
 abbrev pub Ready : Chains → Keys → Site → ℕ → ℕ → ℕ → List Exchange → Type 0
 Ready chain d site s ep q now = (prev : List Exchange) × Polling chain d site s ep prev × Signed ep q prev now
 
--- Where the loop is: from the empty table behind the open door, or from what was in the table when the door was shut.
-abbrev pub Began : Chains → Keys → Site → Door → ℕ → List Live → List (List ℕ) → List Exchange → Type 0
-Began chain d site (Some s, Some q) ep w0 p0 b0 = (w0 ≡ empty) × (p0 ≡ nobody) × Ready chain d site s ep q b0
-Began chain d site (None, Some q) ep w0 p0 b0 = (s : ℕ) × (b a : List Exchange) × Ready chain d site s ep q b
-  × Run chain d site (Some s, Some q) ep empty nobody b w0 p0 a × Barred s a b0
-Began chain d site (_, None) ep w0 p0 b0 = ⊥
+-- The life of the loop, with its counters t: it begins behind the open door with an empty table; it runs; the door is shut, and what was
+-- in the table stays; and the certificates change, or an attempt to change them fails, which changes nothing. Each stretch of a run
+-- uses one set of pairs, the last that was read whole and checked.
+pub data Life (site : Site) (ep : ℕ) : Chains → Keys → Door → Arrivals → List Live → List (List ℕ) → List Exchange → Type 0 where
+  begins : {chain : Chains} {d : Keys} {s q : ℕ} {b : List Exchange} → Ready chain d site s ep q b
+    → Life site ep chain d (Some s, Some q) (0, 0, 0) empty nobody b
+  runs : {chain : Chains} {d : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {a : List Exchange} {t2 : Arrivals} {w2 : List Live} {p2 : List (List ℕ)} {b : List Exchange}
+    → Life site ep chain d g t w p a → Ledger chain d site g ep t w p a t2 w2 p2 b → Life site ep chain d g t2 w2 p2 b
+  shuts : {chain : Chains} {d : Keys} {s : ℕ} {o : Option ℕ} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {a b : List Exchange}
+    → Life site ep chain d (Some s, o) t w p a → Barred s a b → Life site ep chain d (None, o) t w p b
+  renews : {chain chain2 : Chains} {d d2 : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {a b : List Exchange}
+    → Life site ep chain d g t w p a → Renewed site.3 a b chain2 d2 → Life site ep chain2 d2 g t w p b
+  remains : {chain : Chains} {d : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {a b : List Exchange}
+    → Life site ep chain d g t w p a → Kept site.3 a b → Life site ep chain d g t w p b
 
--- The same with the counters, from 0 when the loop begins: t so far.
 abbrev pub Booked : Chains → Keys → Site → Door → ℕ → Arrivals → List Live → List (List ℕ) → List Exchange → Type 0
-Booked chain d site (Some s, Some q) ep t w p now = (b : List Exchange) × Ready chain d site s ep q b
-  × Ledger chain d site (Some s, Some q) ep (0, 0, 0) empty nobody b t w p now
-Booked chain d site (None, Some q) ep t w p now = (s : ℕ) × (b a b0 : List Exchange) × (t0 : Arrivals) × (w0 : List Live) × (p0 : List (List ℕ)) × Ready chain d site s ep q b
-  × Ledger chain d site (Some s, Some q) ep (0, 0, 0) empty nobody b t0 w0 p0 a × Barred s a b0
-  × Ledger chain d site (None, Some q) ep t0 w0 p0 b0 t w p now
-Booked chain d site (_, None) ep t w p now = ⊥
+Booked chain d site g ep t w p now = Life site ep chain d g t w p now
 
--- What the server says when the default key and chain cannot be used.
+-- The connections let in (descriptor and address, as accept4 gave them: joined) by a step, by a stretch, by a whole life.
+unfoldable pub admits : {chain : Chains} {d : Keys} {site : Site} {g : Door} {ep : ℕ} {w w2 : List Live} {p p2 : List (List ℕ)} {a now : List Exchange}
+  → Step chain d site g ep w p a w2 p2 now → Fd → Type 0
+admits (joined {p} {who} _ _ fd _ _ _ _ _ _ _ _ _ _ _ _ _) x = x ≡ (fd, who)
+admits _ x = ⊥
+
+unfoldable pub LetIn : {chain : Chains} {d : Keys} {site : Site} {g : Door} {ep : ℕ} {t0 : Arrivals} {w0 : List Live} {p0 : List (List ℕ)} {a : List Exchange} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
+  → Ledger chain d site g ep t0 w0 p0 a t w p now → Fd → Type 0
+LetIn blank x = ⊥
+LetIn (entry _ _ _ _ L st _) x = LetIn L x ⊎ admits st x
+
+unfoldable pub Met : {site : Site} {ep : ℕ} {chain : Chains} {d : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
+  → Life site ep chain d g t w p now → Fd → Type 0
+Met (begins _) x = ⊥
+Met (runs L M) x = Met L x ⊎ LetIn M x
+Met (shuts L _) x = Met L x
+Met (renews L _) x = Met L x
+Met (remains L _) x = Met L x
+
 abbrev pub pair_msg : List ℕ
 pair_msg = [ 47,99,101,114,116,115,58,32,101,120,112,101,99,116,101,100,32,111,110,101,32,80,45,50,53,54,32,107,101,121,32,105,110,32,112,114,105,118,107,101,121,46,112,101,109,32,97,110,100,32,97,32,99,104,97,105,110,32,105,110,32,102,117,108,108,99,104,97,105,110,46,112,101,109,32,40,99,101,114,116,98,111,116,58,32,45,45,101,108,108,105,112,116,105,99,45,99,117,114,118,101,32,115,101,99,112,50,53,54,114,49,41,10 ]
 
@@ -321,4 +341,4 @@ Legal now =
     × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
   ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (prev : List Exchange) × Polling chain d site s ep prev × Signing ep prev now)
   ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (g : Door) × (ep : ℕ) × (t : Arrivals) × (w : List Live) × (p : List (List ℕ)) × (prev : List Exchange)
-    × Booked chain d site g ep t w p prev × Partway chain d site g ep w prev now)
+    × Booked chain d site g ep t w p prev × (Partway chain d site g ep w prev now ⊎ Renewing site.3 prev now))

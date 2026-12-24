@@ -98,3 +98,6 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
 - Phase 3, the counters of requests: built 24 December 2026. Each place of the table keeps its own two totals, which go on from one connection to the next, and the
   line adds them up, so the loop and its proofs did not change. Over HTTP/2 a reply is counted by its HEADERS frame. "PHP failed" is a 502, 503 or 504 of
   the server's own, or a page cut in the middle; an error page that PHP writes is not one. What the two numbers say is tested, not proved.
+- Phase 4, new certificates on HUP: built 24 December 2026. `tests/new_certs.py` runs it. It cost less than feared: a pair is used in one step of a connection only, the
+  answer to its ClientHello, so the record of the loop's life got two more events (a change, and a change that failed) and the proofs of the connections did not change.
+  Not checked, at a start either: that a certificate belongs to the key beside it. nginx refuses such a pair. It needs the public key of the certificate, so it is work of its own.

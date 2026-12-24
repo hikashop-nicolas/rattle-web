@@ -1,0 +1,74 @@
+// New certificates without a restart (RUNNING-PLAN.md D6): on HUP, every pair and the ticket key are read again, as at the start.
+// Guarantees: either all of them are good and the new ones come back, or nothing does; one line on stderr says which.
+// Leaves to its caller: using them for the connections that come next. Proofs: proofs/Renew.antt.
+use std::io;
+use tls::secret::Secret8;
+use crate::startup::{load_certs, slurp, with_tickets};
+
+// The default site's pair and the ticket secrets.
+#[never_panics]
+fn pair() -> Option<(Vec<Vec<u8>>, Vec<Secret8>)>
+    always io { specs.Own (specs.Pairing io.old) io.log }
+    ensures io {
+        elim result [ Some p ↦ specs.Pair p.0 (specs.vals (λ x. x.field-0) p.1) io.old io.new × (32 ≤ length p.1) | None ↦ specs.Pairing io.old io.new ]
+    }
+{
+    let mut gone = false;
+    let key_pem = match slurp(b"/certs/privkey.pem\0", &mut gone) {
+        None => return None,
+        Some(b) => b,
+    };
+    let chain_pem = match slurp(b"/certs/fullchain.pem\0", &mut gone) {
+        None => return None,
+        Some(b) => b,
+    };
+    let keys = match tls::pem_der(key_pem.as_slice()) {
+        None => return None,
+        Some(k) => k,
+    };
+    let chain = match tls::pem_der(chain_pem.as_slice()) {
+        None => return None,
+        Some(c) => c,
+    };
+    if keys.len() != 1 || chain.len() == 0 {
+        return None;
+    }
+    let dk = match tls::p256_key(keys[0].as_slice()) {
+        None => return None,
+        Some(d) => d,
+    };
+    match with_tickets(dk) {
+        None => None,
+        Some(d) => Some((chain, d)),
+    }
+}
+
+// The pairs of every site; ts: the host sites.
+#[never_panics]
+pub fn renew(ts: &[http::site::Ht]) -> Option<(Vec<Vec<Vec<u8>>>, Vec<Vec<Secret8>>)>
+    requires { specs.all_certs ts.now ≡ true }
+    always io { specs.Own (specs.Renewing ts.now io.old) io.log }
+    ensures io {
+        elim result [ Some p ↦ specs.Renewed ts.now io.old io.new p.0 (specs.map (specs.vals (λ y. y.field-0)) p.1) | None ↦ specs.Kept ts.now io.old io.new ]
+    }
+{
+    let p = match pair() {
+        None => {
+            let _ = io::write(2, b"/certs: expected one P-256 key in privkey.pem, its chain in fullchain.pem, and a ticketkey of 32 or 64 bytes or none\ntlsweb: the old certificates stay\n");
+            return None;
+        }
+        Some(p) => p,
+    };
+    let mut msg: Vec<u8> = Vec::new();
+    match load_certs(ts, p.0.as_slice(), p.1.as_slice(), &mut msg) {
+        None => {
+            msg.extend_from_copies(b"tlsweb: the old certificates stay\n");
+            let _ = io::write(2, msg.as_slice());
+            None
+        }
+        Some(q) => {
+            let _ = io::write(2, b"tlsweb: new certificates\n");
+            Some(q)
+        }
+    }
+}
