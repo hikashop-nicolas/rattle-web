@@ -8,6 +8,7 @@ Writes /config/rattle.conf and folders under /srv, so run it only in a throwaway
 import os, signal, socket, ssl, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import access_cases as C
+from h2_php import H2 as Line
 
 BIN, P80 = sys.argv[1:3]
 fail, T0 = 0, time.monotonic()
@@ -103,6 +104,26 @@ while len(r) < SIZE:
 check("a download goes on to its last byte", h.startswith(b"HTTP/1.1 200") and r == big, (h, len(r)))
 t = ended(p, 8); check("then it ends, status 0", t is not None and t < 3 and p.returncode == 0, (t, p.returncode))
 for c in (d, u, q, young): c.close()
+
+# ---- clients that ask again and again on one connection ----
+p = start(); h1, h2, n, bad = idle(), Line(), 0, []; t0 = time.monotonic() + 2.5; sent = False; on = [True, True]
+while any(on) and time.monotonic() - t0 < 12:
+    if not sent and time.monotonic() >= t0: p.send_signal(signal.SIGTERM); sent = True; n = 0; t0 = time.monotonic()
+    if on[0]:
+        try:
+            h1.sendall(b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"); b, r = head(h1)
+            while b and len(r) < 6: r += h1.recv(4096) or b"cut..."
+        except OSError: b = b""
+        if not b: on[0] = False
+        elif not b.startswith(b"HTTP/1.1 200"): bad.append(b)
+    if on[1]:
+        try: r = h2.ask("/hello.txt")
+        except OSError: r = None
+        if r and r.code == 200 and r.end: n += 1
+        else: on[1] = False; r and r.code and bad.append(r)
+    time.sleep(.2)
+t = ended(p, 25); check("clients that ask five times a second do not hold it: 2 to 5 s", t is not None and time.monotonic() - t0 < 6 and p.returncode == 0 and n >= 5, (t, time.monotonic() - t0, n))
+check("no reply was cut, and HTTP/2 was told (GOAWAY)", not bad and h2.goaway is not None, (bad[:2], h2.goaway))
 
 # ---- two copies, one restarted (guide: one at a time) ----
 p, o = start(), start(); lost = []; run = [True]
