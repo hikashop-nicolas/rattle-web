@@ -1,0 +1,206 @@
+-- Dates written and read (RFC 9110 5.6.7).
+from native.List use get_or
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, leb, length, ltb, max, min, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Deciding use eq_bytes
+from Rattle.http.specs.Syntax use DIGIT, find
+
+-- ---- Dates (RFC 9110 5.6.7, Phase 5) ----
+-- Times are seconds since 1970-01-01 00:00:00 UTC, without leap seconds (as Linux counts).
+
+-- Gregorian leap years, and the lengths of years and months (RFC 5322 3.3 refers to them).
+abbrev pub leap : ℕ → Bool
+leap y = (eqb (y % 4) 0 && not (eqb (y % 100) 0)) || eqb (y % 400) 0
+
+abbrev pub ydays : ℕ → ℕ
+ydays y = cond (leap y) 366 365
+
+abbrev pub mlen : ℕ → ℕ → ℕ
+mlen y m = cond (eqb m 2) (cond (leap y) 29 28) (cond (eqb m 4 || eqb m 6 || eqb m 9 || eqb m 11) 30 31)
+
+-- From day d of year y, whole years forward, at most f of them: the year and the day in it.
+abbrev pub year_walk : ℕ → ℕ → ℕ → ℕ × ℕ
+year_walk zero y d = (y, d)
+year_walk (suc f) y d = cond (ltb d (ydays y)) (y, d) (year_walk f (y + 1) (d - ydays y))
+
+-- The same for months, from month m of year y, at most f of them.
+abbrev pub month_walk : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+month_walk zero y m d = (m, d)
+month_walk (suc f) y m d = cond (ltb d (mlen y m)) (m, d) (month_walk f y (m + 1) (d - mlen y m))
+
+-- Enough years to reach 9999 from 1970 (opaque to tactics, which would unroll it).
+unfoldable pub year_fuel : ℕ
+year_fuel = 8100
+
+-- The latest time an IMF-fixdate can show: 9999-12-31 23:59:59.
+abbrev pub t_max : ℕ
+t_max = 253402300799
+
+-- The calendar date of time t: (year, month, day of month from 1).
+abbrev pub ymd_of : ℕ → ℕ → ℕ × ℕ × ℕ
+ymd_of y d = ((year_walk year_fuel 1970 d).0,
+    (month_walk 11 (year_walk year_fuel 1970 d).0 1 (year_walk year_fuel 1970 d).1).0,
+    (month_walk 11 (year_walk year_fuel 1970 d).0 1 (year_walk year_fuel 1970 d).1).1 + 1)
+
+abbrev pub civil : ℕ → ℕ × ℕ × ℕ
+civil t = ymd_of 1970 (t / 86400)
+
+-- day-name = %s"Mon" / %s"Tue" / %s"Wed" / %s"Thu" / %s"Fri" / %s"Sat" / %s"Sun"; 0 is Sunday.
+abbrev pub day_name : ℕ → List ℕ
+day_name w = cond (eqb w 0) [ 83, 117, 110 ] (cond (eqb w 1) [ 77, 111, 110 ] (cond (eqb w 2) [ 84, 117, 101 ]
+    (cond (eqb w 3) [ 87, 101, 100 ] (cond (eqb w 4) [ 84, 104, 117 ] (cond (eqb w 5) [ 70, 114, 105 ] [ 83, 97, 116 ])))))
+
+-- month = %s"Jan" / %s"Feb" / ... / %s"Dec"; 1 is January.
+abbrev pub month_name : ℕ → List ℕ
+month_name m = cond (eqb m 1) [ 74, 97, 110 ] (cond (eqb m 2) [ 70, 101, 98 ] (cond (eqb m 3) [ 77, 97, 114 ]
+    (cond (eqb m 4) [ 65, 112, 114 ] (cond (eqb m 5) [ 77, 97, 121 ] (cond (eqb m 6) [ 74, 117, 110 ]
+      (cond (eqb m 7) [ 74, 117, 108 ] (cond (eqb m 8) [ 65, 117, 103 ] (cond (eqb m 9) [ 83, 101, 112 ]
+        (cond (eqb m 10) [ 79, 99, 116 ] (cond (eqb m 11) [ 78, 111, 118 ] [ 68, 101, 99 ]))))))))))
+
+-- 2DIGIT and 4DIGIT: the last two or four decimal digits of n.
+abbrev pub two : ℕ → List ℕ
+two n = [ 48 + n / 10 % 10, 48 + n % 10 ]
+
+abbrev pub four : ℕ → List ℕ
+four n = [ 48 + n / 1000 % 10, 48 + n / 100 % 10, 48 + n / 10 % 10, 48 + n % 10 ]
+
+abbrev pub w_GMT : List ℕ
+w_GMT = [ 71, 77, 84 ]
+
+-- IMF-fixdate = day-name "," SP date1 SP time-of-day SP GMT
+-- date1 = day SP month SP year; time-of-day = hour ":" minute ":" second
+abbrev pub date_part : ℕ × ℕ × ℕ → List ℕ
+date_part c = two c.2 ++ (32 ∷ (month_name c.1 ++ (32 ∷ four c.0)))
+
+abbrev pub tod_part : ℕ → List ℕ
+tod_part t = two (t % 86400 / 3600) ++ (58 ∷ (two (t % 3600 / 60) ++ (58 ∷ two (t % 60))))
+
+abbrev pub imf_parts : ℕ → ℕ × ℕ × ℕ → List ℕ
+imf_parts t c = day_name ((t / 86400 + 4) % 7) ++ (44 ∷ (32 ∷ (date_part c ++ (32 ∷ (tod_part t ++ (32 ∷ w_GMT))))))
+
+abbrev pub imf : ℕ → List ℕ
+imf t = imf_parts t (civil t)
+
+-- The time the server states (RFC 9110 6.6.1): the clock, but never before the page's
+-- Last-Modified (8.8.2.1) nor after what an IMF-fixdate can show.
+abbrev pub lm_secs : ℕ
+lm_secs = 1797724800
+
+abbrev pub stamp : ℕ → ℕ
+stamp now = max lm_secs (min now t_max)
+
+-- The clock_gettime answer: tv_sec, a little-endian i64 (before 1970: 0).
+abbrev pub le64 : List ℕ → ℕ
+le64 b = get_or b 0 0 + 256 * (get_or b 1 0 + 256 * (get_or b 2 0 + 256 * (get_or b 3 0
+    + 256 * (get_or b 4 0 + 256 * (get_or b 5 0 + 256 * (get_or b 6 0 + 256 * get_or b 7 0))))))
+
+abbrev pub secs_of : List ℕ → ℕ
+secs_of b = cond (leb 128 (get_or b 7 0)) 0 (le64 b)
+
+-- ---- Parsing an HTTP-date (RFC 9110 5.6.7): IMF-fixdate / rfc850-date / asctime-date ----
+
+abbrev pub dig : List ℕ → ℕ → ℕ
+dig v i = get_or v i 0 - 48
+
+abbrev pub digs : List ℕ → ℕ → ℕ → Bool
+digs v i zero = true
+digs v i (suc n) = DIGIT (get_or v i 0) && digs v (i + 1) n
+
+abbrev pub num2 : List ℕ → ℕ → ℕ
+num2 v i = dig v i * 10 + dig v (i + 1)
+
+abbrev pub num4 : List ℕ → ℕ → ℕ
+num4 v i = num2 v i * 100 + num2 v (i + 2)
+
+abbrev pub at3 : List ℕ → ℕ → List ℕ
+at3 v i = take 3 (drop i v)
+
+-- The month whose name is at3 v i, from 1.
+abbrev pub month_from : List ℕ → ℕ → ℕ → Option ℕ
+month_from v i zero = None
+month_from v i (suc k) = cond (eq_bytes (at3 v i) (month_name (12 - k))) (Some (12 - k)) (month_from v i k)
+
+abbrev pub month_at : List ℕ → ℕ → Option ℕ
+month_at v i = month_from v i 12
+
+abbrev pub day_name_at : List ℕ → ℕ → Bool
+day_name_at v i = eq_bytes (at3 v i) (day_name 0) || eq_bytes (at3 v i) (day_name 1) || eq_bytes (at3 v i) (day_name 2)
+    || eq_bytes (at3 v i) (day_name 3) || eq_bytes (at3 v i) (day_name 4) || eq_bytes (at3 v i) (day_name 5)
+    || eq_bytes (at3 v i) (day_name 6)
+
+-- day-name-l = %s"Monday" / %s"Tuesday" / %s"Wednesday" / %s"Thursday" / %s"Friday" / %s"Saturday" / %s"Sunday"
+abbrev pub long_day : List ℕ → Bool
+long_day n = eq_bytes n [ 77, 111, 110, 100, 97, 121 ] || eq_bytes n [ 84, 117, 101, 115, 100, 97, 121 ]
+    || eq_bytes n [ 87, 101, 100, 110, 101, 115, 100, 97, 121 ] || eq_bytes n [ 84, 104, 117, 114, 115, 100, 97, 121 ]
+    || eq_bytes n [ 70, 114, 105, 100, 97, 121 ] || eq_bytes n [ 83, 97, 116, 117, 114, 100, 97, 121 ]
+    || eq_bytes n [ 83, 117, 110, 100, 97, 121 ]
+
+-- time-of-day = hour ":" minute ":" second, at i: 2DIGIT ":" 2DIGIT ":" 2DIGIT.
+abbrev pub tod_at : List ℕ → ℕ → Bool
+tod_at v i = digs v i 2 && eqb (get_or v (i + 2) 0) 58 && digs v (i + 3) 2 && eqb (get_or v (i + 5) 0) 58 && digs v (i + 6) 2
+
+-- Days from 1970 to the start of year y, n years after y0 (y = y0 + n).
+abbrev pub years_days : ℕ → ℕ → ℕ
+years_days zero y0 = 0
+years_days (suc n) y0 = ydays y0 + years_days n (y0 + 1)
+
+-- Days in the months of year y before month m: k months from month j.
+abbrev pub months_days : ℕ → ℕ → ℕ → ℕ
+months_days zero y j = 0
+months_days (suc k) y j = mlen y j + months_days k y (j + 1)
+
+-- The time of y-m-d h:mi:s, when it is a real date and time after 1970 (second 60 is a
+-- leap second, 00:00:00 - 23:59:60), and the year at most 9999.
+abbrev pub time_of : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+time_of y m d h mi s =
+    cond (ltb y 1970 || leb 10000 y || eqb d 0 || ltb (mlen y m) d || leb 24 h || leb 60 mi || ltb 60 s) None
+      (Some ((years_days (y - 1970) 1970 + months_days (m - 1) y 1 + (d - 1)) * 86400 + h * 3600 + mi * 60 + s))
+
+-- The value of time-of-day at i, given the date.
+abbrev pub time_at : List ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+time_at v i y m d = time_of y m d (num2 v i) (num2 v (i + 3)) (num2 v (i + 6))
+
+-- IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT", 29 bytes.
+abbrev pub imf_ok : List ℕ → Bool
+imf_ok v = eqb (length v) 29 && day_name_at v 0 && eqb (get_or v 3 0) 44 && eqb (get_or v 4 0) 32
+    && digs v 5 2 && eqb (get_or v 7 0) 32 && eqb (get_or v 11 0) 32 && digs v 12 4 && eqb (get_or v 16 0) 32
+    && tod_at v 17 && eqb (get_or v 25 0) 32 && eq_bytes (drop 26 v) w_GMT
+
+abbrev pub imf_date : List ℕ → Option ℕ
+imf_date v = cond (imf_ok v)
+    (elim (month_at v 8) [ None ↦ None | Some m ↦ time_at v 17 (num4 v 12) m (num2 v 5) ]) None
+
+-- rfc850-date: "Sunday, 06-Nov-94 08:49:37 GMT": day-name-l, then 24 bytes from the comma.
+-- A two-digit year is the one in the current century, or the century before if that would
+-- be more than 50 years after the current year (5.6.7).
+abbrev pub year2 : ℕ → ℕ → ℕ
+year2 cur yy = cond (ltb (cur + 50) (cur / 100 * 100 + yy)) (cur / 100 * 100 + yy - 100) (cur / 100 * 100 + yy)
+
+abbrev pub rfc850_at : ℕ → List ℕ → ℕ → Option ℕ
+rfc850_at cur v i = cond (long_day (take i v) && eqb (length v) (i + 24) && eqb (get_or v (i + 1) 0) 32
+      && digs v (i + 2) 2 && eqb (get_or v (i + 4) 0) 45 && eqb (get_or v (i + 8) 0) 45 && digs v (i + 9) 2
+      && eqb (get_or v (i + 11) 0) 32 && tod_at v (i + 12) && eqb (get_or v (i + 20) 0) 32 && eq_bytes (drop (i + 21) v) w_GMT)
+    (elim (month_at v (i + 5)) [ None ↦ None | Some m ↦ time_at v (i + 12) (year2 cur (num2 v (i + 9))) m (num2 v (i + 2)) ])
+    None
+
+abbrev pub rfc850_date : ℕ → List ℕ → Option ℕ
+rfc850_date cur v = elim (find 44 v) [ None ↦ None | Some i ↦ rfc850_at cur v i ]
+
+-- asctime-date: "Sun Nov  6 08:49:37 1994", 24 bytes; the day is 2DIGIT or SP DIGIT.
+abbrev pub asc_day : List ℕ → Option ℕ
+asc_day v = cond (eqb (get_or v 8 0) 32) (cond (DIGIT (get_or v 9 0)) (Some (dig v 9)) None)
+    (cond (digs v 8 2) (Some (num2 v 8)) None)
+
+abbrev pub asctime_date : List ℕ → Option ℕ
+asctime_date v = cond (eqb (length v) 24 && day_name_at v 0 && eqb (get_or v 3 0) 32 && eqb (get_or v 7 0) 32
+      && eqb (get_or v 10 0) 32 && tod_at v 11 && eqb (get_or v 19 0) 32 && digs v 20 4)
+    (elim (month_at v 4) [
+        None ↦ None
+      | Some m ↦ elim (asc_day v) [ None ↦ None | Some d ↦ time_at v 11 (num4 v 20) m d ] ])
+    None
+
+-- HTTP-date = IMF-fixdate / obs-date, as seconds; cur is the current year.
+abbrev pub http_date : ℕ → List ℕ → Option ℕ
+http_date cur v = elim (imf_date v) [
+    Some t ↦ Some t
+  | None ↦ elim (rfc850_date cur v) [ Some t ↦ Some t | None ↦ asctime_date v ] ]

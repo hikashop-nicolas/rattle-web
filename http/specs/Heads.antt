@@ -1,0 +1,123 @@
+-- Request lines, field lines and whole heads (RFC 9112 2.1, 3, 5).
+from native.List use get_or
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Syntax use DIGIT, find, prefix, token
+from Rattle.http.specs.Target use request_target
+
+-- HTTP-version = HTTP-name "/" DIGIT "." DIGIT; HTTP-name = %s"HTTP"
+abbrev pub http_version : List ℕ → Bool
+http_version v = eqb (length v) 8 && prefix v [ 72, 84, 84, 80, 47 ]
+    && DIGIT (get_or v 5 0) && eqb (get_or v 6 0) 46 && DIGIT (get_or v 7 0)
+
+-- request-line = method SP request-target SP HTTP-version, split at the first two SPs.
+abbrev pub after_method : List ℕ → Bool
+after_method r = elim (find 32 r) [
+    None ↦ false
+  | Some j ↦ request_target (take j r) && http_version (drop (suc j) r) ]
+
+abbrev pub request_line : List ℕ → Bool
+request_line xs = elim (find 32 xs) [
+    None ↦ false
+  | Some i ↦ token (take i xs) && after_method (drop (suc i) xs) ]
+
+-- RFC 9110 5.6.3: OWS = *( SP / HTAB )
+abbrev pub ows_char : ℕ → Bool
+ows_char c = eqb c 32 || eqb c 9
+
+-- RFC 9110 5.5: field-vchar = VCHAR / obs-text
+abbrev pub field_vchar : ℕ → Bool
+field_vchar c = (leb 33 c && leb c 126) || (leb 128 c && leb c 255)
+
+-- Bytes that may follow the colon of a field line: field-vchar, SP and HTAB.
+abbrev pub field_char : ℕ → Bool
+field_char c = field_vchar c || ows_char c
+
+abbrev pub field_chars : List ℕ → Bool
+field_chars [] = true
+field_chars (c ∷ rest) = field_char c && field_chars rest
+
+-- Leading and trailing OWS removed.
+abbrev pub ltrim : List ℕ → List ℕ
+ltrim [] = []
+ltrim (c ∷ rest) = cond (ows_char c) (ltrim rest) (c ∷ rest)
+
+abbrev pub rtrim : List ℕ → List ℕ
+rtrim [] = []
+rtrim (c ∷ rest) = cond (ows_char c && eqb (length (rtrim rest)) 0) [] (c ∷ rtrim rest)
+
+-- RFC 9112 5: field-line = field-name ":" OWS field-value OWS; field-name = token.
+-- The name ends at the first colon, which a token cannot contain.
+abbrev pub field_line : List ℕ → Option (List ℕ × List ℕ)
+field_line l = elim (find 58 l) [
+    None ↦ None
+  | Some i ↦ cond (token (take i l) && field_chars (drop (suc i) l))
+      (Some (take i l, rtrim (ltrim (drop (suc i) l)))) None ]
+
+-- A run of OWS.
+abbrev pub ows_all : List ℕ → Bool
+ows_all [] = true
+ows_all (c ∷ rest) = ows_char c && ows_all rest
+
+-- field-value = *field-content
+-- field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]
+-- So a field-value is empty, or field chars that start and end with a field-vchar.
+abbrev pub starts_vchar : List ℕ → Bool
+starts_vchar [] = true
+starts_vchar (c ∷ _) = field_vchar c
+
+abbrev pub ends_vchar : List ℕ → Bool
+ends_vchar [] = true
+ends_vchar (c ∷ rest) = cond (eqb (length rest) 0) (field_vchar c) (ends_vchar rest)
+
+abbrev pub field_value : List ℕ → Bool
+field_value v = field_chars v && starts_vchar v && ends_vchar v
+
+-- RFC 9112 2.1: HTTP-message head for a request:
+--   request-line CRLF *( field-line CRLF ) CRLF
+-- Lines end in CRLF only: a bare CR or a bare LF is refused (2.2 allows refusing both).
+-- Empty lines before the request line are skipped (2.2). The head must end at its empty line. The result is the request line and the
+-- (name, value) pairs in order.
+abbrev pub scan_head : List ℕ → List ℕ → Bool → Bool → List ℕ → List (List ℕ × List ℕ)
+    → Option (List ℕ × List (List ℕ × List ℕ))
+scan_head [] _ _ _ _ _ = None
+scan_head (b ∷ rest) line cr started rl fs =
+  cond cr
+    (cond (eqb b 10)
+      (cond started
+        (cond (eqb (length line) 0)
+          (cond (eqb (length rest) 0) (Some (rl, fs)) None)
+          (elim (field_line line) [
+              None ↦ None
+            | Some f ↦ scan_head rest [] false true rl (fs ++ [ f ]) ]))
+        (cond (eqb (length line) 0) (scan_head rest [] false false rl fs)
+          (cond (request_line line) (scan_head rest [] false true line fs) None)))
+      None)
+    (cond (eqb b 13) (scan_head rest line true started rl fs)
+      (cond (eqb b 10) None (scan_head rest (line ++ [ b ]) false started rl fs)))
+
+abbrev pub parse_head : List ℕ → Option (List ℕ × List (List ℕ × List ℕ))
+parse_head xs = scan_head xs [] false false [] []
+
+-- A field line as sent, before trimming: (name, OWS, value, OWS).
+abbrev pub Wire : Type 0
+Wire = List ℕ × List ℕ × List ℕ × List ℕ
+
+abbrev pub wire : Wire → List ℕ
+wire f = f.0 ++ (58 ∷ (f.1 ++ (f.2 ++ f.3)))
+
+abbrev pub wire_ok : Wire → Bool
+wire_ok f = token f.0 && ows_all f.1 && field_value f.2 && ows_all f.3
+
+abbrev pub wires_ok : List Wire → Bool
+wires_ok [] = true
+wires_ok (f ∷ fs) = wire_ok f && wires_ok fs
+
+-- *( field-line CRLF ) CRLF
+abbrev pub fields_wire : List Wire → List ℕ
+fields_wire [] = 13 ∷ (10 ∷ [])
+fields_wire (f ∷ fs) = wire f ++ (13 ∷ (10 ∷ fields_wire fs))
+
+abbrev pub named : List Wire → List (List ℕ × List ℕ)
+named [] = []
+named (f ∷ fs) = (f.0, f.2) ∷ named fs

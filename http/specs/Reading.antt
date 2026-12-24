@@ -1,0 +1,172 @@
+-- The reader: chunked content, limits, and when enough was read (RFC 9112 7.1, 2.2).
+from Rattle.core.specs.Sequences.Search use ends_with
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Deciding use body_max, complete, decide, early, framing
+from Rattle.http.specs.Heads use field_line, ows_char, parse_head, request_line
+from Rattle.http.specs.Syntax use DIGIT, HEXDIG, tchar
+
+-- RFC 9112 7.1. chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ),
+-- chunk-ext-val = token / quoted-string. States: 0 after a whole extension (or none),
+-- 1 after ";", 2 in a name, 3 OWS after a name, 4 after "=", 5 in a token value,
+-- 6 in a quoted string, 7 OWS that needs a ";", 9 after a backslash.
+abbrev pub qdtext : ℕ → Bool
+qdtext c = eqb c 9 || eqb c 32 || eqb c 33 || (leb 35 c && leb c 91) || (leb 93 c && leb c 126) || leb 128 c
+
+abbrev pub ext_end : ℕ → Bool
+ext_end st = eqb st 0 || eqb st 2 || eqb st 5
+
+abbrev pub ext_step : ℕ → ℕ → Option ℕ
+ext_step st c =
+    cond (eqb st 0) (cond (ows_char c) (Some 7) (cond (eqb c 59) (Some 1) None))
+    (cond (eqb st 7) (cond (ows_char c) (Some 7) (cond (eqb c 59) (Some 1) None))
+    (cond (eqb st 1) (cond (ows_char c) (Some 1) (cond (tchar c) (Some 2) None))
+    (cond (eqb st 2) (cond (tchar c) (Some 2) (cond (eqb c 59) (Some 1) (cond (eqb c 61) (Some 4) (cond (ows_char c) (Some 3) None))))
+    (cond (eqb st 3) (cond (ows_char c) (Some 3) (cond (eqb c 59) (Some 1) (cond (eqb c 61) (Some 4) None)))
+    (cond (eqb st 4) (cond (ows_char c) (Some 4) (cond (tchar c) (Some 5) (cond (eqb c 34) (Some 6) None)))
+    (cond (eqb st 5) (cond (tchar c) (Some 5) (cond (eqb c 59) (Some 1) (cond (ows_char c) (Some 7) None)))
+    (cond (eqb st 6) (cond (eqb c 34) (Some 0) (cond (eqb c 92) (Some 9) (cond (qdtext c) (Some 6) None)))
+    (cond (eqb st 9) (cond (eqb c 9 || eqb c 32 || (leb 33 c && leb c 126) || leb 128 c) (Some 6) None)
+      None))))))))
+
+abbrev pub exts : ℕ → List ℕ → Bool
+exts st [] = ext_end st
+exts st (c ∷ rest) = elim (ext_step st c) [ None ↦ false | Some st' ↦ exts st' rest ]
+
+-- Hex value, saturated once past 65535.
+abbrev pub hexval : ℕ → ℕ
+hexval c = cond (DIGIT c) (c - 48) (cond (leb 65 c && leb c 70) (c - 55) (c - 87))
+
+abbrev pub hex_from : ℕ → List ℕ → ℕ
+hex_from acc [] = acc
+hex_from acc (c ∷ rest) = hex_from (cond (leb 65536 acc) acc (acc * 16 + hexval c)) rest
+
+abbrev pub hex_len : List ℕ → ℕ
+hex_len [] = 0
+hex_len (c ∷ rest) = cond (HEXDIG c) (suc (hex_len rest)) 0
+
+-- chunk-size [ chunk-ext ], without its CRLF: the size.
+abbrev pub chunk_line : List ℕ → Option ℕ
+chunk_line l = cond (leb 1 (hex_len l) && exts 0 (drop (hex_len l) l))
+    (Some (hex_from 0 (take (hex_len l) l))) None
+
+-- The chunked scanner: (phase, line, remaining). Phases: 0 size line, 1 data,
+-- 2 CR after data, 3 LF after data, 4 trailer line, 5 done, 6 malformed.
+abbrev pub CState : Type 0
+CState = ℕ × List ℕ × ℕ
+
+abbrev pub bad : CState
+bad = (6, [], 0)
+
+abbrev pub ends_cr : List ℕ → Bool
+ends_cr l = ends_with (λ x y. is_eq (nat_cmp x y)) l [ 13 ]
+
+abbrev pub chop : List ℕ → List ℕ
+chop l = take (length l - 1) l
+
+abbrev pub cstep : CState → ℕ → CState
+cstep s b =
+    cond (eqb s.0 0)
+      (cond (eqb b 10)
+        (cond (ends_cr s.1)
+          (elim (chunk_line (chop s.1)) [ None ↦ bad | Some n ↦ cond (eqb n 0) (4, [], 0) (1, [], n) ]) bad)
+        (0, s.1 ++ [ b ], 0))
+    (cond (eqb s.0 1) (cond (eqb s.2 1) (2, [], 0) (1, [], s.2 - 1))
+    (cond (eqb s.0 2) (cond (eqb b 13) (3, [], 0) bad)
+    (cond (eqb s.0 3) (cond (eqb b 10) (0, [], 0) bad)
+    (cond (eqb s.0 4)
+      (cond (eqb b 10)
+        (cond (ends_cr s.1)
+          (cond (eqb (length s.1) 1) (5, [], 0)
+            (elim (field_line (chop s.1)) [ None ↦ bad | Some _ ↦ (4, [], 0) ])) bad)
+        (4, s.1 ++ [ b ], 0))
+      s))))
+
+abbrev pub cscan : CState → List ℕ → CState
+cscan s [] = s
+cscan s (b ∷ rest) = cscan (cstep s b) rest
+
+abbrev pub cfinal : CState → Bool
+cfinal s = eqb s.0 5 || eqb s.0 6
+
+abbrev pub crlf_byte : ℕ → Bool
+crlf_byte c = eqb c 13 || eqb c 10
+
+abbrev pub all_crlf : List ℕ → Bool
+all_crlf [] = true
+all_crlf (c ∷ rest) = crlf_byte c && all_crlf rest
+
+-- First CRLFCRLF after some byte other than CR or LF: the head and what follows it.
+-- Empty lines before the request line (9112 2.2) do not end the head.
+abbrev pub split_from : List ℕ → List ℕ → Option (List ℕ × List ℕ)
+split_from seen [] = None
+split_from seen (b ∷ rest) =
+    cond (complete (seen ++ [ b ]) && not (all_crlf (seen ++ [ b ])))
+      (Some (seen ++ [ b ], rest)) (split_from (seen ++ [ b ]) rest)
+
+abbrev pub split_head : List ℕ → Option (List ℕ × List ℕ)
+split_head xs = split_from [] xs
+
+-- Whether the reader has read enough. Before the head ends: its limit. After:
+-- an early reply, the declared length, the end of a chunked body, or the body limit.
+abbrev pub stop_after : List ℕ → List ℕ → Bool
+stop_after h b = elim (parse_head h) [
+    None ↦ true
+  | Some p ↦ cond (early p.0 p.1) true
+      (cond (eqb (framing p.0 p.1).0 0) true
+        (cond (eqb (framing p.0 p.1).0 1) (leb (framing p.0 p.1).1 (length b))
+          (cfinal (cscan (0, [], 0) b) || leb body_max (length b)))) ]
+
+abbrev pub head_max : ℕ
+head_max = 8192
+
+-- Bytes no head contains (9112 2.2, 5; 9110 5.5): controls other than HTAB, CR and LF, and DEL.
+abbrev pub ctl_byte : ℕ → Bool
+ctl_byte c = (leb c 31 && not (eqb c 9 || eqb c 10 || eqb c 13)) || eqb c 127
+
+-- Line ends in a head being read: 0 fine, 1 just after CR, 2 dead (a bare LF, a CR not
+-- before LF, or a control byte), after which no valid head can follow (scan_head refuses).
+abbrev pub hstep : ℕ → ℕ → ℕ
+hstep st c = cond (eqb st 2) 2
+    (cond (eqb st 1) (cond (eqb c 10) 0 2)
+      (cond (eqb c 13) 1 (cond (eqb c 10 || ctl_byte c) 2 0)))
+
+abbrev pub hscan : ℕ → List ℕ → ℕ
+hscan st [] = st
+hscan st (c ∷ rest) = hscan (hstep st c) rest
+
+-- A line just ended by CRLF, as scan_head takes it: 0 skipped (an empty line before the
+-- request line, 9112 2.2), 3 accepted, 2 refused (no valid head has this line there).
+abbrev pub lend : Bool → List ℕ → ℕ
+lend st l = cond (eqb (length l) 0) (cond st 3 0)
+    (cond st (elim (field_line l) [ None ↦ 2 | Some _ ↦ 3 ]) (cond (request_line l) 3 2))
+
+-- hstep with the current line: 0 fine, 1 after CR, 2 dead (as hstep, or a refused line),
+-- 3 and 4 as 0 and 1 once the request line is read.
+abbrev pub lstep : ℕ × List ℕ → ℕ → ℕ × List ℕ
+lstep s c = cond (eqb s.0 2) (2, [])
+    (cond (eqb s.0 1 || eqb s.0 4)
+      (cond (eqb c 10) (lend (eqb s.0 4) s.1, []) (2, []))
+      (cond (eqb c 13) (cond (leb 3 s.0) 4 1, s.1)
+        (cond (eqb c 10 || ctl_byte c) (2, []) (s.0, s.1 ++ [ c ]))))
+
+abbrev pub lscan : ℕ × List ℕ → List ℕ → ℕ × List ℕ
+lscan s [] = s
+lscan s (c ∷ rest) = lscan (lstep s c) rest
+
+abbrev pub stop : List ℕ → Bool
+stop xs = elim (split_head xs) [
+    None ↦ leb head_max (length xs) || eqb (lscan (0, []) xs).0 2
+  | Some hb ↦ stop_after hb.0 hb.1 ]
+
+-- The reply once the content is read: cut short is 400, over the limit 413.
+abbrev pub after_body : List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+after_body rl fs b =
+    cond (early rl fs) (decide rl fs)
+      (cond (eqb (framing rl fs).0 1)
+        (cond (ltb (length b) (framing rl fs).1) 3 (decide rl fs))
+        (cond (eqb (framing rl fs).0 2)
+          (cond (eqb (cscan (0, [], 0) b).0 5) (decide rl fs)
+            (cond (eqb (cscan (0, [], 0) b).0 6) 3 (cond (leb body_max (length b)) 10 3)))
+          (decide rl fs)))

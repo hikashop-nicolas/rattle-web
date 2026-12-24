@@ -1,0 +1,94 @@
+-- Bytes and tokens (RFC 5234, RFC 9110 5.6, RFC 3986 2).
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+-- RFC 5234 core rules, B.1. A byte is a natural below 256.
+abbrev pub ALPHA : ℕ → Bool
+ALPHA c = (leb 65 c && leb c 90) || (leb 97 c && leb c 122)
+
+abbrev pub DIGIT : ℕ → Bool
+DIGIT c = leb 48 c && leb c 57
+
+-- RFC 9110 5.6.2: tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+--   "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+abbrev pub tchar : ℕ → Bool
+tchar c = eqb c 33 || eqb c 35 || eqb c 36 || eqb c 37 || eqb c 38 || eqb c 39 || eqb c 42
+    || eqb c 43 || eqb c 45 || eqb c 46 || eqb c 94 || eqb c 95 || eqb c 96 || eqb c 124
+    || eqb c 126 || DIGIT c || ALPHA c
+
+-- *tchar, then token = 1*tchar
+abbrev pub tchars : List ℕ → Bool
+tchars [] = true
+tchars (c ∷ rest) = tchar c && tchars rest
+
+abbrev pub token : List ℕ → Bool
+token xs = not (eqb (length xs) 0) && tchars xs
+
+
+-- Byte list prefix test, as the slice method states it.
+abbrev pub prefix : List ℕ → List ℕ → Bool
+prefix xs tag = starts_with (λ x y. is_eq (nat_cmp x y)) xs tag
+
+abbrev pub shift : ℕ → Option ℕ → Option ℕ
+shift k o = elim o [ None ↦ None | Some i ↦ Some (k + i) ]
+
+-- Position of the first c.
+abbrev pub find : ℕ → List ℕ → Option ℕ
+find _ [] = None
+find c (x ∷ rest) = cond (eqb x c) (Some 0) (shift 1 (find c rest))
+
+-- HEXDIG = DIGIT / "A" / "B" / "C" / "D" / "E" / "F", case-insensitive (RFC 5234 2.3)
+abbrev pub HEXDIG : ℕ → Bool
+HEXDIG c = DIGIT c || (leb 65 c && leb c 70) || (leb 97 c && leb c 102)
+
+-- RFC 3986: unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
+abbrev pub unreserved : ℕ → Bool
+unreserved c = ALPHA c || DIGIT c || eqb c 45 || eqb c 46 || eqb c 95 || eqb c 126
+
+-- sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="
+abbrev pub sub_delims : ℕ → Bool
+sub_delims c = eqb c 33 || eqb c 36 || eqb c 38 || eqb c 39 || eqb c 40 || eqb c 41
+    || eqb c 42 || eqb c 43 || eqb c 44 || eqb c 59 || eqb c 61
+
+-- One-byte alternatives of pchar / "/" / "?": unreserved / sub-delims / ":" / "@" / "/" / "?"
+abbrev pub target_char : ℕ → Bool
+target_char c = unreserved c || sub_delims c || eqb c 58 || eqb c 64 || eqb c 47 || eqb c 63
+
+-- RFC 3986: *( pchar / "/" / "?" ) where pct-encoded = "%" HEXDIG HEXDIG; h counts hex digits still owed.
+abbrev pub uri_chars : List ℕ → ℕ → Bool
+uri_chars [] h = eqb h 0
+uri_chars (c ∷ rest) h =
+    cond (eqb h 0)
+      (cond (eqb c 37) (uri_chars rest 2) (cond (target_char c) (uri_chars rest 0) false))
+      (cond (HEXDIG c) (uri_chars rest (h - 1)) false)
+
+-- Beyond RFC 3986, in a query only (PHP-PLAN.md O20): "[" / "]" / "|" / "\" / "^" / "`" / "{" / "}", which browsers send raw.
+abbrev pub query_raw : ℕ → Bool
+query_raw c = eqb c 91 || eqb c 93 || eqb c 124 || eqb c 92 || eqb c 94 || eqb c 96 || eqb c 123 || eqb c 125
+
+-- A query: *( pchar / "/" / "?" / query_raw ).
+abbrev pub query_chars : List ℕ → ℕ → Bool
+query_chars [] h = eqb h 0
+query_chars (c ∷ rest) h =
+    cond (eqb h 0)
+      (cond (eqb c 37) (query_chars rest 2) (cond (target_char c || query_raw c) (query_chars rest 0) false))
+      (cond (HEXDIG c) (query_chars rest (h - 1)) false)
+
+-- *( pchar / "/" ) [ "?" query ]: strict up to the first "?", a query after it (proofs/Query.antt).
+abbrev pub target_chars : List ℕ → ℕ → Bool
+target_chars [] h = eqb h 0
+target_chars (c ∷ rest) h =
+    cond (eqb h 0)
+      (cond (eqb c 37) (target_chars rest 2)
+        (cond (eqb c 63) (query_chars rest 0) (cond (target_char c) (target_chars rest 0) false)))
+      (cond (HEXDIG c) (target_chars rest (h - 1)) false)
+
+-- origin-form = absolute-path [ "?" query ]; absolute-path = 1*( "/" segment )
+abbrev pub origin_form : List ℕ → Bool
+origin_form [] = false
+origin_form (c ∷ rest) = eqb c 47 && target_chars rest 0
+
+-- asterisk-form = "*"
+abbrev pub asterisk_form : List ℕ → Bool
+asterisk_form xs = list_eq (λ x y. is_eq (nat_cmp x y)) xs [ 42 ]

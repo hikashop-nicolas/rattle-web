@@ -1,0 +1,310 @@
+-- What a head asks for: its content length, its expectations, and which reply it gets (RFC 9112 6.3, RFC 9110 10.1.1).
+from Rattle.core.specs.Sequences.Search use ends_with
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from native.List use get_or
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Authority use host_value, rfind
+from Rattle.http.specs.Fixed use body, part_bytes, r200, r204, r304, r400, r404, r405, r412, r413, r414, r416, r417, r421, r431, r501, r505, range_first, range_last, t400, t404, t405, t412, t413, t414, t416, t417, t421, t431, t501, t505
+from Rattle.http.specs.Heads use ltrim, ows_char, parse_head, request_line
+from Rattle.http.specs.Syntax use DIGIT, asterisk_form, find, origin_form, prefix, token
+from Rattle.http.specs.Target use absolute_form, auth_end, authority_form, vis_all
+
+-- Method names (case-sensitive, RFC 9110 9.1) and lower-case field names.
+abbrev pub w_GET : List ℕ
+w_GET = [ 71, 69, 84 ]
+abbrev pub w_HEAD : List ℕ
+w_HEAD = [ 72, 69, 65, 68 ]
+abbrev pub w_OPTIONS : List ℕ
+w_OPTIONS = [ 79, 80, 84, 73, 79, 78, 83 ]
+abbrev pub w_POST : List ℕ
+w_POST = [ 80, 79, 83, 84 ]
+abbrev pub w_PUT : List ℕ
+w_PUT = [ 80, 85, 84 ]
+abbrev pub w_DELETE : List ℕ
+w_DELETE = [ 68, 69, 76, 69, 84, 69 ]
+abbrev pub w_CONNECT : List ℕ
+w_CONNECT = [ 67, 79, 78, 78, 69, 67, 84 ]
+abbrev pub w_TRACE : List ℕ
+w_TRACE = [ 84, 82, 65, 67, 69 ]
+abbrev pub w_PATCH : List ℕ
+w_PATCH = [ 80, 65, 84, 67, 72 ]
+abbrev pub w_host : List ℕ
+w_host = [ 104, 111, 115, 116 ]
+abbrev pub w_transfer_encoding : List ℕ
+w_transfer_encoding = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+abbrev pub w_content_length : List ℕ
+w_content_length = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes xs ys = list_eq (λ x y. is_eq (nat_cmp x y)) xs ys
+
+-- RFC 9110 5.1: field names are case-insensitive. The second list is lower case.
+abbrev pub lower : ℕ → ℕ
+lower c = cond (leb 65 c && leb c 90) (c + 32) c
+
+abbrev pub ieq : List ℕ → List ℕ → Bool
+ieq [] [] = true
+ieq [] (_ ∷ _) = false
+ieq (_ ∷ _) [] = false
+ieq (a ∷ xs) (b ∷ ys) = eqb (lower a) b && ieq xs ys
+
+abbrev pub count_named : List (List ℕ × List ℕ) → List ℕ → ℕ
+count_named [] _ = 0
+count_named (f ∷ fs) n = cond (ieq f.0 n) 1 0 + count_named fs n
+
+abbrev pub first_named : List (List ℕ × List ℕ) → List ℕ → Option (List ℕ)
+first_named [] _ = None
+first_named (f ∷ fs) n = cond (ieq f.0 n) (Some f.1) (first_named fs n)
+
+-- The parts of an accepted request line.
+abbrev pub method_of : List ℕ → List ℕ
+method_of rl = elim (find 32 rl) [ None ↦ [] | Some i ↦ take i rl ]
+
+abbrev pub after_of : List ℕ → List ℕ
+after_of rl = elim (find 32 rl) [ None ↦ [] | Some i ↦ drop (suc i) rl ]
+
+abbrev pub target_of : List ℕ → List ℕ
+target_of rl = elim (find 32 (after_of rl)) [ None ↦ [] | Some j ↦ take j (after_of rl) ]
+
+abbrev pub version_of : List ℕ → List ℕ
+version_of rl = elim (find 32 (after_of rl)) [ None ↦ [] | Some j ↦ drop (suc j) (after_of rl) ]
+
+-- The path before any "?" query.
+abbrev pub before_query : List ℕ → List ℕ
+before_query p = elim (find 63 p) [ None ↦ p | Some i ↦ take i p ]
+
+abbrev pub w_http : List ℕ
+w_http = [ 104, 116, 116, 112 ]
+
+abbrev pub w_https : List ℕ
+w_https = [ 104, 116, 116, 112, 115 ]
+
+-- An "http" or "https" target needs a non-empty host (RFC 9110 4.2.1, 4.2.2).
+abbrev pub has_host : List ℕ → Bool
+has_host [] = false
+has_host (c ∷ _) = not (eqb c 58)
+
+-- The path of an absolute-form target that this origin server serves; empty means "/".
+abbrev pub abs_path : List ℕ → List ℕ → Option (List ℕ)
+abs_path s r = cond ((ieq s w_http || ieq s w_https) && prefix r [ 47, 47 ]
+      && has_host (take (auth_end (drop 2 r)) (drop 2 r)))
+    (Some (before_query (drop (auth_end (drop 2 r)) (drop 2 r)))) None
+
+-- What to route on: origin-form gives its path, absolute-form the path of its URI.
+abbrev pub route_path : List ℕ → Option (List ℕ)
+route_path t = cond (origin_form t) (Some (before_query t))
+    (cond (absolute_form t)
+      (elim (find 58 t) [ None ↦ None | Some i ↦ abs_path (take i t) (drop (suc i) t) ]) None)
+
+abbrev pub is_root : List ℕ → Bool
+is_root p = eq_bytes p [ 47 ] || eqb (length p) 0
+
+-- Which reply. 0 GET 200, 1 HEAD 200, 2 OPTIONS 204, 3 400, 4 404, 5 405, 6 501, 7 505,
+-- 8 414, 9 431 (and elsewhere 10 413, 11 421, 12 304, 13 412). CONNECT takes authority-form only (9112 3.2.3), "*" is for OPTIONS only (3.2.4).
+abbrev pub by_method : List ℕ → List ℕ → ℕ
+by_method m t =
+    cond (eq_bytes m w_OPTIONS) (cond (asterisk_form t) 2 (elim (route_path t) [ None ↦ 3 | Some _ ↦ 2 ]))
+      (cond (eq_bytes m w_CONNECT) (cond (authority_form t) 5 3)
+        (elim (route_path t) [
+            None ↦ 3
+          | Some p ↦
+              cond (eq_bytes m w_GET) (cond (is_root p) 0 4)
+                (cond (eq_bytes m w_HEAD) (cond (is_root p) 1 4)
+                  (cond (eq_bytes m w_POST || eq_bytes m w_PUT || eq_bytes m w_DELETE
+                      || eq_bytes m w_TRACE || eq_bytes m w_PATCH) 5 6)) ]))
+
+abbrev pub host_ok : List (List ℕ × List ℕ) → Bool → Bool
+host_ok fs required =
+    elim (first_named fs w_host) [
+        None ↦ not required
+      | Some v ↦ eqb (count_named fs w_host) 1 && host_value v ]
+
+abbrev pub w_chunked : List ℕ
+w_chunked = [ 99, 104, 117, 110, 107, 101, 100 ]
+
+abbrev pub body_max : ℕ
+body_max = 16384
+
+-- Decimal value, saturated once past 99999 (enough to compare with body_max).
+abbrev pub dec_from : ℕ → List ℕ → ℕ
+dec_from acc [] = acc
+dec_from acc (c ∷ rest) = dec_from (cond (leb 100000 acc) acc (acc * 10 + (c - 48))) rest
+
+-- RFC 9110 5.6.1.2: in a list, a recipient ignores empty elements ("a, , b", ", a", "a,").
+-- sep_char: what may separate elements (OWS and ",").
+abbrev pub sep_char : ℕ → Bool
+sep_char c = ows_char c || eqb c 44
+
+abbrev pub seps_all : List ℕ → Bool
+seps_all [] = true
+seps_all (c ∷ rest) = sep_char c && seps_all rest
+
+-- The value without its trailing separators (trailing empty elements).
+abbrev pub ctrim : List ℕ → List ℕ
+ctrim [] = []
+ctrim (c ∷ rest) = cond (sep_char c && eqb (length (ctrim rest)) 0) [] (c ∷ ctrim rest)
+
+-- The last non-empty element, without its OWS.
+abbrev pub last_elem : List ℕ → List ℕ
+last_elem v = elim (rfind 44 (ctrim v)) [ None ↦ ltrim (ctrim v) | Some i ↦ ltrim (drop (suc i) (ctrim v)) ]
+
+-- Whether a non-empty element comes before the last one.
+abbrev pub more_elems : List ℕ → Bool
+more_elems v = elim (rfind 44 (ctrim v)) [ None ↦ false | Some i ↦ not (seps_all (take i (ctrim v))) ]
+
+-- A list whose last non-empty element is "chunked".
+abbrev pub ends_chunked : List ℕ → Bool
+ends_chunked v = ieq (last_elem v) w_chunked
+
+-- RFC 9110 8.6 (BODIES-PLAN.md D2): every Content-Length field value, each followed by ",",
+-- as if the field lines were combined (9110 5.3).
+abbrev pub cl_join : List (List ℕ × List ℕ) → List ℕ
+cl_join [] = []
+cl_join (f ∷ rest) = cond (ieq f.0 w_content_length) (f.1 ++ [ 44 ]) [] ++ cl_join rest
+
+-- Scanning that list: (where, first element, current element, fine so far). where: 0 before an
+-- element's digits, 1 in them, 2 after them. An element is OWS 1*DIGIT OWS; every element must be
+-- byte-for-byte the first one (equal values written differently are refused: strict side).
+abbrev pub ClS : Type 0
+ClS = ℕ × List ℕ × List ℕ × Bool
+
+abbrev pub cl_bad : ClS
+cl_bad = (0, [], [], false)
+
+abbrev pub cl_step : ClS → ℕ → ClS
+cl_step s c = cond (not s.3) s
+    (cond (eqb c 44)
+      (cond (eqb s.0 0) cl_bad
+        (cond (eqb (length s.1) 0) (0, s.2, [], true) (cond (eq_bytes s.2 s.1) (0, s.1, [], true) cl_bad)))
+      (cond (ows_char c) (cond (eqb s.0 0) s (2, s.1, s.2, s.3))
+        (cond (DIGIT c && not (eqb s.0 2)) (1, s.1, s.2 ++ [ c ], s.3) cl_bad)))
+
+abbrev pub cl_scan : ClS → List ℕ → ClS
+cl_scan s [] = s
+cl_scan s (c ∷ rest) = cl_scan (cl_step s c) rest
+
+abbrev pub cl_end : ClS → Option (List ℕ)
+cl_end s = cond (s.3 && leb 1 (length s.1)) (Some s.1) None
+
+-- The one length all Content-Length elements agree on, or None.
+abbrev pub cl_value : List (List ℕ × List ℕ) → Option (List ℕ)
+cl_value fs = cl_end (cl_scan (0, [], [], true) (cl_join fs))
+
+-- RFC 9112 6.3, for a request, with the strict choices of HTTP-PLAN.md.
+-- (0, _) no content; (1, n) n bytes; (2, _) chunked; (3, k) reply k at once.
+abbrev pub framing : List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ
+framing rl fs =
+    cond (not (eqb (count_named fs w_transfer_encoding) 0))
+      (cond (eqb (get_or (version_of rl) 7 0) 48 || not (eqb (count_named fs w_content_length) 0)
+          || not (eqb (count_named fs w_transfer_encoding) 1)) (3, 3)
+        (elim (first_named fs w_transfer_encoding) [
+            None ↦ (3, 3)
+          | Some v ↦ cond (ends_chunked v) (cond (more_elems v) (3, 6) (2, 0)) (3, 3) ]))
+      (cond (eqb (count_named fs w_content_length) 0) (0, 0)
+        (elim (cl_value fs) [
+            None ↦ (3, 3)
+          | Some v ↦ cond (leb (dec_from 0 v) body_max) (1, dec_from 0 v) (3, 10) ]))
+
+abbrev pub w_expect : List ℕ
+w_expect = [ 101, 120, 112, 101, 99, 116 ]
+abbrev pub w_100_continue : List ℕ
+w_100_continue = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
+
+-- The Expect list (RFC 9110 10.1.1, 5.6.1; BODIES-PLAN.md G1): every Expect field's value, each
+-- followed by a comma, as if the field lines were combined (9110 5.3).
+abbrev pub ex_join : List (List ℕ × List ℕ) → List ℕ
+ex_join [] = []
+ex_join (f ∷ rest) = cond (ieq f.0 w_expect) (f.1 ++ [ 44 ]) [] ++ ex_join rest
+
+-- Scanning that list: (member so far, OWS held after it, every member so far is 100-continue, one
+-- was). OWS before a member is skipped and OWS after it dropped; OWS inside is kept, so it makes the
+-- member another one. An empty member counts for nothing (9110 5.6.1.2). A comma inside a quoted
+-- string also splits, which is harmless: the quote then lands in a member that is not 100-continue.
+abbrev pub ExS : Type 0
+ExS = List ℕ × List ℕ × Bool × Bool
+
+abbrev pub ex_step : ExS → ℕ → ExS
+ex_step s c = cond (eqb c 44)
+    (cond (eqb (length s.0) 0) ([], [], s.2, s.3)
+      (cond (ieq s.0 w_100_continue) ([], [], s.2, true) ([], [], false, s.3)))
+    (cond (ows_char c) (cond (eqb (length s.0) 0) s (s.0, s.1 ++ [ c ], s.2, s.3))
+      ((s.0 ++ s.1) ++ [ c ], [], s.2, s.3))
+
+abbrev pub ex_scan : ExS → List ℕ → ExS
+ex_scan s [] = s
+ex_scan s (c ∷ rest) = ex_scan (ex_step s c) rest
+
+abbrev pub ex_all : List (List ℕ × List ℕ) → ExS
+ex_all fs = ex_scan ([], [], true, false) (ex_join fs)
+
+-- RFC 9110 10.1.1 (BODIES-PLAN.md D3, G1): an HTTP/1.1 request whose Expect list has a member other
+-- than 100-continue gets 417. No Expect, an empty one, or 100-continue on several lines is fine.
+-- HTTP/1.0 requests ignore Expect.
+abbrev pub expect_bad : List ℕ → List (List ℕ × List ℕ) → Bool
+expect_bad rl fs = not (eqb (get_or (version_of rl) 7 0) 48) && not (ex_all fs).2
+
+-- RFC 9112 3.2: an HTTP/1.1 request needs exactly one valid Host. The framing
+-- comes next, then Expect; what passes leaves the reply to the method and target.
+abbrev pub decide : List ℕ → List (List ℕ × List ℕ) → ℕ
+decide rl fs =
+    cond (not (eqb (get_or (version_of rl) 5 0) 49)) 7
+      (cond (not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))) 3
+        (cond (eqb (framing rl fs).0 3) (framing rl fs).1
+          (cond (expect_bad rl fs) 15 (by_method (method_of rl) (target_of rl)))))
+
+-- Whether decide answers before any content is read.
+abbrev pub early : List ℕ → List (List ℕ × List ℕ) → Bool
+early rl fs =
+    not (eqb (get_or (version_of rl) 5 0) 49)
+    || not (host_ok fs (not (eqb (get_or (version_of rl) 7 0) 48)))
+    || eqb (framing rl fs).0 3 || expect_bad rl fs
+
+abbrev pub reply_of : Option (List ℕ × List (List ℕ × List ℕ)) → ℕ
+reply_of h = elim h [ None ↦ 3 | Some p ↦ decide p.0 p.1 ]
+
+abbrev pub reply_bytes : ℕ → List ℕ
+reply_bytes k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) true false) (cond (eqb k 14) (r416 ++ t416)
+    (cond (eqb k 0) (r200 ++ body) (cond (eqb k 1) r200 (cond (eqb k 2) r204
+      (cond (eqb k 4) (r404 ++ t404) (cond (eqb k 5) (r405 ++ t405) (cond (eqb k 6) (r501 ++ t501)
+        (cond (eqb k 7) (r505 ++ t505) (cond (eqb k 8) (r414 ++ t414) (cond (eqb k 9) (r431 ++ t431)
+          (cond (eqb k 10) (r413 ++ t413) (cond (eqb k 11) (r421 ++ t421) (cond (eqb k 12) r304
+            (cond (eqb k 13) (r412 ++ t412) (cond (eqb k 15) (r417 ++ t417) (r400 ++ t400))))))))))))))))
+
+-- The same heads without their content: the answer to HEAD (9110 9.3.2).
+abbrev pub reply_head : ℕ → List ℕ
+reply_head k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) true true) (cond (eqb k 14) r416
+    (cond (eqb k 0 || eqb k 1) r200 (cond (eqb k 2) r204
+      (cond (eqb k 4) r404 (cond (eqb k 5) r405 (cond (eqb k 6) r501
+        (cond (eqb k 7) r505 (cond (eqb k 8) r414 (cond (eqb k 9) r431
+          (cond (eqb k 10) r413 (cond (eqb k 11) r421 (cond (eqb k 12) r304 (cond (eqb k 13) r412 (cond (eqb k 15) r417 r400))))))))))))))
+
+abbrev pub reply_for : Bool → ℕ → List ℕ
+reply_for hd k = cond hd (reply_head k) (reply_bytes k)
+
+abbrev pub response : List ℕ → List ℕ
+response head = reply_bytes (reply_of (parse_head head))
+
+-- k empty lines.
+abbrev pub crlfs : ℕ → List ℕ
+crlfs zero = []
+crlfs (suc k) = 13 ∷ (10 ∷ crlfs k)
+
+-- The head ends with its empty line.
+abbrev pub complete : List ℕ → Bool
+complete h = ends_with (λ x y. is_eq (nat_cmp x y)) h [ 13, 10, 13, 10 ]
+
+-- A reader that stopped at its limit before the end of the head: 414 while the
+-- target of a request line is still being read (a token method, SP, then visible
+-- ASCII only: 9112 3), 431 after a valid request line (RFC 6585 5), 400 otherwise.
+abbrev pub limit_code : List ℕ → ℕ
+limit_code h = elim (find 13 h) [
+    None ↦ cond (elim (find 10 h) [ None ↦ true | Some _ ↦ false ]
+        && elim (find 32 h) [ None ↦ false | Some i ↦ token (take i h) && vis_all (drop (suc i) h) ]) 8 3
+  | Some i ↦ cond (request_line (take i h)) 9 3 ]
+
+abbrev pub limit_reply : List ℕ → List ℕ
+limit_reply h = reply_bytes (limit_code h)
+
+abbrev pub response_at : ℕ → List ℕ → List ℕ
+response_at n h = cond (eqb (length h) n && not (complete h)) (limit_reply h) (response h)

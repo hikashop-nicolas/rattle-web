@@ -1,0 +1,141 @@
+-- Validators and conditional requests (RFC 9110 8.8, 13).
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Dates use http_date, lm_secs
+from Rattle.http.specs.Deciding use count_named, eq_bytes, first_named, ieq
+from Rattle.http.specs.Heads use ows_char
+from Rattle.http.specs.Names use after_on
+from Rattle.http.specs.Ranges use ranges_pick, w_if_range, w_range
+
+-- ---- Validators (RFC 9110 8.8, Phase 5) ----
+-- Fixed when the server is built (HTTP-PLAN.md): the page never changes while it runs.
+-- The ranges work (If-Range, 13.1.5) uses the same two.
+
+-- ETag: "rattle-1", a strong entity-tag (8.8.3); w_etag_in is its opaque-tag without quotes.
+abbrev pub w_etag_in : List ℕ
+w_etag_in = [ 114, 97, 116, 116, 108, 101, 45, 49 ]
+abbrev pub w_etag : List ℕ
+w_etag = 34 ∷ (w_etag_in ++ [ 34 ])
+
+-- Last-Modified: lm_secs (above) as an IMF-fixdate, "Sun, 20 Dec 2026 00:00:00 GMT".
+abbrev pub w_lm : List ℕ
+w_lm = [ 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84 ]
+
+-- ---- Conditional requests (RFC 9110 13) ----
+
+abbrev pub w_if_match : List ℕ
+w_if_match = [ 105, 102, 45, 109, 97, 116, 99, 104 ]
+abbrev pub w_if_none_match : List ℕ
+w_if_none_match = [ 105, 102, 45, 110, 111, 110, 101, 45, 109, 97, 116, 99, 104 ]
+abbrev pub w_if_modified_since : List ℕ
+w_if_modified_since = [ 105, 102, 45, 109, 111, 100, 105, 102, 105, 101, 100, 45, 115, 105, 110, 99, 101 ]
+abbrev pub w_if_unmodified_since : List ℕ
+w_if_unmodified_since = [ 105, 102, 45, 117, 110, 109, 111, 100, 105, 102, 105, 101, 100, 45, 115, 105, 110, 99, 101 ]
+
+-- etagc = %x21 / %x23-7E / obs-text
+abbrev pub etagc : ℕ → Bool
+etagc c = eqb c 33 || (leb 35 c && leb c 126) || (leb 128 c && leb c 255)
+
+-- 8.8.3.2: strong comparison needs both tags strong (ours is) and the same opaque-tag;
+-- weak comparison only the same opaque-tag.
+abbrev pub tag_eq : Bool → Bool → List ℕ → Bool
+tag_eq strong weak o = eq_bytes o w_etag_in && (not strong || not weak)
+
+-- A #entity-tag list (5.6.1, 8.8.3): entity-tag = [ weak ] opaque-tag, weak = %s"W/",
+-- opaque-tag = DQUOTE *etagc DQUOTE, elements apart by OWS "," OWS, empty ones ignored.
+-- State: (phase, weak, opaque-tag so far, a tag matched). Phases: 0 before an element,
+-- 1 after "W", 2 after "W/", 3 inside the quotes, 4 after a tag, 9 malformed.
+abbrev pub TState : Type 0
+TState = ℕ × Bool × List ℕ × Bool
+
+abbrev pub tbad : TState
+tbad = (9, false, [], false)
+
+abbrev pub tstep : Bool → TState → ℕ → TState
+tstep strong s c =
+    cond (eqb s.0 0)
+      (cond (ows_char c || eqb c 44) s (cond (eqb c 87) (1, true, [], s.3) (cond (eqb c 34) (3, false, [], s.3) tbad)))
+    (cond (eqb s.0 1) (cond (eqb c 47) (2, true, [], s.3) tbad)
+    (cond (eqb s.0 2) (cond (eqb c 34) (3, true, [], s.3) tbad)
+    (cond (eqb s.0 3)
+      (cond (eqb c 34) (4, false, [], s.3 || tag_eq strong s.1 s.2) (cond (etagc c) (3, s.1, s.2 ++ [ c ], s.3) tbad))
+    (cond (eqb s.0 4) (cond (ows_char c) s (cond (eqb c 44) (0, false, [], s.3) tbad)) tbad))))
+
+abbrev pub tscan : Bool → TState → List ℕ → TState
+tscan strong s [] = s
+tscan strong s (c ∷ rest) = tscan strong (tstep strong s c) rest
+
+-- A well-formed list naming our tag. A malformed list names nothing.
+abbrev pub tags_hit : Bool → List ℕ → Bool
+tags_hit strong v = (eqb (tscan strong (0, false, [], false) v).0 0 || eqb (tscan strong (0, false, [], false) v).0 4)
+    && (tscan strong (0, false, [], false) v).3
+
+-- One field named n is "*" (the page exists) or a list naming our tag. Field lines of one
+-- name make one list (5.3), so any of them may name it.
+abbrev pub any_tag : Bool → List (List ℕ × List ℕ) → List ℕ → Bool
+any_tag strong [] n = false
+any_tag strong (f ∷ fs) n = (ieq f.0 n && (eq_bytes f.1 [ 42 ] || tags_hit strong f.1)) || any_tag strong fs n
+
+abbrev pub has : List (List ℕ × List ℕ) → List ℕ → Bool
+has fs n = not (eqb (count_named fs n) 0)
+
+-- The date in the one field named n, if it is a valid HTTP-date (13.1.3, 13.1.4: a second
+-- field or a list is not one). cur is the current year.
+abbrev pub date_field : ℕ → List (List ℕ × List ℕ) → List ℕ → Option ℕ
+date_field cur fs n = cond (eqb (count_named fs n) 1)
+    (elim (first_named fs n) [ None ↦ None | Some v ↦ http_date cur v ]) None
+
+-- If-Unmodified-Since is false: the page was modified after the date.
+abbrev pub ius_false : ℕ → List (List ℕ × List ℕ) → Bool
+ius_false cur fs = elim (date_field cur fs w_if_unmodified_since) [ None ↦ false | Some t ↦ ltb t lm_secs ]
+
+-- If-Modified-Since is false: the page was not modified after the date.
+abbrev pub ims_false : ℕ → List (List ℕ × List ℕ) → Bool
+ims_false cur fs = elim (date_field cur fs w_if_modified_since) [ None ↦ false | Some t ↦ leb lm_secs t ]
+
+-- RFC 9110 13.2.2, for a GET or HEAD of the page (k, 0 or 1), the only requests that select a
+-- representation here (13.2.1). 12 is 304 (Not Modified), 13 is 412 (Precondition Failed).
+-- 1. If-Match: false gives 412. 2. Else If-Unmodified-Since: false gives 412.
+-- 3. If-None-Match: false gives 304 (GET and HEAD). 4. Else If-Modified-Since: false gives 304.
+-- 5. If-Range: in range_pick, after these steps (reply_on). 6. Else the method is performed: k.
+abbrev pub inm_step : ℕ → List (List ℕ × List ℕ) → ℕ → ℕ
+inm_step cur fs k = cond (has fs w_if_none_match) (cond (any_tag false fs w_if_none_match) 12 k)
+    (cond (ims_false cur fs) 12 k)
+
+abbrev pub precond : ℕ → List (List ℕ × List ℕ) → ℕ → ℕ
+precond cur fs k = cond (has fs w_if_match) (cond (any_tag true fs w_if_match) (inm_step cur fs k) 13)
+    (cond (ius_false cur fs) 13 (inm_step cur fs k))
+
+-- The reply once preconditions are evaluated: only after the request was routed to the page,
+-- so any other status, 421 included, ignores them (13.2.1). cur is the current year.
+abbrev pub final_on : List (List ℕ) → Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+final_on ns tls cur rl fs b = cond (eqb (after_on ns tls rl fs b) 0 || eqb (after_on ns tls rl fs b) 1)
+    (precond cur fs (after_on ns tls rl fs b)) (after_on ns tls rl fs b)
+
+-- If-Range (13.1.5, 13.2.1): true without the field; else its one field must be our strong
+-- entity-tag (strong comparison: a weak tag never matches) or an HTTP-date equal to
+-- Last-Modified (strong: the page is fixed at build time). Two fields or another value: false.
+abbrev pub ir_tag : List (List ℕ × List ℕ) → Bool
+ir_tag fs = elim (first_named fs w_if_range) [ None ↦ false | Some v ↦ eq_bytes v w_etag ]
+
+abbrev pub ir_date : ℕ → List (List ℕ × List ℕ) → Bool
+ir_date cur fs = elim (date_field cur fs w_if_range) [ None ↦ false | Some t ↦ eqb t lm_secs ]
+
+abbrev pub if_range_ok : ℕ → List (List ℕ × List ℕ) → Bool
+if_range_ok cur fs = not (has fs w_if_range) || (eqb (count_named fs w_if_range) 1 && (ir_tag fs || ir_date cur fs))
+
+-- One Range field and a true If-Range (or none); else the Range is ignored and the page sent
+-- whole (13.1.5, 14.2). Two Range fields are not a valid request: ignored.
+abbrev pub range_pick : ℕ → List (List ℕ × List ℕ) → ℕ
+range_pick cur fs = cond (eqb (count_named fs w_range) 1 && if_range_ok cur fs)
+    (elim (first_named fs w_range) [ None ↦ 0 | Some v ↦ ranges_pick v ]) 0
+
+-- Range applies to the page served whole to GET (reply 0) only: HEAD, other methods
+-- and other replies ignore it, and so ignore If-Range (14.2, 13.1.5).
+abbrev pub ranged : ℕ → List (List ℕ × List ℕ) → ℕ → ℕ
+ranged cur fs k = cond (eqb k 0) (range_pick cur fs) k
+
+-- The reply number for a request read whole: the preconditions, then the range (13.2.2
+-- step 5 after steps 1 to 4: 412 and 304 win over 206 and 416). The HTTP/1.1 decision as it was
+-- before Req; reply_on below goes through Req, and req-equiv (proofs/Equiv.antt) shows they agree.
+abbrev pub reply_h1 : List (List ℕ) → Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+reply_h1 ns tls cur rl fs b = ranged cur fs (final_on ns tls cur rl fs b)

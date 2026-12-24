@@ -196,7 +196,7 @@ pub head-sound : (xs rl : List ℕ) (fs : List (List ℕ × List ℕ)) → parse
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `head-phase` fail, a step of its proof (`head-sound` uses `head-phase`). In [http/specs/Lib.antt](../http/specs/Lib.antt), this line
+  It makes `head-phase` fail, a step of its proof (`head-sound` uses `head-phase`). In [http/specs/Heads.antt](../http/specs/Heads.antt), this line
 
   ```text
   (cond (eqb b 13) (scan_head rest line true started rl fs)
@@ -232,7 +232,7 @@ Its comment in the source: Content-Length n: the request ends after exactly n by
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes this very theorem fail. In [http/specs/Lib.antt](../http/specs/Lib.antt), this line
+  It makes this very theorem fail. In [http/specs/Reading.antt](../http/specs/Reading.antt), this line
 
   ```text
   (leb (framing p.0 p.1).1 (length b))
@@ -256,7 +256,7 @@ Its comment in the source: Soundness: a finished scan is a well-formed chunked b
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `data-sound` fail, a step of its proof (`chunked-sound` uses `size-sound` uses `size-lf` uses `data-sound`). In [http/specs/Lib.antt](../http/specs/Lib.antt), this line
+  It makes `data-sound` fail, a step of its proof (`chunked-sound` uses `size-sound` uses `size-lf` uses `data-sound`). In [http/specs/Reading.antt](../http/specs/Reading.antt), this line
 
   ```text
   (cond (eqb s.0 3) (cond (eqb b 10) (0, [], 0) bad)
@@ -288,7 +288,7 @@ Its comment in the source: Headline: every segment of a path the filter accepts 
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `pscan-safe` fail, a step of its proof (`path-safe` uses `pscan-safe`). In [http/specs/Site.antt](../http/specs/Site.antt), this line
+  It makes `pscan-safe` fail, a step of its proof (`path-safe` uses `pscan-safe`). In [http/specs/Siteconf.antt](../http/specs/Siteconf.antt), this line
 
   ```text
   (cond (eqb c 47) (cond (seg_in w cur && ltb (length acc) 32)
@@ -312,7 +312,7 @@ Its comment in the source: The relative path of accepted segments has no empty, 
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `seg-clean1` fail, a step of its proof (`rel-clean` uses `seg-clean1`). In [http/specs/Site.antt](../http/specs/Site.antt), this line
+  It makes `seg-clean1` fail, a step of its proof (`rel-clean` uses `seg-clean1`). In [http/specs/Siteconf.antt](../http/specs/Siteconf.antt), this line
 
   ```text
   not (eqb (get_or s 0 0) 46) && seg_bytes s

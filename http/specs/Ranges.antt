@@ -1,0 +1,107 @@
+-- Range requests (RFC 9110 14.1, 14.2).
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Some, [], cond, drop, eqb, false, leb, length, ltb, min, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Authority use digits
+from Rattle.http.specs.Deciding use dec_from, eq_bytes, ieq, method_of, w_GET, w_HEAD, w_OPTIONS
+from Rattle.http.specs.Fixed use body, part_code
+from Rattle.http.specs.Heads use ltrim, rtrim
+from Rattle.http.specs.Reading use crlf_byte
+from Rattle.http.specs.Syntax use find, prefix, token
+
+-- ---- Range requests (RFC 9110 14.1, 14.2) ----
+
+abbrev pub w_range : List ℕ
+w_range = [ 114, 97, 110, 103, 101 ]
+abbrev pub w_if_range : List ℕ
+w_if_range = [ 105, 102, 45, 114, 97, 110, 103, 101 ]
+abbrev pub w_bytes : List ℕ
+w_bytes = [ 98, 121, 116, 101, 115 ]
+
+-- 14.1.1: int-range = first-pos "-" [ last-pos ]; first-pos = 1*DIGIT; last-pos = 1*DIGIT
+abbrev pub int_range : List ℕ → Bool
+int_range e = elim (find 45 e) [
+    None ↦ false
+  | Some i ↦ leb 1 i && digits (take i e) && digits (drop (suc i) e) ]
+
+-- suffix-range = "-" suffix-length; suffix-length = 1*DIGIT
+abbrev pub suffix_range : List ℕ → Bool
+suffix_range e = prefix e [ 45 ] && leb 2 (length e) && digits (drop 1 e)
+
+-- other-range = 1*( %x21-2B / %x2D-7E ), VCHAR except ","
+abbrev pub other_char : ℕ → Bool
+other_char c = (leb 33 c && leb c 43) || (leb 45 c && leb c 126)
+
+abbrev pub other_chars : List ℕ → Bool
+other_chars [] = true
+other_chars (c ∷ rest) = other_char c && other_chars rest
+
+abbrev pub other_range : List ℕ → Bool
+other_range e = leb 1 (length e) && other_chars e
+
+-- range-spec = int-range / suffix-range / other-range
+abbrev pub range_spec : List ℕ → Bool
+range_spec e = int_range e || suffix_range e || other_range e
+
+-- range-set = 1#range-spec, that is range-spec *( OWS "," OWS range-spec ), where a
+-- recipient ignores empty elements (5.6.1.2). Read byte by byte: the element so far,
+-- then (non-empty elements counted up to 2, the first one, all of them range-specs).
+abbrev pub RSet : Type 0
+RSet = ℕ × List ℕ × Bool
+
+abbrev pub rs_add : RSet → List ℕ → RSet
+rs_add s cur = cond (eqb (length (rtrim (ltrim cur))) 0) s
+    (cond (leb 2 s.0) 2 (suc s.0), cond (eqb s.0 0) (rtrim (ltrim cur)) s.1, s.2 && range_spec (rtrim (ltrim cur)))
+
+abbrev pub rs_scan : List ℕ → List ℕ → RSet → RSet
+rs_scan [] cur s = rs_add s cur
+rs_scan (c ∷ rest) cur s = cond (eqb c 44) (rs_scan rest [] (rs_add s cur)) (rs_scan rest (cur ++ [ c ]) s)
+
+abbrev pub range_set : List ℕ → RSet
+range_set v = rs_scan v [] (0, [], true)
+
+-- What one byte range asks of the page (14.1.2), as a reply number: 0 none (the Range is
+-- ignored), 14 not satisfiable (416), else the 206 of part_code first last. An int-range is
+-- satisfiable when its first-pos is below the length, a suffix-range when its length is not 0;
+-- last-pos and suffix-length are cut to the page. An int-range with last-pos below first-pos is
+-- invalid: ignored (14.2 allows it), but 416 when first-pos is past the page (14.2 allows a reject).
+-- Numbers saturate past 99999 (dec_from), which changes no outcome (14.1.2: no overflow).
+abbrev pub byte_pick : List ℕ → ℕ
+byte_pick e = cond (int_range e)
+    (elim (find 45 e) [
+        None ↦ 0
+      | Some i ↦ cond (leb (length body) (dec_from 0 (take i e))) 14
+          (cond (eqb (length (drop (suc i) e)) 0) (part_code (dec_from 0 (take i e)) (length body - 1))
+            (cond (ltb (dec_from 0 (drop (suc i) e)) (dec_from 0 (take i e))) 0
+              (part_code (dec_from 0 (take i e)) (min (dec_from 0 (drop (suc i) e)) (length body - 1))))) ])
+    (cond (suffix_range e)
+      (cond (eqb (dec_from 0 (drop 1 e)) 0) 14
+        (part_code (length body - min (dec_from 0 (drop 1 e)) (length body)) (length body - 1)))
+      0)
+
+-- ranges-specifier = range-unit "=" range-set; range-unit = token, compared ignoring case.
+-- Only "bytes" is understood (another unit is ignored, 14.2), and only one range: a set of
+-- two or more is ignored and the whole page sent, which 14.2 allows (no multipart/byteranges).
+abbrev pub ranges_pick : List ℕ → ℕ
+ranges_pick v = elim (find 61 v) [
+    None ↦ 0
+  | Some i ↦ cond (token (take i v) && ieq (take i v) w_bytes && (range_set (drop (suc i) v)).2
+        && eqb (range_set (drop (suc i) v)).0 1)
+      (byte_pick (range_set (drop (suc i) v)).1) 0 ]
+
+-- Bytes that begin with the method HEAD, after any CR and LF.
+abbrev pub skip_crlf : List ℕ → List ℕ
+skip_crlf [] = []
+skip_crlf (c ∷ rest) = cond (crlf_byte c) (skip_crlf rest) (c ∷ rest)
+
+abbrev pub head_like : List ℕ → Bool
+head_like xs = prefix (skip_crlf xs) [ 72, 69, 65, 68, 32 ]
+
+abbrev pub head_m : List ℕ → Bool
+head_m rl = eq_bytes (method_of rl) w_HEAD
+
+-- A request files answer.
+abbrev pub get_m : List ℕ → Bool
+get_m rl = eq_bytes (method_of rl) w_GET || head_m rl
+
+abbrev pub options_m : List ℕ → Bool
+options_m rl = eq_bytes (method_of rl) w_OPTIONS

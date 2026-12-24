@@ -1,0 +1,88 @@
+-- The version-neutral request, and what a handler gets.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, take, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Conditions use precond, ranged
+from Rattle.http.specs.Deciding use body_max, by_method, decide, early, framing, ieq, method_of, target_of, w_https
+from Rattle.http.specs.Names use allows, host_name, named_host, routed
+from Rattle.http.specs.Persist use cinit
+from Rattle.http.specs.Reading use CState, cscan, cstep
+from Rattle.http.specs.Syntax use find
+from Rattle.http.specs.Target use absolute_form
+
+-- ---- The version-neutral request (HTTP2-PLAN.md, D2) ----
+
+-- What a request means, whichever HTTP version carried it: method, request-target (origin-,
+-- absolute-, authority- or asterisk-form, 9112 3.2), the authority it names if any, and its fields.
+-- No content: no reply reads it (a body on GET, HEAD or OPTIONS is ignored, 9110 9.3.1).
+abbrev pub Req : Type 0
+Req = List ℕ × List ℕ × Option (List ℕ) × List (List ℕ × List ℕ)
+
+-- HTTP/1.1: the request line's method and target; the authority is the absolute-form target's,
+-- else the Host field's (9112 3.2.2, 7.2).
+abbrev pub req_of_h1 : List ℕ → List (List ℕ × List ℕ) → Req
+req_of_h1 rl fs = (method_of rl, target_of rl, named_host rl fs, fs)
+
+-- What only HTTP/1.1 decides: version (505), Host (400), framing (400, 413, 501) and the content
+-- read (cut short 400, over the limit 413). Some k when it decides reply k, None when it passes.
+abbrev pub h1_gate : List ℕ → List (List ℕ × List ℕ) → List ℕ → Option ℕ
+h1_gate rl fs b =
+    cond (early rl fs) (Some (decide rl fs))
+      (cond (eqb (framing rl fs).0 1)
+        (cond (ltb (length b) (framing rl fs).1) (Some 3) None)
+        (cond (eqb (framing rl fs).0 2)
+          (cond (eqb (cscan (0, [], 0) b).0 5) None
+            (cond (eqb (cscan (0, [], 0) b).0 6) (Some 3) (Some (cond (leb body_max (length b)) 10 3))))
+          None))
+
+-- ---- What a handler gets (BODIES-PLAN.md D6) ----
+
+-- A byte of a chunked body is content exactly when the scanner is in a chunk's data before it.
+abbrev pub ddata : CState → ℕ → List ℕ
+ddata s b = cond (eqb s.0 1) [ b ] []
+
+-- The content of chunked bytes read from state s: chunk data only, no sizes, extensions or trailers.
+abbrev pub dscan : CState → List ℕ → List ℕ
+dscan s [] = []
+dscan s (b ∷ rest) = ddata s b ++ dscan (cstep s b) rest
+
+-- The content of a request whose content bytes (after the head) are b: the first n bytes, the
+-- chunk data, or nothing.
+abbrev pub content_of : List ℕ → List (List ℕ × List ℕ) → List ℕ → List ℕ
+content_of rl fs b = cond (eqb (framing rl fs).0 1) (take (framing rl fs).1 b)
+    (cond (eqb (framing rl fs).0 2) (dscan cinit b) [])
+
+-- Events for a handler: (0, bytes) Data, (1, []) End, (2, []) Abort. A request whose content was
+-- read whole as its framing says gets its content (if any) then End; any other gets Abort.
+abbrev pub body_events : List ℕ → List (List ℕ × List ℕ) → List ℕ → List (ℕ × List ℕ)
+body_events rl fs b = elim (h1_gate rl fs b) [
+    None ↦ cond (eqb (length (content_of rl fs b)) 0) [ (1, []) ] ((0, content_of rl fs b) ∷ ((1, []) ∷ []))
+  | Some _ ↦ [ (2, []) ] ]
+
+-- misdirected on Req: TLS, a host the certificate does not name; plain, an "https" target.
+abbrev pub misdirected_req : List (List ℕ) → Bool → Req → Bool
+misdirected_req ns tls r = cond tls
+    (elim r.2 [ None ↦ false | Some a ↦ not (allows ns (host_name a)) ])
+    (absolute_form r.1 && elim (find 58 r.1) [ None ↦ false | Some i ↦ ieq (take i r.1) w_https ])
+
+-- 421 (11) instead of a routed reply k to a misdirected request.
+abbrev pub misdirect : List (List ℕ) → Bool → Req → ℕ → ℕ
+misdirect ns tls r k = cond (routed k && misdirected_req ns tls r) 11 k
+
+-- The route (methods, targets, 404, 405, 501), then 421.
+abbrev pub after_req : List (List ℕ) → Bool → Req → ℕ
+after_req ns tls r = misdirect ns tls r (by_method r.0 r.1)
+
+-- The preconditions, for a GET or HEAD of the page only (13.2.1).
+abbrev pub final_req : List (List ℕ) → Bool → ℕ → Req → ℕ
+final_req ns tls cur r = cond (eqb (after_req ns tls r) 0 || eqb (after_req ns tls r) 1)
+    (precond cur r.3 (after_req ns tls r)) (after_req ns tls r)
+
+-- The reply decision on Req: route and 421, preconditions, then Range and If-Range.
+abbrev pub reply_req : List (List ℕ) → Bool → ℕ → Req → ℕ
+reply_req ns tls cur r = ranged cur r.3 (final_req ns tls cur r)
+
+-- HTTP/1.1: its own rules first (a 501 for a transfer-coding is routed, so it can still become 421),
+-- then the decision on Req.
+abbrev pub reply_on : List (List ℕ) → Bool → ℕ → List ℕ → List (List ℕ × List ℕ) → List ℕ → ℕ
+reply_on ns tls cur rl fs b = elim (h1_gate rl fs b) [
+    None ↦ reply_req ns tls cur (req_of_h1 rl fs)
+  | Some k ↦ misdirect ns tls (req_of_h1 rl fs) k ]

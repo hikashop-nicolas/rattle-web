@@ -1,0 +1,95 @@
+-- Which connections stay open (RFC 9112 9.3).
+from native.List use get_or
+from RattleGenerated.Prelude use Bool, List, None, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Deciding use body_max, complete, count_named, early, first_named, framing, ieq, version_of
+from Rattle.http.specs.Fixed use body, o404, o405, o416, part_bytes, range_first, range_last, t404, t405, t416
+from Rattle.http.specs.Heads use parse_head
+from Rattle.http.specs.Names use after_on
+from Rattle.http.specs.Reading use CState, all_crlf, cfinal, crlf_byte, cscan, cstep, head_max, lscan, lstep, split_head
+
+-- ---- Persistence (RFC 9112 9.3) ----
+
+-- Responses on a connection that stays open: the same, without "Connection: close".
+-- b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 15\r\nETag: "rattle-1"\r\nLast-Modified: Sun, 20 Dec 2026 00:00:00 GMT\r\nAccept-Ranges: bytes\r\n\r\n'
+abbrev pub o200 : List ℕ
+o200 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101, 58, 32, 116, 101, 120, 116, 47, 104, 116, 109, 108, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 49, 53, 13, 10, 69, 84, 97, 103, 58, 32, 34, 114, 97, 116, 116, 108, 101, 45, 49, 34, 13, 10, 76, 97, 115, 116, 45, 77, 111, 100, 105, 102, 105, 101, 100, 58, 32, 83, 117, 110, 44, 32, 50, 48, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 48, 48, 58, 48, 48, 58, 48, 48, 32, 71, 77, 84, 13, 10, 65, 99, 99, 101, 112, 116, 45, 82, 97, 110, 103, 101, 115, 58, 32, 98, 121, 116, 101, 115, 13, 10, 13, 10 ]
+-- b'HTTP/1.1 204 No Content\r\nAllow: GET, HEAD, OPTIONS\r\n\r\n'
+abbrev pub o204 : List ℕ
+o204 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 52, 32, 78, 111, 32, 67, 111, 110, 116, 101, 110, 116, 13, 10, 65, 108, 108, 111, 119, 58, 32, 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83, 13, 10, 13, 10 ]
+abbrev pub w_connection : List ℕ
+w_connection = [ 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+abbrev pub w_keep_alive : List ℕ
+w_keep_alive = [ 107, 101, 101, 112, 45, 97, 108, 105, 118, 101 ]
+
+abbrev pub open_bytes : ℕ → List ℕ
+open_bytes k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) false false) (cond (eqb k 14) (o416 ++ t416) (cond (eqb k 0) (o200 ++ body) (cond (eqb k 1) o200 (cond (eqb k 2) o204 (cond (eqb k 4) (o404 ++ t404) (o405 ++ t405))))))
+
+abbrev pub open_head : ℕ → List ℕ
+open_head k = cond (leb 16 k) (part_bytes (range_first k) (range_last k) false true) (cond (eqb k 14) o416 (cond (eqb k 0 || eqb k 1) o200 (cond (eqb k 2) o204 (cond (eqb k 4) o404 o405))))
+
+abbrev pub open_for : Bool → ℕ → List ℕ
+open_for hd k = cond hd (open_head k) (open_bytes k)
+
+-- The replies after which the connection may stay open: the request was well formed and read whole.
+abbrev pub keeps_code : ℕ → Bool
+keeps_code k = eqb k 0 || eqb k 1 || eqb k 2 || eqb k 4 || eqb k 5
+
+-- No Connection field, or exactly one saying keep-alive. Anything else closes (strict side).
+abbrev pub conn_ok : List (List ℕ × List ℕ) → Bool
+conn_ok fs = eqb (count_named fs w_connection) 0
+  || (eqb (count_named fs w_connection) 1
+    && elim (first_named fs w_connection) [ None ↦ false | Some v ↦ ieq v w_keep_alive ])
+
+-- HTTP/1.1 only (9.3): an HTTP/1.0 client gets the close it expects. This and what
+-- follows are the TLS server's (tlsweb).
+abbrev pub keep_with : List (List ℕ) → List ℕ → List (List ℕ × List ℕ) → List ℕ → Bool
+keep_with ns rl fs b = keeps_code (after_on ns true rl fs b) && eqb (get_or (version_of rl) 7 0) 49 && conn_ok fs
+
+-- Whether the connection stays open after everything the reader read.
+abbrev pub keep : List (List ℕ) → List ℕ → Bool
+keep ns xs = elim (split_head xs) [
+    None ↦ false
+  | Some hb ↦ elim (parse_head hb.0) [ None ↦ false | Some p ↦ keep_with ns p.0 p.1 hb.1 ] ]
+
+abbrev pub cinit : CState
+cinit = (0, [], 0)
+
+-- The reader's state: (phase, declared length, head length, chunked state); in phase 0 the
+-- second field is 1 once a byte other than CR or LF was read, the third lscan's, and the
+-- chunked state's line lscan's current line.
+-- Phases: 0 in the head, 1 Content-Length body, 2 chunked body, 3 nothing more to read.
+abbrev pub RState : Type 0
+RState = ℕ × ℕ × ℕ × CState
+
+-- What the state should be after reading xs, stated from xs alone.
+abbrev pub rstate : List ℕ → RState
+rstate xs = elim (split_head xs) [
+    None ↦ (0, cond (all_crlf xs) 0 1, (lscan (0, []) xs).0, (0, (lscan (0, []) xs).1, 0))
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ (3, 0, 0, cinit)
+      | Some p ↦ cond (early p.0 p.1 || eqb (framing p.0 p.1).0 0) (3, 0, 0, cinit)
+          (cond (eqb (framing p.0 p.1).0 1) (1, (framing p.0 p.1).1, length hb.0, cinit)
+            (2, 0, length hb.0, cscan cinit hb.1)) ] ]
+
+-- The state when the head ends with the last byte of buf.
+abbrev pub enter : List ℕ → RState
+enter buf = elim (parse_head buf) [
+    None ↦ (3, 0, 0, cinit)
+  | Some p ↦ cond (early p.0 p.1 || eqb (framing p.0 p.1).0 0) (3, 0, 0, cinit)
+      (cond (eqb (framing p.0 p.1).0 1) (1, (framing p.0 p.1).1, length buf, cinit) (2, 0, length buf, cinit)) ]
+
+abbrev pub lastb : List ℕ → ℕ
+lastb buf = get_or buf (length buf - 1) 0
+
+-- One step of the reader, buf being everything read, its new byte last.
+abbrev pub rnext : RState → List ℕ → RState
+rnext s buf = cond (eqb s.0 0)
+    (cond (complete buf && (eqb s.1 1 || not (crlf_byte (lastb buf)))) (enter buf)
+      (0, cond (eqb s.1 1 || not (crlf_byte (lastb buf))) 1 0, (lstep (s.2, s.3.1) (lastb buf)).0,
+        (s.3.0, (lstep (s.2, s.3.1) (lastb buf)).1, s.3.2)))
+    (cond (eqb s.0 2) (s.0, s.1, s.2, cstep s.3 (lastb buf)) s)
+
+abbrev pub rstop : RState → ℕ → Bool
+rstop s len = cond (eqb s.0 0) (leb head_max len || eqb s.2 2)
+    (cond (eqb s.0 1) (leb s.1 (len - s.2))
+      (cond (eqb s.0 2) (cfinal s.3 || leb body_max (len - s.2)) true))

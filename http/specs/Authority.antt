@@ -1,0 +1,103 @@
+-- Hosts and ports: names, IPv4, IPv6 and IPvFuture (RFC 3986 3.2, RFC 9110 7.2).
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, ltb, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Syntax use DIGIT, HEXDIG, find, prefix, shift, sub_delims, unreserved
+
+-- RFC 9110 7.2: Host = uri-host [ ":" port ]; RFC 3986: port = *DIGIT,
+-- reg-name = *( unreserved / pct-encoded / sub-delims ). IPv4address is a reg-name.
+abbrev pub host_chars : List ℕ → ℕ → Bool → Bool
+host_chars [] h _ = eqb h 0
+host_chars (c ∷ rest) h port =
+    cond port (DIGIT c && host_chars rest h true)
+      (cond (eqb h 0)
+        (cond (eqb c 37) (host_chars rest 2 false)
+          (cond (eqb c 58) (host_chars rest 0 true)
+            (cond (unreserved c || sub_delims c) (host_chars rest 0 false) false)))
+        (cond (HEXDIG c) (host_chars rest (h - 1) false) false))
+
+
+-- Last position of c.
+abbrev pub rfind : ℕ → List ℕ → Option ℕ
+rfind _ [] = None
+rfind c (x ∷ rest) = elim (rfind c rest) [ None ↦ cond (eqb x c) (Some 0) None | Some i ↦ Some (suc i) ]
+
+-- First position of "::".
+abbrev pub find2 : List ℕ → Option ℕ
+find2 [] = None
+find2 (x ∷ rest) = cond (eqb x 58 && prefix rest [ 58 ]) (Some 0) (shift 1 (find2 rest))
+
+abbrev pub digits : List ℕ → Bool
+digits [] = true
+digits (c ∷ rest) = DIGIT c && digits rest
+
+-- RFC 3986 3.2.2: IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
+-- dec-octet = DIGIT / %x31-39 DIGIT / "1" 2DIGIT / "2" %x30-34 DIGIT / "25" %x30-35,
+-- that is 1 to 3 digits, no leading zero, at most 255. State: dots, value, digits, leading zero.
+abbrev pub octet_ok : ℕ → ℕ → Bool → Bool
+octet_ok v l z = leb 1 l && leb v 255 && (not z || eqb l 1)
+
+abbrev pub v4 : List ℕ → ℕ → ℕ → ℕ → Bool → Bool
+v4 [] d v l z = eqb d 3 && octet_ok v l z
+v4 (c ∷ rest) d v l z =
+    cond (eqb c 46) (octet_ok v l z && ltb d 3 && v4 rest (d + 1) 0 0 false)
+      (DIGIT c && ltb l 3 && v4 rest d (v * 10 + (c - 48)) (l + 1) (cond (eqb l 0) (eqb c 48) z))
+
+abbrev pub ipv4 : List ℕ → Bool
+ipv4 xs = v4 xs 0 0 0 false
+
+-- h16 *( ":" h16 ) or nothing, h16 = 1*4HEXDIG; the number of groups.
+abbrev pub h16s : List ℕ → ℕ → ℕ → Option ℕ
+h16s [] g k = cond (eqb g 0 && eqb k 0) (Some 0) (cond (eqb k 0) None (Some (g + 1)))
+h16s (c ∷ rest) g k =
+    cond (eqb c 58) (cond (eqb k 0) None (h16s rest (g + 1) 0))
+      (cond (HEXDIG c && ltb k 4) (h16s rest g (k + 1)) None)
+
+-- The same, where the last part may be an IPv4address, counted as two groups (ls32).
+abbrev pub h16s_v4 : List ℕ → Option ℕ
+h16s_v4 xs = elim (find 46 xs) [
+    None ↦ h16s xs 0 0
+  | Some _ ↦ elim (rfind 58 xs) [
+        None ↦ cond (ipv4 xs) (Some 2) None
+      | Some i ↦ cond (ipv4 (drop (suc i) xs))
+          (elim (h16s (take i xs) 0 0) [ None ↦ None | Some n ↦ cond (eqb n 0) None (Some (n + 2)) ])
+          None ] ]
+
+-- RFC 3986 3.2.2 IPv6address, its nine alternatives restated: without "::", eight
+-- groups; with one "::", at most seven around it. tests/ipv6_check.py compares the two.
+abbrev pub ipv6 : List ℕ → Bool
+ipv6 xs = elim (find2 xs) [
+    None ↦ elim (h16s_v4 xs) [ None ↦ false | Some n ↦ eqb n 8 ]
+  | Some i ↦ elim (h16s (take i xs) 0 0) [
+        None ↦ false
+      | Some a ↦ elim (h16s_v4 (drop (i + 2) xs)) [ None ↦ false | Some b ↦ leb (a + b) 7 ] ] ]
+
+-- IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ); "v" in either case.
+abbrev pub fut : List ℕ → Bool → Bool → Bool
+fut [] after seen = after && seen
+fut (c ∷ rest) after seen =
+    cond after ((unreserved c || sub_delims c || eqb c 58) && fut rest true true)
+      (cond (eqb c 46) (seen && fut rest true false) (HEXDIG c && fut rest false true))
+
+abbrev pub ipvfuture : List ℕ → Bool
+ipvfuture [] = false
+ipvfuture (c ∷ rest) = (eqb c 118 || eqb c 86) && fut rest false false
+
+-- IP-literal = "[" ( IPv6address / IPvFuture ) "]"; the bytes between the brackets.
+abbrev pub ip_literal : List ℕ → Bool
+ip_literal inner = ipv6 inner || ipvfuture inner
+
+abbrev pub port_rest : List ℕ → Option Bool
+port_rest [] = Some false
+port_rest (c ∷ rest) = cond (eqb c 58 && digits rest) (Some true) None
+
+-- uri-host [ ":" port ], host = IP-literal / IPv4address / reg-name. Some p when valid,
+-- p telling whether a port is present. userinfo is refused (RFC 9110 4.2.4).
+abbrev pub host_parts : List ℕ → Option Bool
+host_parts v = cond (prefix v [ 91 ])
+    (elim (find 93 v) [
+        None ↦ None
+      | Some i ↦ cond (ip_literal (drop 1 (take i v))) (port_rest (drop (suc i) v)) None ])
+    (cond (host_chars v 0 false) (elim (find 58 v) [ None ↦ Some false | Some _ ↦ Some true ]) None)
+
+abbrev pub host_value : List ℕ → Bool
+host_value v = elim (host_parts v) [ None ↦ false | Some _ ↦ true ]

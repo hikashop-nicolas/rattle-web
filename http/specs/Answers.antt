@@ -1,0 +1,126 @@
+-- 100-continue, and every reply with its Date (RFC 9110 10.1.1).
+from native.List use get_or
+from RattleGenerated.Prelude use Bool, List, None, Some, [], cond, eqb, false, leb, length, not, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Dates use civil, imf, stamp
+from Rattle.http.specs.Deciding use early, ex_all, framing, limit_code, version_of
+from Rattle.http.specs.Heads use parse_head
+from Rattle.http.specs.Persist use keep_with
+from Rattle.http.specs.Ranges use head_like, head_m
+from Rattle.http.specs.Reading use head_max, split_head
+from Rattle.http.specs.Requests use reply_on
+from Rattle.http.specs.Responses use Resp, field_bytes, render, sent
+
+-- ---- Expect: 100-continue (RFC 9110 10.1.1, Phase 4) ----
+
+
+-- An HTTP/1.1 request whose Expect list has 100-continue (in any case) and no other member. An
+-- HTTP/1.0 request's expectation is ignored (10.1.1).
+abbrev pub expects : List ℕ → List (List ℕ × List ℕ) → Bool
+expects rl fs = eqb (get_or (version_of rl) 7 0) 49 && (ex_all fs).2 && (ex_all fs).3
+
+-- Whether the content will be read (BODIES-PLAN.md D3): no early reply, and the framing announces
+-- content (a Content-Length above 0, or chunked). Only then is 100 (Continue) worth sending.
+abbrev pub reads : List ℕ → List (List ℕ × List ℕ) → Bool
+reads rl fs = not (early rl fs) && ((eqb (framing rl fs).0 1 && leb 1 (framing rl fs).1) || eqb (framing rl fs).0 2)
+
+-- The head has just ended, no content is read yet, and the client waits for 100 (Continue)
+-- before sending content that will be read.
+abbrev pub cont : List ℕ → Bool
+cont xs = elim (split_head xs) [
+    None ↦ false
+  | Some hb ↦ eqb (length hb.1) 0 && elim (parse_head hb.0) [ None ↦ false | Some p ↦ expects p.0 p.1 && reads p.0 p.1 ] ]
+
+-- b'HTTP/1.1 100 Continue\r\n\r\n'
+abbrev pub r100 : List ℕ
+r100 = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 48, 32, 67, 111, 110, 116, 105, 110, 117, 101, 13, 10, 13, 10 ]
+
+
+-- ---- What the servers send (Phase 5): every response with its Date ----
+
+-- RFC 9110 6.6.1: an origin server with a clock sends Date in 2xx, 3xx and 4xx responses
+-- (and may in 5xx): here in every final response, as the first field.
+abbrev pub f_date : List ℕ → List ℕ × List ℕ
+f_date d = ([ 68, 97, 116, 101 ], d)
+
+abbrev pub dated : List ℕ → Resp → Resp
+dated d r = (r.0, r.1, f_date d ∷ r.2, r.3)
+
+-- RFC 9111 5.2.2: the page (200, 206 and their 304) may be stored but is checked with the
+-- origin before each reuse (no-cache); every other reply is never stored (no-store).
+abbrev pub w_cache_control : List ℕ
+w_cache_control = [ 67, 97, 99, 104, 101, 45, 67, 111, 110, 116, 114, 111, 108 ]
+abbrev pub w_no_cache : List ℕ
+w_no_cache = [ 110, 111, 45, 99, 97, 99, 104, 101 ]
+abbrev pub w_no_store : List ℕ
+w_no_store = [ 110, 111, 45, 115, 116, 111, 114, 101 ]
+
+abbrev pub page_reply : ℕ → Bool
+page_reply k = eqb k 0 || eqb k 1 || eqb k 12 || leb 16 k
+
+abbrev pub f_cc : ℕ → List ℕ × List ℕ
+f_cc k = (w_cache_control, cond (page_reply k) w_no_cache w_no_store)
+
+abbrev pub cached : ℕ → Resp → Resp
+cached k r = (r.0, r.1, f_cc k ∷ r.2, r.3)
+
+-- RFC 6797 6.1, RFC 9325 3.2: over TLS every reply carries Strict-Transport-Security, max-age
+-- only (one day: no includeSubDomains, no preload). Never over plain HTTP (RFC 6797 7.2).
+abbrev pub w_sts : List ℕ
+w_sts = [ 83, 116, 114, 105, 99, 116, 45, 84, 114, 97, 110, 115, 112, 111, 114, 116, 45, 83, 101, 99, 117, 114, 105, 116, 121 ]
+-- b'max-age=86400': raising the age changes this word and http::HSTS.
+abbrev pub w_hsts : List ℕ
+w_hsts = [ 109, 97, 120, 45, 97, 103, 101, 61, 56, 54, 52, 48, 48 ]
+abbrev pub f_sts : List ℕ × List ℕ
+f_sts = (w_sts, w_hsts)
+
+abbrev pub sts_fields : Bool → List (List ℕ × List ℕ) → List (List ℕ × List ℕ)
+sts_fields true fs = f_sts ∷ fs
+sts_fields false fs = fs
+
+-- Its field line, on TLS only.
+abbrev pub sts_bytes : Bool → List ℕ
+sts_bytes true = field_bytes w_sts w_hsts
+sts_bytes false = []
+
+abbrev pub secured : Bool → Resp → Resp
+secured tls r = (r.0, r.1, sts_fields tls r.2, r.3)
+
+-- Reply k at time now (the clock's seconds), on TLS or not, closing or not, for HEAD or not:
+-- Date, Cache-Control, Strict-Transport-Security (TLS), then the reply's own fields.
+abbrev pub out_resp : Bool → ℕ → ℕ → Bool → Bool → Resp
+out_resp tls now k close hd = dated (imf (stamp now)) (cached k (secured tls (sent k close hd)))
+
+abbrev pub out : Bool → ℕ → ℕ → Bool → Bool → List ℕ
+out tls now k close hd = render (out_resp tls now k close hd)
+
+-- The current year, for two-digit years (5.6.7).
+abbrev pub year_now : ℕ → ℕ
+year_now now = (civil (stamp now)).0
+
+-- The reply to everything the reader read at time now, on a TLS connection or not. A request
+-- that did not parse is taken as HEAD when its bytes begin with "HEAD ".
+abbrev pub answer_resp : List (List ℕ) → Bool → ℕ → List ℕ → Resp
+answer_resp ns tls now xs = elim (split_head xs) [
+    None ↦ out_resp tls now (cond (leb head_max (length xs)) (limit_code xs) 3) true (head_like xs)
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ out_resp tls now 3 true (head_like xs)
+      | Some p ↦ out_resp tls now (reply_on ns tls (year_now now) p.0 p.1 hb.1) true (head_m p.0) ] ]
+
+abbrev pub answer_on : List (List ℕ) → Bool → ℕ → List ℕ → List ℕ
+answer_on ns tls now xs = render (answer_resp ns tls now xs)
+
+-- What the plain web server sends.
+abbrev pub answer : ℕ → List ℕ → List ℕ
+answer now xs = answer_on [] false now xs
+
+-- What tlsweb sends: open when the connection stays open, else the closing answer.
+abbrev pub served_resp : List (List ℕ) → ℕ → List ℕ → Resp
+served_resp ns now xs = elim (split_head xs) [
+    None ↦ answer_resp ns true now xs
+  | Some hb ↦ elim (parse_head hb.0) [
+        None ↦ answer_resp ns true now xs
+      | Some p ↦ cond (keep_with ns p.0 p.1 hb.1) (out_resp true now (reply_on ns true (year_now now) p.0 p.1 hb.1) false (head_m p.0))
+          (answer_resp ns true now xs) ] ]
+
+abbrev pub served : List (List ℕ) → ℕ → List ℕ → List ℕ
+served ns now xs = render (served_resp ns now xs)

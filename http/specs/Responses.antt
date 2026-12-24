@@ -1,0 +1,247 @@
+-- Replies as values, and their bytes (RFC 9112 4, 5, 6.3).
+from native.List use get_or
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.specs.Authority use digits
+from Rattle.http.specs.Conditions use w_etag, w_lm
+from Rattle.http.specs.Deciding use count_named, ends_chunked, eq_bytes, first_named, ieq, method_of, w_CONNECT, w_HEAD, w_chunked, w_content_length, w_transfer_encoding
+from Rattle.http.specs.Fixed use body, crange, dec2, part, part_len, range_first, range_last, t400, t404, t405, t412, t413, t414, t416, t417, t421, t431, t501, t505
+from Rattle.http.specs.Heads use field_value, field_vchar, http_version, parse_head, scan_head
+from Rattle.http.specs.Ranges use head_like, w_bytes
+from Rattle.http.specs.Reading use split_head
+from Rattle.http.specs.Syntax use find, prefix, token
+
+-- ---- Responses (Phase 3): RFC 9112 2.1, 4, 5, 6.3; RFC 9110 6.4.1, 8.6 ----
+
+-- RFC 9112 4: status-code = 3DIGIT
+abbrev pub status_code : List ℕ → Bool
+status_code c = eqb (length c) 3 && digits c
+
+-- reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+abbrev pub reason_char : ℕ → Bool
+reason_char c = eqb c 9 || eqb c 32 || field_vchar c
+
+abbrev pub reason_chars : List ℕ → Bool
+reason_chars [] = true
+reason_chars (c ∷ rest) = reason_char c && reason_chars rest
+
+-- status-line = HTTP-version SP status-code SP [ reason-phrase ]
+-- HTTP-version is 8 bytes (2.3); [ 1*x ] is *x.
+abbrev pub status_line : List ℕ → Bool
+status_line l = http_version (take 8 l) && eqb (get_or l 8 0) 32 && status_code (take 3 (drop 9 l))
+    && eqb (get_or l 12 0) 32 && reason_chars (drop 13 l)
+
+abbrev pub status_of : List ℕ → List ℕ
+status_of l = take 3 (drop 9 l)
+
+-- 1xx (Informational), 204 (No Content) and 304 (Not Modified) never have content (9110 6.4.1).
+abbrev pub no_body_status : List ℕ → Bool
+no_body_status c = eqb (get_or c 0 0) 49 || eq_bytes c [ 50, 48, 52 ] || eq_bytes c [ 51, 48, 52 ]
+
+-- 2xx (Successful).
+abbrev pub success : List ℕ → Bool
+success c = eqb (get_or c 0 0) 50
+
+-- Exact decimal value of 1*DIGIT.
+abbrev pub dec_val : ℕ → List ℕ → ℕ
+dec_val acc [] = acc
+dec_val acc (c ∷ rest) = dec_val (acc * 10 + (c - 48)) rest
+
+abbrev pub last_named : List (List ℕ × List ℕ) → List ℕ → Option (List ℕ)
+last_named [] _ = None
+last_named (f ∷ fs) n = elim (last_named fs n) [ None ↦ cond (ieq f.0 n) (Some f.1) None | Some v ↦ Some v ]
+
+-- RFC 9112 6.3, applied by the recipient of a response to a request that was HEAD (hd)
+-- or CONNECT (cn). (0, n): the body is the next n bytes; (1, _) tunnel; (2, _) chunked;
+-- (3, _) read until close; (4, _) invalid framing, an unrecoverable error.
+-- 1. HEAD, 1xx, 204, 304: the head ends the message. 2. 2xx to CONNECT: a tunnel.
+-- 3. Transfer-Encoding (overrides Content-Length, 4.): chunked if it is the final coding,
+-- else until close. 5., 6. Content-Length: one field, 1*DIGIT (the strict reading of 9110 8.6),
+-- else invalid. 7. Neither: until close.
+abbrev pub resp_frame : Bool → Bool → List ℕ → List (List ℕ × List ℕ) → ℕ × ℕ
+resp_frame hd cn code fs =
+    cond (hd || no_body_status code) (0, 0)
+      (cond (cn && success code) (1, 0)
+        (cond (not (eqb (count_named fs w_transfer_encoding) 0))
+          (elim (last_named fs w_transfer_encoding) [
+              None ↦ (3, 0)
+            | Some v ↦ cond (ieq v w_chunked || ends_chunked v) (2, 0) (3, 0) ])
+          (cond (eqb (count_named fs w_content_length) 0) (3, 0)
+            (cond (eqb (count_named fs w_content_length) 1)
+              (elim (first_named fs w_content_length) [
+                  None ↦ (4, 0)
+                | Some v ↦ cond (digits v && leb 1 (length v)) (0, dec_val 0 v) (4, 0) ])
+              (4, 0)))))
+
+-- RFC 9112 2.1: HTTP-message = start-line CRLF *( field-line CRLF ) CRLF [ message-body ],
+-- start-line = status-line (4), field-line as for requests (5), CRLF only (2.2).
+-- The result: status line, (name, value) pairs, framing kind, body. A message of
+-- kind 0 is exactly its head and n bytes; kind 3 takes every byte after the head;
+-- chunked and tunnels are not modelled (the server sends neither).
+abbrev pub parse_response : Bool → Bool → List ℕ
+    → Option (List ℕ × List (List ℕ × List ℕ) × ℕ × List ℕ)
+parse_response hd cn xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (find 13 hb.0) [
+        None ↦ None
+      | Some i ↦ cond (status_line (take i hb.0) && prefix (drop i hb.0) [ 13, 10 ])
+          (elim (scan_head (drop (i + 2) hb.0) [] false true (take i hb.0) []) [
+              None ↦ None
+            | Some p ↦
+                cond (eqb (resp_frame hd cn (status_of p.0) p.1).0 0)
+                  (cond (eqb (length hb.1) (resp_frame hd cn (status_of p.0) p.1).1)
+                    (Some (p.0, p.1, 0, hb.1)) None)
+                  (cond (eqb (resp_frame hd cn (status_of p.0) p.1).0 3) (Some (p.0, p.1, 3, hb.1)) None) ])
+          None ] ]
+
+-- A complete response whose length its head fixes: it parses, with framing kind 0,
+-- and the bytes after the head are exactly the body that framing gives.
+abbrev pub resp_okb : Bool → Bool → List ℕ → Bool
+resp_okb hd cn xs = elim (parse_response hd cn xs) [ None ↦ false | Some p ↦ eqb p.2 0 ]
+
+-- The same for a request with method m.
+abbrev pub resp_ok : List ℕ → List ℕ → Bool
+resp_ok m xs = resp_okb (eq_bytes m w_HEAD) (eq_bytes m w_CONNECT) xs
+
+-- The method of the request the server answered, when it could parse it.
+abbrev pub sent_method : List ℕ → Option (List ℕ)
+sent_method xs = elim (split_head xs) [
+    None ↦ None
+  | Some hb ↦ elim (parse_head hb.0) [ None ↦ None | Some p ↦ Some (method_of p.0) ] ]
+
+-- m could be the method of the request: it is, or the request did not parse and
+-- m is HEAD exactly when the bytes begin with "HEAD " (after any CR and LF).
+abbrev pub asked : List ℕ → List ℕ → Bool
+asked xs m = elim (sent_method xs) [
+    None ↦ cond (head_like xs) (eq_bytes m w_HEAD) (not (eq_bytes m w_HEAD))
+  | Some m2 ↦ eq_bytes m m2 ]
+
+-- ---- The serializer ----
+
+-- A response: status code, reason phrase, (name, value) fields, content sent.
+abbrev pub Resp : Type 0
+Resp = List ℕ × List ℕ × List (List ℕ × List ℕ) × List ℕ
+
+-- "HTTP/1.1" SP status-code SP reason-phrase CRLF
+abbrev pub w_http11 : List ℕ
+w_http11 = [ 72, 84, 84, 80, 47, 49, 46, 49 ]
+
+abbrev pub status_bytes : List ℕ → List ℕ → List ℕ
+status_bytes code reason = w_http11 ++ (32 ∷ (code ++ (32 ∷ (reason ++ [ 13, 10 ]))))
+
+-- field-name ":" SP field-value CRLF
+abbrev pub field_bytes : List ℕ → List ℕ → List ℕ
+field_bytes n v = n ++ (58 ∷ (32 ∷ (v ++ [ 13, 10 ])))
+
+-- *( field-line CRLF )
+abbrev pub field_lines : List (List ℕ × List ℕ) → List ℕ
+field_lines [] = []
+field_lines (f ∷ fs) = field_bytes f.0 f.1 ++ field_lines fs
+
+-- status-line CRLF *( field-line CRLF ) CRLF [ message-body ]
+abbrev pub render : Resp → List ℕ
+render r = status_bytes r.0 r.1 ++ (field_lines r.2 ++ (13 ∷ (10 ∷ r.3)))
+
+-- Names are tokens and values field-values (9110 5.1, 5.5), so neither holds CR, LF or NUL.
+abbrev pub fields_wf : List (List ℕ × List ℕ) → Bool
+fields_wf [] = true
+fields_wf (f ∷ fs) = token f.0 && field_value f.1 && fields_wf fs
+
+-- How a server frames what it sends (9110 8.6, 9112 6.1, 6.2), n being the length of
+-- the content (for HEAD, of the content a GET would get): never Transfer-Encoding;
+-- no Content-Length with 1xx, 204 or 304 (8.6 allows it in 304 only if equal to the 200's);
+-- else exactly one, equal to n.
+abbrev pub frames_ok : List ℕ → List (List ℕ × List ℕ) → ℕ → Bool
+frames_ok code fs n = eqb (count_named fs w_transfer_encoding) 0
+    && cond (eqb (get_or code 0 0) 49 || eq_bytes code [ 50, 48, 52 ] || eq_bytes code [ 51, 48, 52 ])
+      (eqb (count_named fs w_content_length) 0)
+      (eqb (count_named fs w_content_length) 1
+        && elim (first_named fs w_content_length) [ None ↦ false | Some v ↦ digits v && leb 1 (length v) && eqb (dec_val 0 v) n ])
+
+abbrev pub resp_wf : Resp → ℕ → Bool
+resp_wf r n = status_code r.0 && reason_chars r.1 && fields_wf r.2 && frames_ok r.0 r.2 n
+
+-- ---- The server's responses, as values of Resp ----
+
+abbrev pub f_type : List ℕ × List ℕ
+f_type = ([ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101 ], [ 116, 101, 120, 116, 47, 104, 116, 109, 108 ])
+abbrev pub f_len15 : List ℕ × List ℕ
+f_len15 = ([ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ], [ 49, 53 ])
+abbrev pub f_allow : List ℕ × List ℕ
+f_allow = ([ 65, 108, 108, 111, 119 ], [ 71, 69, 84, 44, 32, 72, 69, 65, 68, 44, 32, 79, 80, 84, 73, 79, 78, 83 ])
+abbrev pub f_plain : List ℕ × List ℕ
+f_plain = ([ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101 ], [ 116, 101, 120, 116, 47, 112, 108, 97, 105, 110 ])
+abbrev pub f_len : List ℕ → List ℕ × List ℕ
+f_len n = ([ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ], n)
+abbrev pub f_accept : List ℕ × List ℕ
+f_accept = ([ 65, 99, 99, 101, 112, 116, 45, 82, 97, 110, 103, 101, 115 ], w_bytes)
+abbrev pub f_crange : List ℕ → List ℕ × List ℕ
+f_crange v = ([ 67, 111, 110, 116, 101, 110, 116, 45, 82, 97, 110, 103, 101 ], v)
+abbrev pub f_close : List ℕ × List ℕ
+f_close = ([ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ], [ 99, 108, 111, 115, 101 ])
+
+-- The validator fields of the page (8.8.2, 8.8.3), sent with 200 and (ETag) 304.
+abbrev pub f_etag : List ℕ × List ℕ
+f_etag = ([ 69, 84, 97, 103 ], w_etag)
+abbrev pub f_lm : List ℕ × List ℕ
+f_lm = ([ 76, 97, 115, 116, 45, 77, 111, 100, 105, 102, 105, 101, 100 ], w_lm)
+-- The 206 for the bytes f to l, with the validators a 200 would carry (14.4).
+abbrev pub part_resp : ℕ → ℕ → Resp
+part_resp f l = ([ 50, 48, 54 ], [ 80, 97, 114, 116, 105, 97, 108, 32, 67, 111, 110, 116, 101, 110, 116 ],
+    [ f_type, f_crange (crange f l), f_len (dec2 (part_len f l)), f_etag, f_lm ], part f l)
+
+abbrev pub t412_len : List ℕ
+t412_len = [ 55, 49 ]
+
+-- An error: a text/plain explanation, with its length.
+abbrev pub err_resp : List ℕ → List ℕ → List ℕ → List ℕ → Resp
+err_resp code reason n t = (code, reason, [ f_plain, f_len n ], t)
+
+-- Reply k (as reply_bytes numbers them) on a connection that stays open.
+abbrev pub base_resp : ℕ → Resp
+base_resp k = cond (leb 16 k) (part_resp (range_first k) (range_last k)) (cond (eqb k 14)
+    ([ 52, 49, 54 ], [ 82, 97, 110, 103, 101, 32, 78, 111, 116, 32, 83, 97, 116, 105, 115, 102, 105, 97, 98, 108, 101 ],
+      [ f_crange [ 98, 121, 116, 101, 115, 32, 42, 47, 49, 53 ], f_plain, f_len [ 54, 52 ] ], t416)
+    (cond (eqb k 0) ([ 50, 48, 48 ], [ 79, 75 ], [ f_type, f_len15, f_etag, f_lm, f_accept ], body)
+      (cond (eqb k 1) ([ 50, 48, 48 ], [ 79, 75 ], [ f_type, f_len15, f_etag, f_lm, f_accept ], [])
+        (cond (eqb k 2) ([ 50, 48, 52 ], [ 78, 111, 32, 67, 111, 110, 116, 101, 110, 116 ], [ f_allow ], [])
+          (cond (eqb k 4) (err_resp [ 52, 48, 52 ] [ 78, 111, 116, 32, 70, 111, 117, 110, 100 ] [ 52, 55 ] t404)
+            (cond (eqb k 5) ([ 52, 48, 53 ], [ 77, 101, 116, 104, 111, 100, 32, 78, 111, 116, 32, 65, 108, 108, 111, 119, 101, 100 ], [ f_allow, f_plain, f_len [ 54, 51 ] ], t405)
+              (cond (eqb k 6) (err_resp [ 53, 48, 49 ] [ 78, 111, 116, 32, 73, 109, 112, 108, 101, 109, 101, 110, 116, 101, 100 ] [ 55, 53 ] t501)
+                (cond (eqb k 7) (err_resp [ 53, 48, 53 ] [ 72, 84, 84, 80, 32, 86, 101, 114, 115, 105, 111, 110, 32, 78, 111, 116, 32, 83, 117, 112, 112, 111, 114, 116, 101, 100 ] [ 55, 48 ] t505)
+                  (cond (eqb k 8) (err_resp [ 52, 49, 52 ] [ 85, 82, 73, 32, 84, 111, 111, 32, 76, 111, 110, 103 ] [ 54, 51 ] t414)
+                    (cond (eqb k 9) (err_resp [ 52, 51, 49 ] [ 82, 101, 113, 117, 101, 115, 116, 32, 72, 101, 97, 100, 101, 114, 32, 70, 105, 101, 108, 100, 115, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101 ] [ 54, 51 ] t431)
+                      (cond (eqb k 10) (err_resp [ 52, 49, 51 ] [ 67, 111, 110, 116, 101, 110, 116, 32, 84, 111, 111, 32, 76, 97, 114, 103, 101 ] [ 53, 54 ] t413)
+                        (cond (eqb k 11) (err_resp [ 52, 50, 49 ] [ 77, 105, 115, 100, 105, 114, 101, 99, 116, 101, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 57, 51 ] t421)
+                          (cond (eqb k 12) ([ 51, 48, 52 ], [ 78, 111, 116, 32, 77, 111, 100, 105, 102, 105, 101, 100 ], [ f_etag ], [])
+                            (cond (eqb k 13) (err_resp [ 52, 49, 50 ] [ 80, 114, 101, 99, 111, 110, 100, 105, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100 ] t412_len t412)
+                              (cond (eqb k 15) (err_resp [ 52, 49, 55 ] [ 69, 120, 112, 101, 99, 116, 97, 116, 105, 111, 110, 32, 70, 97, 105, 108, 101, 100 ] [ 54, 53 ] t417)
+                                (err_resp [ 52, 48, 48 ] [ 66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] [ 56, 53 ] t400))))))))))))))))
+
+-- The same, closing the connection: Connection: close last.
+abbrev pub resp_for : ℕ → Bool → Resp
+resp_for k close = ((base_resp k).0, (base_resp k).1, (base_resp k).2 ++ cond close [ f_close ] [], (base_resp k).3)
+
+-- A response without its content: the answer to HEAD keeps the fields (9110 9.3.2).
+abbrev pub bare : Resp → Resp
+bare r = (r.0, r.1, r.2, [])
+
+-- What is sent for reply k: closing or not, for HEAD (hd) or not.
+abbrev pub sent : ℕ → Bool → Bool → Resp
+sent k close hd = cond hd (bare (resp_for k close)) (resp_for k close)
+
+-- The head of reply k before any Connection field: its status line and fields.
+abbrev pub base_head : ℕ → List ℕ
+base_head k = status_bytes (base_resp k).0 (base_resp k).1 ++ field_lines (base_resp k).2
+
+-- The content a GET would get for reply k: for HEAD (1), that of GET (0).
+abbrev pub content_len : ℕ → ℕ
+content_len k = cond (eqb k 1) (length body) (length (base_resp k).3)
+
+-- No CR, LF or NUL (no header injection, 9110 5.5).
+abbrev pub no_ctl : List ℕ → Bool
+no_ctl [] = true
+no_ctl (c ∷ rest) = not (eqb c 0 || eqb c 10 || eqb c 13) && no_ctl rest
+
+abbrev pub fields_clean : List (List ℕ × List ℕ) → Bool
+fields_clean [] = true
+fields_clean (f ∷ fs) = no_ctl f.0 && no_ctl f.1 && fields_clean fs
