@@ -51,12 +51,13 @@ redirect /* 301 https://a.example.com/*
 | `header` | an optional address, a field's name and its value | Any number, in any order, in the default site or a `host` site: see [Extra fields](#extra-fields-on-replies). |
 | `compress` | `on`, `off`, or a level from 1 to 9 | At most once in the default site and in each `host` site; `off` without it: see [Compression](#compression). |
 
-Two lines are about the whole server, each at most once and before the first `host` line:
+Three lines are about the whole server, each at most once and before the first `host` line:
 
 | Name | Value | Default |
 |---|---|---|
 | `connections_per_address` | how many connections one client address may have at once, 0 to 4096; `0` is no limit | 64 |
 | `ipv6` | `on`: visitors over IPv6 and over IPv4, on the same port. `off`: IPv4 only | `on` |
+| `counters` | how many seconds between two lines of [counters](#counters) in the log, 1 to 86400, or `off` | 300 |
 
 **IPv6.** port80 follows the `ipv6` line too. Where Linux has no IPv6, both programs serve IPv4 alone; any other failure to open the port stops the start. **Your firewall has
 its own rules for IPv6**: open or close port 443 (and 80) there as you did for IPv4, and in Docker turn IPv6 on for the network. Visitors come over IPv6 once the domain has an AAAA
@@ -82,6 +83,30 @@ config. Certificates are read only at start: renew them outside (certbot, lego),
 (another copy on the same port, if there is one, gets them), closes connections that wait for nothing, and lets requests in progress finish for up to 30 seconds. What is left
 then is cut, and its client sees that the reply is not whole. Docker itself waits only 10 seconds before it kills a program, so give it more: `--stop-timeout 35` with
 `docker run`, `stop_grace_period: 35s` in a compose file. `port80` stops the same way and takes 5 seconds at most. If Linux refuses the descriptor for these signals, the start stops with exit code 10.
+
+<a id="counters"></a>**Counters.** tlsweb writes a line of numbers to its log (stderr, so `docker logs`) every 5 minutes, when it stops, and whenever you ask with the signal USR1:
+
+```bash
+docker kill -s USR1 NAME
+```
+
+```
+tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over the limit per address 12, no place 0, idle ones ended to make room 0, timed out 310
+```
+
+| Number | What it is | When it is high |
+|---|---|---|
+| `open` | connections being served now, 256 at most | Near 256, run more copies |
+| `at PHP` | requests PHP-FPM is working on, 64 at most | PHP is what is slow: look at its own log |
+| `waiting for PHP` | requests that wait because 64 are there already | The same, and visitors feel it |
+| `accepted` | connections taken from Linux, those closed at once included | |
+| `over the limit per address` | closed at once because their address had `connections_per_address` already | One client asks for a lot, or many people share an address: see above |
+| `no place` | closed at once because all 256 places were busy, so nobody could make room | Run more copies |
+| `idle ones ended to make room` | idle connections closed for a new client | Harmless; often, run more copies |
+| `timed out` | connections closed in the middle of something because the client was too slow | Scanners do this all day. A jump with real visitors is a network problem |
+
+The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. Something has to read stderr, as Docker and systemd do: if nobody
+empties a full pipe, the server waits there. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
@@ -248,7 +273,7 @@ tlsweb speaks TLS only. `port80`, a second small program, answers plain HTTP bes
 certificate client's HTTP-01 challenge. It never serves a site, and holds no key. It reads the same file, `/config/rattle.conf`, whose `host` lines say
 which names it redirects; another name gets 421. `server_port`, unless 443, is in the addresses it sends clients to.
 
-Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. (`connections_per_address` is tlsweb's alone; `ipv6` is for both.) Each at most once, before the first `host` line:
+Three lines are its own. tlsweb reads them, refuses a mistake in them, and does nothing else with them. (`connections_per_address` and `counters` are tlsweb's alone; `ipv6` is for both.) Each at most once, before the first `host` line:
 
 | Name | Value | Default |
 |---|---|---|

@@ -31,6 +31,8 @@ mod files;
 mod listen;
 // Stopping cleanly.
 mod stop;
+// The counters and their line.
+mod tally;
 // Starting up: the configuration, the folders, the certificates (STATIC-PLAN.md D2, HOSTS-PLAN.md H9, H10).
 mod startup;
 // The TLS handshake of a connection: ClientHello, refusal, Finished (RFC 8446 4).
@@ -51,8 +53,8 @@ mod records;
 // as (names, root descriptor, index, locations) (HOSTS-PLAN.md H5), then every site's PHP options (block 0
 // the default site's), server_port and every site's
 // root folder as a path (PHP-PLAN.md D1, D11, D30), connections_per_address (ACCESS-PLAN.md C1), and whether to
-// listen on IPv6 (IPV6-PLAN.md D3).
-type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool));
+// listen on IPv6 (IPV6-PLAN.md D3), and the seconds between two lines of counters (RUNNING-PLAN.md D4).
+type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool, usize));
 
 // The test sink (BODIES-PLAN.md D16): what its handlers take a second per connection, what it holds at once.
 const SINK_RATE: u64 = 1048576;
@@ -811,7 +813,7 @@ fn main() -> u8
         None => return 10,
         Some(q) => q,
     };
-    let mut door: stop::Door = (Some(server), signals);
+    let mut door: stop::Door = (Some(server), Some(signals));
     // When the stop is over; 0 without one.
     let mut bye: u64 = 0;
     let mut conns: Vec<Conn> = Vec::new();
@@ -821,6 +823,11 @@ fn main() -> u8
     let mut events = [0u8; 768];
     let mut clock = [0u8; 16];
     let mut last: u64 = 0;
+    // The counters since the start: who came, idle ones ended to make room, those too slow; when their next line is due.
+    let mut seen: tally::Arrivals = (0, 0, 0);
+    let mut made: u64 = 0;
+    let mut slow: u64 = 0;
+    let mut due: u64 = 0;
     loop {
         // A request read behind one just answered does not wait for the next event (REDIRECTS-PLAN.md O12).
         let rest = nap(&conns);
@@ -840,30 +847,41 @@ fn main() -> u8
             } else {
                 match slot_of(conns.as_slice(), fd) {
                     None => {}
-                    Some(i) => touch(&mut conns, i, fd, hung(&events, j), ep, now, chains.as_slice(), keys.as_slice(), &site, door),
+                    Some(i) => touch(&mut conns, i, fd, hung(&events, j), ep, now, chains.as_slice(), keys.as_slice(), &site),
                 }
             }
             j += 1;
         }
         // Last: its descriptor may be one that an event of this batch closed.
-        door = greet(&mut conns, door, told, fresh, &mut bye, ep, now, chains.as_slice(), keys.as_slice(), &site);
+        let signal = stop::hear(door, told);
+        let met = greet(&mut conns, door, stop::ends(signal), fresh, &mut bye, ep, now, chains.as_slice(), keys.as_slice(), &site);
+        door = met.0;
+        seen = tally::add(seen, met.1);
+        if met.2 { made = tally::more(made, 1); }
         let leaving = door.0.is_none();
         let late = bye != 0 && bye <= now;
-        depart(&mut conns, ep, now, chains.as_slice(), keys.as_slice(), &site, door);
+        depart(&mut conns, ep, now, chains.as_slice(), keys.as_slice(), &site);
         let mut i: usize = 0;
         while i < conns.len() {
             let fd = conns[i].fd;
             let w = wake(&mut conns[i], chains.as_slice(), keys.as_slice(), &site, now, tock);
             rewatch(ep, fd, &conns[i], w);
-            retire(&mut conns[i], leaving, late, chains.as_slice(), keys.as_slice(), &site, now);
+            let tardy = retire(&mut conns[i], leaving, late, chains.as_slice(), keys.as_slice(), &site, now);
+            if tardy { slow = tally::more(slow, 1); }
             i += 1;
         }
         swept(conns.as_slice(), now);
+        let empty = leaving && stop::deserted(conns.as_slice());
+        let tick = tally::next(due, site.4.5, now);
+        due = tick.1;
+        // On USR1, every so often, and at the end.
+        let say = signal == 10 || tick.0 || (site.4.5 != 0 && (empty || (late && now != 0)));
+        tally::report(conns.as_slice(), seen, made, slow, door, say);
         if late && now != 0 {
             stop::done(conns.as_slice());
             return 0;
         }
-        if leaving && stop::deserted(conns.as_slice()) {
+        if empty {
             stop::done(conns.as_slice());
             return 0;
         }

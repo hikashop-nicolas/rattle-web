@@ -11,6 +11,8 @@ from native.List use take, get_or, get_elem?
 from Prim.Native.Nat use ◌^◌, suc, zero
 from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, leb, Bool, ◌⊎◌, cond
 from Rattle.tls.specs use pem_der, p256_key
+from Rattle.tlsweb.specs use Arrivals, Came, Chains, Exchange, Keys, Site, ajar, blank, counted, entry, Honest, plus
+from Rattle.tlsweb.crate.proofs.Count use zero-plus
 from Rattle.tlsweb.specs use Fd, Ups
 from Rattle.tlsweb.specs use Accepted, Step, resting, ours, crowd, same_host
 from Rattle.tlsweb.specs use Live, free, live, map
@@ -215,71 +217,93 @@ fpm-vac (x ∷ l) E = rw (E.0.0, E.0.1, fpm-vac l E.1) refl
 
 -- ---- admit ----
 
+-- What one step, or two, add to the counters.
+came-one : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w w2 : List Live} {p p2 : List (List ℕ)} {a b : List Exchange} (n : Arrivals)
+    → (st : Step ch d site (ajar (Some s)) ep w p a w2 p2 b) → counted st ≡ n → ((t : Arrivals) → Honest t st) → Came ch d site (Some s) ep w p a n w2 p2 b
+came-one n st e f = λ t. rw (ap (λ z. plus z t) e) at (entry _ _ _ _ blank st (f t))
+
+came-two : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w w1 w2 w3 : List Live} {p p1 p2 p3 : List (List ℕ)} {a b c : List Exchange} (n : Arrivals)
+    → (st : Step ch d site (ajar (Some s)) ep w p a w1 p1 b) → counted st ≡ n → ((t : Arrivals) → Honest t st)
+    → (st2 : Step ch d site (ajar (Some s)) ep w1 p1 b w2 p2 c) → counted st2 ≡ (0, 0, 0) → ((t : Arrivals) → Honest t st2)
+    → w2 ≡ w3 → p2 ≡ p3 → Came ch d site (Some s) ep w p a n w3 p3 c
+came-two n st e f st2 e2 f2 ew ep = rw (← ew, ← ep) (λ t.
+    rw (ap (λ z. plus z (plus n t)) e2 ∙ zero-plus (plus n t)) at (entry _ _ _ _ (came-one n st e f t) st2 (f2 (plus n t))))
+
 pub turns-admit-accept4-incoming-always {𝓁} : needs.turns-admit-accept4-incoming-always-goal {𝓁}
-turns-admit-accept4-incoming-always k = own_steps λ _ e. within-step (tried _ _ _ k.requires.plain.held e)
+turns-admit-accept4-incoming-always k = own_steps λ _ e. within-step (tried _ _ _ refl e)
 
 pub turns-admit-returns-then-incoming-gt {𝓁} : needs.turns-admit-returns-then-incoming-gt-goal {𝓁}
+unfolding counted Honest
 turns-admit-returns-then-incoming-gt k =
-    rw (k.end-conns) (record { plain = record { value = (k.requires.plain.unnamed-1, refl); unnamed-2 = λ h. h }; io = run-one (tried _ _ _ k.requires.plain.held k.accept4-incoming.ensures.io.0) })
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h }; io = came-one _ (tried _ _ _ refl k.accept4-incoming.ensures.io.0) refl (λ _. tt) })
 
 pub turns-admit-returns-then-holds {𝓁} : needs.turns-admit-returns-then-holds-goal {𝓁}
+unfolding counted Honest
 turns-admit-returns-then-holds k =
-    rw (k.end-conns) (record { plain = record { value = (k.requires.plain.unnamed-1, refl); unnamed-2 = λ h. h }; io = run-one (tried _ _ _ k.requires.plain.held k.accept4-incoming.ensures.io.0) })
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h }; io = came-one _ (tried _ _ _ refl k.accept4-incoming.ensures.io.0) refl (λ _. tt) })
 
 pub turns-admit-getsockname-always {𝓁} : needs.turns-admit-getsockname-always-goal {𝓁}
 turns-admit-getsockname-always k =
     let A = k.accept4-incoming.ensures.io in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e. (_, _, _, origin, inr (inr (inr (inr (_, _, _, U, k.if-fd-ep.is, k.requires.plain.held, accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is e)))))
+    own_steps λ _ e. (_, _, _, origin, inr (inr (inr (inr (_, _, _, U, k.if-fd-ep.is, refl, accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is e)))))
 
 pub turns-admit-close-always {𝓁} : needs.turns-admit-close-always-goal {𝓁}
 turns-admit-close-always k =
     let A = k.accept4-incoming.ensures.io in
     let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is k.requires.plain.held AC (inl refl) e)
+    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is refl AC (inl refl) e)
 
-pub turns-admit-returns-in-None {𝓁} : needs.turns-admit-returns-in-None-goal {𝓁}
-turns-admit-returns-in-None k =
+pub turns-admit-returns-in-Err {𝓁} : needs.turns-admit-returns-in-Err-goal {𝓁}
+unfolding counted Honest
+turns-admit-returns-in-Err k =
     let A = k.accept4-incoming.ensures.io in
-    let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
+    let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 28) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    rw (k.end-conns) (record { plain = record { value = (k.requires.plain.unnamed-1, refl); unnamed-2 = λ h. h };
-      io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is k.requires.plain.held AC (inl refl) k.close.ensures.io.0) })
+    let OV = rw (k.as_slice-3.ensures.value) at (rw k.in-Err.is at k.place.ensures).value in
+    let EJ = ejected (map cm k.args.conns.old) k.fd.result _ _ _ _ U k.if-fd-ep.is refl AC (inl refl) k.close.ensures.io.0 in
+    elim k.if-over.branch [
+        inl b ↦ rw (k.end-conns, b.value-is) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h };
+          io = came-one _ EJ (rw (sym OV ∙ b.if-over.is) refl) (λ _. tt) })
+      | inr b ↦ rw (k.end-conns, b.value-is) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h };
+          io = came-one _ EJ (rw (sym OV ∙ b.if-over.is) refl) (λ _. tt) })
+      ]
 
 pub turns-admit-epoll_ctl_add-always {𝓁} : needs.turns-admit-epoll_ctl_add-always-goal {𝓁}
 turns-admit-epoll_ctl_add-always k =
     let A = k.accept4-incoming.ensures.io in
     let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e. (_, _, _, origin, inr (inr (inr (inl (_, _, _, _, _, U, k.if-fd-ep.is, k.requires.plain.held, AC, e)))))
+    own_steps λ _ e. (_, _, _, origin, inr (inr (inr (inl (_, _, _, _, _, U, k.if-fd-ep.is, refl, AC, e)))))
 
 pub turns-admit-close-then-epoll_ctl_add-ne0-always {𝓁} : needs.turns-admit-close-then-epoll_ctl_add-ne0-always-goal {𝓁}
 turns-admit-close-then-epoll_ctl_add-ne0-always k =
     let A = k.accept4-incoming.ensures.io in
     let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is k.requires.plain.held AC (inr (_, k.epoll_ctl_add.ensures.io.0)) e)
+    own_steps λ _ e. within-step (ejected _ _ _ _ _ _ U k.if-fd-ep.is refl AC (inr (_, k.epoll_ctl_add.ensures.io.0)) e)
 
 pub turns-admit-returns-then-epoll_ctl_add-ne0 {𝓁} : needs.turns-admit-returns-then-epoll_ctl_add-ne0-goal {𝓁}
+unfolding counted Honest
 turns-admit-returns-then-epoll_ctl_add-ne0 k =
     let A = k.accept4-incoming.ensures.io in
     let AC = accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0 in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    rw (k.end-conns) (record { plain = record { value = (k.requires.plain.unnamed-1, refl); unnamed-2 = λ h. h };
-      io = run-one (ejected _ _ _ _ _ _ U k.if-fd-ep.is k.requires.plain.held AC (inr (_, k.epoll_ctl_add.ensures.io.0)) k.close-then-epoll_ctl_add-ne0.ensures.io.0) })
+    rw (k.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h };
+      io = came-one _ (ejected _ _ _ _ _ _ U k.if-fd-ep.is refl AC (inr (_, k.epoll_ctl_add.ensures.io.0)) k.close-then-epoll_ctl_add-ne0.ensures.io.0) refl (λ _. tt) })
 
 pub turns-admit-start-always {𝓁} : needs.turns-admit-start-always-goal {𝓁}
 turns-admit-start-always k =
     let A = k.accept4-incoming.ensures.io in
     let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 28) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Ok.is at k.place.ensures).value in
     let W = map cm k.args.conns.old in
-    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let LW : k.in-Ok.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
     let ADD = k.epoll_ctl_add.ensures.io in
-    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is k.requires.plain.held AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
-    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    let JOIN = joined W k.in-Ok.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is refl AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
     own_steps λ _ e. (_, _, _, run-one JOIN, inr (inl (_, _, _, _, GS, inr (inl (_, _, _, stay, e)))))
 
 pub turns-admit-shutdown-always {𝓁} : needs.turns-admit-shutdown-always-goal {𝓁}
@@ -287,13 +311,13 @@ turns-admit-shutdown-always k =
     let A = k.accept4-incoming.ensures.io in
     let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 28) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Ok.is at k.place.ensures).value in
     let W = map cm k.args.conns.old in
-    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let LW : k.in-Ok.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
     let ADD = k.epoll_ctl_add.ensures.io in
-    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is k.requires.plain.held AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
-    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
-    let ST = (rw k.in-None-start.is at k.start.ensures).io in
+    let JOIN = joined W k.in-Ok.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is refl AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    let ST = (rw k.in-None.is at k.start.ensures).io in
     own_steps λ _ e. (_, _, _, run-one JOIN, inr (inr (inl (_, _, _, _, _, GS, ST, e))))
 
 pub turns-admit-close-in-None-always {𝓁} : needs.turns-admit-close-in-None-always-goal {𝓁}
@@ -301,58 +325,60 @@ turns-admit-close-in-None-always k =
     let A = k.accept4-incoming.ensures.io in
     let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 28) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Ok.is at k.place.ensures).value in
     let W = map cm k.args.conns.old in
-    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let LW : k.in-Ok.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
     let ADD = k.epoll_ctl_add.ensures.io in
-    let JOIN = joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is k.requires.plain.held AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
-    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
-    let ST = (rw k.in-None-start.is at k.start.ensures).io in
-    own_steps λ _ e. (_, _, _, onward _ _ _ _ (run-one JOIN) (dropped (get_or (map pr k.args.conns.old) k.in-Some.field-0 []) _ _ _ _ _ _ _ _ _ GS ST k.shutdown.ensures.io.0 e), inl refl)
+    let JOIN = joined W k.in-Ok.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is refl AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    let ST = (rw k.in-None.is at k.start.ensures).io in
+    own_steps λ _ e. (_, _, _, onward _ _ _ _ (run-one JOIN) (dropped (get_or (map pr k.args.conns.old) k.in-Ok.field-0 []) _ _ _ _ _ _ _ _ _ GS ST k.shutdown.ensures.io.0 e), inl refl)
 
 pub turns-admit-returns {𝓁} : needs.turns-admit-returns-goal {𝓁}
+unfolding counted Honest
 turns-admit-returns k =
     let A = k.accept4-incoming.ensures.io in
     let AC = subst (λ z. Accepted k.args.server k.fd.result z k.io.old k.getsockname.io) (sym (k.split_at-who.ensures.front ∙ ap (take 28) k.as_slice-2.ensures.value ∙ peer-got _ _ A.1.1.0.1 A.1.1.1.0)) (accepted-of A.0 _ A.1.0 k.if-incoming-lt3.is k.fd.is k.if-fd-server.is k.getsockname.ensures.io.0) in
     let U = rw (k.as_slice.ensures.value) at (k.holds.ensures.value k.if-holds.is) in
-    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Some.is at k.place.ensures).value in
+    let VC = rw (k.as_slice-3.ensures.value) at (rw k.in-Ok.is at k.place.ensures).value in
     let W = map cm k.args.conns.old in
-    let LW : k.in-Some.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
+    let LW : k.in-Ok.field-0 < length W = rw (length-map k.args.conns.old cm) VC.0 in
     let ADD = k.epoll_ctl_add.ensures.io in
-    let JOIN : Step k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now k.args.door k.args.ep W (map pr k.args.conns.old) k.io.old (set W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh [])) (set (map pr k.args.conns.old) k.in-Some.field-0 k.split_at-who.result.0.now) k.epoll_ctl_add.io =
-      joined W k.in-Some.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is k.requires.plain.held AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
-    let GS = get_or-set_same W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
+    let JOIN : Step k.args.chain.now (map (vals (λ y. y.field-0)) k.args.d.now) k.args.site.now (ajar (Some k.args.server)) k.args.ep W (map pr k.args.conns.old) k.io.old (set W k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh [])) (set (map pr k.args.conns.old) k.in-Ok.field-0 k.split_at-who.result.0.now) k.epoll_ctl_add.io =
+      joined W k.in-Ok.field-0 k.fd.result _ _ _ _ VC.1 LW VC.2 U k.if-fd-ep.is refl AC ADD.0 (sym ADD.1.0 ∙ k.if-epoll_ctl_add-ne0.is) in
+    let GS = get_or-set_same W k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh []) free LW in
     elim k.match-start.branch [
         inl b ↦
-          let ST = (rw b.in-None-start.is at k.start.ensures).io in
-          let R = run-who (set-back2 (map pr k.args.conns.old) k.in-Some.field-0 _ []) (onward _ _ _ _ (run-one JOIN) (dropped (get_or (map pr k.args.conns.old) k.in-Some.field-0 []) _ _ _ _ _ _ _ _ _ GS ST b.shutdown.ensures.io.0 b.close-in-None.ensures.io.0)) in
-          rw (b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain.unnamed-1, refl); unnamed-2 = λ h. h }; io = rw (set-back W k.in-Some.field-0 _ VC.1) at R })
+          let ST = (rw b.in-None.is at k.start.ensures).io in
+          let DR = dropped (get_or (map pr k.args.conns.old) k.in-Ok.field-0 []) _ _ _ _ _ _ _ _ _ GS ST b.shutdown.ensures.io.0 b.close-in-None.ensures.io.0 in
+          rw (b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain, refl); unnamed-2 = λ h. h };
+            io = came-two _ JOIN refl (λ _. tt) DR refl (λ _. tt) (set-back W k.in-Ok.field-0 _ VC.1) (set-back2 (map pr k.args.conns.old) k.in-Ok.field-0 _ []) })
       | inr b ↦
-          let K = b.in-Some-start.field-0 in
-          let SP = (rw b.in-Some-start.is at k.start.ensures.plain.value) in
-          let SEG = (rw b.in-Some-start.is at k.start.ensures).io in
+          let K = b.in-Some.field-0 in
+          let SP = (rw b.in-Some.is at k.start.ensures.plain.value) in
+          let SEG = (rw b.in-Some.is at k.start.ensures).io in
           let DM = b.deref_mut.ensures in
-          let C : k.args.conns.new ≡ set k.args.conns.old k.in-Some.field-0 K =
-            sym DM.after ∙ b.end-value ∙ ap (λ l. set l k.in-Some.field-0 K) DM.before in
+          let C : k.args.conns.new ≡ set k.args.conns.old k.in-Ok.field-0 K =
+            sym DM.after ∙ b.end-value ∙ ap (λ l. set l k.in-Ok.field-0 K) DM.before in
           let T1 : ¬ (K.tag ≡ 0) = λ e. grind (e, SP.1) in
           let CMK : cm K ≡ live (k.fd.result, k.split_at-who.result.0.now) (reading (cst K)) K.inbox =
             slot-is-live K.tag (K.fd, K.peer) (cph K) K.inbox T1 ∙ ap (λ f. live (f, K.peer) (cph K) K.inbox) SP.0 ∙ ap (λ p. live (k.fd.result, p) (cph K) K.inbox) SP.5
               ∙ ap (λ q. live (k.fd.result, k.split_at-who.result.0.now) q K.inbox) (cph-low K (grind (SP.1))) in
-          let EQ : set (set W k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh [])) k.in-Some.field-0 (live (k.fd.result, k.split_at-who.result.0.now) (reading (cst K)) K.inbox)
+          let EQ : set (set W k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) fresh [])) k.in-Ok.field-0 (live (k.fd.result, k.split_at-who.result.0.now) (reading (cst K)) K.inbox)
               ≡ map cm k.args.conns.new =
-            set-set W k.in-Some.field-0 _ _ ∙ ap (set W k.in-Some.field-0) (sym CMK)
-              ∙ sym (map-set cm k.args.conns.old k.in-Some.field-0 K) ∙ ap (map cm) (sym C) in
-          let R = onward _ _ _ _ (run-one JOIN) (moved _ _ _ _ _ _ _ _ _ GS SEG) in
-          let PQ : set (map pr k.args.conns.old) k.in-Some.field-0 k.split_at-who.result.0.now ≡ map pr k.args.conns.new =
-            ap (set (map pr k.args.conns.old) k.in-Some.field-0) (sym SP.5)
-              ∙ sym (map-set pr k.args.conns.old k.in-Some.field-0 K) ∙ ap (map pr) (sym C) in
+            set-set W k.in-Ok.field-0 _ _ ∙ ap (set W k.in-Ok.field-0) (sym CMK)
+              ∙ sym (map-set cm k.args.conns.old k.in-Ok.field-0 K) ∙ ap (map cm) (sym C) in
+          let MV = moved _ _ _ _ _ _ _ _ _ GS SEG in
+          let PQ : set (map pr k.args.conns.old) k.in-Ok.field-0 k.split_at-who.result.0.now ≡ map pr k.args.conns.new =
+            ap (set (map pr k.args.conns.old) k.in-Ok.field-0) (sym SP.5)
+              ∙ sym (map-set pr k.args.conns.old k.in-Ok.field-0 K) ∙ ap (map pr) (sym C) in
           let CK : Calm K.tag (vals (λ y. y.field-0) K.c) (vals (λ y. y.field-0) K.s) K.cs K.head K.inbox K.wb (Keyed (vals (λ y. y.field-0) K.c) (vals (λ y. y.field-0) K.kc.0) K.kc.1 (map (s4 (λ y. y.field-0)) K.kc.2) K.kc.3.field-0 × Keyed (vals (λ y. y.field-0) K.s) (vals (λ y. y.field-0) K.ks.0) K.ks.1 (map (s4 (λ y. y.field-0)) K.ks.2) K.ks.3.field-0 × Ups K.ph.0 K.most) (okay K.up.2) × (K.tag ≡ 3 → K.state ≡ rstate K.head) =
             rw (SP.1, SP.2) (inr (inl ((grind tt, grind tt, λ h. absurd (grind (h)), λ h. absurd (grind (h))), refl)), λ h. absurd (grind (h))) in
           rw (b.io-is) (record { plain = record {
-              value = rw (C) (every-set k.args.conns.old k.in-Some.field-0 K k.requires.plain.unnamed-1 CK, length-set k.args.conns.old k.in-Some.field-0 K);
-              unnamed-2 = λ h. rw (C, map-set tg k.args.conns.old k.in-Some.field-0 K) (grind (h,
-                fpm-set (map tg k.args.conns.old) k.in-Some.field-0 (tg K) 0 (rw (SP.1, SP.4) (grind tt)))) };
-            io = run-who PQ (rw (EQ) at R) })
+              value = rw (C) (every-set k.args.conns.old k.in-Ok.field-0 K k.requires.plain CK, length-set k.args.conns.old k.in-Ok.field-0 K);
+              unnamed-2 = λ h. rw (C, map-set tg k.args.conns.old k.in-Ok.field-0 K) (grind (h,
+                fpm-set (map tg k.args.conns.old) k.in-Ok.field-0 (tg K) 0 (rw (SP.1, SP.4) (grind tt)))) };
+            io = came-two _ JOIN refl (λ _. tt) MV refl (λ _. tt) EQ PQ })
       ]
 
 pub main-open-always {𝓁} : needs.main-open-always-goal {𝓁}

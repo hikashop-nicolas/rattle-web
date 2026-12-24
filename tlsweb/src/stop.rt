@@ -9,25 +9,25 @@ use crate::Conn;
 use crate::table::event;
 
 // The listening socket while the door is open, and the descriptor of the signals (specs.Door).
-pub type Door = (Option<u32>, u32);
+pub type Door = (Option<u32>, Option<u32>);
 
 // How long requests in progress have at a stop, in seconds.
 const LIMIT: u64 = 30;
 
-// The descriptor where TERM and INT arrive, watched by epoll.
+// The descriptor where TERM, INT and USR1 arrive, watched by epoll.
 #[never_panics]
 pub fn open(ep: u32) -> Option<u32>
     always io { specs.Own (specs.Signing ep io.old) io.log }
     ensures io { elim result [ Some q ↦ specs.Signed ep q io.old io.new | None ↦ ⊤ ] }
 {
     // Kept open and unused: only the library may block a signal, and it does so for good.
-    let _kept = match Signals::new(&[Signal::Terminate, Signal::Interrupt]) {
+    let _kept = match Signals::new(&[Signal::Terminate, Signal::Interrupt, Signal::User1]) {
         // A bare _ would drop the whole result, which may close a descriptor.
         Err(_error) => return None,
         Ok(s) => ManuallyDrop::new(s),
     };
-    // Signals 15 and 2, and a read that finds none does not wait.
-    let made = linux::signalfd4(0xffff_ffff, &[2, 64, 0, 0, 0, 0, 0, 0], 8, 0x8_0800);
+    // Signals 15, 2 and 10, and a read that finds none does not wait.
+    let made = linux::signalfd4(0xffff_ffff, &[2, 66, 0, 0, 0, 0, 0, 0], 8, 0x8_0800);
     if made < 3 || made > 0x7fff_ffff {
         return None;
     }
@@ -38,14 +38,26 @@ pub fn open(ep: u32) -> Option<u32>
     Some(q)
 }
 
-// Takes the signal: which of the two does not matter.
+// Takes a signal that came, if one did: its number, else 0.
 #[never_panics]
-pub fn hear(q: u32)
-    always io { specs.Own (specs.Told q io.old) io.log }
-    ensures io { specs.Told q io.old io.new }
+pub fn hear(door: Door, told: bool) -> u8
+    always io { specs.Own (specs.Heeded door io.old) io.log }
+    ensures io { (io.new ≡ io.old) ⊎ specs.Heeded door io.old io.new }
 {
     let mut said = [0u8; 128];
-    let _ = io::read(q, &mut said);
+    if told {
+        if let Some(q) = door.1 {
+            let _ = io::read(q, &mut said);
+        }
+    }
+    said[0]
+}
+
+// TERM or INT.
+#[total]
+pub fn ends(signal: u8) -> bool
+{
+    signal == 15 || signal == 2
 }
 
 // Closes the listening socket. Other copies on the port, if any, take the new connections.

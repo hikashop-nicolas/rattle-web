@@ -1,0 +1,110 @@
+// The counters (RUNNING-PLAN.md D3, D4): one line on stderr.
+// Guarantees: a line holds fixed words and numbers; open, accepted, over the limit and no place are what the record says
+//   (specs.Ledger). Proofs: proofs/Tally.antt.
+use std::io;
+use http::site::decs;
+ghost { use Rattle.http.specs.Site as S };
+use crate::Conn;
+use crate::stop::Door;
+
+// New connections, those over the limit of their address, those that found no place (specs.Tally).
+pub type Arrivals = (u64, u64, u64);
+// What a line says (specs.Nums).
+type Nums = (u64, u64, u64, u64, u64, u64, u64, u64);
+
+// One more, or b more; the largest number stays.
+#[total]
+pub fn more(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.cap (b + a) }
+{
+    if b <= 0xffff_ffff_ffff_ffff - a { a + b } else { 0xffff_ffff_ffff_ffff }
+}
+
+#[total]
+pub fn add(c: Arrivals, n: Arrivals) -> Arrivals
+    ensures { (result.0 ≡ specs.cap (n.0 + c.0)) × (result.1 ≡ specs.cap (n.1 + c.1)) × (result.2 ≡ specs.cap (n.2 + c.2)) }
+{
+    (more(c.0, n.0), more(c.1, n.1), more(c.2, n.2))
+}
+
+// Whether a line is due, and when the next one is. every: seconds between two, 0 for none; due: 0 before the first round.
+#[total]
+pub fn next(due: u64, every: usize, now: u64) -> (bool, u64)
+{
+    if every == 0 || now == 0 { return (false, due); }
+    if due != 0 && now < due { return (false, due); }
+    (due != 0, more(now, every as u64))
+}
+
+// Taken slots.
+#[total]
+fn open(conns: &[Conn]) -> u64
+    ensures { result ≡ specs.living (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) }
+{
+    let mut n: usize = 0;
+    let all = conns.len();
+    let mut rest = conns;
+    while let Some((k, tail)) = rest.split_first() {
+        if k.tag != 0 { n += 1; }
+        rest = tail;
+    }
+    n as u64
+}
+
+// Requests at PHP-FPM, and those that wait for a place there.
+#[total]
+fn at_php(conns: &[Conn]) -> (u64, u64)
+{
+    let mut at: u64 = 0;
+    let mut waits: u64 = 0;
+    let mut rest = conns;
+    while let Some((k, tail)) = rest.split_first() {
+        at = more(at, k.ph.0.len() as u64);
+        waits = more(waits, k.ph.1.len() as u64);
+        if k.tag >= 9 { at = more(at, 1); }
+        if k.tag == 3 && k.park && k.wait { waits = more(waits, 1); }
+        rest = tail;
+    }
+    (at, waits)
+}
+
+#[total]
+fn put(out: &mut Vec<u8>, words: &[u8], n: u64)
+    ensures { out.new ≡ out.old ++ (words.now ++ S.decs n) }
+{
+    out.extend_from_copies(words);
+    let d = decs(n);
+    out.extend_from_copies(d.as_slice());
+}
+
+#[total]
+fn line(n: Nums) -> Vec<u8>
+    ensures { result ≡ specs.note n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    put(&mut out, b"tlsweb: open ", n.0);
+    put(&mut out, b", at PHP ", n.1);
+    put(&mut out, b", waiting for PHP ", n.2);
+    put(&mut out, b" | since start: accepted ", n.3);
+    put(&mut out, b", over the limit per address ", n.4);
+    put(&mut out, b", no place ", n.5);
+    put(&mut out, b", idle ones ended to make room ", n.6);
+    put(&mut out, b", timed out ", n.7);
+    out.push(10);
+    out
+}
+
+// Writes the line. One write: on an error it is lost, and the server goes on.
+#[never_panics]
+pub fn report(conns: &[Conn], seen: Arrivals, made: u64, slow: u64, door: Door, say: bool)
+    always io { specs.Own (specs.Noting door (specs.living (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now)) seen io.old) io.log }
+    ensures io { (io.new ≡ io.old) ⊎ specs.Noting door (specs.living (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now)) seen io.old io.new }
+{
+    if say {
+        if let Some(_) = door.1 {
+            let p = at_php(conns);
+            let l = line((open(conns), p.0, p.1, seen.0, seen.1, seen.2, made, slow));
+            let _ = io::write(2, l.as_slice());
+        }
+    }
+}
