@@ -5,11 +5,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-| Plan | What is left |
-|---|---|
-| [STRUCTURE-PLAN.md](STRUCTURE-PLAN.md) | cutting the long files, crate by crate |
-
-IPv6 comes next and has no plan yet.
+None. IPv6 comes next and has no plan yet.
 
 ## Done
 
@@ -28,3 +24,4 @@ IPv6 comes next and has no plan yet.
 | [PORT80-PLAN.md](done/PORT80-PLAN.md) | plain HTTP on port 80: redirects and certificate challenges | |
 | [ACCESS-PLAN.md](done/ACCESS-PLAN.md) | access rules, extra headers, a limit on connections per address | |
 | [COMPRESSION-PLAN.md](done/COMPRESSION-PLAN.md) | gzip for files and PHP pages | |
+| [STRUCTURE-PLAN.md](done/STRUCTURE-PLAN.md) | files of at most 1,000 lines, and the generated proof inventory | |
