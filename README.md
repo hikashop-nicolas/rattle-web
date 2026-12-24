@@ -86,10 +86,10 @@ PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PH
 The [order proof](tlsweb/proofs/Order.antt) tracks the bytes already sent, `said`, and the bytes still pending, `owed`. Its key expression joins the two.
 
 ```text
-InOrder (heard S) (ticks S) (said S ++ owed p)
+InOrder site peer (heard S) (ticks S) (said S ++ owed p)
 ```
 
-Together those bytes must match the replies to a prefix of the requests received, in order, using the clock readings recorded along the way. This property still holds midway through a write. It leaves open whether the peer will eventually receive every byte.
+Together those bytes must match the replies to a prefix of the requests received, in order, given the configured site, the client's address and the clock readings recorded along the way. This property still holds midway through a write. It leaves open whether the peer will eventually receive every byte.
 
 | What else can you check? | Evidence |
 | --- | --- |
