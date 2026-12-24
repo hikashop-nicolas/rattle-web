@@ -1,0 +1,172 @@
+// Which hosts a server answers for (RFC 9110 7.4, 421).
+// Guarantees: specs/Names.antt.
+use crate::heads::{ieq, first_named, parts, byte_at};
+use crate::replies::{put};
+use crate::syntax::{find_byte};
+use crate::target::{auth_end, is_absolute_form};
+
+// ---- Hosts and schemes (RFC 9110 7.4, 421) ----
+
+/// The example site and localhost for tests.
+const SITE: &[u8] = b"rattle-web.example.com";
+
+#[total]
+pub fn site_host(h: &[u8]) -> bool
+    ensures { result ≡ specs.site_host h.now }
+{
+    h.len() == 0 || ieq(h, SITE) || ieq(h, b"localhost")
+}
+
+/// One of the names a config gives its sites (HOSTS-PLAN.md H3).
+#[total]
+pub fn in_names(ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ specs.in_names ns.now h.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if ieq(h, n.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+/// A host this server answers for: a built-in name or a configured one.
+#[total]
+pub fn known(ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ specs.known ns.now h.now }
+{
+    site_host(h) || in_names(ns, h)
+}
+
+/// One final dot dropped (HOSTS-PLAN.md H17).
+#[total]
+pub fn trim_dot(h: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.trim_dot h.now }
+{
+    match h.split_last() {
+        None => h,
+        Some((&c, init)) => if c == b'.' { init } else { h },
+    }
+}
+
+/// A wildcard name, "*.REST" (H16).
+#[total]
+pub fn wild(n: &[u8]) -> bool
+    ensures { result ≡ specs.wild n.now }
+{
+    byte_at(n, 0) == b'*' && byte_at(n, 1) == b'.'
+}
+
+/// h is one label, a dot, then the wildcard's REST.
+#[total]
+fn wmatch(n: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ specs.wmatch n.now h.now }
+{
+    if n.len() < 2 { return false; }
+    match find_byte(h, b'.') {
+        None => false,
+        Some(i) => i > 0 && ieq(h.split_at(i + 1).1, n.split_at(2).1),
+    }
+}
+
+#[total]
+pub fn nmatch(w: bool, n: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ specs.nmatch w n.now h.now }
+{
+    if w { wild(n) && wmatch(n, h) } else { !wild(n) && ieq(h, n) }
+}
+
+/// The first site of g (each closed by an empty name), from 1, with a name holding h, 0 when none.
+#[total]
+fn gfind(w: bool, g: &[Vec<u8>], h: &[u8]) -> usize
+    ensures { result ≡ specs.gfind w g.now h.now 1 }
+{
+    let mut k: usize = 0;
+    let mut rest = g;
+    while let Some((n, tail)) = rest.split_first() {
+        if n.len() == 0 {
+            k = k + 1;
+        } else if nmatch(w, n.as_slice(), h) {
+            return k + 1;
+        }
+        rest = tail;
+    }
+    0
+}
+
+/// The site of host h (H2, H16, H17): None unknown, Some(0) the default site, Some(k) the k-th host site.
+#[total]
+pub fn glook(g: &[Vec<u8>], h: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.glook g.now h.now }
+{
+    let t = trim_dot(h);
+    let e = gfind(false, g, t);
+    if e > 0 { return Some(e); }
+    if site_host(t) { return Some(0); }
+    let x = gfind(true, g, t);
+    if x > 0 { return Some(x); }
+    None
+}
+
+/// The hosts a connection may ask for (H12): see specs.allows.
+#[total]
+pub fn allows(ns: &[Vec<u8>], h: &[u8]) -> bool
+    ensures { result ≡ specs.allows ns.now h.now }
+{
+    match ns.split_first() {
+        None => site_host(trim_dot(h)),
+        Some((t, g)) => h.len() == 0 || match glook(g, h) {
+            None => false,
+            Some(j) => t.len() == 0 || j == match glook(g, t.as_slice()) { None => 0, Some(i) => i },
+        },
+    }
+}
+
+/// The host a request asks for (H20): an empty one is the connection's server_name, ns's tag.
+#[total]
+pub fn rhost(ns: &[Vec<u8>], h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.rhost ns.now h.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    if h.len() == 0 {
+        match ns.first() {
+            None => {}
+            Some(t) => put(&mut v, t.as_slice()),
+        }
+    } else {
+        put(&mut v, h);
+    }
+    v
+}
+
+#[total]
+fn authority_of(t: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [ None ↦ specs.authority_of t.now ≡ None
+          | Some a ↦ specs.authority_of t.now ≡ Some a.now ]
+    }
+{
+    let Some(i) = find_byte(t, b':') else { return None; };
+    let r = t.split_at(i + 1).1;
+    if !r.starts_with(b"//") { return None; }
+    let a = r.split_at(2).1;
+    Some(a.split_at(auth_end(a)).0)
+}
+
+#[total]
+pub fn named_host<'a>(rl: &'a [u8], fields: &'a [(Vec<u8>, Vec<u8>)]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ specs.named_host rl.now fields.now ≡ None
+          | Some a ↦ specs.named_host rl.now fields.now ≡ Some a.now ]
+    }
+{
+    let t = parts(rl).1;
+    if is_absolute_form(t) { authority_of(t) } else { first_named(fields, b"host") }
+}
+
+#[total]
+pub fn host_name(a: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.host_name a.now }
+{
+    match find_byte(a, b':') { None => a, Some(i) => a.split_at(i).0 }
+}

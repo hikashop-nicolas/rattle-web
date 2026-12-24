@@ -1,0 +1,141 @@
+// Conditional requests (RFC 9110 13).
+// Guarantees: specs/Conditions.antt.
+use crate::dates::{http_date};
+use crate::heads::{ieq, count_named, first_named};
+use crate::request::{after_req};
+
+// ---- Conditional requests (RFC 9110 13) ----
+
+#[total]
+pub fn etagc(c: u8) -> bool
+    ensures { result ≡ specs.etagc c }
+{
+    c == 33 || (c >= 35 && c <= 126) || c >= 128
+}
+
+const ETAG_IN: &[u8] = b"rattle-1";
+
+#[total]
+fn tag_eq(strong: bool, weak: bool, o: &[u8]) -> bool
+    ensures { result ≡ specs.tag_eq strong weak o.now }
+{
+    o == ETAG_IN && (!strong || !weak)
+}
+
+/// One step of the #entity-tag scanner.
+#[total]
+pub fn tstep(strong: bool, st: u8, weak: bool, cur: Vec<u8>, hit: bool, c: u8) -> (u8, bool, Vec<u8>, bool)
+    ensures { result ≡ specs.tstep strong (st, weak, cur, hit) c }
+{
+    if st == 0 {
+        if c == 32 || c == 9 || c == 44 { return (st, weak, cur, hit); }
+        if c == 87 { return (1, true, Vec::new(), hit); }
+        if c == 34 { return (3, false, Vec::new(), hit); }
+        return (9, false, Vec::new(), false);
+    }
+    if st == 1 { return if c == 47 { (2, true, Vec::new(), hit) } else { (9, false, Vec::new(), false) }; }
+    if st == 2 { return if c == 34 { (3, true, Vec::new(), hit) } else { (9, false, Vec::new(), false) }; }
+    if st == 3 {
+        if c == 34 { let h = hit || tag_eq(strong, weak, cur.as_slice()); return (4, false, Vec::new(), h); }
+        if etagc(c) { let mut n = cur; n.push(c); return (3, weak, n, hit); }
+        return (9, false, Vec::new(), false);
+    }
+    if st == 4 {
+        if c == 32 || c == 9 { return (st, weak, cur, hit); }
+        if c == 44 { return (0, false, Vec::new(), hit); }
+    }
+    (9, false, Vec::new(), false)
+}
+
+/// A well-formed #entity-tag list that names our tag.
+#[total]
+fn tags_hit(strong: bool, v: &[u8]) -> bool
+    ensures { result ≡ specs.tags_hit strong v.now }
+{
+    let mut st: u8 = 0;
+    let mut weak = false;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut hit = false;
+    let mut rest = v;
+    while let Some((&c, tail)) = rest.split_first() {
+        let (a, b, d, e) = tstep(strong, st, weak, cur, hit, c);
+        st = a;
+        weak = b;
+        cur = d;
+        hit = e;
+        rest = tail;
+    }
+    (st == 0 || st == 4) && hit
+}
+
+#[total]
+fn any_tag(strong: bool, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
+    ensures { result ≡ specs.any_tag strong fields.now n.now }
+{
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) && (f.1.as_slice() == b"*" || tags_hit(strong, f.1.as_slice())) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+pub fn has(fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> bool
+    ensures { result ≡ specs.has fields.now n.now }
+{
+    count_named(fields, n) != 0
+}
+
+#[total]
+pub fn date_field(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> Option<u64>
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.date_field cur fields.now n.now }
+{
+    if count_named(fields, n) != 1 { return None; }
+    match first_named(fields, n) { None => None, Some(v) => http_date(cur, v) }
+}
+
+#[total]
+fn ius_false(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.ius_false cur fields.now }
+{
+    match date_field(cur, fields, b"if-unmodified-since") { None => false, Some(t) => t < 1797724800 }
+}
+
+#[total]
+fn ims_false(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.ims_false cur fields.now }
+{
+    match date_field(cur, fields, b"if-modified-since") { None => false, Some(t) => 1797724800 <= t }
+}
+
+#[total]
+fn inm_step(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.inm_step cur fields.now k }
+{
+    if has(fields, b"if-none-match") { return if any_tag(false, fields, b"if-none-match") { 12 } else { k }; }
+    if ims_false(cur, fields) { 12 } else { k }
+}
+
+/// RFC 9110 13.2.2, for a GET or HEAD of the page.
+#[total]
+fn precond(cur: u64, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.precond cur fields.now k }
+{
+    if has(fields, b"if-match") { return if any_tag(true, fields, b"if-match") { inm_step(cur, fields, k) } else { 13 }; }
+    if ius_false(cur, fields) { 13 } else { inm_step(cur, fields, k) }
+}
+
+#[total]
+pub fn final_req(ns: &[Vec<u8>], tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.final_req ns.now tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let k = after_req(ns, tls, m, t, a, fields);
+    if k == 0 || k == 1 { precond(cur, fields, k) } else { k }
+}

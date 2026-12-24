@@ -1,0 +1,305 @@
+// A request head: parsed, its fields looked up, and which reply it asks for (RFC 9112 2, 3, 5).
+// Guarantees: a head is accepted only whole and well formed; decide is specs/Deciding.antt.
+use crate::reading::{framing};
+use crate::replies::{put};
+use crate::syntax::{is_digit, is_hexdig, find_byte, is_request_line, field_line, copy};
+use crate::target::{is_host_value, is_authority_form, route_path, is_root};
+ghost { from native.List use get_or };
+
+/// A parsed request head: the request line and the field lines as (name, value).
+pub type Head = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+/// Parses a whole request head, which must end with its empty line.
+#[total]
+pub fn parse_head(head: &[u8]) -> Option<Head>
+    ensures { result ≡ specs.parse_head head.now }
+{
+    let mut rest = head;
+    let mut line: Vec<u8> = Vec::new();
+    let mut cr = false;
+    let mut started = false;
+    let mut rl: Vec<u8> = Vec::new();
+    let mut fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if cr {
+            if b != 10 { return None; }
+            cr = false;
+            if started {
+                if line.len() == 0 {
+                    if rest.len() == 0 { return Some((rl, fs)); }
+                    return None;
+                }
+                match field_line(line.as_slice()) {
+                    None => return None,
+                    Some((n, v)) => fs.push((copy(n), copy(v))),
+                }
+            } else if line.len() != 0 {
+                if !is_request_line(line.as_slice()) { return None; }
+                rl = line;
+                started = true;
+            }
+            line = Vec::new();
+        } else if b == 13 {
+            cr = true;
+        } else if b == 10 {
+            return None;
+        } else {
+            line.push(b);
+        }
+    }
+    None
+}
+
+#[total]
+pub fn lower(c: u8) -> u8
+    ensures { result ≡ specs.lower c }
+{
+    if c >= b'A' && c <= b'Z' { c + 32 } else { c }
+}
+
+/// Compares a field name with a lower-case name, ignoring ASCII case.
+#[total]
+pub fn ieq(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.ieq a.now b.now }
+{
+    let mut x = a;
+    let mut y = b;
+    loop {
+        match (x.split_first(), y.split_first()) {
+            (None, None) => return true,
+            (Some((&c, xs)), Some((&d, ys))) => {
+                if lower(c) != d { return false; }
+                x = xs;
+                y = ys;
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[total]
+pub fn count_named(fields: &[(Vec<u8>, Vec<u8>)], n: &[u8]) -> usize
+    ensures { result ≡ specs.count_named fields.now n.now }
+{
+    let mut rest = fields;
+    let mut k: usize = 0;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) { k += 1; }
+        rest = tail;
+    }
+    k
+}
+
+#[total]
+pub fn first_named<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], n: &[u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ specs.first_named fields.now n.now ≡ None
+          | Some v ↦ specs.first_named fields.now n.now ≡ Some v.now ]
+    }
+{
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), n) { return Some(f.1.as_slice()); }
+        rest = tail;
+    }
+    None
+}
+
+#[total]
+pub fn host_chars_ok(v: &[u8]) -> bool
+    ensures { result ≡ specs.host_chars v.now 0 false }
+{
+    let mut rest = v;
+    let mut owed: u8 = 0;
+    let mut port = false;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if port {
+            if !is_digit(c) { return false; }
+        } else if owed > 0 {
+            if !is_hexdig(c) { return false; }
+            owed -= 1;
+        } else if c == b'%' {
+            owed = 2;
+        } else if c == b':' {
+            port = true;
+        } else if !is_reg_name_char(c) {
+            return false;
+        }
+    }
+    owed == 0
+}
+
+#[total]
+pub fn is_reg_name_char(c: u8) -> bool
+    ensures { result ≡ (specs.unreserved c || specs.sub_delims c) }
+{
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || is_digit(c)
+        || c == b'-' || c == b'.' || c == b'_' || c == b'~'
+        || c == b'!' || c == b'$' || c == b'&' || c == b'\'' || c == b'(' || c == b')'
+        || c == b'*' || c == b'+' || c == b',' || c == b';' || c == b'='
+}
+
+#[total]
+pub fn by_method(m: &[u8], t: &[u8]) -> u8
+    ensures { result ≡ specs.by_method m.now t.now }
+{
+    if m == b"OPTIONS" {
+        if t == b"*" { return 2; }
+        return match route_path(t) { None => 3, Some(_) => 2 };
+    }
+    if m == b"CONNECT" { return if is_authority_form(t) { 5 } else { 3 }; }
+    match route_path(t) {
+        None => 3,
+        Some(p) => {
+            if m == b"GET" { return if is_root(p) { 0 } else { 4 }; }
+            if m == b"HEAD" { return if is_root(p) { 1 } else { 4 }; }
+            if m == b"POST" || m == b"PUT" || m == b"DELETE" || m == b"TRACE" || m == b"PATCH" {
+                return 5;
+            }
+            6
+        }
+    }
+}
+
+#[total]
+pub fn host_ok(fields: &[(Vec<u8>, Vec<u8>)], required: bool) -> bool
+    ensures { result ≡ specs.host_ok fields.now required }
+{
+    match first_named(fields, b"host") {
+        None => !required,
+        Some(v) => count_named(fields, b"host") == 1 && is_host_value(v),
+    }
+}
+
+/// Splits an accepted request line into method, target and version.
+#[total]
+pub fn parts(rl: &[u8]) -> (&[u8], &[u8], &[u8])
+    ensures {
+        (result.0.now ≡ specs.method_of rl.now) × (result.1.now ≡ specs.target_of rl.now)
+          × (result.2.now ≡ specs.version_of rl.now)
+    }
+{
+    let (m, after) = match find_byte(rl, b' ') {
+        None => (rl.split_at(0).0, rl.split_at(0).0),
+        Some(i) => (rl.split_at(i).0, rl.split_at(i + 1).1),
+    };
+    match find_byte(after, b' ') {
+        None => (m, after.split_at(0).0, after.split_at(0).0),
+        Some(j) => (m, after.split_at(j).0, after.split_at(j + 1).1),
+    }
+}
+
+#[total]
+pub fn byte_at(v: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or v.now i 0 }
+{
+    if i < v.len() { v[i] } else { 0 }
+}
+
+#[total]
+pub fn decide(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    ensures { result ≡ specs.decide rl.now fields.now }
+{
+    let (m, t, v) = parts(rl);
+    if byte_at(v, 5) != b'1' { return 7; }
+    if !host_ok(fields, byte_at(v, 7) != b'0') { return 3; }
+    let (kind, n) = framing(rl, fields);
+    if kind == 3 { return n as u8; }
+    if expect_bad(rl, fields) { return 15; }
+    by_method(m, t)
+}
+
+#[total]
+pub fn early(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.early rl.now fields.now }
+{
+    let v = parts(rl).2;
+    byte_at(v, 5) != b'1' || !host_ok(fields, byte_at(v, 7) != b'0') || framing(rl, fields).0 == 3
+        || expect_bad(rl, fields)
+}
+
+/// An HTTP/1.1 request whose Expect list has a member other than 100-continue (RFC 9110 10.1.1): 417.
+#[total]
+pub fn expect_bad(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.expect_bad rl.now fields.now }
+{
+    if byte_at(parts(rl).2, 7) == b'0' { return false; }
+    !ex_all(fields).2
+}
+
+/// Every Expect field's value, each followed by a comma (the combined list).
+#[total]
+fn ex_join(fields: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ specs.ex_join fields.now }
+{
+    let mut out = Vec::new();
+    let mut rest = fields;
+    while let Some((f, tail)) = rest.split_first() {
+        if ieq(f.0.as_slice(), b"expect") {
+            put(&mut out, f.1.as_slice());
+            out.push(44);
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// The Expect list scanner's state: member so far, OWS held after it, all 100-continue, one seen.
+type ExS = (Vec<u8>, Vec<u8>, bool, bool);
+
+#[total]
+fn ex_step(s: &mut ExS, c: u8)
+    ensures { s.new ≡ specs.ex_step s.old c }
+{
+    let (ok, seen) = (s.2, s.3);
+    if c == 44 {
+        if s.0.len() == 0 { *s = (Vec::new(), Vec::new(), ok, seen); return; }
+        if ieq(s.0.as_slice(), b"100-continue") { *s = (Vec::new(), Vec::new(), ok, true); return; }
+        *s = (Vec::new(), Vec::new(), false, seen);
+        return;
+    }
+    if c == b' ' || c == b'\t' {
+        if s.0.len() == 0 { return; }
+        s.1.push(c);
+        return;
+    }
+    // In place, so a long member costs its length (tests/tlsweb_headcost.py).
+    if s.1.len() != 0 {
+        s.0.extend_from_copies(s.1.as_slice());
+        s.1 = Vec::new();
+    }
+    s.0.push(c);
+}
+
+#[total]
+fn ex_scan_all(b: &[u8]) -> ExS
+    ensures { result ≡ specs.ex_scan ([], [], true, false) b.now }
+{
+    let mut s: ExS = (Vec::new(), Vec::new(), true, false);
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        ex_step(&mut s, c);
+    }
+    s
+}
+
+/// The Expect list scanned (specs.ex_all).
+#[total]
+pub fn ex_all(fields: &[(Vec<u8>, Vec<u8>)]) -> ExS
+    ensures { result ≡ specs.ex_all fields.now }
+{
+    ex_scan_all(ex_join(fields).as_slice())
+}
+
+/// Whether the content will be read: no early reply, and the framing announces content.
+#[total]
+pub fn reads(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.reads rl.now fields.now }
+{
+    if early(rl, fields) { return false; }
+    let (kind, n) = framing(rl, fields);
+    (kind == 1 && n >= 1) || kind == 2
+}

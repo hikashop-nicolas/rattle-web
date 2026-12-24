@@ -1,0 +1,197 @@
+// The reply serializer, and the built-in page's texts (RFC 9112 4, 5).
+// Leaves to its caller: field values without a line end.
+use crate::heads::{parse_head, decide};
+use crate::ranges::{dec2, range_last, range_first, crange};
+
+// ---- The response serializer (RFC 9112 4, 5, 2.1) ----
+
+#[total]
+pub fn put(out: &mut Vec<u8>, s: &[u8])
+    ensures { out.new ≡ out.old ++ s.now }
+{
+    let mut rest = s;
+    while let Some((&b, tail)) = rest.split_first() {
+        out.push(b);
+        rest = tail;
+    }
+}
+
+/// status-line CRLF: "HTTP/1.1" SP status-code SP reason-phrase CRLF.
+#[total]
+pub fn put_status(out: &mut Vec<u8>, code: &[u8], reason: &[u8])
+    ensures { out.new ≡ out.old ++ specs.status_bytes code.now reason.now }
+{
+    put(out, b"HTTP/1.1 ");
+    put(out, code);
+    out.push(32);
+    put(out, reason);
+    out.push(13);
+    out.push(10);
+}
+
+/// field-line CRLF: field-name ":" SP field-value CRLF.
+#[total]
+pub fn put_field(out: &mut Vec<u8>, name: &[u8], value: &[u8])
+    ensures { out.new ≡ out.old ++ specs.field_bytes name.now value.now }
+{
+    put(out, name);
+    put(out, b": ");
+    put(out, value);
+    out.push(13);
+    out.push(10);
+}
+
+const BODY: &[u8] = b"<h1>Rattle</h1>";
+const T400: &[u8] = b"Malformed request: it breaks HTTP/1.1 syntax or framing. Do not repeat it unchanged.\n";
+const T404: &[u8] = b"Not found: this server has only the page at /.\n";
+const T405: &[u8] = b"Method not allowed: this resource takes GET, HEAD and OPTIONS.\n";
+const T501: &[u8] = b"Not implemented: this server does not know that method or transfer coding.\n";
+const T505: &[u8] = b"HTTP version not supported: this server speaks HTTP/1.1 and HTTP/1.0.\n";
+const T414: &[u8] = b"Request target too long: the request head may take 8192 bytes.\n";
+const T431: &[u8] = b"Header fields too large: the request head may take 8192 bytes.\n";
+const T413: &[u8] = b"Content too large: a request body may take 16384 bytes.\n";
+const T416: &[u8] = b"Range not satisfiable: the page has 15 bytes, numbered 0 to 14.\n";
+const T421: &[u8] = b"Misdirected request: this server does not answer for that host or scheme on this connection.\n";
+
+const T412: &[u8] = b"Precondition failed: the page does not match the request's conditions.\n";
+const T417: &[u8] = b"Expectation failed: this server takes only Expect: 100-continue.\n";
+pub const ETAG: &[u8] = b"\"rattle-1\"";
+const LM: &[u8] = b"Sun, 20 Dec 2026 00:00:00 GMT";
+
+/// The status line of reply k.
+#[total]
+pub fn put_status_of(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.status_bytes (specs.base_resp k).0 (specs.base_resp k).1 }
+{
+    if k >= 16 { put_status(out, b"206", b"Partial Content"); }
+    else if k == 14 { put_status(out, b"416", b"Range Not Satisfiable"); }
+    else if k == 0 || k == 1 { put_status(out, b"200", b"OK"); }
+    else if k == 2 { put_status(out, b"204", b"No Content"); }
+    else if k == 4 { put_status(out, b"404", b"Not Found"); }
+    else if k == 5 { put_status(out, b"405", b"Method Not Allowed"); }
+    else if k == 6 { put_status(out, b"501", b"Not Implemented"); }
+    else if k == 7 { put_status(out, b"505", b"HTTP Version Not Supported"); }
+    else if k == 8 { put_status(out, b"414", b"URI Too Long"); }
+    else if k == 9 { put_status(out, b"431", b"Request Header Fields Too Large"); }
+    else if k == 10 { put_status(out, b"413", b"Content Too Large"); }
+    else if k == 11 { put_status(out, b"421", b"Misdirected Request"); }
+    else if k == 12 { put_status(out, b"304", b"Not Modified"); }
+    else if k == 13 { put_status(out, b"412", b"Precondition Failed"); }
+    else if k == 15 { put_status(out, b"417", b"Expectation Failed"); }
+    else { put_status(out, b"400", b"Bad Request"); }
+}
+
+/// The fields of reply k, before any Date or Connection field.
+#[total]
+pub fn put_fields_of(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.field_lines (specs.base_resp k).2 }
+{
+    if k >= 16 {
+        put_field(out, b"Content-Type", b"text/html");
+        put_field(out, b"Content-Range", crange(k).as_slice());
+        put_field(out, b"Content-Length", dec2(range_last(k) + 1 - range_first(k)).as_slice());
+        put_field(out, b"ETag", ETAG);
+        put_field(out, b"Last-Modified", LM);
+    } else if k == 14 {
+        put_field(out, b"Content-Range", b"bytes */15");
+        put_field(out, b"Content-Type", b"text/plain");
+        put_field(out, b"Content-Length", b"64");
+    } else if k == 0 || k == 1 {
+        put_field(out, b"Content-Type", b"text/html");
+        put_field(out, b"Content-Length", b"15");
+        put_field(out, b"ETag", ETAG);
+        put_field(out, b"Last-Modified", LM);
+        put_field(out, b"Accept-Ranges", b"bytes");
+    } else if k == 2 {
+        put_field(out, b"Allow", b"GET, HEAD, OPTIONS");
+    } else if k == 5 {
+        put_field(out, b"Allow", b"GET, HEAD, OPTIONS");
+        put_field(out, b"Content-Type", b"text/plain");
+        put_field(out, b"Content-Length", b"63");
+    } else if k == 12 {
+        put_field(out, b"ETag", ETAG);
+    } else {
+        put_field(out, b"Content-Type", b"text/plain");
+        if k == 4 { put_field(out, b"Content-Length", b"47"); }
+        else if k == 6 { put_field(out, b"Content-Length", b"75"); }
+        else if k == 7 { put_field(out, b"Content-Length", b"70"); }
+        else if k == 8 { put_field(out, b"Content-Length", b"63"); }
+        else if k == 9 { put_field(out, b"Content-Length", b"63"); }
+        else if k == 10 { put_field(out, b"Content-Length", b"56"); }
+        else if k == 11 { put_field(out, b"Content-Length", b"93"); }
+        else if k == 13 { put_field(out, b"Content-Length", b"71"); }
+        else if k == 15 { put_field(out, b"Content-Length", b"65"); }
+        else { put_field(out, b"Content-Length", b"85"); }
+    }
+}
+
+/// Status line and fields of reply k, before any Connection field.
+#[total]
+fn put_base(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.base_head k }
+{
+    put_status_of(out, k);
+    put_fields_of(out, k);
+}
+
+/// The content of reply k.
+#[total]
+pub fn put_content(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ (specs.base_resp k).3 }
+{
+    if k >= 16 { put(out, BODY.split_at(range_first(k) as usize).1.split_at((range_last(k) + 1 - range_first(k)) as usize).0); }
+    else if k == 14 { put(out, T416); }
+    else if k == 0 { put(out, BODY); }
+    else if k == 1 || k == 2 { }
+    else if k == 4 { put(out, T404); }
+    else if k == 5 { put(out, T405); }
+    else if k == 6 { put(out, T501); }
+    else if k == 7 { put(out, T505); }
+    else if k == 8 { put(out, T414); }
+    else if k == 9 { put(out, T431); }
+    else if k == 10 { put(out, T413); }
+    else if k == 11 { put(out, T421); }
+    else if k == 12 { }
+    else if k == 13 { put(out, T412); }
+    else if k == 15 { put(out, T417); }
+    else { put(out, T400); }
+}
+
+/// Reply k, closing the connection or not, with its content or (HEAD) without.
+#[total]
+pub fn render_reply(k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.render (specs.sent k close hd) }
+{
+    let mut out = Vec::new();
+    put_base(&mut out, k);
+    if close { put_field(&mut out, b"Connection", b"close"); }
+    out.push(13);
+    out.push(10);
+    if !hd { put_content(&mut out, k); }
+    out
+}
+
+#[total]
+pub fn reply_bytes(k: u8) -> Vec<u8>
+    ensures { result ≡ specs.reply_bytes k }
+{
+    render_reply(k, true, false)
+}
+
+#[total]
+fn reply_for(hd: bool, k: u8) -> Vec<u8>
+    ensures { result ≡ specs.reply_for hd k }
+{
+    render_reply(k, true, hd)
+}
+
+/// The whole response to a request head.
+#[total]
+pub fn response(head: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.response head.now }
+{
+    match parse_head(head) {
+        None => reply_bytes(3),
+        Some((rl, fields)) => reply_bytes(decide(rl.as_slice(), fields.as_slice())),
+    }
+}

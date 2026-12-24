@@ -1,0 +1,360 @@
+// HTTP dates, written and read (RFC 9110 5.6.7).
+// Assumes: the host's clock. Guarantees: specs/Dates.antt.
+use crate::heads::{byte_at};
+use crate::replies::{put};
+use crate::syntax::{is_digit, find_byte};
+
+// ---- Dates (RFC 9110 5.6.7) ----
+
+#[total]
+fn leap(y: u64) -> bool
+    ensures { result ≡ specs.leap y }
+{
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+#[total]
+fn ydays(y: u64) -> u64
+    ensures { result ≡ specs.ydays y }
+{
+    if leap(y) { 366 } else { 365 }
+}
+
+#[total]
+fn mlen(y: u64, m: u64) -> u64
+    ensures { result ≡ specs.mlen y m }
+{
+    if m == 2 { return if leap(y) { 29 } else { 28 }; }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// Whole years from 1970: the year and the day in it.
+#[total]
+pub fn year_walk(d0: u64) -> (u64, u64)
+    ensures value { result ≡ specs.year_walk specs.year_fuel 1970 d0 }
+    ensures fits { (result.0 ≤ 10070) × (result.1 ≤ d0) }
+{
+    let mut f: u64 = 8100;
+    let mut y: u64 = 1970;
+    let mut d = d0;
+    while f > 0 {
+        if d < ydays(y) { return (y, d); }
+        d -= ydays(y);
+        y += 1;
+        f -= 1;
+    }
+    (y, d)
+}
+
+/// Whole months from January of year y: the month and the day in it.
+#[total]
+fn month_walk(y: u64, d0: u64) -> (u64, u64)
+    ensures value { result ≡ specs.month_walk 11 y 1 d0 }
+    ensures fits { (result.0 ≤ 12) × (result.1 ≤ d0) }
+{
+    let mut f: u64 = 11;
+    let mut m: u64 = 1;
+    let mut d = d0;
+    while f > 0 {
+        if d < mlen(y, m) { return (m, d); }
+        d -= mlen(y, m);
+        m += 1;
+        f -= 1;
+    }
+    (m, d)
+}
+
+#[total]
+fn day_name(w: u64) -> &'static [u8]
+    ensures { result.now ≡ specs.day_name w }
+{
+    if w == 0 { b"Sun" } else if w == 1 { b"Mon" } else if w == 2 { b"Tue" } else if w == 3 { b"Wed" }
+    else if w == 4 { b"Thu" } else if w == 5 { b"Fri" } else { b"Sat" }
+}
+
+#[total]
+fn month_name(m: u64) -> &'static [u8]
+    ensures { result.now ≡ specs.month_name m }
+{
+    if m == 1 { b"Jan" } else if m == 2 { b"Feb" } else if m == 3 { b"Mar" } else if m == 4 { b"Apr" }
+    else if m == 5 { b"May" } else if m == 6 { b"Jun" } else if m == 7 { b"Jul" } else if m == 8 { b"Aug" }
+    else if m == 9 { b"Sep" } else if m == 10 { b"Oct" } else if m == 11 { b"Nov" } else { b"Dec" }
+}
+
+#[total]
+fn put_two(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ specs.two n }
+{
+    out.push(48 + (n / 10 % 10) as u8);
+    out.push(48 + (n % 10) as u8);
+}
+
+#[total]
+fn put_four(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ specs.four n }
+{
+    out.push(48 + (n / 1000 % 10) as u8);
+    out.push(48 + (n / 100 % 10) as u8);
+    put_two(out, n);
+}
+
+/// IMF-fixdate of time t: "Sun, 06 Nov 1994 08:49:37 GMT".
+#[total]
+pub fn imf(t: u64) -> Vec<u8>
+    ensures { result ≡ specs.imf t }
+{
+    let (y, r) = year_walk(t / 86400);
+    let (m, d) = month_walk(y, r);
+    let mut out = Vec::new();
+    put(&mut out, day_name((t / 86400 + 4) % 7));
+    out.push(44);
+    out.push(32);
+    put_two(&mut out, d + 1);
+    out.push(32);
+    put(&mut out, month_name(m));
+    out.push(32);
+    put_four(&mut out, y);
+    out.push(32);
+    put_two(&mut out, t % 86400 / 3600);
+    out.push(58);
+    put_two(&mut out, t % 3600 / 60);
+    out.push(58);
+    put_two(&mut out, t % 60);
+    out.push(32);
+    put(&mut out, b"GMT");
+    out
+}
+
+/// The time the server states: the clock, at least the page's Last-Modified, at most 9999.
+#[total]
+pub fn stamp(now: u64) -> u64
+    ensures { result ≡ specs.stamp now }
+{
+    let t = if now < 253402300799 { now } else { 253402300799 };
+    if t < 1797724800 { 1797724800 } else { t }
+}
+
+/// tv_sec of a clock_gettime answer; a time before 1970 counts as 0.
+#[total]
+pub fn secs_of(b: &[u8; 16]) -> u64
+    ensures { result ≡ specs.secs_of b.now }
+{
+    if b[7] >= 128 { return 0; }
+    b[0] as u64 + 256 * (b[1] as u64 + 256 * (b[2] as u64 + 256 * (b[3] as u64
+        + 256 * (b[4] as u64 + 256 * (b[5] as u64 + 256 * (b[6] as u64 + 256 * b[7] as u64))))))
+}
+
+// ---- Parsing an HTTP-date: IMF-fixdate / rfc850-date / asctime-date ----
+
+#[total]
+fn dig(v: &[u8], i: usize) -> u64
+    ensures value { result ≡ specs.dig v.now i }
+    ensures fits { result ≤ 207 }
+{
+    let b = byte_at(v, i);
+    if b >= 48 { (b - 48) as u64 } else { 0 }
+}
+
+#[total]
+fn digs2(v: &[u8], i: usize) -> bool
+    requires { i < 2 ^ 63 }
+    ensures { result ≡ specs.digs v.now i 2 }
+{
+    is_digit(byte_at(v, i)) && is_digit(byte_at(v, i + 1))
+}
+
+#[total]
+fn digs4(v: &[u8], i: usize) -> bool
+    requires { i + 8 < 2 ^ 63 }
+    ensures { result ≡ specs.digs v.now i 4 }
+{
+    digs2(v, i) && digs2(v, i + 2)
+}
+
+#[total]
+fn num2(v: &[u8], i: usize) -> u64
+    requires { i < 2 ^ 63 }
+    ensures value { result ≡ specs.num2 v.now i }
+    ensures fits { result ≤ 2277 }
+{
+    dig(v, i) * 10 + dig(v, i + 1)
+}
+
+#[total]
+fn num4(v: &[u8], i: usize) -> u64
+    requires { i + 8 < 2 ^ 63 }
+    ensures value { result ≡ specs.num4 v.now i }
+    ensures fits { result ≤ 230000 }
+{
+    num2(v, i) * 100 + num2(v, i + 2)
+}
+
+#[total]
+fn at3(v: &[u8], i: usize) -> &[u8]
+    ensures { result.now ≡ specs.at3 v.now i }
+{
+    if i > v.len() { return &[]; }
+    let r = v.split_at(i).1;
+    if r.len() < 3 { r } else { r.split_at(3).0 }
+}
+
+#[total]
+fn month_at(v: &[u8], i: usize) -> Option<u64>
+    ensures { result ≡ specs.month_at v.now i }
+{
+    let a = at3(v, i);
+    let mut j: u64 = 12;
+    while j > 0 {
+        if a == month_name(13 - j) { return Some(13 - j); }
+        j -= 1;
+    }
+    None
+}
+
+#[total]
+fn day_name_at(v: &[u8], i: usize) -> bool
+    ensures { result ≡ specs.day_name_at v.now i }
+{
+    let a = at3(v, i);
+    a == day_name(0) || a == day_name(1) || a == day_name(2) || a == day_name(3) || a == day_name(4)
+        || a == day_name(5) || a == day_name(6)
+}
+
+#[total]
+fn long_day(n: &[u8]) -> bool
+    ensures { result ≡ specs.long_day n.now }
+{
+    n == b"Monday" || n == b"Tuesday" || n == b"Wednesday" || n == b"Thursday" || n == b"Friday"
+        || n == b"Saturday" || n == b"Sunday"
+}
+
+#[total]
+fn tod_at(v: &[u8], i: usize) -> bool
+    requires { i + 8 < 2 ^ 63 }
+    ensures { result ≡ specs.tod_at v.now i }
+{
+    digs2(v, i) && byte_at(v, i + 2) == 58 && digs2(v, i + 3) && byte_at(v, i + 5) == 58 && digs2(v, i + 6)
+}
+
+/// Days from 1970 to the start of year y (1970 to 9999).
+#[total]
+fn years_days(y: u64) -> u64
+    requires { (1970 ≤ y) × (y < 10000) }
+    ensures value { result ≡ specs.years_days (y - 1970) 1970 }
+    ensures fits { result ≤ 366 * 8030 }
+{
+    // Leap years up to y - 1, less the 477 before 1970: no walk over the years.
+    let l = (y - 1) / 4 + (y - 1) / 400 - (y - 1) / 100;
+    365 * (y - 1970) + l - 477
+}
+
+/// Days in the months of year y before month m.
+#[total]
+fn months_days(y: u64, m: u64) -> u64
+    requires { m ≤ 12 }
+    ensures value { result ≡ specs.months_days (m - 1) y 1 }
+    ensures fits { result ≤ 31 * 12 }
+{
+    let mut k: u64 = if m > 0 { m - 1 } else { 0 };
+    let mut j: u64 = 1;
+    let mut acc: u64 = 0;
+    while k > 0 {
+        acc += mlen(y, j);
+        j += 1;
+        k -= 1;
+    }
+    acc
+}
+
+#[total]
+fn time_of(y: u64, m: u64, d: u64, h: u64, mi: u64, s: u64) -> Option<u64>
+    requires { m ≤ 12 }
+    ensures { result ≡ specs.time_of y m d h mi s }
+{
+    if y < 1970 || y >= 10000 || d == 0 || mlen(y, m) < d || h >= 24 || mi >= 60 || s > 60 { return None; }
+    Some((years_days(y) + months_days(y, m) + (d - 1)) * 86400 + h * 3600 + mi * 60 + s)
+}
+
+#[total]
+fn time_at(v: &[u8], i: usize, y: u64, m: u64, d: u64) -> Option<u64>
+    requires { (i + 8 < 2 ^ 63) × (m ≤ 12) }
+    ensures { result ≡ specs.time_at v.now i y m d }
+{
+    time_of(y, m, d, num2(v, i), num2(v, i + 3), num2(v, i + 6))
+}
+
+#[total]
+fn imf_date(v: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.imf_date v.now }
+{
+    let ok = v.len() == 29 && day_name_at(v, 0) && byte_at(v, 3) == 44 && byte_at(v, 4) == 32
+        && digs2(v, 5) && byte_at(v, 7) == 32 && byte_at(v, 11) == 32 && digs4(v, 12) && byte_at(v, 16) == 32
+        && tod_at(v, 17) && byte_at(v, 25) == 32 && v.split_at(26).1 == b"GMT";
+    if !ok { return None; }
+    match month_at(v, 8) {
+        None => None,
+        Some(m) => time_at(v, 17, num4(v, 12), m, num2(v, 5)),
+    }
+}
+
+#[total]
+fn year2(cur: u64, yy: u64) -> u64
+    requires { (cur ≤ 100000) × (yy ≤ 2277) }
+    ensures { result ≡ specs.year2 cur yy }
+{
+    let c = cur / 100 * 100 + yy;
+    if cur + 50 < c { if c >= 100 { c - 100 } else { 0 } } else { c }
+}
+
+#[total]
+fn rfc850_at(cur: u64, v: &[u8], i: usize) -> Option<u64>
+    requires { (cur ≤ 100000) × (i < length v.now) }
+    ensures { result ≡ specs.rfc850_at cur v.now i }
+{
+    if v.len() != i + 24 { return None; }
+    let ok = long_day(v.split_at(i).0) && byte_at(v, i + 1) == 32
+        && digs2(v, i + 2) && byte_at(v, i + 4) == 45 && byte_at(v, i + 8) == 45 && digs2(v, i + 9)
+        && byte_at(v, i + 11) == 32 && tod_at(v, i + 12) && byte_at(v, i + 20) == 32 && v.split_at(i + 21).1 == b"GMT";
+    if !ok { return None; }
+    match month_at(v, i + 5) {
+        None => None,
+        Some(m) => time_at(v, i + 12, year2(cur, num2(v, i + 9)), m, num2(v, i + 2)),
+    }
+}
+
+#[total]
+fn asc_day(v: &[u8]) -> Option<u64>
+    ensures value { result ≡ specs.asc_day v.now }
+    ensures fits { (d : ℕ) → result ≡ Some d → d ≤ 2277 }
+{
+    if byte_at(v, 8) == 32 {
+        if is_digit(byte_at(v, 9)) { return Some(dig(v, 9)); }
+        return None;
+    }
+    if digs2(v, 8) { Some(num2(v, 8)) } else { None }
+}
+
+#[total]
+fn asctime_date(v: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.asctime_date v.now }
+{
+    let ok = v.len() == 24 && day_name_at(v, 0) && byte_at(v, 3) == 32 && byte_at(v, 7) == 32
+        && byte_at(v, 10) == 32 && tod_at(v, 11) && byte_at(v, 19) == 32 && digs4(v, 20);
+    if !ok { return None; }
+    match month_at(v, 4) {
+        None => None,
+        Some(m) => match asc_day(v) { None => None, Some(d) => time_at(v, 11, num4(v, 20), m, d) },
+    }
+}
+
+/// An HTTP-date in any of its three forms, as seconds; cur is the current year.
+#[total]
+pub fn http_date(cur: u64, v: &[u8]) -> Option<u64>
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.http_date cur v.now }
+{
+    if let Some(t) = imf_date(v) { return Some(t); }
+    let r = match find_byte(v, b',') { None => None, Some(i) => rfc850_at(cur, v, i) };
+    if let Some(t) = r { return Some(t); }
+    asctime_date(v)
+}

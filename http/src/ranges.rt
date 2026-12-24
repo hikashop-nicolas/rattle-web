@@ -1,0 +1,231 @@
+// Range requests (RFC 9110 14).
+// Guarantees: specs/Ranges.antt.
+use crate::conditions::{has, date_field, final_req};
+use crate::heads::{ieq, count_named, first_named, parts};
+use crate::names::{named_host};
+use crate::reading::{dec_value, h1_gate};
+use crate::replies::{put, ETAG};
+use crate::request::{misdirect};
+use crate::syntax::{is_token, find_byte, ltrim, rtrim, copy};
+use crate::target::{all_digits};
+
+// ---- Range requests (RFC 9110 14) ----
+
+/// A number below 100 in decimal.
+#[total]
+pub fn dec2(n: u8) -> Vec<u8>
+    requires { n < 100 }
+    ensures { result ≡ specs.dec2 n }
+{
+    let mut out = Vec::new();
+    if n < 10 { out.push(48 + n); } else { out.push(48 + n / 10); out.push(48 + n % 10); }
+    out
+}
+
+/// The last position of the 206 numbered k.
+#[total]
+pub fn range_last(k: u8) -> u8
+    requires { 16 ≤ k }
+    ensures value { result ≡ specs.range_last k }
+    ensures fits { result ≤ 14 }
+{
+    let r = (k - 16) % 16;
+    if r < 14 { r } else { 14 }
+}
+
+/// The first position of the 206 numbered k.
+#[total]
+pub fn range_first(k: u8) -> u8
+    requires { 16 ≤ k }
+    ensures value { result ≡ specs.range_first k }
+    ensures fits { result ≤ specs.range_last k }
+{
+    let a = (k - 16) / 16;
+    let l = range_last(k);
+    if a < l { a } else { l }
+}
+
+/// Content-Range: bytes first-last/15.
+#[total]
+pub fn crange(k: u8) -> Vec<u8>
+    requires { 16 ≤ k }
+    ensures { result ≡ specs.crange (specs.range_first k) (specs.range_last k) }
+{
+    let mut out = Vec::new();
+    put(&mut out, b"bytes ");
+    put(&mut out, dec2(range_first(k)).as_slice());
+    out.push(b'-');
+    put(&mut out, dec2(range_last(k)).as_slice());
+    out.push(b'/');
+    put(&mut out, b"15");
+    out
+}
+
+#[total]
+fn part_code(f: usize, l: usize) -> u8
+    requires { f ≤ 14 }
+    requires { l ≤ 14 }
+    ensures { result ≡ specs.part_code f l }
+{
+    (16 + 16 * f + l) as u8
+}
+
+#[total]
+pub fn is_int_range(e: &[u8]) -> bool
+    ensures { result ≡ specs.int_range e.now }
+{
+    match find_byte(e, b'-') {
+        None => false,
+        Some(i) => i >= 1 && all_digits(e.split_at(i).0) && all_digits(e.split_at(i + 1).1),
+    }
+}
+
+#[total]
+pub fn is_suffix_range(e: &[u8]) -> bool
+    ensures { result ≡ specs.suffix_range e.now }
+{
+    e.starts_with(b"-") && e.len() >= 2 && all_digits(e.split_at(1).1)
+}
+
+#[total]
+fn is_other_char(c: u8) -> bool
+    ensures { result ≡ specs.other_char c }
+{
+    (c >= 33 && c <= 43) || (c >= 45 && c <= 126)
+}
+
+#[total]
+fn all_other_chars(s: &[u8]) -> bool
+    ensures { result ≡ specs.other_chars s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_other_char(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn is_range_spec(e: &[u8]) -> bool
+    ensures { result ≡ specs.range_spec e.now }
+{
+    is_int_range(e) || is_suffix_range(e) || (e.len() >= 1 && all_other_chars(e))
+}
+
+/// The range-set so far: non-empty elements counted up to 2, the first one, all range-specs.
+pub type RSet = (usize, Vec<u8>, bool);
+
+#[total]
+fn rs_add(s: &mut RSet, cur: &[u8])
+    ensures { s.new ≡ specs.rs_add s.old cur.now }
+{
+    let e = rtrim(ltrim(cur));
+    if e.len() == 0 { return; }
+    if s.0 == 0 { s.1 = copy(e); }
+    s.2 = s.2 && is_range_spec(e);
+    s.0 = if s.0 >= 2 { 2 } else { s.0 + 1 };
+}
+
+#[total]
+pub fn range_set(v: &[u8]) -> RSet
+    ensures { result ≡ specs.range_set v.now }
+{
+    let mut rest = v;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut s: RSet = (0, Vec::new(), true);
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b',' {
+            rs_add(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    rs_add(&mut s, cur.as_slice());
+    s
+}
+
+/// What one byte range asks of the page: 0 nothing, 14 (416), else a 206.
+#[total]
+fn byte_pick(e: &[u8]) -> u8
+    ensures { result ≡ specs.byte_pick e.now }
+{
+    if is_int_range(e) {
+        let Some(i) = find_byte(e, b'-') else { return 0; };
+        let a = dec_value(e.split_at(i).0);
+        if a >= 15 { return 14; }
+        let last = e.split_at(i + 1).1;
+        if last.len() == 0 { return part_code(a, 14); }
+        let b = dec_value(last);
+        if b < a { return 0; }
+        return part_code(a, if b < 14 { b } else { 14 });
+    }
+    if is_suffix_range(e) {
+        let n = dec_value(e.split_at(1).1);
+        if n == 0 { return 14; }
+        return part_code(15 - if n < 15 { n } else { 15 }, 14);
+    }
+    0
+}
+
+/// ranges-specifier: "bytes" "=" one range.
+#[total]
+fn ranges_pick(v: &[u8]) -> u8
+    ensures { result ≡ specs.ranges_pick v.now }
+{
+    let Some(i) = find_byte(v, b'=') else { return 0; };
+    let unit = v.split_at(i).0;
+    let set = range_set(v.split_at(i + 1).1);
+    if is_token(unit) && ieq(unit, b"bytes") && set.2 && set.0 == 1 { byte_pick(set.1.as_slice()) } else { 0 }
+}
+
+/// If-Range (13.1.5): none, or one field holding our strong tag or Last-Modified exactly.
+#[total]
+fn if_range_ok(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.if_range_ok cur fields.now }
+{
+    if !has(fields, b"if-range") { return true; }
+    if count_named(fields, b"if-range") != 1 { return false; }
+    let tag = match first_named(fields, b"if-range") { None => false, Some(v) => v == ETAG };
+    if tag { return true; }
+    match date_field(cur, fields, b"if-range") { None => false, Some(t) => t == 1797724800 }
+}
+
+#[total]
+fn range_pick(cur: u64, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.range_pick cur fields.now }
+{
+    if count_named(fields, b"range") != 1 || !if_range_ok(cur, fields) { return 0; }
+    match first_named(fields, b"range") {
+        None => 0,
+        Some(v) => ranges_pick(v),
+    }
+}
+
+/// The reply number for a request of any HTTP version: route and 421, preconditions, then a Range on the page.
+#[total]
+pub fn reply_req(ns: &[Vec<u8>], tls: bool, cur: u64, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.reply_req ns.now tls cur (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let k = final_req(ns, tls, cur, m, t, a, fields);
+    if k == 0 { range_pick(cur, fields) } else { k }
+}
+
+/// The reply number for an HTTP/1.1 request read whole: its own rules, then reply_req.
+#[total]
+pub fn reply_on(ns: &[Vec<u8>], tls: bool, cur: u64, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
+    requires { cur ≤ 100000 }
+    ensures { result ≡ specs.reply_on ns.now tls cur rl.now fields.now b.now }
+{
+    let (m, t, _) = parts(rl);
+    let a = named_host(rl, fields);
+    match h1_gate(rl, fields, b) {
+        None => reply_req(ns, tls, cur, m, t, a, fields),
+        Some(k) => misdirect(ns, tls, m, t, a, fields, k),
+    }
+}

@@ -1,0 +1,394 @@
+// The version-neutral request: method, target, authority and fields, with its reply and 100-continue.
+// Guarantees: specs/Requests.antt and specs/Answers.antt, the same for HTTP/1.1 and HTTP/2.
+use crate::dates::{year_walk, imf, stamp};
+use crate::heads::{parse_head, ieq, count_named, first_named, by_method, parts, byte_at, ex_all, reads};
+use crate::names::{allows, rhost, named_host, host_name};
+use crate::ranges::{reply_on};
+use crate::reading::{framing, RState, split_head, h1_gate};
+use crate::replies::{put, put_field, put_status_of, put_fields_of, put_content, render_reply};
+use crate::syntax::{find_byte};
+use crate::target::{is_absolute_form, route_path, limit_code};
+ghost { from native.List use get_or };
+ghost { use Rattle.http.specs.Site as SiteS };
+
+// ---- The version-neutral request (HTTP2-PLAN.md, D2): method m, target t, authority a, fields ----
+
+/// TLS: a host the certificate does not name. Plain: an "https" target.
+#[total]
+pub fn misdirected_req(ns: &[Vec<u8>], tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.misdirected_req ns.now tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    if tls {
+        return match a { None => false, Some(x) => !allows(ns, host_name(x)) };
+    }
+    is_absolute_form(t) && match find_byte(t, b':') { None => false, Some(i) => ieq(t.split_at(i).0, b"https") }
+}
+
+#[total]
+fn routed(k: u8) -> bool
+    ensures { result ≡ specs.routed k }
+{
+    k == 0 || k == 1 || k == 2 || k == 4 || k == 5 || k == 6
+}
+
+/// 421 instead of a routed reply k to a misdirected request.
+#[total]
+pub fn misdirect(ns: &[Vec<u8>], tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)], k: u8) -> u8
+    ensures { result ≡ specs.misdirect ns.now tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) k }
+{
+    if routed(k) && misdirected_req(ns, tls, m, t, a, fields) { 11 } else { k }
+}
+
+/// The route, then 421.
+#[total]
+pub fn after_req(ns: &[Vec<u8>], tls: bool, m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> u8
+    ensures { result ≡ specs.after_req ns.now tls (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    misdirect(ns, tls, m, t, a, fields, by_method(m, t))
+}
+
+/// The reply decided once the request is read whole, before the preconditions (keep uses it).
+#[total]
+fn after_on(ns: &[Vec<u8>], tls: bool, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> u8
+    ensures { result ≡ specs.after_on ns.now tls rl.now fields.now b.now }
+{
+    let (m, t, _) = parts(rl);
+    let a = named_host(rl, fields);
+    match h1_gate(rl, fields, b) {
+        None => after_req(ns, tls, m, t, a, fields),
+        Some(k) => misdirect(ns, tls, m, t, a, fields, k),
+    }
+}
+
+/// Whether the bytes begin with "HEAD ", after any CR and LF.
+#[total]
+pub fn head_like(xs: &[u8]) -> bool
+    ensures { result ≡ specs.head_like xs.now }
+{
+    let mut rest = xs;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c != 13 && c != 10 { break; }
+        rest = tail;
+    }
+    rest.starts_with(b"HEAD ")
+}
+
+// HTTP/1.1 (not 1.0).
+#[total]
+pub fn version1(rl: &[u8]) -> bool
+    ensures { result ≡ eqb (get_or (specs.version_of rl.now) 7 0) 49 }
+{
+    byte_at(parts(rl).2, 7) == b'1'
+}
+
+// HTTP/1.1, or HTTP/2, whose requests to PHP are written with " HTTP/2.0".
+#[total]
+pub fn version2(rl: &[u8]) -> bool
+    ensures { result ≡ (eqb (get_or (specs.version_of rl.now) 7 0) 49 || eqb (get_or (specs.version_of rl.now) 5 0) 50) }
+{
+    let v = parts(rl).2;
+    byte_at(v, 7) == b'1' || byte_at(v, 5) == b'2'
+}
+
+#[total]
+pub fn head_m(rl: &[u8]) -> bool
+    ensures { result ≡ specs.head_m rl.now }
+{
+    parts(rl).0 == b"HEAD"
+}
+
+#[total]
+pub fn get_m(rl: &[u8]) -> bool
+    ensures { result ≡ specs.get_m rl.now }
+{
+    let m = parts(rl).0;
+    m == b"GET" || m == b"HEAD"
+}
+
+#[total]
+pub fn options_m(rl: &[u8]) -> bool
+    ensures { result ≡ specs.options_m rl.now }
+{
+    parts(rl).0 == b"OPTIONS"
+}
+
+/// Cache-Control of reply k (RFC 9111 5.2.2): no-cache for the page, no-store for the rest.
+#[total]
+fn put_cc(out: &mut Vec<u8>, k: u8)
+    ensures { out.new ≡ out.old ++ specs.field_bytes (specs.f_cc k).0 (specs.f_cc k).1 }
+{
+    if k == 0 || k == 1 || k == 12 || k >= 16 { put_field(out, b"Cache-Control", b"no-cache"); }
+    else { put_field(out, b"Cache-Control", b"no-store"); }
+}
+
+/// Strict-Transport-Security on TLS (RFC 6797 6.1): one day, max-age only.
+const HSTS: &[u8] = b"max-age=86400";
+
+/// The Strict-Transport-Security value, for HTTP/2.
+#[total]
+pub fn hsts() -> &'static [u8]
+    ensures { result.now ≡ specs.w_hsts }
+{
+    HSTS
+}
+
+/// Strict-Transport-Security on TLS, nothing otherwise (RFC 6797 7.2).
+#[total]
+fn put_sts(out: &mut Vec<u8>, tls: bool)
+    ensures { out.new ≡ out.old ++ specs.sts_bytes tls }
+{
+    if tls { put_field(out, b"Strict-Transport-Security", hsts()); }
+}
+
+/// Status line, Date d, Cache-Control, on TLS Strict-Transport-Security, then reply k's own fields.
+#[total]
+fn put_front(out: &mut Vec<u8>, tls: bool, d: &[u8], k: u8)
+    ensures {
+        out.new ≡ out.old ++ specs.status_bytes (specs.base_resp k).0 (specs.base_resp k).1
+          ++ specs.field_lines (specs.f_date d.now ∷ specs.f_cc k ∷ specs.sts_fields tls (specs.base_resp k).2)
+    }
+{
+    put_status_of(out, k);
+    put_field(out, b"Date", d);
+    put_cc(out, k);
+    put_sts(out, tls);
+    put_fields_of(out, k);
+}
+
+/// Reply k with the Date d, its Cache-Control and on TLS its HSTS, closing or not, with its content or (HEAD) without.
+#[total]
+fn render_dated(tls: bool, d: &[u8], k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.render (specs.dated d.now (specs.cached k (specs.secured tls (specs.sent k close hd)))) }
+{
+    let mut out = Vec::new();
+    put_front(&mut out, tls, d, k);
+    if close { put_field(&mut out, b"Connection", b"close"); }
+    out.push(13);
+    out.push(10);
+    if !hd { put_content(&mut out, k); }
+    out
+}
+
+/// Reply k at time now, on TLS or not.
+#[total]
+pub fn out(tls: bool, now: u64, k: u8, close: bool, hd: bool) -> Vec<u8>
+    ensures { result ≡ specs.out tls now k close hd }
+{
+    render_dated(tls, imf(stamp(now)).as_slice(), k, close, hd)
+}
+
+/// The current year.
+#[total]
+pub fn year_now(now: u64) -> u64
+    ensures value { result ≡ specs.year_now now }
+    ensures fits { result ≤ 10070 }
+{
+    year_walk(stamp(now) / 86400).0
+}
+
+/// The reply to everything the reader read at time now, on a TLS connection or not.
+#[total]
+fn answer_on(ns: &[Vec<u8>], tls: bool, now: u64, xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.answer_on ns.now tls now xs.now }
+{
+    match split_head(xs) {
+        None => out(tls, now, if xs.len() >= 8192 { limit_code(xs) } else { 3 }, true, head_like(xs)),
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => out(tls, now, 3, true, head_like(xs)),
+            Some(p) => out(tls, now, reply_on(ns, tls, year_now(now), p.0.as_slice(), p.1.as_slice(), b), true, head_m(p.0.as_slice())),
+        },
+    }
+}
+
+/// What the plain web server sends at time now.
+#[total]
+pub fn answer(now: u64, xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.answer now xs.now }
+{
+    let none: Vec<Vec<u8>> = Vec::new();
+    answer_on(none.as_slice(), false, now, xs)
+}
+
+/// Reply k on a connection that stays open (RFC 9112 9.3): no Connection field.
+#[total]
+fn open_for(hd: bool, k: u8) -> Vec<u8>
+    requires { specs.keeps_code k ≡ true }
+    ensures { result ≡ specs.open_for hd k }
+{
+    render_reply(k, false, hd)
+}
+
+#[total]
+fn keeps_code(k: u8) -> bool
+    ensures { result ≡ specs.keeps_code k }
+{
+    k == 0 || k == 1 || k == 2 || k == 4 || k == 5
+}
+
+#[total]
+pub fn conn_ok(fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.conn_ok fields.now }
+{
+    let n = count_named(fields, b"connection");
+    if n == 0 { return true; }
+    if n != 1 { return false; }
+    match first_named(fields, b"connection") {
+        None => false,
+        Some(v) => ieq(v, b"keep-alive"),
+    }
+}
+
+// Whether the client may still be sending content of request xs, or what follows cannot be told.
+#[total]
+pub fn unread(xs: &[u8]) -> bool
+{
+    match split_head(xs) {
+        None => true,
+        Some((h, _)) => match parse_head(h.as_slice()) {
+            None => true,
+            Some(p) => framing(p.0.as_slice(), p.1.as_slice()).0 != 0,
+        },
+    }
+}
+
+/// The number of that response, whether it closes, whether it answers HEAD, and whether the connection stays open.
+#[total]
+pub fn reply_code(ns: &[Vec<u8>], now: u64, xs: &[u8]) -> (u8, bool, bool, bool)
+    ensures { (specs.served_resp ns.now now xs.now ≡ specs.out_resp true now result.0 result.1 result.2) × (result.3 ≡ specs.keep ns.now xs.now) }
+{
+    match split_head(xs) {
+        None => (if xs.len() >= 8192 { limit_code(xs) } else { 3 }, true, head_like(xs), false),
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => (3, true, head_like(xs), false),
+            Some(p) => {
+                let k = after_on(ns, true, p.0.as_slice(), p.1.as_slice(), b);
+                let keep = keeps_code(k) && byte_at(parts(p.0.as_slice()).2, 7) == b'1' && conn_ok(p.1.as_slice());
+                (reply_on(ns, true, year_now(now), p.0.as_slice(), p.1.as_slice(), b), !keep, head_m(p.0.as_slice()), keep)
+            }
+        },
+    }
+}
+
+/// The TLS server's response at time now to everything the reader read, and whether the connection stays open.
+#[total]
+pub fn reply(ns: &[Vec<u8>], now: u64, xs: &[u8]) -> (Vec<u8>, bool)
+    ensures { (result.0 ≡ specs.served ns.now now xs.now) × (result.1 ≡ specs.keep ns.now xs.now) }
+{
+    match split_head(xs) {
+        None => (answer_on(ns, true, now, xs), false),
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => (answer_on(ns, true, now, xs), false),
+            Some(p) => {
+                let k = after_on(ns, true, p.0.as_slice(), p.1.as_slice(), b);
+                if keeps_code(k) && byte_at(parts(p.0.as_slice()).2, 7) == b'1' && conn_ok(p.1.as_slice()) {
+                    let f = reply_on(ns, true, year_now(now), p.0.as_slice(), p.1.as_slice(), b);
+                    (out(true, now, f, false, head_m(p.0.as_slice())), true)
+                } else {
+                    (answer_on(ns, true, now, xs), false)
+                }
+            }
+        },
+    }
+}
+
+/// A request a site of files answers (STATIC-PLAN.md): GET or HEAD, routed as the built-in page would be,
+/// as (path, HEAD, the connection stays open, its fields and its line under an empty name, host name), with the configured names ns.
+#[total]
+pub fn site_req(ns: &[Vec<u8>], xs: &[u8]) -> Option<(Vec<u8>, bool, bool, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)>
+    ensures { result ≡ SiteS.site_req ns.now xs.now }
+{
+    match split_head(xs) {
+        None => None,
+        Some((h, b)) => match parse_head(h.as_slice()) {
+            None => None,
+            Some((rl, fields)) => {
+                let k = after_on(ns, true, rl.as_slice(), fields.as_slice(), b);
+                if k != 0 && k != 1 && k != 4 {
+                    return None;
+                }
+                let keep = keeps_code(k) && byte_at(parts(rl.as_slice()).2, 7) == b'1' && conn_ok(fields.as_slice());
+                match route_path(parts(rl.as_slice()).1) {
+                    None => None,
+                    Some(q) => {
+                        let mut v: Vec<u8> = Vec::new();
+                        put(&mut v, q);
+                        let hn = match named_host(rl.as_slice(), fields.as_slice()) {
+                            None => rhost(ns, b""),
+                            Some(a) => rhost(ns, host_name(a)),
+                        };
+                        let hd = head_m(rl.as_slice());
+                        let mut fs = fields;
+                        fs.push((Vec::new(), rl));
+                        Some((v, hd, keep, fs, hn))
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// HTTP/2 (STATIC-PLAN.md D7): the path of a request a site answers, as site_req decides it.
+#[total]
+pub fn site_route(ns: &[Vec<u8>], m: &[u8], t: &[u8], a: Option<&[u8]>, fields: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
+    ensures { result ≡ SiteS.site_route ns.now (m.now, t.now, elim a [ None ↦ None | Some x ↦ Some x.now ], fields.now) }
+{
+    let k = after_req(ns, true, m, t, a, fields);
+    if k != 0 && k != 1 && k != 4 {
+        return None;
+    }
+    match route_path(t) {
+        None => None,
+        Some(q) => {
+            let mut v: Vec<u8> = Vec::new();
+            put(&mut v, q);
+            Some(v)
+        }
+    }
+}
+
+// ---- Expect: 100-continue (RFC 9110 10.1.1) ----
+
+#[total]
+pub fn expects(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.expects rl.now fields.now }
+{
+    if byte_at(parts(rl).2, 7) != b'1' { return false; }
+    let s = ex_all(fields);
+    s.2 && s.3
+}
+
+/// Whether the head has just ended with no content read, and the client waits for 100 (Continue).
+#[total]
+pub fn cont(xs: &[u8]) -> bool
+    ensures { result ≡ specs.cont xs.now }
+{
+    match split_head(xs) {
+        None => false,
+        Some((h, b)) => {
+            if b.len() != 0 { return false; }
+            match parse_head(h.as_slice()) {
+                None => false,
+                Some(p) => expects(p.0.as_slice(), p.1.as_slice()) && reads(p.0.as_slice(), p.1.as_slice()),
+            }
+        }
+    }
+}
+
+/// cont from the reader's state: the head is split and parsed only when it has just ended.
+#[total]
+pub fn cont_at(st: &RState, xs: &[u8]) -> bool
+    requires { st.now ≡ specs.rstate xs.now }
+    ensures { result ≡ specs.cont xs.now }
+{
+    if st.0 != 1 && st.0 != 2 { return false; }
+    if st.2 != xs.len() { return false; }
+    cont(xs)
+}
+
+/// The interim response, b"HTTP/1.1 100 Continue\r\n\r\n".
+#[total]
+pub fn continue_bytes() -> [u8; 25]
+    ensures { result ≡ specs.r100 }
+{
+    [72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 48, 32, 67, 111, 110, 116, 105, 110, 117, 101, 13, 10, 13, 10]
+}

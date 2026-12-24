@@ -44,7 +44,8 @@ Order: tlsweb (it changes most), tls, http, h2.
 - 2026-12-24: tlsweb is cut. Its proofs (18 new files) and specs (6) with the same binary, then `main.rt` from 2,730 to under 900
   lines and eight modules. The root is tidied as well: plans, scripts and the plain HTTP demo have their folders.
 - 2026-12-24: tls is cut: 16 proof files, 12 spec files and 13 modules, none over 750 lines.
-- Next: http, h2.
+- 2026-12-24: http is cut: 17 spec files and 15 modules, none over 750 lines. Its proofs were cut already.
+- Next: h2.
 
 ## The inventory
 

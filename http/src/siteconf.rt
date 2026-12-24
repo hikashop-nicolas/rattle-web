@@ -1,0 +1,553 @@
+// A site's configuration lines, and the safe names they may hold (STATIC-PLAN.md D2, D3, HOSTS-PLAN.md H1, H9).
+// Guarantees: a line is taken only as specs/Siteconf.antt says; anything else refuses the whole file, with its line number.
+use crate::{put, has, lower, in_names, wild};
+use crate::sitehead::{decs};
+ghost { use Rattle.http.specs.Site as S };
+ghost { from native.List use get_or };
+ghost { from Rattle.std.specs.System.Linux use is_string };
+
+// A site block (HOSTS-PLAN.md H5): (root, root given, index, index given, locations); a location is
+// (prefix, folder, line), MAPPINGS-PLAN.md M1. A host site: (names in lower case, line of its host line, block,
+// cert folder or empty, line of its cert line), H9.
+// The config so far: (line, error, line of the error, default block, host sites closed, current host
+// site, whether the lines go to it, locations in the file).
+pub type Bk = (Vec<u8>, bool, Vec<u8>, bool, Vec<(Vec<u8>, Vec<u8>, usize)>);
+pub type Hs = (Vec<Vec<u8>>, usize, Bk, Vec<u8>, usize);
+pub type Cf = (usize, u8, usize, Bk, Vec<Hs>, Hs, bool, usize);
+
+// The byte at i, 0 past the end.
+#[total]
+pub fn at(s: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or s.now i 0 }
+{
+    if i < s.len() { s[i] } else { 0 }
+}
+
+// The word at i, empty past the end.
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+pub fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+// ---- Safe names (D3) ----
+
+#[total]
+fn seg_byte(c: u8) -> bool
+    ensures { result ≡ S.seg_byte c }
+{
+    c >= 32 && c != 127 && c != b'/' && c != b'\\'
+}
+
+#[total]
+pub fn seg_bytes(s: &[u8]) -> bool
+    ensures { result ≡ S.seg_bytes s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !seg_byte(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// One path segment that may be opened: not empty, at most 255 bytes, no '/', '\', NUL or control byte,
+// and not starting with '.' (so not ".", "..", nor a dotfile).
+#[total]
+pub fn seg_ok(s: &[u8]) -> bool
+    ensures { result ≡ S.seg_ok s.now }
+{
+    s.len() > 0 && s.len() <= 255 && at(s, 0) != b'.' && seg_bytes(s)
+}
+
+// An absolute path of safe segments, at most 1024 bytes, not "/" alone.
+#[total]
+pub fn path_ok(p: &[u8]) -> bool
+    ensures { result ≡ S.path_ok p.now }
+{
+    if p.len() < 2 || p.len() > 1024 || at(p, 0) != b'/' { return false; }
+    let mut rest = p.split_at(1).1;
+    let mut cur: Vec<u8> = Vec::new();
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b'/' {
+            if !seg_ok(cur.as_slice()) { return false; }
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    seg_ok(cur.as_slice())
+}
+
+// ---- The config file (D2) ----
+
+#[total]
+pub fn ws(c: u8) -> bool
+    ensures { result ≡ S.ws c }
+{
+    c == 32 || c == 9 || c == 13
+}
+
+// The words of a line: runs of bytes between spaces, tabs and CRs.
+#[total]
+pub fn words(l: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.words l.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = l;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if ws(c) {
+            if cur.len() > 0 { out.push(cur); }
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    if cur.len() > 0 { out.push(cur); }
+    out
+}
+
+// The PHP, redirect, allow and deny lines, read by their own pass (php::pconf).
+#[total]
+fn php_word(n: &[u8]) -> bool
+    ensures { result ≡ S.php_word n.now }
+{
+    n == b"php" || n == b"front" || n == b"static" || n == b"body_max" || n == b"server_port" || n == b"redirect"
+        || n == b"http_port" || n == b"acme_webroot" || n == b"http_connections"
+        || n == b"connections_per_address" || n == b"allow" || n == b"deny" || n == b"header" || n == b"compress"
+}
+
+#[total]
+fn no_pct(p: &[u8]) -> bool
+    ensures { result ≡ S.no_pct p.now }
+{
+    let mut rest = p;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b'%' { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// A location's prefix: an absolute path of safe segments without '%'.
+#[total]
+pub fn pre_ok(p: &[u8]) -> bool
+    ensures { result ≡ S.pre_ok p.now }
+{
+    path_ok(p) && no_pct(p)
+}
+
+#[total]
+fn has_pre(ls: &[(Vec<u8>, Vec<u8>, usize)], p: &[u8]) -> bool
+    ensures { result ≡ S.has_pre ls.now p.now }
+{
+    let mut rest = ls;
+    while let Some((l, tail)) = rest.split_first() {
+        if l.0.as_slice() == p { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// root PATH
+#[total]
+fn b_root(k: &mut Bk, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_root k.old w.now).0) × (k.new ≡ (S.b_root k.old w.now).1) }
+{
+    if w.len() != 2 { return 2; }
+    if k.1 { return 3; }
+    if !path_ok(word(w, 1)) { return 4; }
+    k.0 = bytes(word(w, 1));
+    k.1 = true;
+    0
+}
+
+// index NAME [NAME...]: the first of one to four names; pconf reads and checks them all.
+#[total]
+fn b_index(k: &mut Bk, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_index k.old w.now).0) × (k.new ≡ (S.b_index k.old w.now).1) }
+{
+    if w.len() < 2 || w.len() > 5 { return 5; }
+    if k.3 { return 3; }
+    if !seg_ok(word(w, 1)) { return 5; }
+    k.2 = bytes(word(w, 1));
+    k.3 = true;
+    0
+}
+
+// location PREFIX FOLDER on line n, with nl locations in the file so far.
+#[total]
+fn b_loc(k: &mut Bk, n: usize, nl: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_loc k.old n nl w.now).0) × (k.new ≡ (S.b_loc k.old n nl w.now).1) }
+{
+    if w.len() != 3 { return 13; }
+    if !pre_ok(word(w, 1)) { return 9; }
+    if !path_ok(word(w, 2)) { return 10; }
+    if has_pre(k.4.as_slice(), word(w, 1)) { return 11; }
+    let e = (bytes(word(w, 1)), bytes(word(w, 2)), n);
+    k.4.push(e);
+    0
+}
+
+#[total]
+fn b_dir(k: &mut Bk, n: usize, nl: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (S.b_dir k.old n nl w.now).0) × (k.new ≡ (S.b_dir k.old n nl w.now).1) }
+{
+    let d = word(w, 0);
+    if d == b"root" { return b_root(k, w); }
+    if d == b"index" { return b_index(k, w); }
+    b_loc(k, n, nl, w)
+}
+
+// root, index or location, in the current host site's block, else the default one.
+#[total]
+fn d_blk(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_blk s.old w.now }
+{
+    let line = s.0;
+    let nl = s.7;
+    let e = if s.6 { b_dir(&mut s.5.2, line, nl, w) } else { b_dir(&mut s.3, line, nl, w) };
+    if e != 0 { return fail(s, e); }
+    let d = word(w, 0);
+    if d != b"root" && d != b"index" && s.7 < 1000000 { s.7 = s.7 + 1; }
+}
+
+#[total]
+fn fail(s: &mut Cf, e: u8)
+    ensures { s.new ≡ S.fail s.old e }
+{
+    s.1 = e;
+    s.2 = s.0;
+}
+
+// ---- host NAME [NAME...] (HOSTS-PLAN.md H1) ----
+
+#[total]
+fn ldh(c: u8) -> bool
+    ensures { result ≡ S.ldh c }
+{
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+}
+
+// A DNS name: 1 to 253 bytes, labels of 1 to 63 letters, digits and '-', neither first nor last '-'.
+#[total]
+pub fn name_ok(n: &[u8]) -> bool
+    ensures { result ≡ S.name_ok n.now }
+{
+    if n.len() == 0 || n.len() > 253 { return false; }
+    let mut k: usize = 0;
+    let mut d = false;
+    let mut rest = n;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 46 {
+            if k == 0 || d { return false; }
+            k = 0;
+            d = false;
+        } else if ldh(c) {
+            if k == 0 && c == 45 { return false; }
+            if k >= 63 { return false; }
+            k = k + 1;
+            d = c == 45;
+        } else {
+            return false;
+        }
+        rest = tail;
+    }
+    k > 0 && !d
+}
+
+// A host line's name: a DNS name, or "*." and one (H16).
+#[total]
+fn hname_ok(n: &[u8]) -> bool
+    ensures { result ≡ S.hname_ok n.now }
+{
+    name_ok(n) || (wild(n) && n.len() >= 2 && name_ok(n.split_at(2).1))
+}
+
+#[total]
+fn names_ok(ns: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.names_ok ns.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if !hname_ok(n.as_slice()) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+pub fn low(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.low n.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    let mut rest = n;
+    while let Some((&c, tail)) = rest.split_first() {
+        v.push(lower(c));
+        rest = tail;
+    }
+    v
+}
+
+#[total]
+fn lows(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.lows ns.now }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for n in ns {
+        v.push(low(n.as_slice()));
+    }
+    v
+}
+
+#[total]
+pub fn push_all(v: &mut Vec<Vec<u8>>, ns: &[Vec<u8>])
+    ensures { v.new ≡ v.old ++ ns.now }
+{
+    for n in ns {
+        v.push(bytes(n.as_slice()));
+    }
+}
+
+// Every name of the host sites.
+#[total]
+pub fn all_names(hs: &[Hs]) -> Vec<Vec<u8>>
+    ensures { result ≡ S.all_names hs.now }
+{
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for h in hs {
+        push_all(&mut v, h.0.as_slice());
+    }
+    v
+}
+
+// No name among acc or twice; a built-in name may be given (H19).
+#[total]
+fn fresh(acc: &mut Vec<Vec<u8>>, ns: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.fresh acc.old ns.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if in_names(acc.as_slice(), n.as_slice()) { return false; }
+        acc.push(low(n.as_slice()));
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn dflt_ix(k: &mut Bk)
+    ensures { k.new ≡ S.dflt_ix k.old }
+{
+    if !k.3 { k.2 = bytes(b"index.html"); }
+}
+
+// The current host site, if any, closed; one without a root is checked by loops::rcheck.
+#[total]
+fn close(s: &mut Cf)
+    ensures { s.new ≡ S.close s.old }
+{
+    if !s.6 { return; }
+    let mut h = core::mem::replace(&mut s.5, (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0));
+    dflt_ix(&mut h.2);
+    s.4.push(h);
+    s.6 = false;
+}
+
+#[total]
+fn d_host2(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_host2 s.old w.now }
+{
+    if w.len() < 2 { return fail(s, 15); }
+    let ns = w.split_at(1).1;
+    if !names_ok(ns) { return fail(s, 16); }
+    let mut seen = all_names(s.4.as_slice());
+    if !fresh(&mut seen, ns) { return fail(s, 17); }
+    s.5 = (lows(ns), s.0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0);
+    s.6 = true;
+}
+
+// cert FOLDER, in a host site (H9).
+#[total]
+fn d_cert(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_cert s.old w.now }
+{
+    if !s.6 { return fail(s, 21); }
+    if w.len() != 2 { return fail(s, 2); }
+    if s.5.3.len() > 0 { return fail(s, 3); }
+    if !path_ok(word(w, 1)) { return fail(s, 22); }
+    s.5.3 = bytes(word(w, 1));
+    s.5.4 = s.0;
+}
+
+#[total]
+fn d_host(s: &mut Cf, w: &[Vec<u8>])
+    ensures { s.new ≡ S.d_host s.old w.now }
+{
+    close(s);
+    if s.1 != 0 { return; }
+    d_host2(s, w)
+}
+
+// One line of the config, after the first error nothing changes.
+#[total]
+fn conf_line(s: &mut Cf, l: &[u8])
+    ensures { s.new ≡ S.conf_line s.old l.now }
+{
+    if s.1 != 0 { return; }
+    s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
+    let w = words(l);
+    if w.len() == 0 { return; }
+    let n = word(w.as_slice(), 0);
+    if n.len() > 0 && at(n, 0) == b'#' { return; }
+    if n == b"root" || n == b"index" || n == b"location" { return d_blk(s, w.as_slice()); }
+    if n == b"host" { return d_host(s, w.as_slice()); }
+    if n == b"cert" { return d_cert(s, w.as_slice()); }
+    if php_word(n) { return; }
+    fail(s, 1)
+}
+
+// The config file's bytes, read whole: lines end at LF, the last one may not. Error 0: accepted.
+#[total]
+fn conf_all(b: &[u8]) -> Cf
+    ensures { result ≡ S.conf b.now }
+{
+    let mut s: Cf = (0, 0, 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(),
+        (Vec::new(), 0, (Vec::new(), false, Vec::new(), false, Vec::new()), Vec::new(), 0), false, 0);
+    if b.len() > 65536 {
+        s.1 = 8;
+        return s;
+    }
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 10 {
+            conf_line(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    conf_line(&mut s, cur.as_slice());
+    end_host(&mut s);
+    need_root(&mut s);
+    dflt_index(&mut s);
+    s
+}
+
+#[total]
+fn end_host(s: &mut Cf)
+    ensures { s.new ≡ S.end_host s.old }
+{
+    if s.1 == 0 { close(s); }
+}
+
+#[total]
+fn need_root(s: &mut Cf)
+    ensures { s.new ≡ S.need_root s.old }
+{
+    if s.1 == 0 && !s.3.1 {
+        s.1 = 7;
+        s.2 = 0;
+    }
+}
+
+#[total]
+fn dflt_index(s: &mut Cf)
+    ensures { s.new ≡ S.dflt_index s.old }
+{
+    if s.1 == 0 { dflt_ix(&mut s.3); }
+}
+
+// Why the config was refused (D2), by error code.
+#[total]
+fn conf_reason(e: u8) -> &'static [u8]
+    ensures { result.now ≡ S.conf_reason e }
+{
+    if e == 1 { b"unknown directive" }
+    else if e == 2 { b"expected one value" }
+    else if e == 3 { b"directive given twice" }
+    else if e == 4 { b"root: an absolute path of plain names" }
+    else if e == 5 { b"index: one to four plain file names" }
+    else if e == 6 { b"not supported yet" }
+    else if e == 7 { b"root is missing" }
+    else if e == 8 { b"the file is over 64 KiB" }
+    else if e == 9 { b"location: the prefix is an absolute path of plain names, without %" }
+    else if e == 10 { b"location: the folder is an absolute path of plain names" }
+    else if e == 11 { b"location: prefix given twice" }
+    else if e == 12 { b"location: too many" }
+    else if e == 13 { b"location: expected a prefix and a folder" }
+    else if e == 14 { b"location: the folder cannot be opened" }
+    else if e == 15 { b"host: expected a name" }
+    else if e == 16 { b"host: a name is letters, digits, '-' and '.'" }
+    else if e == 17 { b"host: name given twice" }
+    else if e == 18 { b"host: too many" }
+    else if e == 19 { b"host: the site has no root" }
+    else if e == 20 { b"host: the site's root cannot be opened" }
+    else if e == 21 { b"cert: only in a host site; the default site's is /certs" }
+    else if e == 22 { b"cert: the folder is an absolute path of plain names" }
+    else if e == 23 { b"cert: the files cannot be read" }
+    else { b"cert: expected one P-256 key and a chain" }
+}
+
+// The message for a refused config: rattle.conf:LINE: REASON and a newline.
+#[total]
+pub fn conf_msg(e: u8, line: usize) -> Vec<u8>
+    ensures { result ≡ S.conf_msg e line }
+{
+    let mut m: Vec<u8> = Vec::new();
+    put(&mut m, b"rattle.conf:");
+    put(&mut m, decs(line as u64).as_slice());
+    put(&mut m, b": ");
+    put(&mut m, conf_reason(e));
+    m.push(10);
+    m
+}
+
+// The config, and what an accepted one guarantees (conf-ok).
+#[total]
+pub fn conf(b: &[u8]) -> Cf
+    ensures value { result ≡ S.conf b.now }
+    ensures ok { (eqb result.1 0 ≡ true) → S.conf_good result ≡ true }
+{
+    conf_all(b)
+}
+
+// FOLDER/privkey.pem (key) or FOLDER/fullchain.pem of a cert folder as a C string, for openat (H10).
+#[total]
+pub fn cert_file(c: &[u8], key: bool) -> Vec<u8>
+    ensures value { result ≡ S.cert_file c.now key }
+    ensures string { (S.path_ok c.now ≡ true) → (is_string result ≡ true) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    put(&mut v, c);
+    if key { put(&mut v, b"/privkey.pem"); } else { put(&mut v, b"/fullchain.pem"); }
+    v.push(0);
+    v
+}
+
+// An accepted root as a C string, for openat.
+#[total]
+pub fn cstr(p: &[u8]) -> Vec<u8>
+    ensures value { result ≡ p.now ++ [ 0 ] }
+    ensures string { (S.path_ok p.now ≡ true) → (is_string result ≡ true) }
+{
+    let mut v: Vec<u8> = Vec::new();
+    put(&mut v, p);
+    v.push(0);
+    v
+}

@@ -1,0 +1,64 @@
+// What a handler gets of a body, its chunks undone.
+// Proofs: proofs/Chunked.antt.
+use crate::reading::{framing, CState, cstep, cinit, h1_gate};
+use crate::syntax::{copy};
+
+// ---- What a handler gets (BODIES-PLAN.md D6) ----
+
+/// One byte of a chunked body, streamed: the scanner steps, and a content byte goes to out.
+#[total]
+pub fn dstep(s: &mut CState, b: u8, out: &mut Vec<u8>)
+    ensures { (s.new ≡ specs.cstep s.old b) × (out.new ≡ out.old ++ specs.ddata s.old b) }
+{
+    if s.0 == 1 { out.push(b); }
+    cstep(s, b);
+}
+
+#[total]
+pub fn dechunk(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.dscan specs.cinit b.now }
+{
+    let mut s = cinit();
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        dstep(&mut s, c, &mut out);
+    }
+    out
+}
+
+#[total]
+pub fn first_bytes(b: &[u8], n: usize) -> Vec<u8>
+    ensures { result ≡ take n b.now }
+{
+    if n < b.len() { copy(b.split_at(n).0) } else { copy(b) }
+}
+
+/// The content of a request read whole: the first n bytes, or the chunk data.
+#[total]
+pub fn content_bytes(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.content_of rl.now fields.now b.now }
+{
+    let (kind, n) = framing(rl, fields);
+    if kind == 1 { return first_bytes(b, n); }
+    if kind == 2 { return dechunk(b); }
+    Vec::new()
+}
+
+/// A handler's events for a request read whole: (0, bytes) Data, (1, []) End, (2, []) Abort.
+#[total]
+pub fn body_events(rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)], b: &[u8]) -> Vec<(u8, Vec<u8>)>
+    ensures { result ≡ specs.body_events rl.now fields.now b.now }
+{
+    let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+    match h1_gate(rl, fields, b) {
+        Some(_) => out.push((2, Vec::new())),
+        None => {
+            let c = content_bytes(rl, fields, b);
+            if c.len() != 0 { out.push((0, c)); }
+            out.push((1, Vec::new()));
+        }
+    }
+    out
+}

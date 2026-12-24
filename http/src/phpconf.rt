@@ -1,0 +1,715 @@
+// The configuration's PHP lines, and those of plain HTTP (PHP-PLAN.md D1, PORT80-PLAN.md R16, R17).
+// Guarantees: specs/Php.antt.
+use crate::redir::{Rd, rd_of, rd_err};
+use crate::access::{Ac, ac_of, ac_err};
+use crate::extra::{Hd, hd_of, hd_err};
+use crate::zip::{level, zc_err};
+use crate::site::{seg_ok, path_ok, pre_ok, words};
+use crate::{ieq, put};
+ghost { use Rattle.http.specs.Php as P };
+ghost { use Rattle.http.specs.Site as S };
+ghost { from native.List use get_or };
+
+// A front line (prefix, script, line), a static line (prefix, line).
+pub type Fr = (Vec<u8>, Vec<u8>, usize);
+pub type Sp = (Vec<u8>, usize);
+// A block's PHP options: (socket, php given, fronts, statics, index names, index given, body_max, its line, redirects,
+// allow and deny lines, header lines, (the level of compress, its line)).
+pub type Pb = (Vec<u8>, bool, Vec<Fr>, Vec<Sp>, Vec<Vec<u8>>, bool, usize, usize, Vec<Rd>, Vec<Ac>, Vec<Hd>, (u8, usize));
+// What plain HTTP needs: (http_port, its line, acme_webroot or empty, its line, http_connections, its line),
+// then connections_per_address and its line, which is tlsweb's (ACCESS-PLAN.md C1).
+pub type Px = (usize, usize, Vec<u8>, usize, usize, usize, usize, usize);
+// (lines read, error, line of the error, blocks closed, current block, server_port, its line, plain HTTP's).
+pub type Pc = (usize, u8, usize, Vec<Pb>, Pb, usize, usize, Px);
+// What serves a request: (how, segments, PATH_INFO or index name, step).
+pub type Dv = (u8, Vec<Vec<u8>>, Vec<u8>, u8);
+
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+pub fn bytes(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.extend_from_copies(s);
+    v
+}
+
+#[total]
+pub fn segs_copy(segs: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ segs.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    for s in segs {
+        out.push(bytes(s.as_slice()));
+    }
+    out
+}
+
+// The first n bytes (all of s when shorter).
+#[total]
+pub fn pre(s: &[u8], n: usize) -> &[u8]
+    ensures { result.now ≡ take n s.now }
+{
+    if n <= s.len() { s.split_at(n).0 } else { s }
+}
+
+// ---- Names ----
+
+#[total]
+fn ends(s: &[u8], suf: &[u8]) -> bool
+    ensures { result ≡ P.ends s.now suf.now }
+{
+    s.len() >= suf.len() && s.split_at(s.len() - suf.len()).1 == suf
+}
+
+#[total]
+fn iends(s: &[u8], suf: &[u8]) -> bool
+    ensures { result ≡ P.iends s.now suf.now }
+{
+    s.len() >= suf.len() && ieq(s.split_at(s.len() - suf.len()).1, suf)
+}
+
+#[total]
+pub fn ends_php(s: &[u8]) -> bool
+    ensures { result ≡ P.ends_php s.now }
+{
+    ends(s, b".php")
+}
+
+#[total]
+fn csub(s: &[u8], pat: &[u8]) -> bool
+    ensures { result ≡ P.csub s.now pat.now }
+{
+    let mut rest = s;
+    while let Some((_, tail)) = rest.split_first() {
+        if pre(rest, pat.len()) == pat { return true; }
+        rest = tail;
+    }
+    pat.len() == 0
+}
+
+#[total]
+fn iphp(s: &[u8]) -> bool
+    ensures { result ≡ P.iphp s.now }
+{
+    let mut rest = s;
+    while let Some((_, tail)) = rest.split_first() {
+        if ieq(pre(rest, 4), b".php") { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// D7: a script-like segment.
+#[total]
+pub fn like(s: &[u8]) -> bool
+    ensures { result ≡ P.like s.now }
+{
+    iphp(s) || iends(s, b".phtml") || iends(s, b".phar") || iends(s, b".inc")
+}
+
+#[total]
+pub fn any_like(ss: &[Vec<u8>]) -> bool
+    ensures { result ≡ P.any_like ss.now }
+{
+    let mut rest = ss;
+    while let Some((s, tail)) = rest.split_first() {
+        if like(s.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// ---- The config's PHP lines ----
+
+#[total]
+fn sock_ok(p: &[u8]) -> bool
+    ensures { result ≡ P.sock_ok p.now }
+{
+    path_ok(p) && p.len() <= 107
+}
+
+#[total]
+fn fpre_ok(p: &[u8]) -> bool
+    ensures { result ≡ P.fpre_ok p.now }
+{
+    p == b"/" || pre_ok(p)
+}
+
+#[total]
+fn fscript_ok(p: &[u8]) -> bool
+    ensures { result ≡ P.fscript_ok p.now }
+{
+    path_ok(p) && ends_php(p) && !csub(p, b".php/")
+}
+
+#[total]
+fn has_fp(fs: &[Fr], p: &[u8]) -> bool
+    ensures { result ≡ P.has_fp fs.now p.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if f.0.as_slice() == p { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn has_sp(fs: &[Sp], p: &[u8]) -> bool
+    ensures { result ≡ P.has_sp fs.now p.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if f.0.as_slice() == p { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+pub fn segs_ok(ss: &[Vec<u8>]) -> bool
+    ensures { result ≡ S.all_ok ss.now }
+{
+    let mut rest = ss;
+    while let Some((s, tail)) = rest.split_first() {
+        if !seg_ok(s.as_slice()) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// php SOCKET
+#[total]
+fn p_php(k: &mut Pb, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_php k.old w.now).0) × (k.new ≡ (P.p_php k.old w.now).1) }
+{
+    if w.len() != 2 { return 41; }
+    if k.1 { return 42; }
+    if !sock_ok(word(w, 1)) { return 43; }
+    k.0 = bytes(word(w, 1));
+    k.1 = true;
+    0
+}
+
+// front PREFIX SCRIPT on line n
+#[total]
+fn p_front(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_front k.old n w.now).0) × (k.new ≡ (P.p_front k.old n w.now).1) }
+{
+    if w.len() != 3 { return 44; }
+    if !fpre_ok(word(w, 1)) { return 45; }
+    if !fscript_ok(word(w, 2)) { return 46; }
+    if has_fp(k.2.as_slice(), word(w, 1)) { return 47; }
+    if k.2.len() >= 16 { return 48; }
+    let e = (bytes(word(w, 1)), bytes(word(w, 2)), n);
+    k.2.push(e);
+    0
+}
+
+// static PREFIX on line n
+#[total]
+fn p_static(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_static k.old n w.now).0) × (k.new ≡ (P.p_static k.old n w.now).1) }
+{
+    if w.len() != 2 { return 49; }
+    if !pre_ok(word(w, 1)) { return 50; }
+    if has_sp(k.3.as_slice(), word(w, 1)) { return 51; }
+    if k.3.len() >= 16 { return 52; }
+    let e = (bytes(word(w, 1)), n);
+    k.3.push(e);
+    0
+}
+
+// index NAME... (one to four)
+#[total]
+fn p_index(k: &mut Pb, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_index k.old w.now).0) × (k.new ≡ (P.p_index k.old w.now).1) }
+{
+    if w.len() < 2 || w.len() > 5 { return 53; }
+    if k.5 { return 54; }
+    let ns = w.split_at(1).1;
+    if !segs_ok(ns) { return 53; }
+    k.4 = segs_copy(ns);
+    k.5 = true;
+    0
+}
+
+// A decimal number a digit at a time (D30, D31).
+#[total]
+fn dstep(s: (bool, usize), c: u8) -> (bool, usize)
+    ensures { result ≡ P.dstep s c }
+{
+    if s.0 && c >= 48 && c <= 57 && s.1 <= 922337203685477579 {
+        (true, s.1 * 10 + (c as usize - 48))
+    } else {
+        (false, 0)
+    }
+}
+
+#[total]
+pub fn dval(v: &[u8]) -> (bool, usize)
+    ensures { result ≡ P.drun (true, 0) v.now }
+{
+    let mut s: (bool, usize) = (true, 0);
+    for &c in v {
+        s = dstep(s, c);
+    }
+    s
+}
+
+// D30: the port, 0 when the word is not one.
+#[total]
+fn port_of(v: &[u8]) -> usize
+    ensures { result ≡ P.port_of v.now }
+{
+    let d = dval(v);
+    if d.0 && v.len() > 0 && d.1 <= 65535 { d.1 } else { 0 }
+}
+
+#[total]
+fn smul(c: u8) -> usize
+    ensures { result ≡ P.smul c }
+{
+    if c == b'k' { 1024 } else if c == b'm' { 1048576 } else if c == b'g' { 1073741824 } else { 1 }
+}
+
+#[total]
+fn scap(c: u8) -> usize
+    ensures { result ≡ P.scap c }
+{
+    if c == b'k' { 9007199254740991 } else if c == b'm' { 8796093022207 } else if c == b'g' { 8589934591 } else { 9223372036854775807 }
+}
+
+// D31: a size in bytes, (false, 0) when the word is not one.
+#[total]
+fn size_of(v: &[u8]) -> (bool, usize)
+    ensures { result ≡ P.size_of v.now }
+{
+    let c = if v.len() > 0 { v[v.len() - 1] } else { 0 };
+    let m = smul(c);
+    let ds = if m == 1 { v } else { pre(v, v.len() - 1) };
+    let d = dval(ds);
+    if d.0 && ds.len() > 0 && d.1 > 0 && d.1 <= scap(c) { (true, d.1 * m) } else { (false, 0) }
+}
+
+// body_max SIZE on line n
+#[total]
+fn p_bmax(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_bmax k.old n w.now).0) × (k.new ≡ (P.p_bmax k.old n w.now).1) }
+{
+    if w.len() != 2 { return 59; }
+    if k.7 > 0 { return 60; }
+    let z = size_of(word(w, 1));
+    if !z.0 { return 59; }
+    k.6 = z.1;
+    k.7 = n;
+    0
+}
+
+// redirect FROM CODE TO on line n
+#[total]
+fn p_redir(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_redir k.old n w.now).0) × (k.new ≡ (P.p_redir k.old n w.now).1) }
+{
+    let e = rd_err(k.8.as_slice(), w);
+    if e != 0 { return e; }
+    let r = rd_of(w, n);
+    k.8.push(r);
+    0
+}
+
+// allow or deny (d) on line n
+#[total]
+fn p_acc(k: &mut Pb, d: bool, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_acc k.old d n w.now).0) × (k.new ≡ (P.p_acc k.old d n w.now).1) }
+{
+    let e = ac_err(k.9.as_slice(), d, w);
+    if e != 0 { return e; }
+    let a = ac_of(d, w, n);
+    k.9.push(a);
+    0
+}
+
+// header on line n, whose bytes are l
+#[total]
+fn p_hdr(k: &mut Pb, n: usize, w: &[Vec<u8>], l: &[u8]) -> u8
+    ensures { (result ≡ (P.p_hdr k.old n w.now l.now).0) × (k.new ≡ (P.p_hdr k.old n w.now l.now).1) }
+{
+    let e = hd_err(k.10.as_slice(), w, l);
+    if e != 0 { return e; }
+    let h = hd_of(w, l, n);
+    k.10.push(h);
+    0
+}
+
+// compress VALUE on line n (COMPRESSION-PLAN.md Z1)
+#[total]
+fn p_zip(k: &mut Pb, n: usize, w: &[Vec<u8>]) -> u8
+    ensures { (result ≡ (P.p_zip k.old n w.now).0) × (k.new ≡ (P.p_zip k.old n w.now).1) }
+{
+    let e = zc_err(k.11.1, w);
+    if e != 0 { return e; }
+    k.11 = (level(word(w, 1)), n);
+    0
+}
+
+// server_port PORT
+#[total]
+fn p_port(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_port s.old w.now }
+{
+    let e = if w.len() != 2 { 56 } else if s.6 > 0 { 57 } else if s.3.len() > 0 { 58 } else if port_of(word(w, 1)) == 0 { 56 } else { 0 };
+    if e != 0 {
+        s.1 = e;
+        s.2 = s.0;
+        return;
+    }
+    s.5 = port_of(word(w, 1));
+    s.6 = s.0;
+}
+
+// ---- http_port, acme_webroot, http_connections (PORT80-PLAN.md R16, R17) ----
+
+#[total]
+fn p_fail(s: &mut Pc, e: u8)
+    ensures { s.new ≡ (s.old.0, e, s.old.0, s.old.3, s.old.4, s.old.5, s.old.6, s.old.7) }
+{
+    s.1 = e;
+    s.2 = s.0;
+}
+
+// The checks shared by the three lines: a a bad value, a + 1 twice (l the line it was on), a + 2 after a host line.
+#[total]
+fn xerr(s: &Pc, w: &[Vec<u8>], a: u8, l: usize, e: u8) -> u8
+    requires { a ≤ 200 }
+    ensures { result ≡ P.xerr s.now w.now a l e }
+{
+    if w.len() != 2 { a } else if l > 0 { a + 1 } else if s.3.len() > 0 { a + 2 } else { e }
+}
+
+#[total]
+fn hport_err(v: &[u8]) -> u8
+    ensures { result ≡ P.hport_err v.now }
+{
+    let p = port_of(v);
+    if p == 0 { 70 } else if p == 8443 { 79 } else { 0 }
+}
+
+#[total]
+fn conns_of(v: &[u8]) -> usize
+    ensures { result ≡ P.conns_of v.now }
+{
+    let d = dval(v);
+    if d.0 && d.1 >= 16 && d.1 <= 4096 { d.1 } else { 0 }
+}
+
+#[total]
+fn p_hport(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_hport s.old w.now }
+{
+    let e = xerr(s, w, 70, s.7.1, hport_err(word(w, 1)));
+    if e != 0 { return p_fail(s, e); }
+    s.7.0 = port_of(word(w, 1));
+    s.7.1 = s.0;
+}
+
+#[total]
+fn p_acme(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_acme s.old w.now }
+{
+    let e = xerr(s, w, 73, s.7.3, if path_ok(word(w, 1)) { 0 } else { 73 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.2 = bytes(word(w, 1));
+    s.7.3 = s.0;
+}
+
+#[total]
+fn p_conns(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_conns s.old w.now }
+{
+    let e = xerr(s, w, 76, s.7.5, if conns_of(word(w, 1)) == 0 { 76 } else { 0 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.4 = conns_of(word(w, 1));
+    s.7.5 = s.0;
+}
+
+// connections_per_address: 0 is no limit, so a bad value is 4097.
+#[total]
+fn per_of(v: &[u8]) -> usize
+    ensures { result ≡ P.per_of v.now }
+{
+    let d = dval(v);
+    if d.0 && d.1 <= 4096 { d.1 } else { 4097 }
+}
+
+#[total]
+fn p_per(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_per s.old w.now }
+{
+    let e = xerr(s, w, 81, s.7.7, if per_of(word(w, 1)) > 4096 { 81 } else { 0 });
+    if e != 0 { return p_fail(s, e); }
+    s.7.6 = per_of(word(w, 1));
+    s.7.7 = s.0;
+}
+
+#[total]
+fn p_x(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_x s.old w.now }
+{
+    let d = word(w, 0);
+    if d == b"http_port" { return p_hport(s, w); }
+    if d == b"acme_webroot" { return p_acme(s, w); }
+    if d == b"http_connections" { return p_conns(s, w); }
+    if d == b"connections_per_address" { return p_per(s, w); }
+}
+
+#[total]
+fn need_php(k: &Pb) -> bool
+    ensures { result ≡ P.need_php k.now }
+{
+    !k.1 && (k.2.len() > 0 || k.3.len() > 0 || k.7 > 0)
+}
+
+#[total]
+fn first_line(k: &Pb) -> usize
+    ensures { result ≡ P.first_line k.now }
+{
+    if k.2.len() > 0 { k.2[0].2 } else if k.3.len() > 0 { k.3[0].1 } else { k.7 }
+}
+
+#[total]
+fn dix(k: &mut Pb)
+    ensures { k.new ≡ P.dix k.old }
+{
+    if k.5 { return; }
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    if k.1 {
+        v.push(bytes(b"index.php"));
+        v.push(bytes(b"index.html"));
+    } else {
+        v.push(bytes(b"index.html"));
+    }
+    k.4 = v;
+}
+
+// The current block, closed.
+#[total]
+fn p_close(s: &mut Pc)
+    ensures { s.new ≡ P.p_close s.old }
+{
+    if need_php(&s.4) {
+        s.1 = 55;
+        s.2 = first_line(&s.4);
+        return;
+    }
+    let mut k = core::mem::replace(&mut s.4, (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new(), (0, 0)));
+    dix(&mut k);
+    s.3.push(k);
+}
+
+#[total]
+fn p_dir(s: &mut Pc, w: &[Vec<u8>])
+    ensures { s.new ≡ P.p_dir s.old w.now }
+{
+    let d = word(w, 0);
+    if d == b"host" { return p_close(s); }
+    let line = s.0;
+    let e = if d == b"php" { p_php(&mut s.4, w) }
+        else if d == b"front" { p_front(&mut s.4, line, w) }
+        else if d == b"static" { p_static(&mut s.4, line, w) }
+        else if d == b"index" { p_index(&mut s.4, w) }
+        else if d == b"body_max" { p_bmax(&mut s.4, line, w) }
+        else if d == b"server_port" { return p_port(s, w); }
+        else if d == b"redirect" { p_redir(&mut s.4, line, w) }
+        else { return p_x(s, w); };
+    if e != 0 {
+        s.1 = e;
+        s.2 = s.0;
+    }
+}
+
+#[total]
+fn p_rule(s: &mut Pc, w: &[Vec<u8>], l: &[u8])
+    ensures { s.new ≡ P.p_rule s.old w.now l.now }
+{
+    let d = word(w, 0);
+    let line = s.0;
+    let e = if d == b"allow" { p_acc(&mut s.4, false, line, w) }
+        else if d == b"deny" { p_acc(&mut s.4, true, line, w) }
+        else if d == b"header" { p_hdr(&mut s.4, line, w, l) }
+        else if d == b"compress" { p_zip(&mut s.4, line, w) }
+        else { return p_dir(s, w); };
+    if e != 0 {
+        s.1 = e;
+        s.2 = s.0;
+    }
+}
+
+#[total]
+fn p_line(s: &mut Pc, l: &[u8])
+    ensures { s.new ≡ P.p_line s.old l.now }
+{
+    if s.1 != 0 { return; }
+    s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
+    let w = words(l);
+    p_rule(s, w.as_slice(), l);
+}
+
+#[total]
+fn pconf_all(b: &[u8]) -> Pc
+    ensures { result ≡ P.pconf b.now }
+{
+    let mut s: Pc = (0, 0, 0, Vec::new(), (Vec::new(), false, Vec::new(), Vec::new(), Vec::new(), false, 0, 0, Vec::new(), Vec::new(), Vec::new(), (0, 0)), 443, 0,
+        (8080, 0, Vec::new(), 0, 512, 0, 64, 0));
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 10 {
+            p_line(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    p_line(&mut s, cur.as_slice());
+    if s.1 == 0 { p_close(&mut s); }
+    s
+}
+
+// The PHP options of every block of a config file (block 0 the default site, block i the i-th host
+// line's), and what an accepted one guarantees (conf-ok, conf-nophp). Run once the site parser accepted it.
+#[total]
+pub fn pconf(b: &[u8]) -> Pc
+    ensures value { result ≡ P.pconf b.now }
+    ensures ok { (eqb result.1 0 ≡ true) → (P.blocks_ok result.3 ≡ true) × (P.nophps_ok result.3 ≡ true) × (P.px_ok result.7 ≡ true) }
+{
+    pconf_all(b)
+}
+
+// A site without PHP, with one index name, no redirect and no allow, deny or header line: nothing here changes what serves it.
+#[total]
+pub fn plain(k: &Pb) -> bool
+    ensures { result ≡ P.plain k.now }
+{
+    !k.1 && k.4.len() == 1 && k.8.len() == 0 && k.9.len() == 0 && k.10.len() == 0 && k.11.0 == 0
+}
+
+// Every block without php and with one index name.
+#[total]
+pub fn plains(ks: &[Pb]) -> bool
+    ensures { result ≡ P.plains ks.now }
+{
+    let mut rest = ks;
+    while let Some((k, tail)) = rest.split_first() {
+        if !plain(k) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// Which sites HTTP/2 hands over (P5), the default site first; none when no site needs it.
+#[total]
+pub fn php_flags(ks: &[Pb]) -> Vec<bool>
+    ensures { result ≡ P.php_flags ks.now }
+{
+    let mut out: Vec<bool> = Vec::new();
+    if plains(ks) { return out; }
+    let mut rest = ks;
+    while let Some((k, tail)) = rest.split_first() {
+        out.push(!plain(k));
+        rest = tail;
+    }
+    out
+}
+
+// Why the PHP lines were refused, by error code.
+#[total]
+fn p_reason(e: u8) -> &'static [u8]
+    ensures { result.now ≡ P.p_reason e }
+{
+    if e == 41 { b"php: expected one socket path" }
+    else if e == 42 { b"php: given twice in a site" }
+    else if e == 43 { b"php: the socket is an absolute path of plain names, at most 107 bytes" }
+    else if e == 44 { b"front: expected a prefix and a script" }
+    else if e == 45 { b"front: the prefix is / or an absolute path of plain names, without %" }
+    else if e == 46 { b"front: the script is an absolute path of plain names, only its last ending in .php" }
+    else if e == 47 { b"front: prefix given twice in a site" }
+    else if e == 48 { b"front: at most 16 in a site" }
+    else if e == 49 { b"static: expected one prefix" }
+    else if e == 50 { b"static: the prefix is an absolute path of plain names, without %" }
+    else if e == 51 { b"static: prefix given twice in a site" }
+    else if e == 52 { b"static: at most 16 in a site" }
+    else if e == 53 { b"index: one to four plain file names" }
+    else if e == 54 { b"index: given twice in a site" }
+    else if e == 56 { b"server_port: one port, 1 to 65535" }
+    else if e == 57 { b"server_port: given twice" }
+    else if e == 58 { b"server_port: before the first host line" }
+    else if e == 59 { b"body_max: one size of at least 1 byte, digits with an optional k, m or g" }
+    else if e == 60 { b"body_max: given twice in a site" }
+    else if e == 61 { b"redirect: expected an address, a code and a new address" }
+    else if e == 62 { b"redirect: the address is an absolute path without a query, /* only at its end" }
+    else if e == 63 { b"redirect: the code is 301, 302, 303, 307 or 308" }
+    else if e == 64 { b"redirect: the new address is /path or http(s)://NAME[:PORT][/path], with an optional ?query" }
+    else if e == 65 { b"redirect: the new address has a character outside ASCII: percent-encode it" }
+    else if e == 66 { b"redirect: /* in the new address needs /* in the old one" }
+    else if e == 67 { b"redirect: address given twice in a site" }
+    else if e == 68 { b"redirect: more than 10 redirects in a row, a loop" }
+    else if e == 69 { b"host: the site has no root, nor a redirect for /*" }
+    else if e == 70 { b"http_port: one port, 1 to 65535" }
+    else if e == 71 { b"http_port: given twice" }
+    else if e == 72 { b"http_port: before the first host line" }
+    else if e == 73 { b"acme_webroot: the folder is an absolute path of plain names" }
+    else if e == 74 { b"acme_webroot: given twice" }
+    else if e == 75 { b"acme_webroot: before the first host line" }
+    else if e == 76 { b"http_connections: one number, 16 to 4096" }
+    else if e == 77 { b"http_connections: given twice" }
+    else if e == 78 { b"http_connections: before the first host line" }
+    else if e == 79 { b"http_port: 8443 is the port tlsweb listens on" }
+    else if e == 80 { b"acme_webroot: the folder cannot be opened" }
+    else if e == 81 { b"connections_per_address: one number, 0 (no limit) to 4096" }
+    else if e == 82 { b"connections_per_address: given twice" }
+    else if e == 83 { b"connections_per_address: before the first host line" }
+    else if e == 84 { b"allow: expected an address and who may ask for it" }
+    else if e == 85 { b"deny: expected an address, then nobody or who may not ask for it" }
+    else if e == 86 { b"allow and deny: the address is an absolute path without a query, /* only at its end" }
+    else if e == 87 { b"allow and deny: who is all, an IPv4 address or a range like 203.0.113.0/24" }
+    else if e == 88 { b"allow and deny: tlsweb listens on IPv4 only, so an IPv6 address never comes" }
+    else if e == 89 { b"allow and deny: the range has bits set after its prefix" }
+    else if e == 90 { b"allow: all stands alone" }
+    else if e == 91 { b"deny: to refuse everybody, give the address alone" }
+    else if e == 92 { b"allow and deny: address given twice in a site" }
+    else if e == 93 { b"header: expected a name and a value, after an optional address or *.EXT" }
+    else if e == 94 { b"header: the address is an absolute path without a query, /* only at its end, or *.EXT" }
+    else if e == 95 { b"header: the name has a character no field name has" }
+    else if e == 96 { b"header: this field is the server's to send" }
+    else if e == 97 { b"header: the value has a character other than printable ASCII, space and tab" }
+    else if e == 98 { b"header: Strict-Transport-Security is for the whole site: max-age=N, then ; includeSubDomains and ; preload if wanted" }
+    else if e == 99 { b"header: X-Content-Type-Options is nosniff or absent" }
+    else if e == 100 { b"header: field given twice for the same address in a site" }
+    else if e == 101 { b"header: the fields of a site take more than 8192 bytes" }
+    else if e == 102 { b"compress: on, off or a level from 1 to 9" }
+    else if e == 103 { b"compress: given twice in a site" }
+    else { b"front, static and body_max need a php line in the same site" }
+}
+
+// The message for refused PHP lines: rattle.conf:LINE: REASON and a newline.
+#[total]
+pub fn p_msg(e: u8, line: usize) -> Vec<u8>
+    ensures { result ≡ P.p_msg e line }
+{
+    let mut m: Vec<u8> = Vec::new();
+    put(&mut m, b"rattle.conf:");
+    put(&mut m, crate::site::decs(line as u64).as_slice());
+    put(&mut m, b": ");
+    put(&mut m, p_reason(e));
+    m.push(10);
+    m
+}

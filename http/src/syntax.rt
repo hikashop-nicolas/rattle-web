@@ -1,0 +1,221 @@
+// Bytes, tokens and field lines (RFC 9110 5.5, 5.6).
+// Guarantees: each test is the ABNF rule of specs/Syntax.antt and specs/Heads.antt.
+use crate::target::{is_authority_form, is_absolute_form};
+
+#[total]
+pub fn is_tchar(c: u8) -> bool
+    ensures { result ≡ specs.tchar c }
+{
+    c == b'!' || c == b'#' || c == b'$' || c == b'%' || c == b'&' || c == b'\'' || c == b'*'
+        || c == b'+' || c == b'-' || c == b'.' || c == b'^' || c == b'_' || c == b'`' || c == b'|'
+        || c == b'~' || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+}
+
+#[total]
+pub fn is_token(s: &[u8]) -> bool
+    ensures { result ≡ specs.token s.now }
+{
+    if s.len() == 0 { return false; }
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_tchar(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+pub fn is_digit(c: u8) -> bool
+    ensures { result ≡ specs.DIGIT c }
+{
+    c >= b'0' && c <= b'9'
+}
+
+#[total]
+pub fn is_hexdig(c: u8) -> bool
+    ensures { result ≡ specs.HEXDIG c }
+{
+    is_digit(c) || (c >= b'A' && c <= b'F') || (c >= b'a' && c <= b'f')
+}
+
+#[total]
+pub fn is_target_char(c: u8) -> bool
+    ensures { result ≡ specs.target_char c }
+{
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || is_digit(c)
+        || c == b'-' || c == b'.' || c == b'_' || c == b'~'
+        || c == b'!' || c == b'$' || c == b'&' || c == b'\'' || c == b'(' || c == b')'
+        || c == b'*' || c == b'+' || c == b',' || c == b';' || c == b'='
+        || c == b':' || c == b'@' || c == b'/' || c == b'?'
+}
+
+#[total]
+pub fn find_byte(s: &[u8], c: u8) -> Option<usize>
+    ensures value { result ≡ specs.find c s.now }
+    ensures fits { (i : ℕ) → result ≡ Some i → i < length s.now }
+{
+    let mut rest = s;
+    let mut i: usize = 0;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == c { return Some(i); }
+        rest = tail;
+        i += 1;
+    }
+    None
+}
+
+// Raw in a query, though RFC 3986 wants them encoded (PHP-PLAN.md O20).
+#[total]
+pub fn is_query_raw(c: u8) -> bool
+    ensures { result ≡ specs.query_raw c }
+{
+    c == b'[' || c == b']' || c == b'|' || c == b'\\' || c == b'^' || c == b'`' || c == b'{' || c == b'}'
+}
+
+/// *( pchar / "/" ) [ "?" query ] with pct-encoding.
+#[total]
+pub fn target_chars_ok(t: &[u8]) -> bool
+    ensures { result ≡ specs.target_chars t.now 0 }
+{
+    let mut rest = t;
+    let mut owed: u8 = 0;
+    let mut query = false;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if owed == 0 {
+            if c == b'%' { owed = 2; }
+            else if c == b'?' { query = true; }
+            else if !(is_target_char(c) || (query && is_query_raw(c))) { return false; }
+        } else {
+            if !is_hexdig(c) { return false; }
+            owed -= 1;
+        }
+    }
+    owed == 0
+}
+
+#[total]
+pub fn is_origin_form(t: &[u8]) -> bool
+    ensures { result ≡ specs.origin_form t.now }
+{
+    match t.split_first() {
+        None => false,
+        Some((&first, rest)) => first == b'/' && target_chars_ok(rest),
+    }
+}
+
+#[total]
+pub fn vis_all(t: &[u8]) -> bool
+    ensures { result ≡ specs.vis_all t.now }
+{
+    let mut rest = t;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c < 33 || c > 126 { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+pub fn is_request_target(t: &[u8]) -> bool
+    ensures { result ≡ specs.request_target t.now }
+{
+    vis_all(t) && (is_origin_form(t) || is_absolute_form(t) || is_authority_form(t) || t == b"*")
+}
+
+#[total]
+pub fn is_http_version(v: &[u8]) -> bool
+    ensures { result ≡ specs.http_version v.now }
+{
+    v.len() == 8 && v.starts_with(b"HTTP/") && is_digit(v[5]) && v[6] == b'.' && is_digit(v[7])
+}
+
+#[total]
+fn is_after_method(r: &[u8]) -> bool
+    ensures { result ≡ specs.after_method r.now }
+{
+    match find_byte(r, b' ') {
+        None => false,
+        Some(j) => is_request_target(r.split_at(j).0) && is_http_version(r.split_at(j + 1).1),
+    }
+}
+
+#[total]
+pub fn is_request_line(s: &[u8]) -> bool
+    ensures { result ≡ specs.request_line s.now }
+{
+    match find_byte(s, b' ') {
+        None => false,
+        Some(i) => is_token(s.split_at(i).0) && is_after_method(s.split_at(i + 1).1),
+    }
+}
+
+#[total]
+fn is_field_char(c: u8) -> bool
+    ensures { result ≡ specs.field_char c }
+{
+    (c >= 33 && c <= 126) || c >= 128 || c == b' ' || c == b'\t'
+}
+
+#[total]
+fn all_field_chars(s: &[u8]) -> bool
+    ensures { result ≡ specs.field_chars s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_field_char(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+pub fn ltrim(mut v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.ltrim v.now }
+{
+    while let Some((&c, tail)) = v.split_first() {
+        if c != b' ' && c != b'\t' { break; }
+        v = tail;
+    }
+    v
+}
+
+#[total]
+pub fn rtrim(mut v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.rtrim v.now }
+{
+    while let Some((&c, init)) = v.split_last() {
+        if c != b' ' && c != b'\t' { break; }
+        v = init;
+    }
+    v
+}
+
+/// Splits a field line, without its CRLF, into name and value.
+#[total]
+pub fn field_line(l: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.field_line l.now ≡ None
+          | Some p ↦ specs.field_line l.now ≡ Some (p.0.now, p.1.now) ]
+    }
+{
+    let Some(i) = find_byte(l, b':') else { return None; };
+    let name = l.split_at(i).0;
+    let rest = l.split_at(i + 1).1;
+    if !is_token(name) || !all_field_chars(rest) { return None; }
+    Some((name, rtrim(ltrim(rest))))
+}
+
+#[total]
+pub fn copy(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ s.now }
+{
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some((&b, tail)) = rest.split_first() {
+        out.push(b);
+        rest = tail;
+    }
+    out
+}

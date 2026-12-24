@@ -1,0 +1,344 @@
+// Request targets and hosts (RFC 9112 3.2, RFC 3986 3.2), and the reply when a limit is met.
+// Guarantees: specs/Authority.antt and specs/Target.antt.
+use crate::heads::{ieq, host_chars_ok, is_reg_name_char};
+use crate::replies::{reply_bytes, response};
+use crate::syntax::{is_token, is_digit, is_hexdig, find_byte, target_chars_ok, is_origin_form, vis_all, is_request_line};
+
+#[total]
+pub fn rfind_byte(s: &[u8], c: u8) -> Option<usize>
+    ensures value { result ≡ specs.rfind c s.now }
+    ensures fits { (i : ℕ) → result ≡ Some i → i < length s.now }
+{
+    let mut rest = s;
+    while let Some((&b, init)) = rest.split_last() {
+        if b == c { return Some(init.len()); }
+        rest = init;
+    }
+    None
+}
+
+/// First "::".
+#[total]
+fn find2(s: &[u8]) -> Option<usize>
+    ensures value { result ≡ specs.find2 s.now }
+    ensures fits { (i : ℕ) → result ≡ Some i → i + 2 ≤ length s.now }
+{
+    let mut rest = s;
+    let mut i: usize = 0;
+    while let Some((&x, tail)) = rest.split_first() {
+        if x == b':' && tail.starts_with(b":") { return Some(i); }
+        rest = tail;
+        i += 1;
+    }
+    None
+}
+
+#[total]
+pub fn all_digits(s: &[u8]) -> bool
+    ensures { result ≡ specs.digits s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !is_digit(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+fn octet_ok(v: u32, l: u8, z: bool) -> bool
+    ensures { result ≡ specs.octet_ok v l z }
+{
+    l >= 1 && v <= 255 && (!z || l == 1)
+}
+
+#[total]
+pub fn is_ipv4(s: &[u8]) -> bool
+    ensures { result ≡ specs.ipv4 s.now }
+{
+    let mut rest = s;
+    let mut d: u8 = 0;
+    let mut v: u32 = 0;
+    let mut l: u8 = 0;
+    let mut z = false;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b'.' {
+            if !octet_ok(v, l, z) || d >= 3 { return false; }
+            d += 1;
+            v = 0;
+            l = 0;
+            z = false;
+        } else {
+            if !is_digit(c) || l >= 3 { return false; }
+            if l == 0 { z = c == b'0'; }
+            v = v * 10 + (c - b'0') as u32;
+            l += 1;
+        }
+    }
+    d == 3 && octet_ok(v, l, z)
+}
+
+/// Groups of h16 separated by ":", or nothing.
+#[total]
+fn h16s(s: &[u8]) -> Option<usize>
+    ensures value { result ≡ specs.h16s s.now 0 0 }
+    ensures fits { (n : ℕ) → result ≡ Some n → n ≤ length s.now }
+{
+    let mut rest = s;
+    let mut g: usize = 0;
+    let mut k: u8 = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b':' {
+            if k == 0 { return None; }
+            g += 1;
+            k = 0;
+        } else {
+            if !is_hexdig(c) || k >= 4 { return None; }
+            k += 1;
+        }
+    }
+    if g == 0 && k == 0 { return Some(0); }
+    if k == 0 { return None; }
+    Some(g + 1)
+}
+
+#[total]
+fn h16s_v4(s: &[u8]) -> Option<usize>
+    ensures value { result ≡ specs.h16s_v4 s.now }
+    ensures fits { (n : ℕ) → result ≡ Some n → n ≤ length s.now + 2 }
+{
+    match find_byte(s, b'.') {
+        None => h16s(s),
+        Some(_) => match rfind_byte(s, b':') {
+            None => if is_ipv4(s) { Some(2) } else { None },
+            Some(i) => {
+                if !is_ipv4(s.split_at(i + 1).1) { return None; }
+                match h16s(s.split_at(i).0) {
+                    None => None,
+                    Some(n) => if n == 0 { None } else { Some(n + 2) },
+                }
+            }
+        },
+    }
+}
+
+#[total]
+pub fn is_ipv6(s: &[u8]) -> bool
+    ensures { result ≡ specs.ipv6 s.now }
+{
+    match find2(s) {
+        None => match h16s_v4(s) { None => false, Some(n) => n == 8 },
+        Some(i) => match h16s(s.split_at(i).0) {
+            None => false,
+            Some(a) => match h16s_v4(s.split_at(i + 2).1) { None => false, Some(b) => a + b <= 7 },
+        },
+    }
+}
+
+#[total]
+fn is_ipvfuture(s: &[u8]) -> bool
+    ensures { result ≡ specs.ipvfuture s.now }
+{
+    let Some((&c, mut rest)) = s.split_first() else { return false; };
+    if c != b'v' && c != b'V' { return false; }
+    let mut after = false;
+    let mut seen = false;
+    while let Some((&d, tail)) = rest.split_first() {
+        rest = tail;
+        if after {
+            if !(is_reg_name_char(d) || d == b':') { return false; }
+            seen = true;
+        } else if d == b'.' {
+            if !seen { return false; }
+            after = true;
+            seen = false;
+        } else {
+            if !is_hexdig(d) { return false; }
+            seen = true;
+        }
+    }
+    after && seen
+}
+
+#[total]
+fn port_rest(s: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.port_rest s.now }
+{
+    match s.split_first() {
+        None => Some(false),
+        Some((&c, r)) => if c == b':' && all_digits(r) { Some(true) } else { None },
+    }
+}
+
+/// uri-host [ ":" port ]; whether a port is present.
+#[total]
+pub fn host_parts(v: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.host_parts v.now }
+{
+    if v.starts_with(b"[") {
+        match find_byte(v, b']') {
+            None => None,
+            Some(i) => {
+                let front = v.split_at(i).0;
+                if front.len() == 0 { return None; }
+                let inner = front.split_at(1).1;
+                if !(is_ipv6(inner) || is_ipvfuture(inner)) { return None; }
+                port_rest(v.split_at(i + 1).1)
+            }
+        }
+    } else {
+        if !host_chars_ok(v) { return None; }
+        match find_byte(v, b':') { None => Some(false), Some(_) => Some(true) }
+    }
+}
+
+#[total]
+pub fn is_host_value(v: &[u8]) -> bool
+    ensures { result ≡ specs.host_value v.now }
+{
+    match host_parts(v) { None => false, Some(_) => true }
+}
+
+#[total]
+pub fn is_authority_form(t: &[u8]) -> bool
+    ensures { result ≡ specs.authority_form t.now }
+{
+    match host_parts(t) { None => false, Some(p) => p }
+}
+
+#[total]
+fn is_scheme(s: &[u8]) -> bool
+    ensures { result ≡ specs.scheme s.now }
+{
+    let Some((&c, mut rest)) = s.split_first() else { return false; };
+    if !((c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')) { return false; }
+    while let Some((&d, tail)) = rest.split_first() {
+        if !((d >= b'A' && d <= b'Z') || (d >= b'a' && d <= b'z') || is_digit(d)
+            || d == b'+' || d == b'-' || d == b'.') { return false; }
+        rest = tail;
+    }
+    true
+}
+
+#[total]
+pub fn auth_end(s: &[u8]) -> usize
+    ensures value { result ≡ specs.auth_end s.now }
+    ensures fits { result ≤ length s.now }
+{
+    let mut rest = s;
+    let mut n: usize = 0;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == b'/' || c == b'?' { break; }
+        n += 1;
+        rest = tail;
+    }
+    n
+}
+
+#[total]
+fn hier(r: &[u8]) -> bool
+    ensures { result ≡ specs.hier r.now }
+{
+    if r.starts_with(b"//") {
+        let a = r.split_at(2).1;
+        let k = auth_end(a);
+        is_host_value(a.split_at(k).0) && target_chars_ok(a.split_at(k).1)
+    } else {
+        target_chars_ok(r)
+    }
+}
+
+#[total]
+pub fn is_absolute_form(t: &[u8]) -> bool
+    ensures { result ≡ specs.absolute_form t.now }
+{
+    match find_byte(t, b':') {
+        None => false,
+        Some(i) => is_scheme(t.split_at(i).0) && hier(t.split_at(i + 1).1),
+    }
+}
+
+#[total]
+pub fn before_query(p: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.before_query p.now }
+{
+    match find_byte(p, b'?') { None => p, Some(i) => p.split_at(i).0 }
+}
+
+#[total]
+fn has_host(a: &[u8]) -> bool
+    ensures { result ≡ specs.has_host a.now }
+{
+    match a.split_first() { None => false, Some((&c, _)) => c != b':' }
+}
+
+#[total]
+fn abs_path<'a>(s: &[u8], r: &'a [u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [ None ↦ specs.abs_path s.now r.now ≡ None
+          | Some p ↦ specs.abs_path s.now r.now ≡ Some p.now ]
+    }
+{
+    if !((ieq(s, b"http") || ieq(s, b"https")) && r.starts_with(b"//")) { return None; }
+    let a = r.split_at(2).1;
+    let k = auth_end(a);
+    if !has_host(a.split_at(k).0) { return None; }
+    Some(before_query(a.split_at(k).1))
+}
+
+#[total]
+pub fn route_path(t: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [ None ↦ specs.route_path t.now ≡ None
+          | Some p ↦ specs.route_path t.now ≡ Some p.now ]
+    }
+{
+    if is_origin_form(t) { return Some(before_query(t)); }
+    if !is_absolute_form(t) { return None; }
+    match find_byte(t, b':') {
+        None => None,
+        Some(i) => abs_path(t.split_at(i).0, t.split_at(i + 1).1),
+    }
+}
+
+#[total]
+pub fn is_root(p: &[u8]) -> bool
+    ensures { result ≡ specs.is_root p.now }
+{
+    p == b"/" || p.len() == 0
+}
+
+#[total]
+pub fn limit_code(h: &[u8]) -> u8
+    ensures { result ≡ specs.limit_code h.now }
+{
+    match find_byte(h, b'\r') {
+        None => {
+            let no_lf = match find_byte(h, b'\n') { None => true, Some(_) => false };
+            let method = match find_byte(h, b' ') {
+                None => false,
+                Some(i) => is_token(h.split_at(i).0) && vis_all(h.split_at(i + 1).1),
+            };
+            if no_lf && method { 8 } else { 3 }
+        }
+        Some(i) => if is_request_line(h.split_at(i).0) { 9 } else { 3 },
+    }
+}
+
+#[total]
+fn limit_reply(h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.limit_reply h.now }
+{
+    reply_bytes(limit_code(h))
+}
+
+/// The response to what a reader limited to `limit` bytes received.
+#[total]
+pub fn response_at(head: &[u8], limit: usize) -> Vec<u8>
+    ensures { result ≡ specs.response_at limit head.now }
+{
+    if head.len() == limit && !head.ends_with(b"\r\n\r\n") { return limit_reply(head); }
+    response(head)
+}
