@@ -1,0 +1,263 @@
+-- Starting up: the keys, the configured sites and their folders, the listening socket.
+-- They are read, not proved: compare them with STATIC-PLAN.md D2 and HOSTS-PLAN.md H9, H10.
+from RattleGenerated.Prelude use List, ℕ, pos, eqb
+from Rattle.http.specs.Php use pconf, p_msg
+from Rattle.http.specs.Loops use rcheck
+from Rattle.http.specs.Site use conf, Cf, conf_msg, Loc, Lc, psplit, Ht, Hs, conf_good, cert_file, cert_ok
+from Prim.Native.Nat use ◌%◌
+from Rattle.tls.specs use pem_der, p256_key
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, count_of
+from RattleGenerated.Prelude use ◌≢◌
+from RattleGenerated.Prelude use true, false, length, drop, ◌||◌, ◌≤◌, ◌≡◌, ◌<◌, ◌+◌, ◌*◌
+from RattleGenerated.Prelude use ◌&&◌, Bool, [], ◌∷◌, ◌++◌, Some, ◌-◌
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleIntegers.Integer use negsuc
+from std.List use map
+from Rattle.tlsweb.specs.Conn use Chains, Keys, Site
+
+-- ---- Startup: the key and the certificate chain from certbot's files ----
+
+abbrev pub key_path : List ℕ
+key_path = 47 ∷ 99 ∷ 101 ∷ 114 ∷ 116 ∷ 115 ∷ 47 ∷ 112 ∷ 114 ∷ 105 ∷ 118 ∷ 107 ∷ 101 ∷ 121 ∷ 46 ∷ 112 ∷ 101 ∷ 109 ∷ 0 ∷ []
+
+abbrev pub chain_path : List ℕ
+chain_path = 47 ∷ 99 ∷ 101 ∷ 114 ∷ 116 ∷ 115 ∷ 47 ∷ 102 ∷ 117 ∷ 108 ∷ 108 ∷ 99 ∷ 104 ∷ 97 ∷ 105 ∷ 110 ∷ 46 ∷ 112 ∷ 101 ∷ 109 ∷ 0 ∷ []
+
+-- openat(AT_FDCWD, path, O_RDONLY | O_NOCTTY | O_CLOEXEC, 0)
+abbrev pub Opened : List ℕ → ℕ → List Exchange → List Exchange → Type 0
+Opened path f a now = (it : Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now) × (it.call.result ≡ pos f)
+
+-- Reads of 4096 bytes until the end of the file; at most 1 MiB.
+pub data Slurp (f : ℕ) (a : List Exchange) : List Exchange → List ℕ → Type 0 where
+  begun : Slurp f a a []
+  got : (prev next : List Exchange) (xs : List ℕ) → Slurp f a prev xs → length xs < 1048576
+    → (r : Reads f 4096 prev next) → 0 < count_of r.call → Slurp f a next (xs ++ bytes_read r.call)
+
+abbrev pub Slurping : List ℕ → List Exchange → List Exchange → Type 0
+Slurping path a now =
+  Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now
+  ⊎ ((f : ℕ) × (o prev : List Exchange) × (xs : List ℕ) × Opened path f a o × Slurp f o prev xs
+    × (length xs < 1048576) × Reads f 4096 prev now)
+  ⊎ ((f : ℕ) × (o prev mid : List Exchange) × (xs : List ℕ) × Opened path f a o × Slurp f o prev xs
+    × (r : Reads f 4096 prev mid) × (r.call.result ≡ pos 0) × Appends (syscall "close" [ f ] []) mid now)
+
+abbrev pub Slurped : List ℕ → List Exchange → List Exchange → List ℕ → Type 0
+Slurped path a now xs =
+  (f : ℕ) × (o prev mid : List Exchange) × Opened path f a o × Slurp f o prev xs
+  × (r : Reads f 4096 prev mid) × (r.call.result ≡ pos 0)
+  × (it : Appends (syscall "close" [ f ] []) mid now) × (it.call.result ≡ pos 0)
+
+-- "/certs/ticketkey": 32 random bytes (the current key), or 64 (current, then previous), the same for every copy.
+abbrev pub tk_path : List ℕ
+tk_path = 47 ∷ 99 ∷ 101 ∷ 114 ∷ 116 ∷ 115 ∷ 47 ∷ 116 ∷ 105 ∷ 99 ∷ 107 ∷ 101 ∷ 116 ∷ 107 ∷ 101 ∷ 121 ∷ 0 ∷ []
+
+-- The open said ENOENT: there is no such file.
+abbrev pub Absent : List ℕ → List Exchange → List Exchange → Type 0
+Absent path a now = (it : Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now) × (it.call.result ≡ negsuc 1)
+
+-- The secrets sk: the P-256 key dk, then the current and the previous ticket secrets (RFC 9325 3.4). They are
+-- the ticket key file's 64 bytes, its 32 bytes twice, or dk twice with no file (as before the file existed).
+abbrev pub Ticketed : List ℕ → List Exchange → List Exchange → List ℕ → Type 0
+Ticketed dk a now sk =
+  ((ts : List ℕ) × Slurped tk_path a now ts × (length ts ≡ 64) × (sk ≡ dk ++ ts))
+  ⊎ ((ts : List ℕ) × Slurped tk_path a now ts × (length ts ≡ 32) × (sk ≡ dk ++ (ts ++ ts)))
+  ⊎ (Absent tk_path a now × (sk ≡ dk ++ (dk ++ dk)))
+
+-- Both certificate files read, in this order.
+abbrev pub Loaded : List Exchange → Type 0
+Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 now cb
+
+-- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915), then the ticket secret.
+-- d: the P-256 key, then the current and the previous ticket secrets (32 bytes each).
+abbrev pub Certs : List (List ℕ) → List ℕ → List Exchange → Type 0
+Certs chain d now =
+  (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 t2 cb
+  × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (p256_key k ≡ Some dk)
+  × Ticketed dk t2 now d
+
+-- ---- The site of static files (STATIC-PLAN.md D2, D4) ----
+
+-- "/config/rattle.conf"
+abbrev pub conf_path : List ℕ
+conf_path = 47 ∷ 99 ∷ 111 ∷ 110 ∷ 102 ∷ 105 ∷ 103 ∷ 47 ∷ 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 46 ∷ 99 ∷ 111 ∷ 110 ∷ 102 ∷ 0 ∷ []
+
+-- openat(AT_FDCWD, root, O_RDONLY | O_DIRECTORY | O_NOCTTY | O_CLOEXEC, 0)
+abbrev pub RootOpen : List ℕ → List Exchange → List Exchange → Type 0
+RootOpen root a now = Appends (syscall "openat" [ 4294967196,590080,0 ] [ root ++ [ 0 ] ]) a now
+
+-- The locations' folders cs opened in file order with the root's call (MAPPINGS-PLAN.md M4): each
+-- descriptor is the location's, with its prefix's segments.
+pub data LOpen (a : List Exchange) : List Exchange → List Lc → List Loc → Type 0 where
+  lnone : LOpen a a [] []
+  lmore : (prev next : List Exchange) (cs : List Lc) (ls : List Loc) (c : Lc) (f : ℕ) → LOpen a prev cs ls
+    → (it : RootOpen c.1 prev next) → it.call.result ≡ pos f → 3 ≤ f
+    → LOpen a next (cs ++ [ c ]) (ls ++ [ (psplit c.0, f) ])
+
+-- Partway: some opened, and maybe the next one's call made.
+abbrev pub LOpening : List Lc → List Exchange → List Exchange → Type 0
+LOpening cs a now = (done rest : List Lc) × (ls : List Loc) × (prev : List Exchange) × LOpen a prev done ls
+    × (((now ≡ prev) × (cs ≡ done ++ rest)) ⊎ ((c : Lc) × (cs ≡ done ++ (c ∷ rest)) × RootOpen c.1 prev now))
+
+-- One did not open: the folder of the location on line.
+abbrev pub LFailed : List Lc → List Exchange → List Exchange → ℕ → Type 0
+LFailed cs a now line = (done rest : List Lc) × (ls : List Loc) × (prev : List Exchange) × (c : Lc) × LOpen a prev done ls
+    × (cs ≡ done ++ (c ∷ rest)) × RootOpen c.1 prev now × (line ≡ c.2)
+
+-- One host site opened (HOSTS-PLAN.md H4): its root folder with the root's call, then its locations' folders as
+-- LOpen. It is then its names, the root's descriptor, its index, its locations, its cert folder and the line of its
+-- cert line. One without root (REDIRECTS-PLAN.md R6) has no call for it, no descriptor, and no index.
+abbrev pub HOne : List Exchange → List Exchange → Hs → Ht → Type 0
+HOne a now h t =
+  ((f : ℕ) × (ls : List Loc) × (m1 : List Exchange) × (h.2.1 ≡ true) × (it : RootOpen h.2.0 a m1) × (it.call.result ≡ pos f) × (3 ≤ f)
+    × LOpen m1 now h.2.4 ls × (t ≡ (h.0, f, h.2.2, ls, h.3, h.4)))
+  ⊎ ((ls : List Loc) × (h.2.1 ≡ false) × LOpen a now h.2.4 ls × (t ≡ (h.0, 0, [], ls, h.3, h.4)))
+
+-- The host sites hs opened in file order after the default site.
+pub data HOpen (a : List Exchange) : List Exchange → List Hs → List Ht → Type 0 where
+  hempty : HOpen a a [] []
+  hmore : (prev next : List Exchange) (hs : List Hs) (ts : List Ht) (h : Hs) (t : Ht) → HOpen a prev hs ts → HOne prev next h t
+    → HOpen a next (hs ++ [ h ]) (ts ++ [ t ])
+
+-- One partway: its root call made, or its root opened (or none) and its locations partway.
+abbrev pub HPart : Hs → List Exchange → List Exchange → Type 0
+HPart h a now = ((h.2.1 ≡ true) × RootOpen h.2.0 a now)
+  ⊎ ((f : ℕ) × (m1 : List Exchange) × (h.2.1 ≡ true) × (it : RootOpen h.2.0 a m1) × (it.call.result ≡ pos f) × (3 ≤ f) × LOpening h.2.4 m1 now)
+  ⊎ ((h.2.1 ≡ false) × LOpening h.2.4 a now)
+
+-- One did not open: msg says which, its root (the line of its host line) or a location's folder.
+abbrev pub HFail : Hs → List Exchange → List Exchange → List ℕ → Type 0
+HFail h a now msg = ((h.2.1 ≡ true) × RootOpen h.2.0 a now × (msg ≡ conf_msg 20 h.1))
+  ⊎ ((f line : ℕ) × (m1 : List Exchange) × (h.2.1 ≡ true) × (it : RootOpen h.2.0 a m1) × (it.call.result ≡ pos f) × (3 ≤ f)
+    × LFailed h.2.4 m1 now line × (msg ≡ conf_msg 14 line))
+  ⊎ ((line : ℕ) × (h.2.1 ≡ false) × LFailed h.2.4 a now line × (msg ≡ conf_msg 14 line))
+
+-- Partway: some opened, and maybe the next one partway.
+abbrev pub HOpening : List Hs → List Exchange → List Exchange → Type 0
+HOpening hs a now = (done rest : List Hs) × (ts : List Ht) × (prev : List Exchange) × HOpen a prev done ts
+    × (((now ≡ prev) × (hs ≡ done ++ rest))
+      ⊎ ((h : Hs) × (hs ≡ done ++ (h ∷ rest)) × HPart h prev now))
+
+-- One of them did not open.
+abbrev pub HFailed : List Hs → List Exchange → List Exchange → List ℕ → Type 0
+HFailed hs a now msg = (done rest : List Hs) × (ts : List Ht) × (prev : List Exchange) × (h : Hs) × HOpen a prev done ts
+    × (hs ≡ done ++ (h ∷ rest)) × HFail h prev now msg
+
+-- Every site's root folder as a path: the default site's, then the host sites'.
+abbrev pub roots_of : Cf → List (List ℕ)
+roots_of c = c.3.0 ∷ map (λ h. h.2.0) c.4
+
+-- The site: none without a config file; else the accepted config's default root folder, opened, its
+-- index and its locations' folders, opened, then the host sites, opened.
+abbrev pub Configured : List Exchange → List Exchange → Site → Type 0
+Configured a now site =
+  (Absent conf_path a now × (site ≡ (0, [], [], [], ([], 443, [], 64))))
+  ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × (it : RootOpen (conf b).3.0 mid m2) × (it.call.result ≡ pos site.0) × (3 ≤ site.0) × (site.1 ≡ (conf b).3.2)
+    × LOpen m2 m3 (conf b).3.4 site.2 × HOpen m3 now (conf b).4 site.3 × (conf_good (conf b) ≡ true)
+    × (eqb (pconf b).1 0 ≡ true) × (site.4 ≡ ((pconf b).3, (pconf b).5, roots_of (conf b), (pconf b).7.6))
+    × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ true))
+
+-- Why the server will not start: rattle.conf:LINE: REASON, or a root folder that does not open.
+abbrev pub root_msg : List ℕ
+root_msg = 114 ∷ 97 ∷ 116 ∷ 116 ∷ 108 ∷ 101 ∷ 46 ∷ 99 ∷ 111 ∷ 110 ∷ 102 ∷ 58 ∷ 32 ∷ 114 ∷ 111 ∷ 111 ∷ 116 ∷ 58 ∷ 32 ∷ 116 ∷ 104 ∷ 101 ∷ 32 ∷ 102 ∷ 111 ∷ 108 ∷ 100 ∷ 101 ∷ 114 ∷ 32 ∷ 99 ∷ 97 ∷ 110 ∷ 110 ∷ 111 ∷ 116 ∷ 32 ∷ 98 ∷ 101 ∷ 32 ∷ 111 ∷ 112 ∷ 101 ∷ 110 ∷ 101 ∷ 100 ∷ 10 ∷ []
+
+abbrev pub Refused : List Exchange → List Exchange → List ℕ → Type 0
+Refused a now msg =
+  ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ false) × (msg ≡ conf_msg (conf b).1 (conf b).2))
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid now × (msg ≡ root_msg))
+  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × (line : ℕ) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid m2 × LFailed (conf b).3.4 m2 now line × (msg ≡ conf_msg 14 line))
+  ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × (ls : List Loc) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HFailed (conf b).4 m3 now msg)
+  ⊎ ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ true) × (eqb (pconf b).1 0 ≡ false)
+    × (msg ≡ p_msg (pconf b).1 (pconf b).2))
+  ⊎ ((b : List ℕ) × Slurped conf_path a now b × (eqb (conf b).1 0 ≡ true) × (eqb (pconf b).1 0 ≡ true)
+    × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ false) × (msg ≡ p_msg (rcheck (conf b) (pconf b)).0 (rcheck (conf b) (pconf b)).1))
+
+-- The calls of reading the config: the file, the root folder, the locations' folders, the host sites'
+-- folders, or the message to stderr before exit code 27.
+abbrev pub Configuring : List Exchange → List Exchange → Type 0
+Configuring a now =
+  Slurping conf_path a now
+  ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true) × RootOpen (conf b).3.0 mid now)
+  ⊎ ((mid : List Exchange) × (msg : List ℕ) × Refused a mid msg × Writes 2 msg mid now)
+  ⊎ ((b : List ℕ) × (mid m2 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true) × RootOpen (conf b).3.0 mid m2
+    × LOpening (conf b).3.4 m2 now)
+  ⊎ ((b : List ℕ) × (mid m2 m3 : List Exchange) × (ls : List Loc) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
+    × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HOpening (conf b).4 m3 now)
+
+-- ---- A certificate for each site (HOSTS-PLAN.md H9, H10) ----
+
+-- Every host site's cert folder is empty or a path the kernel takes.
+abbrev pub all_certs : List Ht → Bool
+all_certs [] = true
+all_certs (x ∷ xs) = cert_ok x.4 && all_certs xs
+
+-- The pairs of the host sites ts, read in file order after the site, from chain0 and d0, the default
+-- site's: entry 0 is the default site's, entry i + 1 host site i's. A host site without a cert line
+-- takes the default pair; one with FOLDER reads FOLDER/privkey.pem then FOLDER/fullchain.pem, which
+-- decode as one P-256 key and a chain, as for /certs. Its secrets are its key, then d0's ticket secrets.
+pub data CLoad (chain0 : List (List ℕ)) (d0 : List ℕ) (a : List Exchange) : List Exchange → List Ht → Chains → Keys → Type 0 where
+  cnone : CLoad chain0 d0 a a [] [ chain0 ] [ d0 ]
+  cdflt : (now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) → CLoad chain0 d0 a now ts chs ks
+    → length x.4 ≡ 0 → CLoad chain0 d0 a now (ts ++ [ x ]) (chs ++ [ chain0 ]) (ks ++ [ d0 ])
+  cfile : (prev mid now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) (kb cb k dk : List ℕ) (ch : List (List ℕ))
+    → CLoad chain0 d0 a prev ts chs ks → 0 < length x.4
+    → Slurped (cert_file x.4 true) prev mid kb → Slurped (cert_file x.4 false) mid now cb
+    → pem_der kb ≡ Some (k ∷ []) → pem_der cb ≡ Some ch → 0 < length ch → p256_key k ≡ Some dk
+    → CLoad chain0 d0 a now (ts ++ [ x ]) (chs ++ [ ch ]) (ks ++ [ dk ++ drop 32 d0 ])
+
+-- Partway: the next site's key file being read, or its chain file.
+abbrev pub CLoading : List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → Type 0
+CLoading chain0 d0 ts a now = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
+    × CLoad chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
+    × (Slurping (cert_file x.4 true) prev now
+      ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now))
+
+-- Refused (H10): msg names the line of the cert line whose files cannot be read (23), or do not hold one
+-- P-256 key and a chain (24).
+abbrev pub CFailed : List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → List ℕ → Type 0
+CFailed chain0 d0 ts a now msg = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
+    × CLoad chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
+    × (((msg ≡ conf_msg 23 x.5)
+        × (Slurping (cert_file x.4 true) prev now
+          ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now)))
+      ⊎ ((msg ≡ conf_msg 24 x.5) × (mid : List Exchange) × (kb cb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb
+          × Slurped (cert_file x.4 false) mid now cb))
+
+-- The default pair and the ticket secret, then the site.
+abbrev pub Booted : List (List ℕ) → List ℕ → Site → List Exchange → Type 0
+Booted chain0 d0 site now = (t3 : List Exchange) × Certs chain0 d0 t3 × Configured t3 now site
+
+-- Then the host sites' pairs.
+abbrev pub Boot : Chains → Keys → Site → List Exchange → Type 0
+Boot chain d site now = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (t4 : List Exchange) × Booted chain0 d0 site t4
+    × CLoad chain0 d0 t4 now site.3 chain d
+
+-- ---- The listening socket, as in the web crate; port 8443 on any address ----
+
+abbrev pub addr : List ℕ
+addr = [ 2,0,32,251,0,0,0,0,0,0,0,0,0,0,0,0 ]
+
+abbrev pub Sock : ℕ → List Exchange → List Exchange → Type 0
+Sock s b now = (it : Appends (syscall "socket" [ 2,1,0 ] []) b now) × (it.call.result ≡ pos s) × (3 ≤ s)
+
+abbrev pub Opted : ℕ → List Exchange → List Exchange → Type 0
+Opted s b now = (prev : List Exchange) × Sock s b prev
+  × (it : Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+-- SO_REUSEPORT: other copies of the server may listen on the same port (one process per core).
+abbrev pub Reused : ℕ → List Exchange → List Exchange → Type 0
+Reused s b now = (prev : List Exchange) × Opted s b prev
+  × (it : Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+-- TCP_NODELAY: a small write does not wait for the client's ACK of the one before (accepted sockets inherit it).
+abbrev pub Prompt : ℕ → List Exchange → List Exchange → Type 0
+Prompt s b now = (prev : List Exchange) × Reused s b prev
+  × (it : Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
+
+abbrev pub Bound : ℕ → List Exchange → List Exchange → Type 0
+Bound s b now = (prev : List Exchange) × Prompt s b prev
+  × (it : Appends (syscall "bind" [ s,1,16 ] [ addr ]) prev now) × (it.call.result ≡ pos 0)

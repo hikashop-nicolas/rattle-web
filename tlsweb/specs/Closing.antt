@@ -1,0 +1,181 @@
+-- Where a connection may end (RFC 9112 9.8, RFC 9113 6.8).
+-- Shut is what a closed connection must look like: h2-goaway-then-notify (proofs/Close.antt) rests on it.
+from RattleGenerated.Prelude use List, ℕ, not, eqb
+from Prim.Native.Nat use ◌%◌
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, WritesOn, bytes_read, count_of
+from RattleGenerated.Prelude use ◌≢◌
+from RattleGenerated.Prelude use true, false, length, ltb, leb, cond, ◌||◌, ◌≤◌, ◌≡◌, ◌<◌, ◌+◌, ◌*◌
+from RattleGenerated.Prelude use ◌&&◌, Bool, [], ◌∷◌, ◌++◌, ◌-◌
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleIntegers.Integer use negsuc
+from Rattle.tlsweb.specs.Upstream use Hup, fds, none_of
+from Rattle.tlsweb.specs.Conn use Chains, Keys, Phase, Site, Stage, bye, fin, fits, flight, fresh, h2bye, h2s, hello, left, php, reading, ready, rep, req, seq_cap, sink, writing
+from Rattle.tlsweb.specs.Requests use Fd, Next, Seg
+
+-- ---- Graceful close (RFC 9112 9.8) ----
+
+-- Stages before the application keys exist.
+unfoldable pub keyless : Stage → Bool
+keyless (hello rr) = true
+keyless (flight rr rec t4) = true
+keyless (fin rr rec t4 x) = true
+keyless (req rec c s cs ss head pend) = false
+keyless (rep rec c s cs ss rest k pend src) = false
+keyless (sink rec c s cs ss bs buf) = false
+keyless (php rec c s cs ss out k pend up) = false
+keyless bye = true
+keyless (h2s c s cs ss g buf out p) = false
+keyless (h2bye fs) = none_of fs
+
+-- Writing: close_notify is out, or no record number is left for it.
+unfoldable pub wquiet : Stage → List ℕ → Bool
+wquiet (hello rr) left = true
+wquiet (flight rr rec t4) left = true
+wquiet (fin rr rec t4 x) left = true
+wquiet (req rec c s cs ss head pend) left = false
+wquiet (rep rec c s cs ss rest k pend src) left = leb seq_cap ss && eqb (length left) 0
+wquiet (sink rec c s cs ss bs buf) left = false
+wquiet (php rec c s cs ss out k pend up) left = false
+wquiet bye left = eqb (length left) 0
+wquiet (h2s c s cs ss g buf out p) left = leb seq_cap ss && eqb (length left) 0 && none_of (fds p.0)
+wquiet (h2bye fs) left = eqb (length left) 0 && none_of fs
+
+-- Its connection to PHP-FPM is open.
+abbrev pub at_php : Stage → Bool
+at_php (hello rr) = false
+at_php (flight rr rec t4) = false
+at_php (fin rr rec t4 x) = false
+at_php (req rec c s cs ss head pend) = false
+at_php (rep rec c s cs ss rest k pend src) = false
+at_php (sink rec c s cs ss bs buf) = false
+at_php (php rec c s cs ss out k pend up) = true
+at_php bye = false
+at_php (h2s c s cs ss g buf out p) = not (none_of (fds p.0))
+at_php (h2bye fs) = not (none_of fs)
+
+-- The states a connection may end in.
+unfoldable pub closable : Phase → Bool
+closable fresh = true
+closable (reading st) = keyless st
+closable (writing st left) = wquiet st left
+
+unfoldable pub bare : Phase → Bool
+bare fresh = true
+bare (reading st) = keyless st
+bare (writing st left) = false
+
+-- Where a connection may end: in a quiet state, right after a call of a state without keys,
+-- or right after a write that failed. So a connection with keys ends after close_notify,
+-- unless a write failed or the record numbers ran out; and never while its
+-- connection to PHP-FPM is open.
+abbrev pub Shut : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → List Exchange → Type 0
+Shut chain d site fd a ph ib now =
+  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2 × (closable ph2 ≡ true))
+  ⊎ ((prev : List Exchange) × (ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib prev ph2 ib2 × Next fd.0 ph2 ib2 prev now × (bare ph2 ≡ true))
+  ⊎ ((prev : List Exchange) × (st : Stage) × (left ib2 : List ℕ) × Seg chain d site fd a ph ib prev (writing st left) ib2
+    × (w : Writes fd.0 left prev now) × (count_of w.call ≡ 0) × (at_php st ≡ false))
+
+-- With connections to PHP-FPM that nothing closes before the end.
+abbrev pub loose : Stage → Bool
+loose (hello rr) = false
+loose (flight rr rec t4) = false
+loose (fin rr rec t4 x) = false
+loose (req rec c s cs ss head pend) = false
+loose (rep rec c s cs ss rest k pend src) = false
+loose (sink rec c s cs ss bs buf) = false
+loose (php rec c s cs ss out k pend up) = true
+loose bye = false
+loose (h2bye fs) = not (none_of fs)
+loose (h2s c s cs ss g buf out p) = false
+
+-- A connection whose last write took nothing may end there; over HTTP/2 its connections to PHP-FPM are closed first.
+abbrev pub Broke : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → List Exchange → List ℕ → Stage → Type 0
+Broke chain d site fd a ph ib now ib2 (hello rr) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (flight rr rec t4) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (fin rr rec t4 x) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (req rec c s cs ss head pend) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (rep rec c s cs ss rest k pend src) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (sink rec c s cs ss bs buf) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (php rec c s cs ss out k pend up) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 bye = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (h2bye fs) = Shut chain d site fd a ph ib now
+Broke chain d site fd a ph ib now ib2 (h2s c s cs ss g buf out p) = Seg chain d site fd a ph ib now (writing (h2bye (fds p.0)) []) ib2
+
+-- As Stepped below; a connection that waits for the socket with a request at PHP may not end there.
+abbrev pub Moved : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
+Moved chain d site fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d site fd a ph ib now)
+  (cond (eqb r 3) (Seg chain d site fd a ph ib now (writing st wb) ib2) (Seg chain d site fd a ph ib now (reading st) ib2))
+
+-- One step of the code on a connection: 0 when it ended; 3 when the socket took nothing of the record
+-- being written (wb is what is left; the connection may wait there, or end); else reading at st.
+abbrev pub Stepped : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
+Stepped chain d site fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d site fd a ph ib now)
+  (cond (eqb r 3) (Seg chain d site fd a ph ib now (writing st wb) ib2 × (Broke chain d site fd a ph ib now ib2 st ⊎ (wb ≡ []))) (Seg chain d site fd a ph ib now (reading st) ib2))
+
+-- The same for a connection's last turn: it waits for the socket only when a write took nothing.
+abbrev pub Stopping : Chains → Keys → Site → Fd → List Exchange → Phase → List ℕ → ℕ → List Exchange → Stage → List ℕ → List ℕ → Type 0
+Stopping chain d site fd a ph ib r now st wb ib2 = cond (eqb r 0) (Shut chain d site fd a ph ib now)
+  (cond (eqb r 3) (Seg chain d site fd a ph ib now (writing st wb) ib2 × Broke chain d site fd a ph ib now ib2 st) (Seg chain d site fd a ph ib now (reading st) ib2))
+
+-- One epoll_ctl(EPOLL_CTL_MOD) on a connection: what epoll waits for on it.
+abbrev pub Log : Type 0
+Log = List Exchange
+
+-- One epoll_ctl(EPOLL_CTL_ADD) on a connection to PHP-FPM.
+abbrev pub Enrolling : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Enrolling ep f a now = (ev : List ℕ) × Appends (syscall "epoll_ctl_add" [ ep,1,f,1 ] [ ev ]) a now
+
+-- A slot's tag, or 4 when it only drops what comes after close_notify: it waits to read then.
+abbrev pub side : ℕ → List ℕ → ℕ
+side t wb = cond (eqb t 6 && eqb (length wb) 0) 4 t
+
+-- What on_event says epoll should watch (r) for a slot that waited for its socket (a, its tag, 5 or more) or not, and
+-- now does or not (b): no change only when that is as it was, writing only for one that waits, reading for one that reads.
+abbrev pub Watched : ℕ → ℕ → ℕ → Type 0
+Watched r a b = ((r ≡ 0) ⊎ (r ≡ 4) → ltb 4 a ≡ ltb 4 b) × ((r ≡ 1) ⊎ (r ≡ 5) → 5 ≤ b) × ((r ≡ 2) ⊎ (r ≡ 6) → b ≤ 4)
+
+abbrev pub Watching : ℕ → ℕ → List Exchange → List Exchange → Type 0
+Watching ep fd a now = (ev : List ℕ) × Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) a now
+
+abbrev pub has_fd : ℕ → List Hup → Bool
+has_fd f [] = false
+has_fd f (h ∷ r) = eqb h.1.0 f || has_fd f r
+
+-- epoll watches some of these requests' connections to PHP-FPM.
+pub data Enlisted (ep : ℕ) (us : List Hup) (a : List Exchange) : List Exchange → Type 0 where
+  enil : Enlisted ep us a a
+  emore : (f : ℕ) (b now : List Exchange) → Enlisted ep us a b → has_fd f us ≡ true → Enrolling ep f b now → Enlisted ep us a now
+
+-- Such updates in a row, one for each descriptor that has more to do.
+pub data Rewatched (ep : ℕ) (a : List Exchange) : List Exchange → Type 0 where
+  wnil : Rewatched ep a a
+  wmore : (fd : ℕ) (b now : List Exchange) → Rewatched ep a b → Watching ep fd b now → Rewatched ep a now
+
+-- What drain did with the bytes of a record: all went out (1); or its last write took nothing, the rest
+-- left waits (3), or the connection ends there (0).
+abbrev pub Drained : ℕ → List ℕ → List Exchange → List Exchange → List ℕ → ℕ → Type 0
+Drained fd bytes a now left r = cond (eqb r 1) (WritesOn fd bytes a now [])
+  (cond (eqb r 3) ((mid : List Exchange) × WritesOn fd bytes a mid left × (w : Writes fd left mid now) × (count_of w.call ≡ 0))
+    ((mid : List Exchange) × (l : List ℕ) × WritesOn fd bytes a mid l × (w : Writes fd l mid now) × (count_of w.call ≡ 0)))
+
+-- Reading records: each read asks for 4096 bytes while no whole record is in the inbox.
+pub data Fill (fd : ℕ) (a : List Exchange) (ib0 : List ℕ) : List Exchange → List ℕ → Type 0 where
+  idle : Fill fd a ib0 a ib0
+  grow : (prev next : List Exchange) (ib : List ℕ) → Fill fd a ib0 prev ib
+    → ready ib ≡ false → fits ib ≡ true
+    → (r : Reads fd 4096 prev next) → 0 < count_of r.call
+    → Fill fd a ib0 next (ib ++ bytes_read r.call)
+  quiet : (prev next : List Exchange) (ib : List ℕ) → Fill fd a ib0 prev ib
+    → ready ib ≡ false → fits ib ≡ true
+    → (r : Reads fd 4096 prev next) → r.call.result ≡ negsuc 10
+    → Fill fd a ib0 next ib
+  gone : (prev next : List Exchange) (ib : List ℕ) → Fill fd a ib0 prev ib
+    → ready ib ≡ false → fits ib ≡ true
+    → (r : Reads fd 4096 prev next) → count_of r.call ≡ 0
+    → Fill fd a ib0 next ib
+
+abbrev pub Filling : ℕ → List Exchange → List ℕ → List Exchange → Type 0
+Filling fd a ib0 now =
+  ((ib : List ℕ) × Fill fd a ib0 now ib)
+  ⊎ ((prev : List Exchange) × (ib : List ℕ) × Fill fd a ib0 prev ib × (ready ib ≡ false) × (fits ib ≡ true) × Reads fd 4096 prev now)

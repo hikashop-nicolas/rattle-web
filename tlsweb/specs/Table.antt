@@ -1,0 +1,237 @@
+-- Many connections in one thread: the table, its events and its deadlines.
+-- What main keeps true between events, for main's contract (specs/Allows.antt) and for the sweep.
+use Rattle.tlsweb.specs.Php as P
+from Rattle.http.specs use Bs
+from RattleGenerated.Prelude use List, ℕ, not, pos, eqb
+from native.List use get_elem?
+from Prim.Native.Nat use ◌%◌
+from Rattle.h2.specs.Serve use C
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange, Writes
+from RattleGenerated.Prelude use ◌≢◌
+from RattleGenerated.Prelude use true, false, length, take, drop, cond, ◌||◌, ◌≤◌, ◌≡◌, ◌<◌, ◌+◌, ◌*◌
+from RattleGenerated.Prelude use ◌&&◌, Bool, [], ◌∷◌, ◌++◌, ◌-◌
+from RattleGenerated.Prelude use ◌⊎◌, ⊤
+from native.List use set, replicate
+from native.List use get_or
+from Rattle.tlsweb.specs.Upstream use Up, Hup, Ph
+from Rattle.tlsweb.specs.Closing use Shut, has_fd
+from Rattle.tlsweb.specs.Conn use Chains, Keys, Phase, Site, Src, Stage, fresh, h2s, php, reading, writing
+from Rattle.tlsweb.specs.Requests use Fd, Seg, Stopped, phase_of, sent
+from Rattle.tlsweb.specs.Startup use Boot, Booted, Bound, CFailed, CLoading, Certs, Configuring, Loaded, Opted, Prompt, Reused, Slurped, Slurping, Sock, addr, chain_path, key_path, tk_path
+
+-- ---- Many connections in one thread (epoll) ----
+
+-- accept4 with SOCK_NONBLOCK and the peer's address: a read with nothing waiting gives EAGAIN, a write
+-- that would wait fails.
+abbrev pub AcceptCall : ℕ → List Exchange → List Exchange → Type 0
+AcceptCall s prev now = Appends (syscall "accept4" [ s,1,2048 ] [ [ 128,0,0,0 ] ]) prev now
+
+-- The client's address (a sockaddr_in, 16 bytes): what accept4 wrote, over a buffer of 128 zeros.
+abbrev pub peer_of : List ℕ → List ℕ
+peer_of ws = take 16 (ws ++ drop (length ws) (replicate 128 0))
+
+-- Then our own address on it (getsockname, whatever it answers; PHP-PLAN.md D11).
+abbrev pub Accepted : ℕ → ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Accepted s fd who prev now = (mid : List Exchange)
+  × (it : AcceptCall s prev mid) × (it.call.result ≡ pos fd) × (who ≡ peer_of (get_or it.call.received 0 [])) × (3 ≤ fd) × (fd ≢ s)
+  × Appends (syscall "getsockname" [ fd,1 ] [ [ 128,0,0,0 ] ]) mid now
+
+-- A slot of the connection table.
+pub data Live : Type 0 where
+  free : Live
+  live : Fd → Phase → List ℕ → Live
+
+-- No live connection holds this descriptor.
+abbrev pub Unheld : ℕ → List Live → Type 0
+Unheld fd w = (j : ℕ) (who : List ℕ) (ph : Phase) (ib : List ℕ) → ¬ (get_or w j free ≡ live (fd, who) ph ib)
+
+abbrev pub slot_of : ℕ → Fd → Stage → List ℕ → Live
+slot_of tag fd st ib = cond (eqb tag 0) free (live fd (reading st) ib)
+
+abbrev pub model : ℕ → Fd → Bool → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → C → Src → Bs → Up → Ph → List ℕ → List ℕ → Live
+model tag fd x rr rec t4 c s cs ss head pend g src bs up ph ib wb = cond (eqb tag 0) free (live fd (phase_of tag x rr rec t4 c s cs ss head pend g src bs up ph wb) ib)
+
+-- A property of every item of a list.
+unfoldable pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every P [] = ⊤
+Every P (x ∷ xs) = P x × Every P xs
+
+-- Shut the write side, then close; and partway.
+abbrev pub Ended : ℕ → List Exchange → List Exchange → Type 0
+Ended fd a now = (shut : List Exchange) × Appends (syscall "shutdown" [ fd,1 ] []) a shut × Appends (syscall "close" [ fd ] []) shut now
+
+abbrev pub Ending : ℕ → List Exchange → List Exchange → Type 0
+Ending fd a now = Appends (syscall "shutdown" [ fd,1 ] []) a now ⊎ Ended fd a now
+
+-- One connection's part in a pass of the loop: it moved on, or it ended where it stopped.
+abbrev pub Turn : Chains → Keys → Site → Live → List Exchange → Live → List Exchange → Type 0
+Turn chain d site free a l2 now = (l2 ≡ free) × (now ≡ a)
+Turn chain d site (live fd ph ib) a l2 now =
+  ((ph2 : Phase) × (ib2 : List ℕ) × Seg chain d site fd a ph ib now ph2 ib2 × (l2 ≡ live fd ph2 ib2))
+  ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ended fd.0 sent now × (l2 ≡ free))
+
+-- The same, at any call on the way.
+abbrev pub TurnPart : Chains → Keys → Site → Live → List Exchange → List Exchange → Type 0
+TurnPart chain d site free a now = now ≡ a
+TurnPart chain d site (live fd ph ib) a now =
+  Stopped chain d site fd a ph ib now ⊎ ((sent : List Exchange) × Shut chain d site fd a ph ib sent × Ending fd.0 sent now)
+
+abbrev pub slots : ℕ
+slots = 256
+
+abbrev pub empty : List Live
+empty = replicate slots free
+
+abbrev pub nobody : List (List ℕ)
+nobody = replicate slots []
+
+-- The requests of an HTTP/2 connection that are at PHP-FPM.
+abbrev pub links2 : Phase → List Hup
+links2 (reading (h2s c s cs ss g buf out p)) = p.0
+links2 (writing (h2s c s cs ss g buf out p) wb) = p.0
+links2 _ = []
+
+-- The same client: bytes 4 to 7 of a sockaddr_in are the IPv4 address.
+abbrev pub same_host : List ℕ → List ℕ → Bool
+same_host p q = eqb (get_or p 4 0) (get_or q 4 0) && eqb (get_or p 5 0) (get_or q 5 0) && eqb (get_or p 6 0) (get_or q 6 0)
+    && eqb (get_or p 7 0) (get_or q 7 0)
+
+-- How many live connections are the client's (ACCESS-PLAN.md C1): a slot counts 1 or 0.
+abbrev pub ours : List ℕ → Live → List ℕ → ℕ
+ours who free q = 0
+ours who (live _ _ _) q = cond (same_host who q) 1 0
+
+abbrev pub crowd : List ℕ → List Live → List (List ℕ) → ℕ
+crowd who [] p = 0
+crowd who (l ∷ w) p = ours who l (get_or p 0 []) + crowd who w (drop 1 p)
+
+-- An idle connection (ACCESS-PLAN.md C2): its handshake is over, nothing of a request has come (n bytes) or is being
+-- answered, and over HTTP/2 no stream, reply or request to PHP is left (m of them).
+abbrev pub resting : ℕ → ℕ → Bool → ℕ → ℕ → Bool
+resting t dec parked n m = eqb n 0 && ((eqb t 3 && eqb dec 0 && not parked) || (eqb t 4 && eqb m 0))
+
+-- Slots as (idle, since when). Slot i is idle, and none has been for longer; or none is idle.
+abbrev pub Oldest : List (Bool × ℕ) → ℕ → Type 0
+Oldest l i = ((get_or l i (false, 0)).0 ≡ true) × ((j : ℕ) → (get_or l j (false, 0)).0 ≡ true → (get_or l i (false, 0)).1 ≤ (get_or l j (false, 0)).1)
+
+abbrev pub Busy : List (Bool × ℕ) → Type 0
+Busy l = (j : ℕ) → (get_or l j (false, 0)).0 ≡ false
+
+-- Every slot but i is as it was.
+abbrev pub Others : {A : Type 0} → List A → List A → ℕ → Type 0
+Others new old i = (j : ℕ) → ¬ (j ≡ i) → get_elem? new j ≡ get_elem? old j
+
+-- By tag: a slot is free, or none is.
+abbrev pub Vacant : List ℕ → Type 0
+Vacant l = (i : ℕ) × (get_or l i 1 ≡ 0)
+
+abbrev pub Taken : List ℕ → Type 0
+Taken l = (j : ℕ) → ¬ (get_or l j 1 ≡ 0)
+
+-- One step of the loop. Each connection only makes the calls its own state machine allows. Beside the slots w, the address p
+-- of each slot's client: set when a connection joins, from what accept4 gave, and by nothing else (ACCESS-PLAN.md phase 1).
+pub data Step (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) : List Live → List (List ℕ) → List Exchange → List Live → List (List ℕ) → List Exchange → Type 0 where
+  -- Up to 64 events of 12 bytes, waiting at most a second, or not at all.
+  waited : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange) (t : ℕ) → (t ≡ 1000) ⊎ (t ≡ 0)
+    → Appends (syscall "epoll_wait" [ ep,64,t ] []) prev now → Step chain d site s ep w p prev w p now
+  clocked : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange)
+    → Appends (syscall "clock_gettime" [ 1 ] []) prev now → Step chain d site s ep w p prev w p now
+  tried : {p : List (List ℕ)} (w : List Live) (prev now : List Exchange)
+    → AcceptCall s prev now → Step chain d site s ep w p prev w p now
+  -- A new connection takes a free slot. Its descriptor is in no other, and its client has fewer than the limit.
+  joined : {p : List (List ℕ)} {who : List ℕ} (w : List Live) (i fd : ℕ) (prev mid now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ free → i < length w → (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Unheld fd w → fd ≢ ep → Accepted s fd who prev mid
+    → (it : Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now) → it.call.result ≡ pos 0
+    → Step chain d site s ep w p prev (set w i (live (fd, who) fresh [])) (set p i who) now
+  -- Or it is closed at once: no free slot, too many from its address, or epoll refused it.
+  ejected : {p : List (List ℕ)} {who : List ℕ} (w : List Live) (fd : ℕ) (prev mid added now : List Exchange)
+    → Unheld fd w → fd ≢ ep → Accepted s fd who prev mid
+    → ((mid ≡ added) ⊎ ((ev : List ℕ) × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid added))
+    → Appends (syscall "close" [ fd ] []) added now
+    → Step chain d site s ep w p prev w p now
+  moved : {p : List (List ℕ)} (w : List Live) (i : ℕ) (fd : Fd) (ph ph2 : Phase) (ib ib2 : List ℕ) (prev now : List Exchange)
+    → get_or w i free ≡ live fd ph ib
+    → Seg chain d site fd prev ph ib now ph2 ib2
+    → Step chain d site s ep w p prev (set w i (live fd ph2 ib2)) p now
+  -- epoll watches a connection for writing (EPOLLOUT) while a record waits, else for reading.
+  watched : {p : List (List ℕ)} (w : List Live) (fd : ℕ) (prev now : List Exchange) (ev : List ℕ)
+    → Appends (syscall "epoll_ctl_mod" [ ep,3,fd,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
+  -- epoll watches a slot's connection to PHP-FPM.
+  enrolled : {p : List (List ℕ)} {rec ck sk : List ℕ} {cs ss : ℕ} {out pend ib : List ℕ} {k : Bool} {up : Up} (w : List Live) (i : ℕ) (fd : Fd) (prev now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ live fd (reading (php rec ck sk cs ss out k pend up)) ib
+    → Appends (syscall "epoll_ctl_add" [ ep,1,up.0,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
+  -- And one of an HTTP/2 connection's.
+  enlisted : {p : List (List ℕ)} {ph : Phase} {ib : List ℕ} (w : List Live) (i : ℕ) (fd : Fd) (f : ℕ) (prev now : List Exchange) (ev : List ℕ)
+    → get_or w i free ≡ live fd ph ib → has_fd f (links2 ph) ≡ true
+    → Appends (syscall "epoll_ctl_add" [ ep,1,f,1 ] [ ev ]) prev now → Step chain d site s ep w p prev w p now
+  -- A connection ends where it may (Shut): shut the write side, then close. The address q beside a free slot means nothing.
+  dropped : {p : List (List ℕ)} (q : List ℕ) (w : List Live) (i : ℕ) (fd : Fd) (ph : Phase) (ib : List ℕ) (prev sent shut now : List Exchange)
+    → get_or w i free ≡ live fd ph ib
+    → Shut chain d site fd prev ph ib sent
+    → Appends (syscall "shutdown" [ fd.0,1 ] []) sent shut
+    → Appends (syscall "close" [ fd.0 ] []) shut now
+    → Step chain d site s ep w p prev (set w i free) (set p i q) now
+
+pub data Run (chain : Chains) (d : Keys) (site : Site) (s ep : ℕ) (w0 : List Live) (p0 : List (List ℕ)) (a : List Exchange) : List Live → List (List ℕ) → List Exchange → Type 0 where
+  origin : Run chain d site s ep w0 p0 a w0 p0 a
+  onward : {p p2 : List (List ℕ)} (w : List Live) (prev : List Exchange) (w2 : List Live) (now : List Exchange)
+    → Run chain d site s ep w0 p0 a w p prev → Step chain d site s ep w p prev w2 p2 now → Run chain d site s ep w0 p0 a w2 p2 now
+
+-- Inside a step of several calls.
+abbrev pub Partway : Chains → Keys → Site → ℕ → ℕ → List Live → List Exchange → List Exchange → Type 0
+Partway chain d site s ep w prev now =
+  (prev ≡ now)
+  ⊎ ((i : ℕ) × (fd : Fd) × (ph : Phase) × (ib : List ℕ) × (get_or w i free ≡ live fd ph ib) × Stopped chain d site fd prev ph ib now)
+  ⊎ ((i : ℕ) × (fd : Fd) × (ph : Phase) × (ib : List ℕ) × (sent : List Exchange) × (get_or w i free ≡ live fd ph ib)
+    × Shut chain d site fd prev ph ib sent × Appends (syscall "shutdown" [ fd.0,1 ] []) sent now)
+  ⊎ ((fd : ℕ) × (who : List ℕ) × (mid : List Exchange) × (ev : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd who prev mid
+    × Appends (syscall "epoll_ctl_add" [ ep,1,fd,1 ] [ ev ]) mid now)
+  ⊎ ((fd : ℕ) × (who : List ℕ) × Unheld fd w × (fd ≢ ep) × Accepted s fd who prev now)
+
+-- Some steps from (w, a), then partway through one more.
+abbrev pub Within : Chains → Keys → Site → ℕ → ℕ → List Live → List (List ℕ) → List Exchange → List Exchange → Type 0
+Within chain d site s ep w p a now = (w1 : List Live) × (p1 : List (List ℕ)) × (b : List Exchange) × Run chain d site s ep w p a w1 p1 b × Partway chain d site s ep w1 b now
+
+abbrev pub Listening : Chains → Keys → Site → ℕ → List Exchange → Type 0
+Listening chain d site s now = (b before : List Exchange) × Boot chain d site b × Bound s b before
+  × (it : Appends (syscall "listen" [ s,128 ] []) before now) × (it.call.result ≡ pos 0)
+
+abbrev pub Created : Chains → Keys → Site → ℕ → ℕ → List Exchange → Type 0
+Created chain d site s ep now = (prev : List Exchange) × Listening chain d site s prev
+  × (it : Appends (syscall "epoll_create1" [ 524288 ] []) prev now) × (it.call.result ≡ pos ep) × (3 ≤ ep) × (ep ≢ s)
+
+abbrev pub Polling : Chains → Keys → Site → ℕ → ℕ → List Exchange → Type 0
+Polling chain d site s ep now = (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev
+  × (it : Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now) × (it.call.result ≡ pos 0)
+
+-- What the server says when the default key and chain cannot be used.
+abbrev pub pair_msg : List ℕ
+pair_msg = [ 47,99,101,114,116,115,58,32,101,120,112,101,99,116,101,100,32,111,110,101,32,80,45,50,53,54,32,107,101,121,32,105,110,32,112,114,105,118,107,101,121,46,112,101,109,32,97,110,100,32,97,32,99,104,97,105,110,32,105,110,32,102,117,108,108,99,104,97,105,110,46,112,101,109,32,40,99,101,114,116,98,111,116,58,32,45,45,101,108,108,105,112,116,105,99,45,99,117,114,118,101,32,115,101,99,112,50,53,54,114,49,41,10 ]
+
+-- A predicate on every prefix ending at a modeled system call of the program.
+abbrev pub Legal : List Exchange → Type 0
+Legal now =
+  Slurping key_path [] now
+  ⊎ (((t1 : List Exchange) × (kb : List ℕ) × Slurped key_path [] t1 kb × Slurping chain_path t1 now)
+    ⊎ ((t2 : List Exchange) × Loaded t2 × (Slurping tk_path t2 now ⊎ Writes 2 pair_msg t2 now))
+    ⊎ ((chain : List (List ℕ)) × (d : List ℕ) × (t3 : List Exchange) × Certs chain d t3 × Configuring t3 now)
+    ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (site : Site) × (t4 : List Exchange) × Booted chain0 d0 site t4
+      × (CLoading chain0 d0 site.3 t4 now
+        ⊎ ((mid : List Exchange) × (msg : List ℕ) × CFailed chain0 d0 site.3 t4 mid msg × Writes 2 msg mid now))))
+  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (b : List Exchange) × Boot chain d site b
+    × (Appends (syscall "socket" [ 2,1,0 ] []) b now
+      ⊎ ((s : ℕ) × (prev : List Exchange) × Sock s b prev
+        × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+      ⊎ ((s : ℕ) × (prev : List Exchange) × Opted s b prev
+        × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+      ⊎ ((s : ℕ) × (prev : List Exchange) × Reused s b prev
+        × Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+      ⊎ ((s : ℕ) × (prev : List Exchange) × Prompt s b prev × Appends (syscall "bind" [ s,1,16 ] [ addr ]) prev now)
+      ⊎ ((s : ℕ) × (prev : List Exchange) × Bound s b prev × Appends (syscall "listen" [ s,128 ] []) prev now)))
+  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s : ℕ) × (prev : List Exchange) × Listening chain d site s prev
+    × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
+  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created chain d site s ep prev
+    × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
+  ⊎ ((chain : Chains) × (d : Keys) × (site : Site) × (s ep : ℕ) × (b0 : List Exchange) × Polling chain d site s ep b0
+    × (w : List Live) × (p : List (List ℕ)) × (prev : List Exchange) × Run chain d site s ep empty nobody b0 w p prev × Partway chain d site s ep w prev now)

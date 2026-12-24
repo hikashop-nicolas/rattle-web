@@ -107,7 +107,7 @@ Its comment in the source: M-087: what the server sent on a connection, with the
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `stage-order` fail, a step of its proof (`in-order` uses `stage-order`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `stage-order` fail, a step of its proof (`in-order` uses `stage-order`). In [tlsweb/specs/Replies.antt](../tlsweb/specs/Replies.antt), this line
 
   ```text
   Fits site who rec ts (take n (cut [] i).0) ys
@@ -140,7 +140,7 @@ Its comment in the source: RFC 9113 over the records (H6): on a connection where
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `h2-stage-order` fail, a step of its proof (`h2-in-order` uses `h2-stage-order`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `h2-stage-order` fail, a step of its proof (`h2-in-order` uses `h2-stage-order`). In [tlsweb/specs/Replies.antt](../tlsweb/specs/Replies.antt), this line
 
   ```text
   (o ++ rest ≡ (h2run (h2first site rec) [] xs).0))
@@ -379,7 +379,7 @@ Its comment in the source: no-lookup: what every lookup, every file read and eve
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `redir-first` fail, a step of its proof (`no-lookup` uses `redir-first`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `redir-first` fail, a step of its proof (`no-lookup` uses `redir-first`). In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   Mine site who rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (early site who b ≡ None)
@@ -404,7 +404,7 @@ Its comment in the source: The only reply such a request may get, whatever else 
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes this very theorem fail. In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes this very theorem fail. In [tlsweb/specs/Replies.antt](../tlsweb/specs/Replies.antt), this line
 
   ```text
   × (site_req (cview site rec) h ≡ Some r) × (for_php site (cview site rec) h ≡ false)
@@ -427,7 +427,7 @@ pub shut-out-h2 : {site : Site} {who : List ℕ} {g : C} {prev now : List Exchan
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes this very theorem fail. In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes this very theorem fail. In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   (qown t w.0 (early_resp t w.2 m.0 m.1 (worn2 site w)) no_src)
@@ -482,7 +482,7 @@ pub redir-first : (site : Site) {who : List ℕ} (rec head : List ℕ) (b b2 : B
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes this very theorem fail. In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes this very theorem fail. In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   Mine site who rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head ≡ Some b) × (mine site.4.0 (Some b) ≡ true) × (early site who b ≡ None)
@@ -618,7 +618,7 @@ pub unzips-file1 : (z : ℕ × Bool) (hs : List Hd) (site : Site) (r : Req) (inf
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `chunked` fail, a step of its proof (`unzips-file1` uses `chunked`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `chunked` fail, a step of its proof (`unzips-file1` uses `chunked`). In [tlsweb/specs/Conn.antt](../tlsweb/specs/Conn.antt), this line
 
   ```text
   (HP.chunk w ++ cond (is_end src n) HP.last_chunk [])
@@ -643,7 +643,7 @@ Its comment in the source: Once END_STREAM went out for a compressed file, the D
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `next` fail, a step of its proof (`unzips-file2` uses `sending` uses `one-more` uses `next`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `next` fail, a step of its proof (`unzips-file2` uses `sending` uses `one-more` uses `next`). In [tlsweb/specs/Conn.antt](../tlsweb/specs/Conn.antt), this line
 
   ```text
   is_end src n = eqb (src.1 + n) src.3
@@ -703,7 +703,7 @@ Its comment in the source: Over HTTP/2, on any connection: once END_STREAM went 
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `reply-exact2` fail, a step of its proof (`unzips-php2` uses `reply-exact2`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `reply-exact2` fail, a step of its proof (`unzips-php2` uses `reply-exact2`). In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   (s, (f, true, u), drop n w, false, y)
@@ -758,7 +758,7 @@ Its comment in the source: reply-exact, no-truncated-reply: the DATA bytes a str
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes this very theorem fail. In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes this very theorem fail. In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   (s, (f, true, u), drop n w, false, y)
@@ -842,7 +842,7 @@ Its comment in the source: stdin-exact, no-truncated-body: of the n bytes of con
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `way` fail, a step of its proof (`stdin-exact2` uses `way`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `way` fail, a step of its proof (`stdin-exact2` uses `way`). In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   P.content up.2 (consume g t s k).0), w, false, y)
@@ -906,7 +906,7 @@ Its comment in the source: script-checked: what a request sends to PHP describes
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `probe-regular` fail, a step of its proof (`script-checked` uses `probe-regular`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `probe-regular` fail, a step of its proof (`script-checked` uses `probe-regular`). In [tlsweb/specs/Conn.antt](../tlsweb/specs/Conn.antt), this line
 
   ```text
   × FClose f m2 now × (inf ≡ stat_of st.call))
@@ -1168,7 +1168,7 @@ Its comment in the source: T-044, T-045, T-120, T-211: when close_notify ends an
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `act-shuts` fail, a step of its proof (`h2-goaway-then-notify` uses `run-shuts` uses `act-shuts`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `act-shuts` fail, a step of its proof (`h2-goaway-then-notify` uses `run-shuts` uses `act-shuts`). In [tlsweb/specs/Requests.antt](../tlsweb/specs/Requests.antt), this line
 
   ```text
   act g buf idled = ((idle2 g).0, (idle2 g).1, buf)
@@ -1199,7 +1199,7 @@ pub fair : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {w : List Live} {
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `step-fair` fail, a step of its proof (`fair` uses `fair-run` uses `step-fair`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `step-fair` fail, a step of its proof (`fair` uses `fair-run` uses `step-fair`). In [tlsweb/specs/Table.antt](../tlsweb/specs/Table.antt), this line
 
   ```text
   (site.4.3 ≡ 0) ⊎ (crowd who w p < site.4.3) → Unheld
@@ -1223,7 +1223,7 @@ pub peer-kernel : {ch : Chains} {d : Keys} {site : Site} {s ep : ℕ} {b0 : List
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `known-step` fail, a step of its proof (`peer-kernel` uses `known-step`). In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes `known-step` fail, a step of its proof (`peer-kernel` uses `known-step`). In [tlsweb/specs/Table.antt](../tlsweb/specs/Table.antt), this line
 
   ```text
   (set w i (live (fd, who) fresh [])) (set p i who) now
@@ -1245,7 +1245,7 @@ pub oldest-returns {𝓁} : needs.oldest-returns-goal {𝓁}
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes this very theorem fail. In [tlsweb/specs/Lib.antt](../tlsweb/specs/Lib.antt), this line
+  It makes this very theorem fail. In [tlsweb/specs/Table.antt](../tlsweb/specs/Table.antt), this line
 
   ```text
   .0 ≡ true → (get_or l i (false, 0)).1 ≤ (get_or l j (false, 0)).1)

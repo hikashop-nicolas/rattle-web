@@ -90,7 +90,12 @@ targets=("|          http/src/lib.rt       ./dev.sh"
          "hpackspec| h2/specs/Hpack.antt   ./h2dev.sh"
          "framespec| h2/specs/Lib.antt     ./h2dev.sh"
          "tlsspec|   tls/specs/Lib.antt    ./tlsdev.sh"
-         "model|     tlsweb/specs/Lib.antt ./tlswebdev.sh"
+         "connspec|   tlsweb/specs/Conn.antt ./tlswebdev.sh"
+         "reqspec|    tlsweb/specs/Requests.antt ./tlswebdev.sh"
+         "closespec|  tlsweb/specs/Closing.antt ./tlswebdev.sh"
+         "startspec|  tlsweb/specs/Startup.antt ./tlswebdev.sh"
+         "tablespec|  tlsweb/specs/Table.antt ./tlswebdev.sh"
+         "replyspec|  tlsweb/specs/Replies.antt ./tlswebdev.sh"
          "planspec|  tlsweb/specs/Plan.antt ./tlswebdev.sh"
          "stagespec| tlsweb/specs/Php.antt ./tlswebdev.sh")
 

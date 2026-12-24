@@ -93,7 +93,7 @@ Together those bytes must match the replies to a prefix of the requests received
 
 | What else can you check? | Evidence |
 | --- | --- |
-| Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Lib.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
+| Which system calls may the HTTPS server make? | [Legal traces](tlsweb/specs/Table.antt) · [Executable guarantee](tlsweb/proofs/Guarantee.antt) |
 | Can a PHP reply that was cut short look complete? | [Reply and upload proofs](tlsweb/proofs/Streams.antt) |
 | Where does one request body end and the next request begin? | [Framing rules and proofs](BODIES-PLAN.md#status) |
 | Does a compressed file unpack to exactly the file? | [Compression proofs](tlsweb/proofs/Zipped.antt) |

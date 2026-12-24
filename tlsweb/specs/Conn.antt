@@ -1,0 +1,375 @@
+-- One connection: the client's records, its states, a site's files and HTTP/2 over the records.
+-- in-order (proofs/Order.antt) and the lookups of a site's files rest on these definitions.
+-- They are read, not proved: compare them with RFC 8446 5.1 and Linux's openat2, fstat and pread.
+use Rattle.http.specs.Prep as HP
+from Rattle.http.specs use stop, cont
+from Rattle.http.specs use Bs
+from RattleGenerated.Prelude use List, ℕ, not, pos, eqb
+from Rattle.http.specs.Php use Pb, plain, php_flags
+from Rattle.http.specs.Site use tpath, site_head, site_resp, stat_info, Info, sinf, Loc, Ht, hroute, ht_names, site_ix, sview
+from Prim.Native.Nat use ◌%◌
+from Rattle.http.specs use Resp
+from Rattle.tls.specs use sni_rec
+from Rattle.h2.specs.Serve use C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume
+from Rattle.h2.specs.Serve use Wq, next_want
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange
+from RattleGenerated.Prelude use ◌≢◌
+from RattleGenerated.Prelude use true, false, length, ltb, leb, take, drop, cond, ◌||◌, ◌≤◌, ◌≡◌, ◌<◌, ◌+◌, ◌*◌
+from RattleGenerated.Prelude use ◌&&◌, Bool, [], ◌∷◌, ◌++◌, Option, Some, None, min, ◌-◌
+from RattleGenerated.Prelude use ◌⊎◌
+from RattleIntegers.Integer use negsuc, ℤ
+from native.List use replicate
+from native.List use get_or
+from Rattle.tlsweb.specs.Upstream use Up, Ph
+from Rattle.http.specs.Plan use block
+from Rattle.http.specs.Extra use Hd
+from Rattle.http.specs.Zip use zip_head
+from Rattle.gzip.specs use Opens, crc_run, head as gz_head, tail as gz_tail
+
+-- ---- The records the client sends (RFC 8446 5.1) ----
+
+-- The client's bytes not yet used: inbox. Its first record, once whole: rec_of; what follows: rest_of.
+abbrev pub rlen : List ℕ → ℕ
+rlen ib = get_or ib 3 0 * 256 + get_or ib 4 0
+
+abbrev pub ready : List ℕ → Bool
+ready ib = leb 5 (length ib) && leb (5 + rlen ib) (length ib)
+
+-- HTTP/2 (RFC 9113 5.2.2, T-038): whether the bytes opened but not used yet hold something whole for
+-- the serve layer: the preface while the phase is 0, else a frame header and its payload, or a header
+-- over the frame size (which the serve layer refuses at once).
+abbrev pub flen : List ℕ → ℕ
+flen b = get_or b 0 0 * 65536 + get_or b 1 0 * 256 + get_or b 2 0
+
+abbrev pub whole : ℕ → List ℕ → Bool
+whole ph b = cond (eqb ph 0) (leb 24 (length b))
+    (leb 9 (length b) && (ltb 16384 (flen b) || leb (9 + flen b) (length b)))
+
+-- A record body is at most 2^14 + 256 bytes (5.2).
+abbrev pub fits : List ℕ → Bool
+fits ib = ltb (length ib) 5 || leb (rlen ib) 16640
+
+abbrev pub rec_of : List ℕ → List ℕ
+rec_of ib = take (5 + rlen ib) ib
+
+abbrev pub rest_of : List ℕ → List ℕ
+rest_of ib = drop (5 + rlen ib) ib
+
+-- The request head is complete, or at the http crate's size cap.
+abbrev pub full : List ℕ → Bool
+full head = stop head || leb 24576 (length head)
+
+-- The head after feeding it the bytes of one record, stopping once it is full.
+unfoldable pub absorb : List ℕ → List ℕ → List ℕ
+absorb h [] = h
+absorb h (x ∷ xs) = cond (full h) h (absorb (h ++ (x ∷ [])) xs)
+
+-- The bytes absorb did not take: they start the next request (pipelining, RFC 9112 9.3.2).
+unfoldable pub left : List ℕ → List ℕ → List ℕ
+left h [] = []
+left h (x ∷ xs) = cond (full h) (x ∷ xs) (left (h ++ (x ∷ [])) xs)
+
+-- Record numbers stay below this on each side of a connection (5.3).
+abbrev pub seq_cap : ℕ
+seq_cap = 1048576
+
+-- Feeding pend ends the head of a request that waits for 100 (Continue) (RFC 9110 10.1.1):
+-- the head was not waiting before, is now, and is not full.
+abbrev pub due : List ℕ → List ℕ → Bool
+due head pend = not (full (absorb head pend)) && not (cont head) && cont (absorb head pend)
+
+-- ---- One connection as a state machine ----
+
+-- The site of static files (STATIC-PLAN.md): the default site's root folder descriptor (0: none, the
+-- built-in page), index file's name and locations (MAPPINGS-PLAN.md M5), then the host sites
+-- (HOSTS-PLAN.md H5), then every site's PHP options (block 0 the default site's), server_port and
+-- every site's root folder as a path (PHP-PLAN.md D1, D11, D30), and how many connections one client
+-- address may have, 0 for no limit (ACCESS-PLAN.md C1).
+abbrev pub Site : Type 0
+Site = ℕ × List ℕ × List Loc × List Ht × (List Pb × ℕ × List (List ℕ) × ℕ)
+
+-- The names the host sites answer for, which the 421 check takes (H3).
+abbrev pub snames : Site → List (List ℕ)
+snames site = ht_names site.3
+
+-- The hosts a connection may ask for, by the server_name of its ClientHello record rec (HOSTS-PLAN.md H12).
+abbrev pub cview : Site → List ℕ → List (List ℕ)
+cview site rec = sview site.3 (sni_rec rec)
+
+-- The certificate chains, entry 0 the default site's, entry i + 1 host site i's (H14).
+abbrev pub Chains : Type 0
+Chains = List (List (List ℕ))
+
+-- The secrets, one entry for each chain: the P-256 key, then the current and the previous ticket
+-- secrets, 32 bytes each (the ticket secrets are the same in every entry, H13).
+abbrev pub Keys : Type 0
+Keys = List (List ℕ)
+
+-- The entry of the chains and of the secrets a first record rec gets (H11): its server_name's site,
+-- the default entry when that one is missing; None without a default entry.
+abbrev pub cix0 : Site → List ℕ → ℕ
+cix0 site rec = elim (sni_rec rec) [ None ↦ 0 | Some n ↦ site_ix site.3 n ]
+
+abbrev pub cix : Chains → Keys → Site → List ℕ → Option ℕ
+cix chain d site rec = cond (ltb (cix0 site rec) (length chain) && ltb (cix0 site rec) (length d)) (Some (cix0 site rec))
+    (cond (ltb 0 (length chain) && ltb 0 (length d)) (Some 0) None)
+
+-- Where a request for path q with host name h goes (M2, HOSTS-PLAN.md H2): the folder's descriptor, what to open beneath it, and whether q
+-- is a location's prefix itself (a folder: 301, nothing opened).
+abbrev pub sway : Site → List ℕ → List ℕ → ℕ × Option (List ℕ × List ℕ × Bool) × Bool
+sway site h q = hroute site.0 site.1 site.2 site.3 h q
+
+-- What HTTP/2 sends without the lookups for PHP: on a site with PHP, or with several index names, only a 404
+-- (a refused path; every other request goes where its lookups say, Pm).
+abbrev pub h2_php : Site → List ℕ → Bool
+h2_php site h = ltb (site_ix site.3 h) (length site.4.0) && not (plain (block site.4.0 (site_ix site.3 h)))
+
+abbrev pub hway : Site → List ℕ → List ℕ → ℕ × Option (List ℕ × List ℕ × Bool) × Bool
+hway site h q = cond (h2_php site h) (site.0, None, false) (sway site h q)
+
+-- A request the site answers (http's site_req): its path, HEAD, whether the connection stays open, its
+-- fields, its host name.
+abbrev pub Req : Type 0
+Req = List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ
+
+-- Where the rest of a file reply comes from: the request's path, the offset of the next piece,
+-- the bytes still to send, the size and modification time the head promised, and the request's host name; then, for one that goes out
+-- compressed (COMPRESSION-PLAN.md Z12), the level and the CRC register after the bytes sent so far. Level 0: as it is.
+abbrev pub Src : Type 0
+Src = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ × (ℕ × ℕ)
+
+abbrev pub no_src : Src
+no_src = ([], 0, 0, 0, 0, 0, [], (0, 0))
+
+-- ---- A site's files (STATIC-PLAN.md D4, D5) ----
+
+-- openat2's struct open_how: O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, mode 0,
+-- RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH.
+abbrev pub how : List ℕ
+how = [ 0,9,10,0,0,0,0,0, 0,0,0,0,0,0,0,0, 14,0,0,0,0,0,0,0 ]
+
+abbrev pub FOpen : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+FOpen root p prev now = Appends (syscall "openat2" [ root,1,24 ] [ p, how ]) prev now
+
+-- The descriptor a call gave, if any.
+abbrev pub fd_of : ℤ → Option ℕ
+fd_of (pos n) = cond (leb n 2147483647) (Some n) None
+fd_of (negsuc n) = None
+
+-- What openat2's error answers (D6): 404 for ENOENT, ENOTDIR and ENAMETOOLONG (4, missing: the only kind
+-- PHP's front controller takes, PHP-PLAN.md D8) and for EXDEV, ELOOP (6); 403 for EPERM, EACCES; else 500.
+abbrev pub err_kind : ℤ → ℕ
+err_kind (pos n) = 5
+err_kind (negsuc n) = cond (eqb n 1 || eqb n 19 || eqb n 35) 4
+    (cond (eqb n 17 || eqb n 39) 6 (cond (eqb n 0 || eqb n 12) 3 5))
+
+-- A buffer of n zero bytes after a call filled it.
+abbrev pub filled : ℕ → Exchange → List ℕ
+filled n c = get_or c.received 0 [] ++ drop (length (get_or c.received 0 [])) (replicate n 0)
+
+abbrev pub FStat : ℕ → List Exchange → List Exchange → Type 0
+FStat f prev now = Appends (syscall "fstat" [ f ] []) prev now
+
+abbrev pub FClose : ℕ → List Exchange → List Exchange → Type 0
+FClose f prev now = Appends (syscall "close" [ f ] []) prev now
+
+-- The descriptors fs closed one by one; rest: those still open.
+pub data Hung (fs : List ℕ) (a : List Exchange) : List ℕ → List Exchange → Type 0 where
+  hall : Hung fs a fs a
+  hone : (rest : List ℕ) (f : ℕ) (prev now : List Exchange) → Hung fs a (f ∷ rest) prev → FClose f prev now → Hung fs a rest now
+
+abbrev pub Hanging : List ℕ → List Exchange → List Exchange → Type 0
+Hanging fs a now = (rest : List ℕ) × Hung fs a rest now
+
+abbrev pub is_zero : ℤ → Bool
+is_zero (pos n) = eqb n 0
+is_zero (negsuc n) = false
+
+-- What fstat said, or 500.
+abbrev pub stat_of : Exchange → Info
+stat_of c = cond (is_zero c.result) (stat_info (filled 144 c)) (5, 0, 0, 0)
+
+-- The lookup of a file reply: nothing for a refused path (404); else openat2 beneath the root and, when
+-- it gave a descriptor, fstat, then close.
+abbrev pub Probe : ℕ → Option (List ℕ × List ℕ × Bool) → List Exchange → List Exchange → Info → Type 0
+Probe root None prev now inf = (now ≡ prev) × (inf ≡ (4, 0, 0, 0))
+Probe root (Some x) prev now inf =
+    ((o : FOpen root x.0 prev now) × (fd_of o.call.result ≡ None) × (inf ≡ (err_kind o.call.result, 0, 0, 0)))
+  ⊎ ((f : ℕ) × (m1 m2 : List Exchange) × (o : FOpen root x.0 prev m1) × (fd_of o.call.result ≡ Some f)
+      × (st : FStat f m1 m2) × FClose f m2 now × (inf ≡ stat_of st.call))
+
+-- The same file as the head promised: a regular file of the same size and modification time.
+abbrev pub same_b : Src → ℤ → List ℕ → Bool
+same_b src res b = is_zero res && eqb (stat_info b).0 0 && eqb (stat_info b).1 src.3
+    && eqb (stat_info b).2 src.4 && eqb (stat_info b).3 src.5
+
+abbrev pub same : Src → Exchange → Bool
+same src c = same_b src c.result (filled 144 c)
+
+-- The bytes a pread64 into 2^14 zero bytes gave, at most what is left; none if it gave none.
+abbrev pub cnt : ℤ → ℕ
+cnt (pos n) = n
+cnt (negsuc n) = 0
+
+abbrev pub piece_b : Src → ℤ → List ℕ → Option (List ℕ)
+piece_b src res b = cond (ltb 0 (cnt res)) (Some (take (min (min (cnt res) src.2) 16384) b)) None
+
+abbrev pub piece_of : Src → Exchange → Option (List ℕ)
+piece_of src c = piece_b src c.result (filled 16384 c)
+
+abbrev pub FRead : ℕ → Src → List Exchange → List Exchange → Type 0
+FRead f src prev now = Appends (syscall "pread64" [ f,16384,src.1 ] []) prev now
+
+-- The next piece of a file (D5): openat2 again, fstat, the same file, pread64 at its offset, close.
+-- An offset past 2^63 is refused at once.
+abbrev pub Piece : Site → Src → List Exchange → List Exchange → Option (List ℕ) → Type 0
+Piece site src prev now got =
+    ((now ≡ prev) × (ltb 9223372036854775807 src.1 ≡ true) × (got ≡ None))
+  ⊎ ((o : FOpen (sway site src.6 src.0).0 (tpath (sway site src.6 src.0).1) prev now) × (fd_of o.call.result ≡ None) × (got ≡ None))
+  ⊎ ((f : ℕ) × (m1 m2 m3 : List Exchange) × (o : FOpen (sway site src.6 src.0).0 (tpath (sway site src.6 src.0).1) prev m1) × (fd_of o.call.result ≡ Some f)
+      × (st : FStat f m1 m2)
+      × (((m3 ≡ m2) × (same src st.call ≡ false) × (got ≡ None))
+        ⊎ ((same src st.call ≡ true) × (rd : FRead f src m2 m3) × (got ≡ piece_of src rd.call)))
+      × FClose f m3 now)
+
+-- Inside those, before the close: the file is open.
+abbrev pub ProbePart : ℕ → Option (List ℕ × List ℕ × Bool) → List Exchange → List Exchange → Type 0
+ProbePart root None prev now = (true ≡ false)
+ProbePart root (Some x) prev now = (f : ℕ) × (m1 : List Exchange) × (o : FOpen root x.0 prev m1) × (fd_of o.call.result ≡ Some f)
+    × ((now ≡ m1) ⊎ FStat f m1 now)
+
+-- What a call inside a lookup or a piece leaves: partway, or done.
+abbrev pub Probing : ℕ → Option (List ℕ × List ℕ × Bool) → List Exchange → List Exchange → Type 0
+Probing root tg prev now = ProbePart root tg prev now ⊎ ((inf : Info) × Probe root tg prev now inf)
+
+abbrev pub PiecePart : Site → Src → List Exchange → List Exchange → Type 0
+PiecePart site src prev now = (f : ℕ) × (m1 : List Exchange) × (o : FOpen (sway site src.6 src.0).0 (tpath (sway site src.6 src.0).1) prev m1) × (fd_of o.call.result ≡ Some f)
+    × ((now ≡ m1) ⊎ FStat f m1 now ⊎ ((m2 : List Exchange) × (st : FStat f m1 m2) × (same src st.call ≡ true) × FRead f src m2 now))
+
+abbrev pub Piecing : Site → Src → List Exchange → List Exchange → Type 0
+Piecing site src prev now = PiecePart site src prev now ⊎ ((got : Option (List ℕ)) × Piece site src prev now got)
+
+-- The reply of a site to request r at clock reading t, after the lookup found inf: (head, first, count, keep).
+abbrev pub tsl : Option (List ℕ × List ℕ × Bool) → Bool
+tsl None = false
+tsl (Some x) = x.2
+
+abbrev pub tname : Option (List ℕ × List ℕ × Bool) → List ℕ
+tname None = []
+tname (Some x) = x.1
+
+abbrev pub fhead : Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × Bool
+fhead site t r inf = site_head t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
+
+abbrev pub fsrc : Site → Req → Info → ℕ → Src
+fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1, inf.2, inf.3, r.4, (0, 0))
+
+-- ---- A piece on its way out (COMPRESSION-PLAN.md Z7, Z12) ----
+
+-- Whether a piece of n bytes ends the file.
+abbrev pub is_end : Src → ℕ → Bool
+is_end src n = eqb (src.1 + n) src.3
+
+-- w is what goes out for the bytes b read at src: b, or gzip's head before the first piece, some bytes that unpack to b wherever
+-- they stand in a stream (Opens), and after the last piece the end of the stream, the CRC and the length of all that was read.
+abbrev pub Wire : Src → List ℕ → List ℕ → Type 0
+Wire src b w = ((src.7.0 ≡ 0) × (w ≡ b))
+  ⊎ ((src.7.0 ≢ 0) × (y : List ℕ) × Opens b y × (length y ≤ length b + 10)
+      × (w ≡ cond (eqb src.1 0) gz_head [] ++ (y ++ cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) [])))
+
+-- The level and the register after b.
+abbrev pub znext : Src → List ℕ → ℕ × ℕ
+znext src b = cond (eqb src.7.0 0) src.7 (src.7.0, crc_run src.7.1 b)
+
+-- What is left of a source after the piece b.
+abbrev pub fnext : Src → List ℕ → Src
+fnext src b = (src.0, src.1 + length b, src.2 - length b, src.3, src.4, src.5, src.6, znext src b)
+
+-- HTTP/1.1 sends a compressed file in chunks, one for each piece.
+abbrev pub lined : Src → ℕ → List ℕ → List ℕ
+lined src n w = cond (eqb src.7.0 0) w (HP.chunk w ++ cond (is_end src n) HP.last_chunk [])
+
+-- What HTTP/2 is given for a piece got: how many bytes were read, what goes out, and what to keep.
+abbrev pub Handed : Src → Option (List ℕ) → Option (ℕ × List ℕ × (ℕ × ℕ)) → Type 0
+Handed src None h = (h ≡ None)
+Handed src (Some b) h = (w : List ℕ) × Wire src b w × (h ≡ Some (length b, w, znext src b))
+
+-- The same for a site with header lines or compress: hs the lines that the reply carries (ACCESS-PLAN.md H2, H3), z the level and
+-- whether the client speaks HTTP/1.1.
+abbrev pub whead : ℕ × Bool → List Hd → Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × Bool × (ℕ × ℕ)
+whead z hs site t r inf = zip_head z hs t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
+
+abbrev pub wsrc : ℕ × Bool → List Hd → Site → Req → Info → ℕ → Src
+wsrc z hs site r inf t = (r.0, (whead z hs site t r inf).1, (whead z hs site t r inf).2, inf.1, inf.2, inf.3, r.4, (whead z hs site t r inf).4)
+
+-- HTTP/2 (D7): the reply to the waiting request w (stream, path, HEAD, fields) at clock reading t, as a
+-- Resp with the first position and count of the file to send, and the source of its pieces.
+abbrev pub hresp : Site → ℕ → Wq → Info → Resp × ℕ × ℕ
+hresp site t w inf = site_resp t w.2 w.3 w.1 (tsl (hway site w.4 w.1).1) (tname (hway site w.4 w.1).1) (sinf (hway site w.4 w.1).2 inf)
+
+abbrev pub hsrc : Site → ℕ → Wq → Info → Src
+hsrc site t w inf = (w.1, (hresp site t w inf).1, (hresp site t w inf).2, inf.1, inf.2, inf.3, w.4, (0, 0))
+
+-- What the server holds between steps. rr: its 64 random bytes; rec: the ClientHello record;
+-- t4: the transcript; c, s: the client's and server's application traffic secrets.
+-- From the ServerHello on, rr also holds what the tls crate keeps for the client Finished.
+pub data Stage : Type 0 where
+  hello : List ℕ → Stage
+  flight : List ℕ → List ℕ → List ℕ → Stage
+  fin : List ℕ → List ℕ → List ℕ → Bool → Stage
+  -- The keys, the next record number from the client and to it, the head so far, and
+  -- the opened bytes not yet fed to it.
+  -- First the ClientHello record, whose server_name the replies check (H12).
+  req : List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → List ℕ → Stage
+  -- The same, with what is left of the response, whether the connection stays open, and where the rest
+  -- of a file comes from.
+  rep : List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → Src → Stage
+  -- The test sink (BODIES-PLAN.md D16): the ClientHello record, the keys and record numbers, the decoder's state, and the
+  -- opened bytes it has not used yet.
+  sink : List ℕ → List ℕ → List ℕ → ℕ → ℕ → Bs → List ℕ → Stage
+  -- A request at PHP-FPM (PHP-PLAN.md D13): as rep, with the bytes that wait to go out, then the connection to FPM.
+  php : List ℕ → List ℕ → List ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → Up → Stage
+  bye : Stage
+  -- HTTP/2 (ALPN h2, RFC 9113 3.2): the keys and record numbers, the serve layer's state (h2 crate),
+  -- the opened bytes it has not used yet, and the bytes it gave that are not sent yet.
+  -- Last, its requests at PHP-FPM and those that wait for a place there (PHP-PLAN.md P5).
+  h2s : List ℕ → List ℕ → ℕ → ℕ → C → List ℕ → List ℕ → Ph → Stage
+  -- The end of an HTTP/2 connection (close_notify), with its connections to PHP-FPM still open.
+  h2bye : List ℕ → Stage
+
+-- Before the first call, waiting for a record, or with bytes left to write.
+pub data Phase : Type 0 where
+  fresh : Phase
+  reading : Stage → Phase
+  writing : Stage → List ℕ → Phase
+
+-- ---- HTTP/2 over the records (RFC 9113, plan H6) ----
+
+-- One serve step on the opened bytes buf at clock reading t, then the SETTINGS timeout check (6.5.3)
+-- at the same reading: (bytes used, bytes to send, next state). The h2 crate proves what they are.
+abbrev pub fed2 : C → ℕ → List ℕ → ℕ × List ℕ × C
+fed2 g t buf = ((sb (sstep g t buf)).0, (sb (sstep g t buf)).1 ++ (rb (sexpire (sb (sstep g t buf)).2 t)).0,
+    (rb (sexpire (sb (sstep g t buf)).2 t)).1)
+
+-- The idle deadline: GOAWAY NO_ERROR past the preface (6.8), then the connection is closed.
+abbrev pub idle2 : C → List ℕ × C
+idle2 g = rb (sidle g)
+
+-- The serve layer's first state: with a site, its requests wait for our lookups (STATIC-PLAN.md D7).
+abbrev pub h2first : Site → List ℕ → C
+h2first site rec = cond (eqb site.0 0) cstart (cstart_site (cview site rec) (php_flags site.4.0))
+
+-- D7: the reply on stream s that the serve layer sends for a site, r with src.2 bytes of the file to follow.
+abbrev pub filed2 : C → ℕ → Resp → Src → List ℕ × C
+filed2 g s r src = rb (fanswer (next_want g).1 s r src)
+
+-- BODIES-PLAN.md D14: the streaming handler of stream s takes up to k of its bytes at clock reading t;
+-- what the serve layer gives for it (window updates, its reply once the body is over).
+abbrev pub took2 : C → ℕ → ℕ → ℕ → List ℕ × C
+took2 g t s k = rb (consume g t s k).1
+
+-- A piece read for stream s (D5): its DATA, or RST_STREAM when it could not be read.
+abbrev pub piece2 : C → ℕ → Option (ℕ × List ℕ × (ℕ × ℕ)) → List ℕ × C
+piece2 g s None = rb (freset g s)
+piece2 g s (Some h) = rb (give g s h.0 h.1 h.2)
