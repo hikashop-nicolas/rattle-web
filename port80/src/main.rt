@@ -6,7 +6,7 @@ use std::io;
 use std::os::linux;
 
 // The names and server_port, http_port, http_connections, the challenge folder's descriptor (0: none).
-type Set = (http::plain::Pn, usize, usize, u32);
+type Set = (http::plain::Pn, usize, usize, u32, bool);
 
 // The event data of the listening socket; a connection's is its place in the table.
 const LISTENER: usize = 0xffff_ffff;
@@ -70,7 +70,7 @@ fn configure() -> Option<Set>
     let mut gone = false;
     let b = match slurp(b"/config/rattle.conf\0", &mut gone) {
         None => {
-            if gone { return Some(((Vec::new(), 443, false), 8080, 512, 0)); }
+            if gone { return Some(((Vec::new(), 443, false), 8080, 512, 0, true)); }
             return None;
         }
         Some(b) => b,
@@ -94,7 +94,7 @@ fn configure() -> Option<Set>
         return None;
     }
     let pn = http::plain::pn_of(&c, &q);
-    if q.7.2.len() == 0 { return Some((pn, q.7.0, q.7.4, 0)); }
+    if q.7.2.len() == 0 { return Some((pn, q.7.0, q.7.4, 0, q.7.8)); }
     let p = http::site::cstr(q.7.2.as_slice());
     let raw = linux::openat(0xffff_ff9c, p.as_slice(), 0x90100, 0);
     if raw < 3 || raw > 0x7fff_ffff {
@@ -102,7 +102,7 @@ fn configure() -> Option<Set>
         let _ = io::write(2, m.as_slice());
         return None;
     }
-    Some((pn, q.7.0, q.7.4, raw as u32))
+    Some((pn, q.7.0, q.7.4, raw as u32, q.7.8))
 }
 
 #[total]
@@ -131,6 +131,13 @@ fn address(p: usize) -> [u8; 16]
     ensures { result ≡ specs.addr p }
 {
     [2, 0, (p / 256 % 256) as u8, (p % 256) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+#[total]
+fn address6(p: usize) -> [u8; 28]
+    ensures { result ≡ specs.addr6 p }
+{
+    [10, 0, (p / 256 % 256) as u8, (p % 256) as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
 // Why the port cannot be had; r is what bind answered.
@@ -592,20 +599,70 @@ fn table(n: usize) -> Vec<Conn>
 
 // ---- The program ----
 
-// The port, and epoll watching it: (0, the socket, epoll's descriptor), or the exit status.
+// The IPv4 socket.
 #[never_panics]
-fn open_port(p: usize) -> (u8, u32, u32)
-    always io { specs.Own (specs.Starting p io.old) io.log }
-    ensures io { (result.0 ≡ 0) → specs.Polling p result.1 result.2 io.old io.new }
+fn plain() -> Option<u32>
+    always io { specs.Own (specs.Call4 io.old) io.log }
+    ensures io { elim result [ Some s ↦ (it : specs.Call4 io.old io.new) × (it.call.result ≡ pos s) × (3 ≤ s) | None ↦ Unit ] }
 {
     let raw = linux::socket(2, 0x801, 0);
-    if raw < 3 || raw > 0x7fff_ffff { return (1, 0, 0); }
-    let server = raw as u32;
+    if raw < 3 || raw > 0x7fff_ffff {
+        return None;
+    }
+    Some(raw as u32)
+}
+
+// A socket, and whether it is an IPv6 one (IPV6-PLAN.md D1, D2, D8). Without IPv6 in the kernel (EAFNOSUPPORT) IPv4 does; any
+// other error stops.
+#[never_panics]
+fn socket(six: bool) -> Option<(u32, bool)>
+    always io { specs.Own (specs.Socketing six io.old) io.log }
+    ensures io { elim result [ Some r ↦ specs.Sock six r.1 r.0 io.old io.new | None ↦ Unit ] }
+{
+    if !six {
+        return match plain() { None => None, Some(s) => Some((s, false)) };
+    }
+    let raw = linux::socket(10, 0x801, 0);
+    if raw == -97 {
+        return match plain() { None => None, Some(s) => Some((s, false)) };
+    }
+    if raw < 3 || raw > 0x7fff_ffff {
+        return None;
+    }
+    let s = raw as u32;
+    if linux::setsockopt_ipv6_v6only(s, 41, 26, Some(&[0,0,0,0]), 4) != 0 {
+        return None;
+    }
+    Some((s, true))
+}
+
+// What bind answers.
+#[never_panics]
+fn bind_to(s: u32, v6: bool, p: usize) -> isize
+    always io { specs.Own (specs.Bind v6 p s io.old) io.log }
+    ensures io { (it : specs.Bind v6 p s io.old io.new) × (it.call.result ≡ result) }
+{
+    if v6 {
+        return linux::bind(s, Some(&address6(p)), 28);
+    }
+    linux::bind(s, Some(&address(p)), 16)
+}
+
+// The port, and epoll watching it: (0, the socket, epoll's descriptor), or the exit status.
+#[never_panics]
+fn open_port(six: bool, p: usize) -> (u8, u32, u32)
+    always io { specs.Own (specs.Starting six p io.old) io.log }
+    ensures io { (result.0 ≡ 0) → specs.Polling six p result.1 result.2 io.old io.new }
+{
+    let (server, v6) = match socket(six) {
+        None => return (1, 0, 0),
+        Some(x) => x,
+    };
     if linux::setsockopt_reuseaddr(server, 1, 2, Some(&[1,0,0,0]), 4) != 0 { return (2, 0, 0); }
     // Several copies may share the port; the kernel spreads connections over them.
     if linux::setsockopt_reuseport(server, 1, 15, Some(&[1,0,0,0]), 4) != 0 { return (8, 0, 0); }
     if linux::setsockopt_nodelay(server, 6, 1, Some(&[1,0,0,0]), 4) != 0 { return (9, 0, 0); }
-    let b = linux::bind(server, Some(&address(p)), 16);
+    let b = bind_to(server, v6, p);
     if b != 0 {
         let m = bind_msg(p, b);
         let _ = io::write(2, m.as_slice());
@@ -671,7 +728,7 @@ fn main() -> u8
         Some(c) => c,
     };
     let n = room(c.2);
-    let p = open_port(c.1);
+    let p = open_port(c.4, c.1);
     if p.0 != 0 { return p.0; }
     serve(&c.0, c.3, p.1, p.2, n)
 }

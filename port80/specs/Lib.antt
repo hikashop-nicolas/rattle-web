@@ -51,9 +51,9 @@ Slurped path a now xs =
 abbrev pub Absent : List ℕ → List Exchange → List Exchange → Type 0
 Absent path a now = (it : Appends (syscall "openat" [ 4294967196,524544,0 ] [ path ]) a now) × (it.call.result ≡ negsuc 1)
 
--- What the program runs with: the names and server_port, http_port, http_connections, the challenge folder's descriptor (0: none).
+-- What the program runs with: the names and server_port, http_port, http_connections, the challenge folder's descriptor (0: none), ipv6.
 abbrev pub Set : Type 0
-Set = Pn × ℕ × ℕ × ℕ
+Set = Pn × ℕ × ℕ × ℕ × Bool
 
 abbrev pub Fair : List ℕ → Type 0
 Fair b = (eqb (conf b).1 0 ≡ true) × (eqb (pconf b).1 0 ≡ true) × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ true)
@@ -63,13 +63,13 @@ abbrev pub FolderOpen : List ℕ → List Exchange → List Exchange → Type 0
 FolderOpen p a now = Appends (syscall "openat" [ 4294967196,590080,0 ] [ p ++ [ 0 ] ]) a now
 
 abbrev pub bare : Set
-bare = (([], 443, false), 8080, 512, 0)
+bare = (([], 443, false), 8080, 512, 0, true)
 
 abbrev pub Configured : List Exchange → List Exchange → Set → Type 0
 Configured a now c =
   (Absent conf_path a now × (c ≡ bare))
   ⊎ ((b : List ℕ) × (mid : List Exchange) × Slurped conf_path a mid b × Fair b × (c.0 ≡ pn_of (conf b) (pconf b))
-    × (c.1 ≡ (pconf b).7.0) × (c.2 ≡ (pconf b).7.4)
+    × (c.1 ≡ (pconf b).7.0) × (c.2 ≡ (pconf b).7.4) × (c.4 ≡ (pconf b).7.8)
     × (((length (pconf b).7.2 ≡ 0) × (now ≡ mid) × (c.3 ≡ 0))
       ⊎ ((it : FolderOpen (pconf b).7.2 mid now) × (it.call.result ≡ pos c.3) × (3 ≤ c.3))))
 
@@ -115,51 +115,81 @@ Roomed cap a now n = (it : Limit a now) × (n ≡ places cap (secs_of (over16 it
 abbrev pub addr : ℕ → List ℕ
 addr p = [ 2,0,p / 256 % 256,p % 256,0,0,0,0,0,0,0,0,0,0,0,0 ]
 
-abbrev pub Sock : ℕ → List Exchange → List Exchange → Type 0
-Sock s b now = (it : Appends (syscall "socket" [ 2,2049,0 ] []) b now) × (it.call.result ≡ pos s) × (3 ≤ s)
+abbrev pub addr6 : ℕ → List ℕ
+addr6 p = [ 10,0,p / 256 % 256,p % 256,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 ]
 
-abbrev pub Opted : ℕ → List Exchange → List Exchange → Type 0
-Opted s b now = (prev : List Exchange) × Sock s b prev
+-- As tlsweb's (IPV6-PLAN.md D1, D2, D8): one IPv6 socket that takes IPv4 visitors too, or an IPv4 one, when the
+-- configuration says ipv6 off or the kernel has no IPv6 (EAFNOSUPPORT, 97).
+abbrev pub Call6 : List Exchange → List Exchange → Type 0
+Call6 b now = Appends (syscall "socket" [ 10,2049,0 ] []) b now
+
+abbrev pub Call4 : List Exchange → List Exchange → Type 0
+Call4 b now = Appends (syscall "socket" [ 2,2049,0 ] []) b now
+
+abbrev pub Both : ℕ → List Exchange → List Exchange → Type 0
+Both s prev now = Appends (syscall "setsockopt_ipv6_v6only" [ s,41,26,1,4 ] [ [ 0,0,0,0 ] ]) prev now
+
+abbrev pub Without : Bool → List Exchange → List Exchange → Type 0
+Without six b mid = ((six ≡ false) × (mid ≡ b)) ⊎ ((six ≡ true) × (it : Call6 b mid) × (it.call.result ≡ negsuc 96))
+
+-- six: what the configuration says; v6: what the socket is.
+abbrev pub Sock : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Sock six v6 s b now =
+    ((v6 ≡ true) × (six ≡ true) × (mid : List Exchange) × (it : Call6 b mid) × (it.call.result ≡ pos s) × (3 ≤ s)
+      × (on : Both s mid now) × (on.call.result ≡ pos 0))
+  ⊎ ((v6 ≡ false) × (mid : List Exchange) × Without six b mid × (it : Call4 mid now) × (it.call.result ≡ pos s) × (3 ≤ s))
+
+abbrev pub Socketing : Bool → List Exchange → List Exchange → Type 0
+Socketing six b now = ((six ≡ true) × Call6 b now)
+  ⊎ ((six ≡ true) × (s : ℕ) × (mid : List Exchange) × (it : Call6 b mid) × (it.call.result ≡ pos s) × (3 ≤ s) × Both s mid now)
+  ⊎ ((mid : List Exchange) × Without six b mid × Call4 mid now)
+
+abbrev pub Opted : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Opted six v6 s b now = (prev : List Exchange) × Sock six v6 s b prev
   × (it : Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
 
-abbrev pub Reused : ℕ → List Exchange → List Exchange → Type 0
-Reused s b now = (prev : List Exchange) × Opted s b prev
+abbrev pub Reused : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Reused six v6 s b now = (prev : List Exchange) × Opted six v6 s b prev
   × (it : Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
 
-abbrev pub Prompt : ℕ → List Exchange → List Exchange → Type 0
-Prompt s b now = (prev : List Exchange) × Reused s b prev
+abbrev pub Prompt : Bool → Bool → ℕ → List Exchange → List Exchange → Type 0
+Prompt six v6 s b now = (prev : List Exchange) × Reused six v6 s b prev
   × (it : Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now) × (it.call.result ≡ pos 0)
 
-abbrev pub Binding : ℕ → ℕ → List Exchange → List Exchange → Type 0
-Binding p s b now = (prev : List Exchange) × Prompt s b prev × Appends (syscall "bind" [ s,1,16 ] [ addr p ]) prev now
+-- The address goes with the socket's kind.
+abbrev pub Bind : Bool → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Bind v6 p s prev now = Appends (syscall "bind" [ s,1,cond v6 28 16 ] [ cond v6 (addr6 p) (addr p) ]) prev now
 
-abbrev pub Bound : ℕ → ℕ → List Exchange → List Exchange → Type 0
-Bound p s b now = (it : Binding p s b now) × (it.2.call.result ≡ pos 0)
+abbrev pub Binding : Bool → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Binding six p s b now = (v6 : Bool) × (prev : List Exchange) × Prompt six v6 s b prev × Bind v6 p s prev now
 
-abbrev pub Listening : ℕ → ℕ → List Exchange → List Exchange → Type 0
-Listening p s b now = (prev : List Exchange) × Bound p s b prev
+abbrev pub Bound : Bool → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Bound six p s b now = (it : Binding six p s b now) × (it.3.call.result ≡ pos 0)
+
+abbrev pub Listening : Bool → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Listening six p s b now = (prev : List Exchange) × Bound six p s b prev
   × (it : Appends (syscall "listen" [ s,511 ] []) prev now) × (it.call.result ≡ pos 0)
 
-abbrev pub Created : ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
-Created p s ep b now = (prev : List Exchange) × Listening p s b prev
+abbrev pub Created : Bool → ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Created six p s ep b now = (prev : List Exchange) × Listening six p s b prev
   × (it : Appends (syscall "epoll_create1" [ 524288 ] []) prev now) × (it.call.result ≡ pos ep) × (3 ≤ ep) × (ep ≢ s)
 
-abbrev pub Polling : ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
-Polling p s ep b now = (prev : List Exchange) × (ev : List ℕ) × Created p s ep b prev
+abbrev pub Polling : Bool → ℕ → ℕ → ℕ → List Exchange → List Exchange → Type 0
+Polling six p s ep b now = (prev : List Exchange) × (ev : List ℕ) × Created six p s ep b prev
   × (it : Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now) × (it.call.result ≡ pos 0)
 
 -- Any call of those, whatever it answered; after a bind, what stderr is told.
-abbrev pub Starting : ℕ → List Exchange → List Exchange → Type 0
-Starting p b now =
-  Appends (syscall "socket" [ 2,2049,0 ] []) b now
-  ⊎ ((s : ℕ) × (prev : List Exchange) × Sock s b prev × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
-  ⊎ ((s : ℕ) × (prev : List Exchange) × Opted s b prev × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
-  ⊎ ((s : ℕ) × (prev : List Exchange) × Reused s b prev × Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
-  ⊎ ((s : ℕ) × Binding p s b now)
-  ⊎ ((s : ℕ) × (prev : List Exchange) × (msg : List ℕ) × Binding p s b prev × Writes 2 msg prev now)
-  ⊎ ((s : ℕ) × (prev : List Exchange) × Bound p s b prev × Appends (syscall "listen" [ s,511 ] []) prev now)
-  ⊎ ((s : ℕ) × (prev : List Exchange) × Listening p s b prev × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
-  ⊎ ((s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created p s ep b prev × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
+abbrev pub Starting : Bool → ℕ → List Exchange → List Exchange → Type 0
+Starting six p b now =
+  Socketing six b now
+  ⊎ ((v6 : Bool) × (s : ℕ) × (prev : List Exchange) × Sock six v6 s b prev × Appends (syscall "setsockopt_reuseaddr" [ s,1,2,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((v6 : Bool) × (s : ℕ) × (prev : List Exchange) × Opted six v6 s b prev × Appends (syscall "setsockopt_reuseport" [ s,1,15,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((v6 : Bool) × (s : ℕ) × (prev : List Exchange) × Reused six v6 s b prev × Appends (syscall "setsockopt_nodelay" [ s,6,1,1,4 ] [ [ 1,0,0,0 ] ]) prev now)
+  ⊎ ((s : ℕ) × Binding six p s b now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × (msg : List ℕ) × Binding six p s b prev × Writes 2 msg prev now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Bound six p s b prev × Appends (syscall "listen" [ s,511 ] []) prev now)
+  ⊎ ((s : ℕ) × (prev : List Exchange) × Listening six p s b prev × Appends (syscall "epoll_create1" [ 524288 ] []) prev now)
+  ⊎ ((s ep : ℕ) × (prev : List Exchange) × (ev : List ℕ) × Created six p s ep b prev × Appends (syscall "epoll_ctl_add" [ ep,1,s,1 ] [ ev ]) prev now)
 
 -- ---- A challenge's file (R9 to R11) ----
 
@@ -418,8 +448,8 @@ Legal now =
   ⊎ ((c : Set) × (b : List Exchange) × Configured [] b c
     × (Limit b now
       ⊎ ((n : ℕ) × (b2 : List Exchange) × Roomed c.2 b b2 n
-        × (Starting c.1 b2 now
-          ⊎ ((s ep : ℕ) × (b3 : List Exchange) × Polling c.1 s ep b2 b3 × Within c.0 c.3 s ep (replicate n free) 0 0 b3 now)))))
+        × (Starting c.4 c.1 b2 now
+          ⊎ ((s ep : ℕ) × (b3 : List Exchange) × Polling c.4 c.1 s ep b2 b3 × Within c.0 c.3 s ep (replicate n free) 0 0 b3 now)))))
 
 -- ---- What the program holds of a connection ----
 
