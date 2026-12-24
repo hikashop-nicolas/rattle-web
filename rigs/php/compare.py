@@ -3,7 +3,7 @@
 
     ./compare.py [options] FRONT_A FRONT_B
 
-FRONT is nginx-a, nginx-b, nginx-broken, slot, or HOST:PORT, optionally followed by @h1 or @h2
+FRONT is nginx-a, nginx-b, nginx-broken, slot, slot6, or HOST:PORT, optionally followed by @h1 or @h2
 to fix its protocol. Each front gets the same requests (cases.py) on a freshly reset rig, then
 the replies are normalised (what legitimately differs between two runs) and compared: status,
 headers, body. With --proto both, each front runs over HTTP/1.1 and HTTP/2: A against B on
@@ -438,6 +438,7 @@ def main():
     hosts = dict(h.split("=", 1) for h in args.host_as)
 
     fronts = [parse_front(args.front_a, args.proto), parse_front(args.front_b, args.proto)]
+    known.IPV6 = "slot6" in (fronts[0][0], fronts[1][0])
     # The runs, each a (front, protocol) once, and the pairs to compare.
     runs, pairs = [], []
 

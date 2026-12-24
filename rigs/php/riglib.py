@@ -8,7 +8,7 @@ import ssl
 HERE = os.path.dirname(os.path.abspath(__file__))
 SITES = {"wp": "wp.localhost", "joomla": "joomla.localhost",
          "www": "www.wp.localhost", "old": "old.wp.localhost"}
-FRONTS = {"nginx-a": 18451, "nginx-b": 18452, "nginx-broken": 18453, "slot": 18454}
+FRONTS = {"nginx-a": 18451, "nginx-b": 18452, "nginx-broken": 18453, "slot": 18454, "slot6": 18455}
 
 
 def load_env():

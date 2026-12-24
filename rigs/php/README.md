@@ -13,7 +13,7 @@ without it (`../../tools/ready.sh`, WORKING.md).
 
 ## Needs
 
-Docker with Compose v2, Python 3.9 or later, curl. Host ports 18451 to 18454 on 127.0.0.1.
+Docker with Compose v2, Python 3.9 or later, curl. Host ports 18451 to 18455 on 127.0.0.1.
 Nothing is installed on the host outside this folder: `./rig.sh up` makes `.venv/` (git-ignored)
 with the HTTP/2 client `compare.py` uses, the pure-Python `h2` 4.3.0, `hpack` 4.1.0 and
 `hyperframe` 6.1.0, pinned by SHA-256 in `requirements.txt`. HTTP/1.1 needs only the standard
@@ -27,9 +27,10 @@ Run them from `rigs/php/`.
 | Command | What it does |
 |---|---|
 | `./rig.sh up` | From nothing: writes `.env`, builds the FPM image, starts everything, installs and seeds both sites, checks the seed, takes a snapshot. A few minutes the first time (image build and downloads). Run again, it only restarts what is missing. tlsweb goes in the slot when `../../out/tlsweb` (made by `../../tools/tlswebverdict.sh`) or `TLSWEB=path` exists. |
-| `./compare.py FRONT_A FRONT_B` | The differential test. FRONT is `nginx-a`, `nginx-b`, `nginx-broken`, `slot` or `HOST:PORT`, optionally with `@h1` or `@h2`. |
+| `./compare.py FRONT_A FRONT_B` | The differential test. FRONT is `nginx-a`, `nginx-b`, `nginx-broken`, `slot`, `slot6` or `HOST:PORT`, optionally with `@h1` or `@h2`. |
 | `./rig.sh selftest` | `nginx-a` against `nginx-b` over HTTP/1.1 and HTTP/2, and each against itself h1 against h2, must give no difference; `nginx-a` against `nginx-broken` must give some over each protocol. |
 | `./rig.sh accept` | `./compare.py --proto both nginx-a slot`, then the same with `--gzip`: the acceptance test, some 4 minutes. |
+| `./rig.sh accept6` | The same against tlsweb over IPv6: `slot6` is a relay that connects to the slot's IPv6 address, some 2 minutes. |
 | `./rig.sh browser FRONT [--proto h1\|h2]` | A real Chromium uses both sites through FRONT. See "In a browser". |
 | `./rig.sh slot nginx` / `slot tlsweb [CONF]` / `slot stop` | (Re)starts the slot front: the reference nginx, or `../../out/tlsweb` (or `TLSWEB=path`) with `slot/php.conf` or CONF. See "The slot". |
 | `./rig.sh reset` | Back to the seeded snapshot (both databases and every folder PHP writes to). `compare.py` does it before each front. |

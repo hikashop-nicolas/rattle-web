@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The site test of a release: WordPress and Joomla (rigs/php) through the tlsweb that release.sh built.
-# Usage: tools/site-test.sh [REV]     after tools/release.sh REV; some 7 minutes
-#   Compares every request of the rig with nginx's answer, over HTTP/1.1 and HTTP/2, without and with gzip, then lets a
+# Usage: tools/site-test.sh [REV]     after tools/release.sh REV; some 9 minutes
+#   Compares every request of the rig with nginx's answer, over HTTP/1.1 and HTTP/2, without and with gzip, and over IPv6, then lets a
 #   real browser use both sites over each protocol. Writes out/release/<rev>/site.txt, or site.failed.txt and exits 1.
 #   tools/ready.sh asks for site.txt.
 set -uo pipefail
@@ -31,6 +31,7 @@ if [[ $fail == 0 ]]; then
 fi
 if [[ $fail == 0 ]]; then
     step accept ./rig.sh accept
+    step accept_ipv6 ./rig.sh accept6
     step browser_h1 ./rig.sh browser slot --proto h1
     step browser_h2 ./rig.sh browser slot --proto h2
 fi

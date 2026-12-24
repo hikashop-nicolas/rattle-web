@@ -69,4 +69,7 @@ Each gets a negative control and a line in the proof inventory.
 - Phase 2 (tlsweb): `tlsweb/src/listen.rt`, specs/Listen.antt, proofs/Listen.antt. The kind of socket, its address and its options are in main's contract, with the fall back to IPv4 when
   Linux answers "no such address family". Line `ipv6 on|off`. The limit goes by `net`, the first 64 bits: `one-net`, `fair`.
 - Phase 3 (port80): the same socket and the same line. A copy of the code, since the two programs share no system calls.
-- Phase 4: tests/tlsweb_ipv6.py, with visitors from several networks, a kernel that refuses IPv6, and two copies; port80.py has its own.
+- Phase 4: tests/tlsweb_ipv6.py, with visitors from several networks, a kernel that refuses IPv6, and two copies; port80.py has its own. In the PHP rig `./rig.sh accept6` sends the
+  requests of the comparison with nginx over IPv6, part of site-test.sh: the only difference is the visitor's address in WordPress's list of comments, as it should be. Speed
+  (rigs/php/bench/connect.sh, demos box, one full handshake and one request each, three rounds): 2.2 ms of processor time over IPv4 before, 2.1 ms now, 2.0 ms over IPv6, and the same with 200
+  other connections open; rounds differ by more than that.

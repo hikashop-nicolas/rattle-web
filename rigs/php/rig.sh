@@ -61,10 +61,10 @@ slot() {
       local bin="${TLSWEB:-../../out/tlsweb}" conf="${2:-./slot/php.conf}"
       [ -x "$bin" ] || { echo "no tlsweb binary at $bin: run ../../tools/tlswebverdict.sh, or set TLSWEB" >&2; return 1; }
       TLSWEB="$bin" SLOT_CONF="$conf" SLOT_PORT=8443 \
-        "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot up -d --force-recreate front
+        "${DC[@]}" -f compose.yaml -f slot/tlsweb.yaml --profile slot up -d --force-recreate front six
       wait_slot ;;
     stop)
-      "${DC[@]}" --profile slot rm -sf front ;;
+      "${DC[@]}" --profile slot rm -sf front six ;;
     *) echo "usage: $0 slot nginx|tlsweb [CONF]|stop" >&2; return 2 ;;
   esac
 }
@@ -138,6 +138,7 @@ case "${1:-}" in
     ./compare.py --proto both nginx-a slot || rc=1
     ./compare.py --proto both --gzip nginx-a slot || rc=1
     exit "$rc" ;;
+  accept6) ./compare.py --proto both nginx-a slot6 ;;
   browser)
     shift
     # The driver is pinned in browser/package-lock.json; its Chromium goes to Playwright's own cache.
@@ -155,5 +156,5 @@ case "${1:-}" in
     if [ "${2:-}" = "--all" ]; then rm -f .env; fi
     ;;
   set-env) set_env "$2" "$3" ;;
-  *) echo "usage: $0 up|reset|selftest|slot|accept|browser|status|down [--all]" >&2; exit 2 ;;
+  *) echo "usage: $0 up|reset|selftest|slot|accept|accept6|browser|status|down [--all]" >&2; exit 2 ;;
 esac

@@ -107,7 +107,18 @@ def permalinks(nginx_body, tlsweb_body):
     return link in nginx_body and link not in tlsweb_body and plain(nginx_body) == plain(tlsweb_body)
 
 
-BODIES = {"permalinks": permalinks}
+def visitor(nginx_body, tlsweb_body):
+    """The list of comments names each visitor's address: IPv4 behind nginx, and here the relay's IPv6 one, in its short form."""
+    v4, v6 = r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", r"fd52:7763:1::[1-9a-f][0-9a-f]{0,3}(?![0-9a-f:])"
+    # The seeded comments have an IPv4 address behind both.
+    a, b = (re.sub(v4 + "|" + v6, "<visitor>", s) for s in (nginx_body, tlsweb_body))
+    return a == b and re.search(v6, nginx_body) is None and re.search(v6, tlsweb_body) is not None
+
+
+# Only for slot6, tlsweb reached over IPv6 (IPV6-PLAN.md): compare.py sets IPV6.
+IPV6 = False
+SIX = [("visitor-address", ["wp/admin-comments"], {"body": "visitor"}, "the visitor came over IPv6, and WordPress shows their address")]
+BODIES = {"permalinks": permalinks, "visitor": visitor}
 
 
 def value_ok(want, got):
@@ -118,7 +129,7 @@ def value_ok(want, got):
 
 
 def rules(gzip):
-    return KNOWN + (GZIP if gzip else PLAIN)
+    return KNOWN + (GZIP if gzip else PLAIN) + (SIX if IPV6 else [])
 
 
 def explain(name, what, nginx, tlsweb, used, gzip=False):
