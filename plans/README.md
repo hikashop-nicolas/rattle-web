@@ -5,7 +5,9 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-None. IPv6 comes next and has no plan yet.
+| Plan | What is left |
+|---|---|
+| [IPV6-PLAN.md](IPV6-PLAN.md) | everything: its eight decisions are open |
 
 ## Done
 
