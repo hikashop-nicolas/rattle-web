@@ -87,7 +87,7 @@ What is missing for a server:
 - **Z14. Slow HTTP/2 clients.** A compressed piece is at most 10 bytes longer than what went in, plus the 18 bytes of the wrapping. So the server takes no more input than the client's window has room for, less these, and never holds compressed bytes that it cannot send.
 - **Z15. A file that changes** while it is sent ends as today: the connection or the stream is cut, and the client sees that the reply is not whole. The CRC would show it too.
 - **Z16. A site with `compress`** leaves the short road for files, as with a `header` line (3 % to 9 % fewer requests per second for a 1 KB file, ACCESS-PLAN.md K4). A site without it pays nothing.
-- **Z17. The source.** The two parts that change, `blocks` and `deflate` (some 9,800 lines, mostly proofs), are copied into this repository with their licence and a note of what changed; the others are used where they are (O9). The variant with AVX-512 instructions is left out, since not every server has them.
+- **Z17. The source.** The two parts that change, `blocks` and `deflate` (some 9,800 lines, mostly proofs), are copied into this repository with their licence and a note of what changed (O9). So are the parts of two small helpers that they need, `common` and `bytes` (some 1,100 lines): with a statement in each copy that it makes no system call, the server is still proved to make none but its own. The rest is used where it is. The variant with AVX-512 instructions is left out, since not every server has them.
 
 ## What gets proved
 
@@ -136,18 +136,24 @@ Rows to write again, because there is now more than one representation: S-197 an
 |---|---|---|---|
 | 1 (done 2026-12-23) | The compressor in our build: copies, pieces, CRC-32, wrapping | large, in proofs; the risk of this plan | `piece`, `joined`; speed measured again |
 | 2 (done 2026-12-23) | Config line, `Accept-Encoding`, the choice, the fields, the cookie rule | medium | the pure part equals its spec, `only-asked`, `no-guess` |
-| 3 | Files over both protocols | medium | `unzips-file`, `vary-said` |
+| 3 (done 2026-12-24) | Files over both protocols | medium | `unzips-file`, `vary-said` |
 | 4 | PHP's replies over both protocols | medium | `unzips-php`, `never-twice`, `off-same` |
 | 5 | Controls, conformance, the rig, documentation, benchmark, release check, four green workflows | medium | every control refused, the cost known |
 
-Phase 1 is in [gzip/](gzip): `piece` is the contract of `piece` in [gzip/src/lib.rt](gzip/src/lib.rt), and `joined` is `unpacks` in [gzip/proofs/Joined.antt](gzip/proofs/Joined.antt). No piece needs to know that it is the last: the end is an empty last block, then the CRC-32 and the length. [tests/gzip_zlib.py](tests/gzip_zlib.py) unpacks the results with zlib. Measured again on the same machine at level 2 with everything included, best of 40 runs: the WordPress post page 115,188 bytes to 22.2 % in 0.9 ms, the Joomla stylesheet 253,151 to 20.6 % in 2.1 ms, components.min.js 1,805,380 to 31.4 % in 18.0 ms.
+Phase 1 is in [gzip/](gzip): `piece` is the contract of `piece` in [gzip/src/lib.rt](gzip/src/lib.rt), and `joined` is `unpacks` in [gzip/specs/Joined.antt](gzip/specs/Joined.antt). No piece needs to know that it is the last: the end is an empty last block, then the CRC-32 and the length. [tests/gzip_zlib.py](tests/gzip_zlib.py) unpacks the results with zlib. Measured again on the same machine at level 2 with everything included, best of 40 runs: the WordPress post page 115,188 bytes to 22.2 % in 0.9 ms, the Joomla stylesheet 253,151 to 20.6 % in 2.1 ms, components.min.js 1,805,380 to 31.4 % in 18.0 ms.
 
-Phase 2 is in [http/src/zip.rt](http/src/zip.rt), equal to [http/specs/Zip.antt](http/specs/Zip.antt); `only-asked`, `no-guess`, `vary-said`, `never-twice` and `off-same` are proved there about those rules ([http/proofs/Zip.antt](http/proofs/Zip.antt)), and phases 3 and 4 carry them to the replies. `compress` is still refused at start: phase 3 accepts it. [tests/zip_rules.py](tests/zip_rules.py) compares the rules with a second reading of them, some 10,500 questions. Settled on the way:
+Phase 2 is in [http/src/zip.rt](http/src/zip.rt), equal to [http/specs/Zip.antt](http/specs/Zip.antt); `only-asked`, `no-guess`, `vary-said`, `never-twice` and `off-same` are proved there about those rules ([http/proofs/Zip.antt](http/proofs/Zip.antt)), and phases 3 and 4 carry them to the replies. [tests/zip_rules.py](tests/zip_rules.py) compares the rules with a second reading of them, some 10,500 questions. Settled on the way:
 
 - `*` also gives `identity` its weight when that is not named (RFC 9110 12.5.3), so `gzip;q=0.5, *` gets the bytes as they are. A coding named twice has its lower weight.
 - A 205 has no content and is not compressed.
 - PHP's weak tags get a mark of their own, `W/"x"` as `W/"x-wgz"`, so that PHP is told exactly its own tag again; proved as `own-again`. `If-None-Match` is translated only when it is one tag, as browsers send it; a list goes to PHP as it is, and the page is sent whole.
 - PHP's 304 to a translated tag carries the marked tag and `Vary`.
+
+Phase 3: a piece read is turned into what goes out in [tlsweb/src/gz.rt](tlsweb/src/gz.rt); the replies' heads are `zip_head` and `zip_resp` in [http/src/zip.rt](http/src/zip.rt); the windows are in [h2/src/serve.rt](h2/src/serve.rt). `unzips-file` is `unzips-file1` (HTTP/1.1) and `unzips-file2` (HTTP/2) in [tlsweb/proofs/Zipped.antt](tlsweb/proofs/Zipped.antt): once the last chunk or END_STREAM went out, the reference decoder gives exactly the bytes read, as many as the file had when it was opened; a reply cut short has neither, so that a client knows. For HTTP/2 this needs that nothing but its own pieces moves a file on, whatever the client sends and other streams do ([h2/specs/FileKeep.antt](h2/specs/FileKeep.antt)). `vary-said` is `vary-resp` in [http/proofs/Zip.antt](http/proofs/Zip.antt), for two requests that the site answers alike without `compress`. [tests/tlsweb_gzip.py](tests/tlsweb_gzip.py) and [tests/h2_gzip.py](tests/h2_gzip.py) unpack every reply with zlib. Settled on the way:
+
+- A piece is what one read gives today: 16,384 bytes over HTTP/1.1, and 16,356 over HTTP/2, so that with the 28 bytes of Z14 it fits a frame. (O8 said some 16,000.)
+- A file goes out as it is on an HTTP/2 stream whose window is below 1,024 bytes when the reply begins. A compressed piece needs a window of 29 bytes or more, and a client with a tiny one might wait for the window to empty before it opens it again: both would wait for ever. No browser has such a window.
+- Until phase 4, `compress` does nothing to PHP's replies.
 
 Phases 1 and 2 touch different files and can run at the same time. If `joined` turns out much harder than it looks, phase 1 stops and says so before anything is built on it.
 

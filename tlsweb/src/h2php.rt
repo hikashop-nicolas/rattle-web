@@ -40,7 +40,7 @@ fn own(g: G, s: usize, t: u64, hd: bool, n: usize, hs: &[Hd]) -> (Vec<u8>, G)
     ensures { result ≡ specs.owned2 g s (specs.own_resp t hd n hs.now) specs.no_src }
 {
     let (o, g1) = h2::serve::pdrop(g, s);
-    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::own_resp(t, hd, n, hs), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::own_resp(t, hd, n, hs), (Vec::new(), 0, 0, 0, 0, 0, Vec::new(), (0, 0)));
     let mut out = o;
     out.extend_from_copies(o2.as_slice());
     (out, g2)
@@ -52,7 +52,7 @@ fn told(g: G, s: usize, t: u64, hd: bool, m: &(usize, Vec<u8>), hs: &[Hd]) -> (V
     ensures { result ≡ specs.owned2 g s (specs.early_resp t hd m.now.0 m.now.1 hs.now) specs.no_src }
 {
     let (o, g1) = h2::serve::pdrop(g, s);
-    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::early_resp(t, hd, m.0, m.1.as_slice(), hs), (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let (o2, g2) = h2::serve::fanswer(g1, s, http::prep::early_resp(t, hd, m.0, m.1.as_slice(), hs), (Vec::new(), 0, 0, 0, 0, 0, Vec::new(), (0, 0)));
     let mut out = o;
     out.extend_from_copies(o2.as_slice());
     (out, g2)
@@ -363,6 +363,18 @@ fn lines2(site: &Site, w: &Want) -> Vec<Hd>
     }
 }
 
+// The level of its site, and whether its stream takes a compressed file (COMPRESSION-PLAN.md Z14).
+#[total]
+fn zone2(g: &G, site: &Site, w: &Want) -> (u8, bool)
+    ensures { result ≡ specs.zone2 g.now site.now w.now }
+{
+    let l = match http::plan::h2_brief(site.3.as_slice(), w.3.as_slice(), w.4.as_slice()) {
+        None => 0,
+        Some(b) => crate::plan::zoned(&site.4.0, &b).0,
+    };
+    (l, h2::serve::wide(g, w.0))
+}
+
 // The redirect its site has for it (REDIRECTS-PLAN.md R7), or the 403 of its allow and deny lines (ACCESS-PLAN.md A5).
 #[total]
 fn early_of(site: &Site, peer: &Vec<u8>, w: &Want) -> Option<(usize, Vec<u8>)>
@@ -391,8 +403,8 @@ fn settle(site: &Site, w: &Want, b: &http::plan::Brief, q: &http::php::Pb, peer:
 
 // The reply with the file at p, as h2_file, after the lookups found inf.
 #[total]
-fn file_reply(site: &Site, t: u64, w: Want, p: Vec<u8>, inf: (u8, u64, u64, u64)) -> ((Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>))
-    ensures { result ≡ ((specs.presp site.now t w p inf).0, specs.psrc site.now t w p inf) }
+fn file_reply(z: (u8, bool), site: &Site, t: u64, w: Want, p: Vec<u8>, inf: (u8, u64, u64, u64)) -> ((Vec<u8>, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>), (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32)))
+    ensures { result ≡ ((specs.presp z site.now t w p inf).0, specs.psrc z site.now t w p inf) }
 {
     let (dir, tg, ex) = http::site::hroute(site.0, site.1.as_slice(), site.2.as_slice(), site.3.as_slice(), w.4.as_slice(), p.as_slice());
     let (sl, name) = match &tg {
@@ -401,8 +413,8 @@ fn file_reply(site: &Site, t: u64, w: Want, p: Vec<u8>, inf: (u8, u64, u64, u64)
     };
     let fi = http::site::sinf(ex, inf.0, inf.1, inf.2, inf.3);
     let hs = lines2(site, &w);
-    let r = http::dress::worn_resp(hs.as_slice(), t, w.2, w.3.as_slice(), p.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
-    (r.0, (p, r.1, r.2, inf.1, inf.2, inf.3, w.4))
+    let r = http::zip::zip_resp(z, hs.as_slice(), t, w.2, w.3.as_slice(), p.as_slice(), sl, name.as_slice(), fi.0, fi.1, fi.2, fi.3);
+    (r.0, (p, r.1, r.2, inf.1, inf.2, inf.3, w.4, r.3))
 }
 
 // The http crate's reply (204 to OPTIONS, else 405), as over HTTP/2 without PHP.
@@ -412,7 +424,7 @@ fn plain(g: G, s: usize, t: u64, options: bool, hs: &[Hd]) -> (Vec<u8>, G)
 {
     let (o, g1) = h2::serve::pdrop(g, s);
     let r = http::dress::dressed(false, hs, http::dress::out_resp(t, if options { 2 } else { 5 }, false, false));
-    let (o2, g2) = h2::serve::fanswer(g1, s, r, (Vec::new(), 0, 0, 0, 0, 0, Vec::new()));
+    let (o2, g2) = h2::serve::fanswer(g1, s, r, (Vec::new(), 0, 0, 0, 0, 0, Vec::new(), (0, 0)));
     let mut out = o;
     out.extend_from_copies(o2.as_slice());
     (out, g2)
@@ -493,7 +505,8 @@ fn place(site: &Site, peer: &Vec<u8>, local: &[u8], g: G, h: Hold, now: u64, roo
     let t = crate::tick();
     if kind == 0 {
         let s = w.0;
-        let (r, src) = file_reply(site, t, w, path, inf);
+        let z = zone2(&g, site, &w);
+        let (r, src) = file_reply(z, site, t, w, path, inf);
         let (o, g1) = h2::serve::pdrop(g, s);
         let (o2, g2) = h2::serve::fanswer(g1, s, r, src);
         let mut out = o;

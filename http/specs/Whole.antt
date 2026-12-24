@@ -1,0 +1,66 @@
+-- A compressed reply is always about a whole file (COMPRESSION-PLAN.md `unzips-file`).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, not, true, ℕ, ◌&&◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr, refl
+from Rattle.http.specs.Dress use Fd
+from Rattle.http.specs.Extra use Hd
+from Rattle.http.specs.Site use Info, ctype, fdecide, fh_status, fh_resp, fh_send, sr_status, sh_k, site_resp, sr_resp, folder_loc, etag, qtag, fh_lm
+from Rattle.http.specs use Resp, stamp, year_now
+from Rattle.http.specs.Zip use code_of, zs_of, file_goes, zip_resp, zip_head
+
+-- ---- What is sent after a compressed reply's head ----
+
+-- The whole file from its first byte (nothing after a HEAD), with a fresh register: never a part of it.
+abbrev pub Whole : ℕ → ℕ × ℕ × (ℕ × ℕ) → Type 0
+Whole n s = (s.0 ≡ 0) × ((s.1 ≡ n) ⊎ (s.1 ≡ 0)) × (512 ≤ n) × (s.2.1 ≡ 4294967295)
+
+decided : (cur : ℕ) (fs : List Fd) (n : ℕ) (t qt : List ℕ) (lm : ℕ) → (fdecide cur fs n t qt lm).0 ≡ 0 → fdecide cur fs n t qt lm ≡ (0, 0, n)
+decided cur fs n t qt lm h = grind only (h)
+
+is-200 : (k : ℕ) → eqb (code_of (fh_status k).0) 200 ≡ true → k ≡ 0
+is-200 k h = grind (h)
+
+page-200 : (st : ℕ) (hd : Bool) (name : List ℕ) (n : ℕ) (r : ℕ × ℕ × ℕ) (qt : List ℕ) (lm : ℕ) → (r.0 ≡ 0 → r ≡ (0, 0, n))
+    → eqb (code_of (fh_resp st hd name n r qt lm).0.0) 200 ≡ true
+    → ((fh_resp st hd name n r qt lm).1 ≡ 0) × (((fh_resp st hd name n r qt lm).2 ≡ n) ⊎ ((fh_resp st hd name n r qt lm).2 ≡ 0))
+page-200 st hd name n r qt lm d h = let R = d (is-200 r.0 h) in rw (R) (refl, go hd)
+  where
+    go : (x : Bool) → (fh_send x 0 n ≡ n) ⊎ (fh_send x 0 n ≡ 0)
+    go true = inr refl
+    go false = inl refl
+
+no-200 : (k : ℕ) → eqb (code_of (sr_status k).0) 200 ≡ false
+no-200 k = grind
+
+site-200 : (now : ℕ) (hd : Bool) (fs : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info) → eqb (code_of (site_resp now hd fs q sl name inf).0.0) 200 ≡ true
+    → ((site_resp now hd fs q sl name inf).1 ≡ 0) × (((site_resp now hd fs q sl name inf).2 ≡ inf.1) ⊎ ((site_resp now hd fs q sl name inf).2 ≡ 0))
+site-200 now hd fs q sl name inf h = go (eqb inf.0 0) refl
+  where
+    other : (y : Bool) → eqb (code_of (cond {A = Resp × ℕ × ℕ} y (sr_resp now hd 1 (folder_loc fs q), 0, 0) (sr_resp now hd (sh_k inf.0) [], 0, 0)).0.0) 200 ≡ true → ⊥
+    other true k = absurd (grind only (k, no-200 1))
+    other false k = absurd (grind only (k, no-200 (sh_k inf.0)))
+    go : (x : Bool) → eqb inf.0 0 ≡ x
+        → ((site_resp now hd fs q sl name inf).1 ≡ 0) × (((site_resp now hd fs q sl name inf).2 ≡ inf.1) ⊎ ((site_resp now hd fs q sl name inf).2 ≡ 0))
+    go true e = rw (e) (page-200 (stamp now) hd name inf.1 (fdecide (year_now now) fs inf.1 (etag inf.1 inf.2 inf.3) (qtag (etag inf.1 inf.2 inf.3)) (fh_lm (stamp now) inf.2)) (qtag (etag inf.1 inf.2 inf.3)) (fh_lm (stamp now) inf.2)
+      (decided (year_now now) fs inf.1 (etag inf.1 inf.2 inf.3) (qtag (etag inf.1 inf.2 inf.3)) (fh_lm (stamp now) inf.2)) (rw (e) at h))
+    go false e = absurd (other (eqb inf.0 1 && not sl) (rw (e) at h))
+
+zs-on : (z : ℕ × Bool) (rq : List Fd) (name : List ℕ) (inf : Info) (c : List ℕ) → (zs_of z rq name inf c).0 ≢ 0
+    → (eqb (code_of c) 200 ≡ true) × (512 ≤ inf.1) × ((zs_of z rq name inf c).1 ≡ 4294967295)
+zs-on z rq name inf c h = go (eqb (code_of c) 200 && file_goes z.0 z.1 rq (ctype name) inf.1) refl
+  where
+    go : (x : Bool) → (eqb (code_of c) 200 && file_goes z.0 z.1 rq (ctype name) inf.1) ≡ x
+        → (eqb (code_of c) 200 ≡ true) × (512 ≤ inf.1) × ((zs_of z rq name inf c).1 ≡ 4294967295)
+    go true e = (grind only (e), grind only (e), rw (e) refl)
+    go false e = absurd (h (rw (e) refl))
+
+pub whole-resp : (z : ℕ × Bool) (hs : List Hd) (now : ℕ) (hd : Bool) (rq : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → (zip_resp z hs now hd rq q sl name inf).3.0 ≢ 0 → Whole inf.1 ((zip_resp z hs now hd rq q sl name inf).1, (zip_resp z hs now hd rq q sl name inf).2, (zip_resp z hs now hd rq q sl name inf).3)
+whole-resp z hs now hd rq q sl name inf h =
+    let Z = zs-on z rq name inf (site_resp now hd rq q sl name inf).0.0 h in let W = site-200 now hd rq q sl name inf Z.0 in (W.0, W.1, Z.1, Z.2)
+
+pub whole-head : (z : ℕ × Bool) (hs : List Hd) (now : ℕ) (keep hd : Bool) (rq : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → (zip_head z hs now keep hd rq q sl name inf).4.0 ≢ 0
+    → Whole inf.1 ((zip_head z hs now keep hd rq q sl name inf).1, (zip_head z hs now keep hd rq q sl name inf).2, (zip_head z hs now keep hd rq q sl name inf).4)
+whole-head z hs now keep hd rq q sl name inf h =
+    let Z = zs-on z rq name inf (site_resp now hd rq q sl name inf).0.0 h in let W = site-200 now hd rq q sl name inf Z.0 in (W.0, W.1, Z.1, Z.2)
+

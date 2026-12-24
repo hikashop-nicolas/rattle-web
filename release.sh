@@ -40,9 +40,9 @@ image=$CHECK_IMAGE
 empty_certs=" tlsweb_ticketkey "
 # Must exist at the revision; any other tests/tlsweb_*.py there runs too, but for those that
 # need a running server and are run by another script (not_alone).
-required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers"
+required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip"
 # Run by their own steps below, just as necessary.
-others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -76,14 +76,14 @@ tc_images "$work/snap"
 tc_volume
 flags=("${tc_flags[@]}")
 # fcgi: the FastCGI library, which tlsweb uses for PHP; fcgiprobe: its test tool, never released.
-# gzip: the compressor (COMPRESSION-PLAN.md), not in tlsweb yet; gzprobe: its test tool, never released.
+# gzip: the compressor (COMPRESSION-PLAN.md), in tlsweb; gzprobe: its test tool, never released.
 pkgs=(http tls h2 fcgi fcgiprobe gzip gzprobe tlsweb port80)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
-targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe //gzip:gzip //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //port80:port80"
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //port80:port80"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
@@ -178,6 +178,8 @@ suite h2_redirects tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 
 # Access rules over HTTP/2 (ACCESS-PLAN.md), with h2spec against a site that has them.
 suite h2_access tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_access.py /rel/tlsweb
 suite h2_headers tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_headers.py /rel/tlsweb
+# Compressed files over HTTP/2 (COMPRESSION-PLAN.md phase 3); tests/tlsweb_gzip.py ran with the others above.
+suite h2_gzip tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/h2_gzip.py /rel/tlsweb
 # A certificate per site by server_name (HOSTS-PLAN.md H9 to H13): openssl s_client and curl, HTTP/1.1 and HTTP/2.
 suite tlsweb_sni_certs tlsweb cert "$h2image" "--sysctl=net.ipv4.tcp_wmem=4096 8192 16384" python3 /t/tests/tlsweb_sni_certs.py /rel/tlsweb
 # A suite that runs on the host and starts its own containers, with a real PHP-FPM pinned by digest in the test.
@@ -223,7 +225,7 @@ fi
 
 # Every field must be there before the evidence counts.
 for k in git_revision toolchain_revision compiler_sha256 check_image verdict tlsweb_sha256 web_sha256 port80_sha256 controls_summary \
-         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite h2_redirects" "suite h2_access" "suite h2_headers" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" "suite port80" "suite port80_acme" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
+         "suite smoke" "suite conformance" "suite tlsweb_h2" "suite h2_static" "suite h2_mappings" "suite h2_hosts_sites" "suite h2_redirects" "suite h2_access" "suite h2_headers" "suite h2_gzip" "suite tlsweb_sni_certs" "suite fcgi_fpm" "suite tlsweb_php" "suite h2_php" "suite port80" "suite port80_acme" h2spec h2tools_image $(for t in $required; do echo "suite_$t"; done); do
     grep -q "^${k//_/[ _]}:" "$ev" || bad "evidence has no '$k' line"
 done
 if [[ $fail -ne 0 ]]; then

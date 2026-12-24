@@ -1,0 +1,279 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Zipped ⦃this_target : ThisTarget⦄ where
+-- unzips-file (COMPRESSION-PLAN.md): a complete reply with a compressed file unpacks to exactly the bytes read from it, as many as the
+-- file had when it was opened, over HTTP/1.1 and over HTTP/2. gunzip is the reference decoder of gzip/specs, which checks the CRC and
+-- the length too.
+use Rattle.http.specs.Prep as HP
+from RattleGenerated.Prelude use List, ℕ, [], ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr, refl, length, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌&&◌, ◌||◌, ⊤, cond, eqb, leb, ltb, true, false, Bool, Option, Some, None
+from std.Path use sym, ap, ◌∙◌, subst
+from Rattle.gzip.specs use Opens, Packs, gunzip, crc_start
+use Rattle.gzip.specs.Joined as J
+from Rattle.tlsweb.specs use Src, Wire, znext, fnext, lined, is_end, gz_head, gz_tail, crc_run, Flows, fgo, fmore, cat, Site, Req, Info
+from Rattle.http.specs.Extra use Hd
+from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, filed, pieced, taken, qpop, qown, qhead, qgive, qend, qcut, qleave, qstop, qnote, act, filed2, piece2, fed2, idle2, owned2, took2, whead, wsrc, presp, psrc, Wq, tsl, tname, sinf, sway, worn2
+from Rattle.h2.specs use Fr, DATA, END_STREAM
+from Rattle.h2.specs.Serve use C, give, freset, want, pdrop, next_want, sb, rb, step as sstep, phead, pgive, pfin, pcut as pabort, stop as bstop
+use Rattle.h2.specs.FileKeep as K
+from Rattle.http.specs.Whole use whole-head, whole-resp
+from Rattle.tlsweb.crate.proofs.Order use app-nil, app-assoc, len-app
+
+-- ---- One piece more ----
+
+-- src is where a file of n bytes has got to: the bytes m of it were read, and z went out for them, not the end yet.
+abbrev pub Under : ℕ → Src → List ℕ → List ℕ → Type 0
+Under n src m z = (src.7.0 ≢ 0) × (src.3 ≡ n) × (src.1 ≡ length m) × (src.1 + src.2 ≡ n) × (src.7.1 ≡ crc_run crc_start m)
+  × (((m ≡ []) × (z ≡ [])) ⊎ ((0 < length m) × (y : List ℕ) × Packs m y × (z ≡ gz_head ++ y)))
+
+-- z unpacks to m, which is n bytes.
+abbrev pub Unzips : ℕ → List ℕ → List ℕ → Type 0
+Unzips n m z = (gunzip z ≡ Some m) × (length m ≡ n)
+
+abbrev Next : ℕ → Src → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Next n src m z b w = ((length b < src.2) × (is_end src (length b) ≡ false) × Under n (fnext src b) (m ++ b) (z ++ w))
+  ⊎ ((length b ≡ src.2) × (is_end src (length b) ≡ true) × Unzips n (m ++ b) (z ++ w))
+
+next : (n : ℕ) (src : Src) (m z b w : List ℕ) → Under n src m z → 0 < length b → length b ≤ src.2 → Wire src b w → Next n src m z b w
+next n src m z b w (L, N, P, T, R, S) p l W = elim W [
+    inl x ↦ absurd (L x.0)
+  | inr x ↦ at x.1 x.2 x.4 (elim S [
+        inl s ↦ ([], subst (λ q. Packs q []) (sym s.0) Packs.pnil, inl (s.0, s.1, refl))
+      | inr s ↦ (s.1, s.2, inr (s.0, s.3)) ]) ]
+  where
+    at : (y : List ℕ) → Opens b y
+        → (w ≡ cond (eqb src.1 0) gz_head [] ++ (y ++ cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) []))
+        → (y0 : List ℕ) × Packs m y0 × (((m ≡ []) × (z ≡ []) × (y0 ≡ [])) ⊎ ((0 < length m) × (z ≡ gz_head ++ y0))) → Next n src m z b w
+    at y o e (y0, q, s) = done (is_end src (length b)) refl
+      where
+        t : Bool → List ℕ
+        t x = cond x (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) []
+        -- all that went out: the head, what was packed, and maybe the end
+        whole : z ++ w ≡ gz_head ++ ((y0 ++ y) ++ t (is_end src (length b)))
+        whole = elim s [
+            inl k ↦ (let Z : src.1 ≡ 0 = P ∙ ap length k.0 in
+                     rw (e, Z, k.1, k.2) refl)
+          | inr k ↦ (let Z : eqb src.1 0 ≡ false = grind (P, k.0) in
+                     rw (e, Z, k.1) (app-assoc gz_head y0 _ ∙ ap (λ q. gz_head ++ q) (sym (app-assoc y0 y _)))) ]
+        q2 : Packs (m ++ b) (y0 ++ y)
+        q2 = Packs.pmore m y0 b y q o
+        C2 : crc_run src.7.1 b ≡ crc_run crc_start (m ++ b)
+        C2 = ap (λ c. crc_run c b) R ∙ sym (J.crc_run-append crc_start m b)
+        LEN : length (m ++ b) ≡ length m + length b
+        LEN = len-app m b
+        done : (x : Bool) → is_end src (length b) ≡ x → Next n src m z b w
+        done false f = inl (grind (f, N, T, l), f, (grind (L), N, grind (P, LEN), grind (T, l), grind (L) ∙ C2,
+          inr (grind (LEN, p), y0 ++ y, q2, whole ∙ rw (f) (ap (λ q. gz_head ++ q) (app-nil (y0 ++ y))))))
+        done true f =
+          let M : length (m ++ b) ≡ n = grind (f, N, P, LEN) in
+          inr (grind (f, N, T), f, (ap gunzip (whole ∙ rw (f, C2, N, sym M) refl) ∙ J.unpacks (m ++ b) (y0 ++ y) q2, M))
+
+-- ---- HTTP/1.1 ----
+
+-- A chunk that is not the last one, and whose length its four digits say.
+abbrev pub sized : List (List ℕ) → Bool
+sized [] = true
+sized (c ∷ cs) = ltb 0 (length c) && leb (length c) 65535 && sized cs
+
+chunks-app : (cs : List (List ℕ)) (w : List ℕ) → HP.chunks (cs ++ (w ∷ [])) ≡ HP.chunks cs ++ HP.chunk w
+chunks-app [] w = app-nil (HP.chunk w)
+chunks-app (c ∷ cs) w = ap (λ x. HP.chunk c ++ x) (chunks-app cs w) ∙ sym (app-assoc (HP.chunk c) (HP.chunks cs) (HP.chunk w))
+
+cat-app : (cs : List (List ℕ)) (w : List ℕ) → cat (cs ++ (w ∷ [])) ≡ cat cs ++ w
+cat-app [] w = app-nil w
+cat-app (c ∷ cs) w = ap (λ x. c ++ x) (cat-app cs w) ∙ sym (app-assoc c (cat cs) w)
+
+sized-app : (cs : List (List ℕ)) (w : List ℕ) → sized cs ≡ true → 0 < length w → length w ≤ 65535 → sized (cs ++ (w ∷ [])) ≡ true
+sized-app [] w h a b = grind (a, b)
+sized-app (c ∷ cs) w h a b = grind (h, sized-app cs w (grind (h)) a b)
+
+-- After a compressed reply's head, o went out for the bytes m read: whole chunks, whose contents together are z. Only when the
+-- file was sent to its end is last-chunk there, and then z unpacks to m. A reply cut short has no last-chunk, and a client knows.
+abbrev pub Chunked : ℕ → Src → List ℕ → List ℕ → Type 0
+Chunked n src m o = (cs : List (List ℕ)) × (sized cs ≡ true)
+  × (((0 < src.2) × Under n src m (cat cs) × (o ≡ HP.chunks cs)) ⊎ ((src.2 ≡ 0) × Unzips n m (cat cs) × (o ≡ HP.chunks cs ++ HP.last_chunk)))
+
+wire-size : (src : Src) (b w : List ℕ) → src.7.0 ≢ 0 → 0 < length b → length b ≤ 16384 → Wire src b w → length w ≤ 65535
+wire-size src b w L p l W = elim W [
+    inl x ↦ absurd (L x.0)
+  | inr x ↦ grind (x.3, x.4, l, len-app (cond (eqb src.1 0) gz_head []) (x.1 ++ cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) []),
+      len-app x.1 (cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) []), tail-size (crc_run src.7.1 b) (src.3 % 4294967296)) ]
+  where
+    tail-size : (c k : ℕ) → length (gz_tail c k) ≡ 10
+    tail-size c k = refl
+
+-- Bytes cannot be packed into none.
+none-packed : (b y : List ℕ) → Opens b y → 0 < length b → y ≢ []
+none-packed b y o p e =
+    let A = J.closed b [] (Packs.pmore [] [] b [] Packs.pnil (subst (λ z. Opens b z) e o)) [] in
+    let B = J.closed [] [] Packs.pnil [] in
+    absurd (grind (sym A ∙ B, p))
+
+wire-some : (src : Src) (b w : List ℕ) → src.7.0 ≢ 0 → 0 < length b → Wire src b w → 0 < length w
+wire-some src b w L p W = elim W [
+    inl x ↦ absurd (L x.0)
+  | inr x ↦ some-of x.1 (none-packed b x.1 x.2 p) x.4 ]
+  where
+    some-of : (y : List ℕ) → (y ≢ [])
+        → (w ≡ cond (eqb src.1 0) gz_head [] ++ (y ++ cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) [])) → 0 < length w
+    some-of [] n e = absurd (n refl)
+    some-of (h ∷ y) n e = grind (e, len-app (cond (eqb src.1 0) gz_head []) ((h ∷ y) ++ cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) []))
+
+chunked : (n : ℕ) (s0 : Src) (m o : List ℕ) (src : Src) → Under n s0 [] [] → 0 < s0.2 → Flows s0 m o src → Chunked n src m o
+chunked n s0 _ _ _ U z fgo = ([], refl, inl (z, U, refl))
+chunked n s0 _ _ _ U z (fmore m o b w src F p (l0, l1, l2) W) = go (chunked n s0 m o src U z F)
+  where
+    go : Chunked n src m o → Chunked n (fnext src b) (m ++ b) (o ++ lined src (length b) w)
+    go (cs, k, inr x) = absurd (grind (x.0, p))
+    go (cs, k, inl x) =
+        let L : eqb src.7.0 0 ≡ false = grind (x.1.0) in
+        let S2 : sized (cs ++ (w ∷ [])) ≡ true = sized-app cs w k (wire-some src b w x.1.0 l0 W) (wire-size src b w x.1.0 l0 l2 W) in
+        (cs ++ (w ∷ []), S2, elim (next n src m (cat cs) b w x.1 l0 l1 W) [
+            inl y ↦ inl (grind (y.0), rw (cat-app cs w) y.2, rw (L, y.1, x.2, chunks-app cs w, app-nil (HP.chunk w)) refl)
+          | inr y ↦ inr (grind (y.0), rw (cat-app cs w) y.2, rw (L, y.1, x.2, chunks-app cs w) (sym (app-assoc (HP.chunks cs) (HP.chunk w) HP.last_chunk))) ])
+
+same-size : (x : Bool) (inf : Info) → (sinf x inf).1 ≡ inf.1
+same-size true inf = refl
+same-size false inf = refl
+
+-- A compressed reply starts so.
+begun : (n : ℕ) (s : Src) → s.7.0 ≢ 0 → s.3 ≡ n → s.1 ≡ 0 → s.2 ≡ n → s.7.1 ≡ crc_start → Under n s [] []
+begun n s L N P T R = (L, N, P, grind (P, T), R ∙ sym (J.crc_run-none crc_start), inl (refl, refl))
+
+pub unzips-file1 : (z : ℕ × Bool) (hs : List Hd) (site : Site) (r : Req) (inf : Info) (t : ℕ) (m o : List ℕ) (src : Src)
+    → (wsrc z hs site r inf t).7.0 ≢ 0 → 0 < (wsrc z hs site r inf t).2 → Flows (wsrc z hs site r inf t) m o src → Chunked inf.1 src m o
+unzips-file1 z hs site r inf t m o src L G F =
+    let W = whole-head z hs t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf) L in
+    let T : (wsrc z hs site r inf t).2 ≡ inf.1 = elim W.1 [ inl e ↦ e ∙ same-size (sway site r.4 r.0).2 inf | inr e ↦ absurd (grind (e, G)) ] in
+    chunked inf.1 (wsrc z hs site r inf t) m o src (begun inf.1 (wsrc z hs site r inf t) L refl W.0 T W.3) G F
+
+-- ---- HTTP/2 ----
+
+-- An act that is not a piece of s's file, nor a reply with another file on s (a stream has one reply).
+unfoldable pub elsewhere : ℕ → Act → Type 0
+elsewhere s (filed t v r src) = v ≢ s
+elsewhere s (qown t v r src) = v ≢ s
+elsewhere s (pieced v None) = ⊤
+elsewhere s (pieced v (Some h)) = v ≢ s
+elsewhere s _ = ⊤
+
+-- The content that frames carry, and whether they end the stream.
+abbrev pub data_of : List Fr → List ℕ
+data_of [] = []
+data_of (f ∷ fs) = cond (eqb f.0 DATA) f.3 [] ++ data_of fs
+
+abbrev pub ends_in : List Fr → Bool
+ends_in [] = false
+ends_in (f ∷ fs) = (eqb f.0 DATA && eqb f.1 END_STREAM) || ends_in fs
+
+-- From a serve state where the file src0 waits on s, whatever the connection does next: the bytes m read from it, the content z of
+-- the DATA frames given for them, and whether END_STREAM went with it. Each piece is what `want` asked for, read whole or in part, and
+-- packed as Wire says: the steps `h2piece` of a connection.
+pub data Sending (s : ℕ) (src0 : Src) : C → List ℕ → List ℕ → Bool → Type 0 where
+  sgo : (g : C) → K.on s (K.files g) ≡ src0 ∷ [] → Sending s src0 g [] [] false
+  selse : (g : C) (buf m z : List ℕ) (e : Bool) (x : Act) → Sending s src0 g m z e → elsewhere s x → Sending s src0 (act g buf x).1 m z e
+  spiece : (g : C) (m z b w : List ℕ) (q : Src) → Sending s src0 g m z false → want g ≡ Some (s, q)
+    → 0 < length b → length b ≤ q.2 → length b ≤ 16384 → Wire q b w
+    → Sending s src0 (give g s (length b) w (znext q b)).1 (m ++ b) (z ++ data_of (give g s (length b) w (znext q b)).0) (ends_in (give g s (length b) w (znext q b)).0)
+
+-- Gone, still under way, or sent to its end.
+abbrev State : ℕ → ℕ → C → List ℕ → List ℕ → Bool → Type 0
+State n s g m z e = ((e ≡ false) × (K.on s (K.files g) ≡ []))
+  ⊎ ((e ≡ false) × (src : Src) × (K.on s (K.files g) ≡ src ∷ []) × Under n src m z)
+  ⊎ ((e ≡ true) × (K.on s (K.files g) ≡ []) × Unzips n m z)
+
+carry : (n s : ℕ) (g g2 : C) (m z : List ℕ) (e : Bool) → K.Held s g g2 → State n s g m z e → State n s g2 m z e
+carry n s g g2 m z e H S = elim S [
+    inl a ↦ inl (a.0, elim H [ inl h ↦ h ∙ a.1 | inr h ↦ h ])
+  | inr a ↦ elim a [
+        inl b ↦ elim H [ inl h ↦ inr (inl (b.0, b.1, h ∙ b.2, b.3)) | inr h ↦ inl (b.0, h) ]
+      | inr b ↦ inr (inr (b.0, elim H [ inl h ↦ h ∙ b.1 | inr h ↦ h ], b.2)) ] ]
+
+same-held : (s : ℕ) (g g2 : C) → K.files g2 ≡ K.files g → K.Held s g g2
+same-held s g g2 e = inl (ap (K.on s) e)
+
+then-held : (s : ℕ) (g g1 g2 : C) → K.files g1 ≡ K.files g → K.Held s g1 g2 → K.Held s g g2
+then-held s g g1 g2 e H = elim H [ inl h ↦ inl (h ∙ ap (K.on s) e) | inr h ↦ inr h ]
+
+-- A closed connection does nothing more.
+shut : (s : ℕ) (g : C) (buf : List ℕ) (r : List ℕ × C) → K.Held s g r.1 → K.Held s g (cond {A = List ℕ × C × List ℕ} (eqb g.0.0 3) ([], g, buf) (r.0, r.1, buf)).1
+shut s g buf r H = go (eqb g.0.0 3) refl
+  where
+    go : (x : Bool) → eqb g.0.0 3 ≡ x → K.Held s g (cond {A = List ℕ × C × List ℕ} (eqb g.0.0 3) ([], g, buf) (r.0, r.1, buf)).1
+    go true e = rw (e) (inl refl)
+    go false e = rw (e) H
+
+act-held : (s : ℕ) (g : C) (buf : List ℕ) (x : Act) → elsewhere s x → K.Held s g (act g buf x).1
+unfolding elsewhere
+act-held s g buf (rcvd m) n = inl refl
+act-held s g buf (stepped t) n = same-held s g (fed2 g t buf).2 (K.expire-files (sb (sstep g t buf)).2 t ∙ K.step-files g t buf)
+act-held s g buf idled n = same-held s g (idle2 g).1 (K.idle-files g)
+act-held s g buf (filed t v r src) n = shut s g buf (filed2 g v r src) (then-held s g (next_want g).1 (filed2 g v r src).1 (K.next-files g) (K.fanswer-held (next_want g).1 v s r src n))
+act-held s g buf (qown t v r src) n = shut s g buf (owned2 g v r src) (then-held s g (pdrop g v).1 (owned2 g v r src).1 (K.pdrop-files g v) (K.fanswer-held (pdrop g v).1 v s r src n))
+act-held s g buf (pieced v None) n = shut s g buf (piece2 g v None) (K.freset-held g v s)
+act-held s g buf (pieced v (Some h)) n = shut s g buf (piece2 g v (Some h)) (K.give-other g v s h.0 h.1 h.2 n)
+act-held s g buf (taken t v k) n = shut s g buf (took2 g t v k) (same-held s g (took2 g t v k).1 (K.consume-files g t v k))
+act-held s g buf qpop n = shut s g buf ([], (next_want g).1) (same-held s g (next_want g).1 (K.next-files g))
+act-held s g buf (qhead t v r) n = shut s g buf (rb (phead g v r)) (same-held s g (rb (phead g v r)).1 (K.phead-files g v r))
+act-held s g buf (qgive v b) n = shut s g buf (rb (pgive g v b)) (same-held s g (rb (pgive g v b)).1 (K.pgive-files g v b))
+act-held s g buf (qend v) n = shut s g buf (rb (pfin g v)) (same-held s g (rb (pfin g v)).1 (K.pfin-files g v))
+act-held s g buf (qcut v) n = shut s g buf (rb (pabort g v)) (same-held s g (rb (pabort g v)).1 (K.pcut-files g v))
+act-held s g buf (qleave v) n = shut s g buf (rb (pdrop g v)) (same-held s g (rb (pdrop g v)).1 (K.pdrop-files g v))
+act-held s g buf (qstop t v o) n = shut s g buf ([], bstop g t v o) (same-held s g (bstop g t v o) (K.stop-files g t v o))
+act-held s g buf qnote n = inl refl
+
+-- What frames of one piece carry.
+of-last : (s : ℕ) (w : List ℕ) → (data_of ((DATA, END_STREAM, s, w) ∷ []) ≡ w) × (ends_in ((DATA, END_STREAM, s, w) ∷ []) ≡ true)
+of-last s w = (app-nil w, refl)
+of-more : (s : ℕ) (w : List ℕ) → (data_of ((DATA, 0, s, w) ∷ []) ≡ w) × (ends_in ((DATA, 0, s, w) ∷ []) ≡ false)
+of-more s w = (app-nil w, refl)
+of-reset : (g : C) (s : ℕ) → ends_in (freset g s).0 ≡ false
+of-reset g s = refl
+
+-- The wire of a piece and what is kept do not depend on how much of it was asked for.
+as-asked : (q x : Src) (b w : List ℕ) → K.Asked (0, q) x → Wire q b w → (Wire x b w) × (znext q b ≡ znext x b)
+as-asked q x b w (m, e) W = (rw (e) at W, rw (e) refl)
+
+one-more : (n s : ℕ) (g : C) (m z b w : List ℕ) (q : Src) → State n s g m z false → want g ≡ Some (s, q)
+    → 0 < length b → length b ≤ q.2 → Wire q b w
+    → State n s (give g s (length b) w (znext q b)).1 (m ++ b) (z ++ data_of (give g s (length b) w (znext q b)).0) (ends_in (give g s (length b) w (znext q b)).0)
+one-more n s g m z b w q S A p l W = elim S [
+    inl a ↦ (let N = K.give-none g s (length b) w (znext q b) a.1 in inl (rw (N) refl, rw (N) a.1))
+  | inr a ↦ elim a [
+        inr c ↦ absurd (grind (c.0))
+      | inl (_, x, O, U) ↦ (let Q = K.want-asked g (s, q) x A O in at x O U (as-asked q x b w Q W)) ] ]
+  where
+    at : (x : Src) → K.on s (K.files g) ≡ x ∷ [] → Under n x m z → (Wire x b w) × (znext q b ≡ znext x b)
+        → State n s (give g s (length b) w (znext q b)).1 (m ++ b) (z ++ data_of (give g s (length b) w (znext q b)).0) (ends_in (give g s (length b) w (znext q b)).0)
+    at x O U (V, Z) = elim (K.give-self g s (length b) w (znext q b) x O) [
+        inl (F, E, G) ↦ (let D = of-last s w in elim (next n x m z b w U p (grind (E)) V) [
+            inl y ↦ absurd (grind (y.0, E))
+          | inr y ↦ inr (inr (rw (F) D.1, G, rw (F, D.0) y.2)) ])
+      | inr r ↦ elim r [
+            inl (F, E, G) ↦ (let D = of-more s w in elim (next n x m z b w U p (grind (E)) V) [
+                inl y ↦ inr (inl (rw (F) D.1, fnext x b, rw (sym Z) G, rw (F, D.0) y.2))
+              | inr y ↦ absurd (grind (y.0, E)) ])
+          | inr (F, G) ↦ inl (rw (F) (of-reset g s), G) ] ]
+
+sending : (n s : ℕ) (src0 : Src) (g : C) (m z : List ℕ) (e : Bool) → Under n src0 [] [] → Sending s src0 g m z e → State n s g m z e
+sending n s src0 _ _ _ _ U (sgo g O) = inr (inl (refl, src0, O, U))
+sending n s src0 _ _ _ _ U (selse g buf m z e x S E) = carry n s g (act g buf x).1 m z e (act-held s g buf x E) (sending n s src0 g m z e U S)
+sending n s src0 _ _ _ _ U (spiece g m z b w q S A p l k W) = one-more n s g m z b w q (sending n s src0 g m z false U S) A p l W
+
+-- Once END_STREAM went out for a compressed file, the DATA of its stream unpacks to the bytes read, all of the file.
+pub unzips-file2 : (z0 : ℕ × Bool) (site : Site) (t : ℕ) (w : Wq) (p : List ℕ) (inf : Info) (s : ℕ) (g : C) (m z : List ℕ)
+    → (psrc z0 site t w p inf).7.0 ≢ 0 → 0 < (psrc z0 site t w p inf).2 → Sending s (psrc z0 site t w p inf) g m z true → Unzips inf.1 m z
+unzips-file2 z0 site t w p inf s g m z L G S =
+    let W = whole-resp z0 (worn2 site w) t w.2 w.3 p (tsl (sway site w.4 p).1) (tname (sway site w.4 p).1) (sinf (sway site w.4 p).2 inf) L in
+    let T : (psrc z0 site t w p inf).2 ≡ inf.1 = elim W.1 [ inl e ↦ e ∙ same-size (sway site w.4 p).2 inf | inr e ↦ absurd (grind (e, G)) ] in
+    elim (sending inf.1 s (psrc z0 site t w p inf) g m z true (begun inf.1 (psrc z0 site t w p inf) L refl W.0 T W.3) S) [
+        inl a ↦ absurd (grind (a.0))
+      | inr a ↦ elim a [ inl b ↦ absurd (grind (b.0)) | inr b ↦ b.2 ] ]
+
+-- ---- Files that go out as they are ----
+
+-- Without compression the content is the bytes read, and with what is left it is never more than the reply said.
+pub as-read : (s0 : Src) (m o : List ℕ) (src : Src) → s0.7.0 ≡ 0 → Flows s0 m o src → (o ≡ m) × (src.7.0 ≡ 0) × (length o + src.2 ≡ s0.2)
+as-read s0 _ _ _ z fgo = (refl, z, grind)
+as-read s0 _ _ _ z (fmore m o b w src F p (l0, l1, l2) W) =
+    let I = as-read s0 m o src z F in
+    let N : w ≡ b = elim W [ inl x ↦ x.1 | inr x ↦ absurd (x.0 I.1) ] in
+    (rw (I.1, N, I.0) refl, rw (I.1) refl, rw (I.1, N) (grind (len-app o b, I.2, l1)))

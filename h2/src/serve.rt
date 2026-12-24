@@ -24,7 +24,7 @@ pub type Hp = (Vec<Fld>, usize, usize);
 // A site's request waiting for the host's lookup: (stream, path, HEAD, fields).
 pub type Wq = (usize, Vec<u8>, bool, Vec<Fld>, Vec<u8>);
 // The host's source of a file reply: (path, next offset, bytes left, size, seconds, nanoseconds).
-pub type Fsrc = (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>);
+pub type Fsrc = (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32));
 pub type Fp = (usize, Fsrc);
 pub type Fs = Option<(Vec<Wq>, Vec<Fp>, Vec<Vec<u8>>, Vec<bool>)>;
 // (engine, requests, replies, encoder table size, size update due, recent ids, SETTINGS time, top, decoder,
@@ -1282,15 +1282,33 @@ pub fn fanswer(c: Conn, s: usize, r: (Vec<u8>, Vec<u8>, Vec<Fld>, Vec<u8>), src:
     (headers_frame(s, false, b.as_slice()), (e, q, p, enc, false, seen, t0, top, hp, f2))
 }
 
+// The room to ask for the next piece of n bytes left at level lv: a compressed piece may be 28 bytes longer (Z14).
+#[total]
+fn fask(lv: u8, n: u64) -> usize
+    ensures { result ≡ S.fask lv n }
+{
+    if lv == 0 {
+        if n > 16384 { 16384 } else { n as usize }
+    } else if n > 16356 { 16384 } else { n as usize + 28 }
+}
+
+// How many bytes to read for it when g were granted.
+#[total]
+fn fread(lv: u8, g: usize) -> usize
+    ensures { result ≡ S.fread lv g }
+{
+    if lv == 0 { g } else if g > 28 { g - 28 } else { 0 }
+}
+
 #[total]
 fn want_in(st: &Eng, ps: &[Fp]) -> Option<(usize, Fsrc)>
     ensures { result ≡ S.want_in st.now ps.now }
 {
     for p in ps {
-        let w: usize = if p.1.2 > 16384 { 16384 } else { p.1.2 as usize };
-        let n = grant_n(st, p.0, w);
+        let lv = p.1.7.0;
+        let n = fread(lv, grant_n(st, p.0, fask(lv, p.1.2)));
         if n > 0 {
-            return Some((p.0, (bytes(p.1.0.as_slice()), p.1.1, n as u64, p.1.3, p.1.4, p.1.5, bytes(p.1.6.as_slice()))));
+            return Some((p.0, (bytes(p.1.0.as_slice()), p.1.1, n as u64, p.1.3, p.1.4, p.1.5, bytes(p.1.6.as_slice()), p.1.7)));
         }
     }
     None
@@ -1317,17 +1335,17 @@ fn drop_fp(s: usize, ps: Vec<Fp>) -> Vec<Fp>
 }
 
 #[total]
-fn adv_fp(s: usize, n: usize, ps: Vec<Fp>) -> Vec<Fp>
+fn adv_fp(s: usize, n: usize, z: (u8, u32), ps: Vec<Fp>) -> Vec<Fp>
     requires { n ≤ 16384 }
-    ensures { result ≡ S.adv_fp s n ps }
+    ensures { result ≡ S.adv_fp s n z ps }
 {
     let mut out: Vec<Fp> = Vec::new();
     for x in ps {
         if x.0 == s {
-            let (id, (path, o, l, sz, sec, nsec, hn)) = x;
+            let (id, (path, o, l, sz, sec, nsec, hn, _)) = x;
             let o2 = if o <= 9223372036854775807 { o + n as u64 } else { o };
             let l2 = if l >= n as u64 { l - n as u64 } else { 0 };
-            out.push((id, (path, o2, l2, sz, sec, nsec, hn)));
+            out.push((id, (path, o2, l2, sz, sec, nsec, hn, z)));
         } else {
             out.push(x);
         }
@@ -1362,35 +1380,35 @@ pub fn freset(c: Conn, s: usize) -> (Vec<u8>, Conn)
 }
 
 #[total]
-fn gave_ok(e: &Eng, s: usize, n: usize, off: u64, left: u64) -> bool
-    ensures { result ≡ (ltb 0 n && leb n 16384 && leb n left && leb off 9223372036854775807 && eqb (E.grant e.now s n).0 n) }
+fn gave_ok(e: &Eng, s: usize, n: usize, m: usize, off: u64, left: u64) -> bool
+    ensures { result ≡ (ltb 0 m && leb m 16384 && ltb 0 n && leb n 16384 && leb n left && leb off 9223372036854775807 && eqb (E.grant e.now s m).0 m) }
 {
-    n > 0 && n <= 16384 && (n as u64) <= left && off <= 9223372036854775807 && grant_n(e, s, n) == n
+    m > 0 && m <= 16384 && n > 0 && n <= 16384 && (n as u64) <= left && off <= 9223372036854775807 && grant_n(e, s, m) == m
 }
 
 #[total]
-fn give_f(c: Conn, s: usize, b: &[u8], off: u64, left: u64) -> (Vec<u8>, Conn)
+fn give_f(c: Conn, s: usize, n: usize, b: &[u8], z: (u8, u32), off: u64, left: u64) -> (Vec<u8>, Conn)
     requires { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ (x.1 ≡ off) × (x.2 ≡ left) ] ] }
-    ensures { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ result ≡ S.rb (S.give_f c s b.now f) ] ] }
+    ensures { elim c.9 [ None ↦ ⊤ | Some f ↦ elim (S.fp_of s f.1) [ None ↦ ⊤ | Some x ↦ result ≡ S.rb (S.give_f c s n b.now z f) ] ] }
 {
-    let n = b.len();
-    if !gave_ok(&c.0, s, n, off, left) {
+    let m = b.len();
+    if !gave_ok(&c.0, s, n, m, off, left) {
         return freset(c, s);
     }
     let (e, q, p, enc, due, seen, t0, top, hp, fz) = c;
-    let (_, g) = grant(e, s, n);
+    let (_, g) = grant(e, s, m);
     if (n as u64) == left {
         return (data_frame(s, true, b), (finish(g, s), q, p, enc, due, seen, t0, top, hp, fs_drop(s, fz)));
     }
-    let f2 = match fz { None => None, Some((ws, ps, ns, fl)) => Some((ws, adv_fp(s, n, ps), ns, fl)) };
+    let f2 = match fz { None => None, Some((ws, ps, ns, fl)) => Some((ws, adv_fp(s, n, z, ps), ns, fl)) };
     (data_frame(s, false, b), (g, q, p, enc, due, seen, t0, top, hp, f2))
 }
 
-// The bytes b of stream s's file, read for want: one DATA frame, END_STREAM with the last bytes.
+// n bytes of stream s's file, read for want, go out as b: one DATA frame, END_STREAM with the last bytes.
 // Bytes the windows or the reply do not allow reset the stream instead.
 #[total]
-pub fn give(c: Conn, s: usize, b: &[u8]) -> (Vec<u8>, Conn)
-    ensures { result ≡ S.rb (S.give c s b.now) }
+pub fn give(c: Conn, s: usize, n: usize, b: &[u8], z: (u8, u32)) -> (Vec<u8>, Conn)
+    ensures { result ≡ S.rb (S.give c s n b.now z) }
 {
     let hit = match &c.9 {
         None => { return (Vec::new(), c); }
@@ -1398,7 +1416,7 @@ pub fn give(c: Conn, s: usize, b: &[u8]) -> (Vec<u8>, Conn)
     };
     match hit {
         None => (Vec::new(), c),
-        Some((off, left)) => give_f(c, s, b, off, left),
+        Some((off, left)) => give_f(c, s, n, b, z, off, left),
     }
 }
 
@@ -1451,6 +1469,14 @@ pub fn room(c: &Conn, s: usize, n: usize) -> usize
     ensures { result ≡ E.grant_n c.now.0 s n }
 {
     grant_n(&c.0, s, n)
+}
+
+// Whether stream s may take 1024 bytes: less, and a compressed file might wait for ever (COMPRESSION-PLAN.md Z14).
+#[total]
+pub fn wide(c: &Conn, s: usize) -> bool
+    ensures { result ≡ S.wide c.now s }
+{
+    look(c.0.9.as_slice(), s).1 >= 2147483648 + 1024
 }
 
 // One DATA frame of the content; bytes the windows do not allow reset the stream.
@@ -1749,7 +1775,7 @@ pub fn can_send(c: &Conn, s: usize) -> bool
 // The host answers s itself with the http crate's reply k (P5).
 #[total]
 pub fn pserve(c: Conn, s: usize, now: u64, k: u8, hd: bool) -> (Vec<u8>, Conn)
-    ensures { result ≡ S.rb (S.fanswer c s (S.h2_resp now k hd) ([], 0, 0, 0, 0, 0, [])) }
+    ensures { result ≡ S.rb (S.fanswer c s (S.h2_resp now k hd) ([], 0, 0, 0, 0, 0, [], (0, 0))) }
 {
     let (o, c2) = answer(c, s, now, k, hd);
     let mut out = o;

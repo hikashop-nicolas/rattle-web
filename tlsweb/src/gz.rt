@@ -1,0 +1,40 @@
+// What goes out for a piece read from a file: the bytes themselves, or gzip (COMPRESSION-PLAN.md Z7, Z12).
+
+pub type Src = (Vec<u8>, u64, u64, u64, u64, u64, Vec<u8>, (u8, u32));
+
+// Whether a piece of n bytes ends the file.
+#[total]
+fn is_end(src: &Src, n: u64) -> bool
+    ensures { result ≡ specs.is_end src.now n }
+{
+    n <= src.3 && src.1 == src.3 - n
+}
+
+// The bytes for b, read at src, and the level and the CRC register after it.
+#[total]
+pub fn wire(src: &Src, b: Vec<u8>) -> (Vec<u8>, (u8, u32))
+    requires { length b ≤ 16384 }
+    ensures wire { specs.Wire src.now b result.0 }
+    ensures next { result.1 ≡ specs.znext src.now b }
+{
+    if src.7.0 == 0 { return (b, src.7); }
+    let c = gzip::crc(src.7.1, b.as_slice());
+    let mut out: Vec<u8> = if src.1 == 0 { gzip::head() } else { Vec::new() };
+    out.extend_from_copies(gzip::piece(b.as_slice(), src.7.0).as_slice());
+    if is_end(src, b.len() as u64) {
+        out.extend_from_copies(gzip::tail(c, (src.3 % 4294967296) as u32).as_slice());
+    }
+    (out, (src.7.0, c))
+}
+
+// The same for HTTP/1.1: a compressed file goes out in chunks.
+#[total]
+pub fn lined(src: &Src, n: u64, w: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.lined src.now n w }
+{
+    if src.7.0 == 0 { return w; }
+    let mut out: Vec<u8> = Vec::new();
+    http::prep::chunk(&mut out, w.as_slice());
+    if is_end(src, n) { http::prep::last_chunk(&mut out); }
+    out
+}

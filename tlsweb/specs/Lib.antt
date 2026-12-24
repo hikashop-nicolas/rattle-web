@@ -9,7 +9,7 @@ pub from Rattle.http.specs.Prep use early_reply, early_resp
 pub from Rattle.http.specs.Site use conf, Cf, conf_msg, site_req, target, tpath, site_head, site_resp, stat_info, Info, route, sinf, Loc, Lc, psplit, locs_ok,
     Ht, Hs, hroute, ht_names, conf_good, hs_ok, site_ix, sview, cert_file, cert_ok
 from native.List use get_elem?
-from Prim.Native.Nat use suc
+from Prim.Native.Nat use suc, ◌%◌
 from Rattle.http.specs use Resp
 from Rattle.tls.specs use hello_of, keys_of, ap_in_t as ap_in, pem_der, p256_key, tk_out_t as tk_out
 pub from Rattle.tls.specs use sni_rec
@@ -18,7 +18,7 @@ pub from Rattle.tls.specs use vals
 pub from Rattle.h2.specs.Serve use h2_resp
 from Rattle.http.specs use count_named, w_content_length
 from Rattle.http.specs.Site use decs
-from Rattle.h2.specs.Serve use sk_of, C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume, phead, pgive, pfin, pcut as pabort, pdrop, stop as bstop
+from Rattle.h2.specs.Serve use sk_of, C, cstart, cstart_site, sb, rb, step as sstep, expire as sexpire, idle as sidle, fanswer, give, freset, consume, phead, pgive, pfin, pcut as pabort, wide, pdrop, stop as bstop
 pub from Rattle.h2.specs.Serve use unset
 pub from Rattle.h2.specs.Engine use sendable, look, grant_n
 pub from Rattle.h2.specs.Serve use Wq, next_want, want, wants
@@ -46,7 +46,11 @@ from Rattle.tlsweb.specs.Plan use Dec, decide
 pub from Rattle.http.specs.Plan use Brief, brief, h2_brief, mine, ask, block
 pub from Rattle.http.specs.Prep use own_reply, own_resp
 from Rattle.http.specs.Extra use Hd
-pub from Rattle.http.specs.Dress use dressed, worn_resp, worn_head, worn_served
+pub from Rattle.http.specs.Dress use dressed, worn_resp, worn_served
+pub from Rattle.http.specs.Zip use zip_head, zip_resp
+use Rattle.http.specs.Prep as HP
+pub from Rattle.gzip.specs use Opens, crc_run, head as gz_head, tail as gz_tail
+from Rattle.http.specs use version_of
 from Rattle.tlsweb.specs.Plan use lines_of
 from Rattle.http.specs use head_m, get_m, options_m
 
@@ -157,12 +161,13 @@ abbrev pub Req : Type 0
 Req = List ℕ × Bool × Bool × List (List ℕ × List ℕ) × List ℕ
 
 -- Where the rest of a file reply comes from: the request's path, the offset of the next piece,
--- the bytes still to send, the size and modification time the head promised, and the request's host name.
+-- the bytes still to send, the size and modification time the head promised, and the request's host name; then, for one that goes out
+-- compressed (COMPRESSION-PLAN.md Z12), the level and the CRC register after the bytes sent so far. Level 0: as it is.
 abbrev pub Src : Type 0
-Src = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ
+Src = List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ × (ℕ × ℕ)
 
 abbrev pub no_src : Src
-no_src = ([], 0, 0, 0, 0, 0, [])
+no_src = ([], 0, 0, 0, 0, 0, [], (0, 0))
 
 -- ---- A site's files (STATIC-PLAN.md D4, D5) ----
 
@@ -285,18 +290,45 @@ abbrev pub fhead : Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × B
 fhead site t r inf = site_head t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
 
 abbrev pub fsrc : Site → Req → Info → ℕ → Src
-fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1, inf.2, inf.3, r.4)
+fsrc site r inf t = (r.0, (fhead site t r inf).1, (fhead site t r inf).2, inf.1, inf.2, inf.3, r.4, (0, 0))
 
--- What is left of a source after a piece of n bytes.
-abbrev pub fnext : Src → ℕ → Src
-fnext src n = (src.0, src.1 + n, src.2 - n, src.3, src.4, src.5, src.6)
+-- ---- A piece on its way out (COMPRESSION-PLAN.md Z7, Z12) ----
 
--- The same for a site with header lines, hs those that the reply carries (ACCESS-PLAN.md H2, H3).
-abbrev pub whead : List Hd → Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × Bool
-whead hs site t r inf = worn_head hs t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
+-- Whether a piece of n bytes ends the file.
+abbrev pub is_end : Src → ℕ → Bool
+is_end src n = eqb (src.1 + n) src.3
 
-abbrev pub wsrc : List Hd → Site → Req → Info → ℕ → Src
-wsrc hs site r inf t = (r.0, (whead hs site t r inf).1, (whead hs site t r inf).2, inf.1, inf.2, inf.3, r.4)
+-- w is what goes out for the bytes b read at src: b, or gzip's head before the first piece, some bytes that unpack to b wherever
+-- they stand in a stream (Opens), and after the last piece the end of the stream, the CRC and the length of all that was read.
+abbrev pub Wire : Src → List ℕ → List ℕ → Type 0
+Wire src b w = ((src.7.0 ≡ 0) × (w ≡ b))
+  ⊎ ((src.7.0 ≢ 0) × (y : List ℕ) × Opens b y × (length y ≤ length b + 10)
+      × (w ≡ cond (eqb src.1 0) gz_head [] ++ (y ++ cond (is_end src (length b)) (gz_tail (crc_run src.7.1 b) (src.3 % 4294967296)) [])))
+
+-- The level and the register after b.
+abbrev pub znext : Src → List ℕ → ℕ × ℕ
+znext src b = cond (eqb src.7.0 0) src.7 (src.7.0, crc_run src.7.1 b)
+
+-- What is left of a source after the piece b.
+abbrev pub fnext : Src → List ℕ → Src
+fnext src b = (src.0, src.1 + length b, src.2 - length b, src.3, src.4, src.5, src.6, znext src b)
+
+-- HTTP/1.1 sends a compressed file in chunks, one for each piece.
+abbrev pub lined : Src → ℕ → List ℕ → List ℕ
+lined src n w = cond (eqb src.7.0 0) w (HP.chunk w ++ cond (is_end src n) HP.last_chunk [])
+
+-- What HTTP/2 is given for a piece got: how many bytes were read, what goes out, and what to keep.
+abbrev pub Handed : Src → Option (List ℕ) → Option (ℕ × List ℕ × (ℕ × ℕ)) → Type 0
+Handed src None h = (h ≡ None)
+Handed src (Some b) h = (w : List ℕ) × Wire src b w × (h ≡ Some (length b, w, znext src b))
+
+-- The same for a site with header lines or compress: hs the lines that the reply carries (ACCESS-PLAN.md H2, H3), z the level and
+-- whether the client speaks HTTP/1.1.
+abbrev pub whead : ℕ × Bool → List Hd → Site → ℕ → Req → Info → List ℕ × ℕ × ℕ × Bool × (ℕ × ℕ)
+whead z hs site t r inf = zip_head z hs t r.2 r.1 r.3 r.0 (tsl (sway site r.4 r.0).1) (tname (sway site r.4 r.0).1) (sinf (sway site r.4 r.0).2 inf)
+
+abbrev pub wsrc : ℕ × Bool → List Hd → Site → Req → Info → ℕ → Src
+wsrc z hs site r inf t = (r.0, (whead z hs site t r inf).1, (whead z hs site t r inf).2, inf.1, inf.2, inf.3, r.4, (whead z hs site t r inf).4)
 
 -- HTTP/2 (D7): the reply to the waiting request w (stream, path, HEAD, fields) at clock reading t, as a
 -- Resp with the first position and count of the file to send, and the source of its pieces.
@@ -304,7 +336,7 @@ abbrev pub hresp : Site → ℕ → Wq → Info → Resp × ℕ × ℕ
 hresp site t w inf = site_resp t w.2 w.3 w.1 (tsl (hway site w.4 w.1).1) (tname (hway site w.4 w.1).1) (sinf (hway site w.4 w.1).2 inf)
 
 abbrev pub hsrc : Site → ℕ → Wq → Info → Src
-hsrc site t w inf = (w.1, (hresp site t w inf).1, (hresp site t w inf).2, inf.1, inf.2, inf.3, w.4)
+hsrc site t w inf = (w.1, (hresp site t w inf).1, (hresp site t w inf).2, inf.1, inf.2, inf.3, w.4, (0, 0))
 
 -- What the server holds between steps. rr: its 64 random bytes; rec: the ClientHello record;
 -- t4: the transcript; c, s: the client's and server's application traffic secrets.
@@ -365,9 +397,9 @@ abbrev pub took2 : C → ℕ → ℕ → ℕ → List ℕ × C
 took2 g t s k = rb (consume g t s k).1
 
 -- A piece read for stream s (D5): its DATA, or RST_STREAM when it could not be read.
-abbrev pub piece2 : C → ℕ → Option (List ℕ) → List ℕ × C
+abbrev pub piece2 : C → ℕ → Option (ℕ × List ℕ × (ℕ × ℕ)) → List ℕ × C
 piece2 g s None = rb (freset g s)
-piece2 g s (Some b) = rb (give g s b)
+piece2 g s (Some h) = rb (give g s h.0 h.1 h.2)
 
 -- ---- Requests for PHP (PHP-PLAN.md D7, D8) ----
 
@@ -387,6 +419,13 @@ Briefed site rec head b = (site.0 ≢ 0) × (brief (cview site rec) site.3 head 
 -- The header lines that the reply to b carries, b being the request as the lookups see it (ACCESS-PLAN.md H2).
 abbrev pub worn : Site → Option Brief → List Hd
 worn site o = elim o [ None ↦ [] | Some b ↦ lines_of (block site.4.0 b.4) b ]
+
+-- The level of its site, and whether its client speaks HTTP/1.1 (COMPRESSION-PLAN.md Z1, Z2).
+abbrev pub zoned : Site → Option Brief → ℕ × Bool
+zoned site o = elim o [ None ↦ (0, false) | Some b ↦ ((block site.4.0 b.4).11.0, eqb (get_or (version_of b.0) 7 0) 49) ]
+
+abbrev pub zone1 : Site → List ℕ → List ℕ → ℕ × Bool
+zone1 site rec head = zoned site (brief (cview site rec) site.3 head)
 
 abbrev pub worn1 : Site → List ℕ → List ℕ → List Hd
 worn1 site rec head = worn site (brief (cview site rec) site.3 head)
@@ -429,7 +468,7 @@ pub data Act : Type 0 where
   idled : Act
   -- D7: a site's reply on stream s after the lookup at clock reading t; a piece of a file (None: unreadable).
   filed : ℕ → ℕ → Resp → Src → Act
-  pieced : ℕ → Option (List ℕ) → Act
+  pieced : ℕ → Option (ℕ × List ℕ × (ℕ × ℕ)) → Act
   -- D14: a streaming handler took up to k bytes of stream s at clock reading t.
   taken : ℕ → ℕ → ℕ → Act
   -- PHP-PLAN.md P5, a request to a site with PHP: taken out of the queue; the server's own reply r on stream s at clock
@@ -551,12 +590,16 @@ Settled2 site who w a now inf d = (b : Brief) × (loc ks : List ℕ) × Mine2 si
 abbrev pub worn2 : Site → Wq → List Hd
 worn2 site w = worn site (h2_brief site.3 w.3 w.4)
 
--- The reply with the file at p that the lookups chose, and the source of its pieces, as hresp and hsrc.
-abbrev pub presp : Site → ℕ → Wq → List ℕ → Info → Resp × ℕ × ℕ
-presp site t w p inf = worn_resp (worn2 site w) t w.2 w.3 p (tsl (sway site w.4 p).1) (tname (sway site w.4 p).1) (sinf (sway site w.4 p).2 inf)
+-- Over HTTP/2 a stream with a very small window gets its file as it is.
+abbrev pub zone2 : C → Site → Wq → ℕ × Bool
+zone2 g site w = ((zoned site (h2_brief site.3 w.3 w.4)).0, wide g w.0)
 
-abbrev pub psrc : Site → ℕ → Wq → List ℕ → Info → Src
-psrc site t w p inf = (p, (presp site t w p inf).1, (presp site t w p inf).2, inf.1, inf.2, inf.3, w.4)
+-- The reply with the file at p that the lookups chose, and the source of its pieces, as hresp and hsrc.
+abbrev pub presp : ℕ × Bool → Site → ℕ → Wq → List ℕ → Info → Resp × ℕ × ℕ × (ℕ × ℕ)
+presp z site t w p inf = zip_resp z (worn2 site w) t w.2 w.3 p (tsl (sway site w.4 p).1) (tname (sway site w.4 p).1) (sinf (sway site w.4 p).2 inf)
+
+abbrev pub psrc : ℕ × Bool → Site → ℕ → Wq → List ℕ → Info → Src
+psrc z site t w p inf = (p, (presp z site t w p inf).1, (presp z site t w p inf).2, inf.1, inf.2, inf.3, w.4, (presp z site t w p inf).3)
 
 -- Whether the server may still send on stream s.
 abbrev pub sends : C → ℕ → Bool
@@ -635,7 +678,7 @@ pub data Pm (site : Site) (who : List ℕ) (g : C) : List Exchange → Ph → Li
   -- After its lookups (D7, D8): a file,
   mfile : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ)
     → Settled2 site who w prev mid inf e → e.0 ≡ 0 → Ticked mid now t
-    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (presp site t w e.3 inf).0 (psrc site t w e.3 inf)) (r, q)
+    → Pm site who g prev (r, (w, n) ∷ q) now (qown t w.0 (presp (zone2 g site w) site t w e.3 inf).0 (psrc (zone2 g site w) site t w e.3 inf)) (r, q)
   -- or the http crate's reply (204 to OPTIONS, else 405),
   mserved : (prev mid now : List Exchange) (w : Wq) (n : ℕ × Bool) (r : List Hup) (q : List Hold) (inf : Info) (e : Dec) (t : ℕ) (b : Brief)
     → Settled2 site who w prev mid inf e → e.0 ≡ 2 → Mine2 site who w b → Ticked mid now t
@@ -798,9 +841,9 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchang
     → Move chain d site fd now (writing (rep rec c s cs ss rest k pend src) []) ib
         now (writing (rep rec c s cs (ss + 1) (drop 16384 rest) k pend src) (ap_out s ss (take 16384 rest))) ib
   -- The next piece of a file once the last one is out (D5), or close_notify when it cannot be read.
-  fpiece : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (k : Bool) (pend ib b : List ℕ) (src : Src)
-    → 0 < src.2 → Piece site src prev now (Some b) → length b ≤ src.2
-    → Move chain d site fd prev (writing (rep rec c s cs ss [] k pend src) []) ib now (writing (rep rec c s cs ss b k pend (fnext src (length b))) []) ib
+  fpiece : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (k : Bool) (pend ib b w : List ℕ) (src : Src)
+    → 0 < src.2 → Piece site src prev now (Some b) → (0 < length b) × (length b ≤ src.2) × (length b ≤ 16384) → Wire src b w
+    → Move chain d site fd prev (writing (rep rec c s cs ss [] k pend src) []) ib now (writing (rep rec c s cs ss (lined src (length b) w) k pend (fnext src b)) []) ib
   fbroke : {rec : List ℕ} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (k : Bool) (pend ib : List ℕ) (src : Src)
     → 0 < src.2 → Piece site src prev now None
     → Move chain d site fd prev (writing (rep rec c s cs ss [] k pend src) []) ib now (writing bye (ap_alert s ss)) ib
@@ -846,7 +889,7 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchang
   pfile : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (r : Req) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 0 → site_req (cview site rec) head ≡ Some r → Ticked mid now t
     → Move chain d site fd prev (reading (req rec c s cs ss head pend)) ib
-        now (writing (rep rec c s cs ss (whead (worn1 site rec head) site t (at_path e.3 r) inf).0 (whead (worn1 site rec head) site t (at_path e.3 r) inf).3 pend (wsrc (worn1 site rec head) site (at_path e.3 r) inf t)) []) ib
+        now (writing (rep rec c s cs ss (whead (zone1 site rec head) (worn1 site rec head) site t (at_path e.3 r) inf).0 (whead (zone1 site rec head) (worn1 site rec head) site t (at_path e.3 r) inf).3 pend (wsrc (zone1 site rec head) (worn1 site rec head) site (at_path e.3 r) inf t)) []) ib
   -- or the http crate's reply (405),
   pserved : {rec : List ℕ} (prev mid now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (head pend ib : List ℕ) (t : ℕ) (inf : Info) (e : Dec)
     → full head ≡ true → Settled site fd.1 rec head pend prev mid inf e → e.0 ≡ 2 → site_req (cview site rec) head ≡ None → Ticked mid now t
@@ -941,10 +984,10 @@ pub data Move (chain : Chains) (d : Keys) (site : Site) (fd : Fd) : List Exchang
         now (reading (h2s c s cs ss (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).1 buf
           (out ++ (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).0) ph)) ib
   -- The next piece the windows allow (D5, D7), or RST_STREAM when it cannot be read.
-  h2piece : {ph : Ph} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (p : ℕ × Src) (got : Option (List ℕ))
-    → g.0.0 ≢ 3 → want g ≡ Some p → Piece site p.1 prev now got
+  h2piece : {ph : Ph} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (p : ℕ × Src) (got : Option (List ℕ)) (h : Option (ℕ × List ℕ × (ℕ × ℕ)))
+    → g.0.0 ≢ 3 → want g ≡ Some p → Piece site p.1 prev now got → Handed p.1 got h
     → Move chain d site fd prev (reading (h2s c s cs ss g buf out ph)) ib
-        now (reading (h2s c s cs ss (piece2 g p.0 got).1 buf (out ++ (piece2 g p.0 got).0) ph)) ib
+        now (reading (h2s c s cs ss (piece2 g p.0 h).1 buf (out ++ (piece2 g p.0 h).0) ph)) ib
   -- D14: a streaming handler takes up to k bytes of stream w at clock reading t.
   h2took : {ph : Ph} (prev now : List Exchange) (c s : List ℕ) (cs ss : ℕ) (g : C) (buf out ib : List ℕ) (t w k : ℕ)
     → g.0.0 ≢ 3 → Ticked prev now t
@@ -1052,7 +1095,7 @@ WMid site (hello rr) prev now = (true ≡ false)
 WMid site (flight rr rec t4) prev now = (true ≡ false)
 WMid site (fin rr rec t4 x) prev now = (true ≡ false)
 WMid site (req rec c s cs ss head pend) prev now = (true ≡ false)
-WMid site (rep rec c s cs ss rest k pend src) prev now = (rest ≡ []) × (0 < src.2) × PiecePart site src prev now
+WMid site (rep rec c s cs ss rest k pend src) prev now = (rest ≡ []) × (0 < src.2) × Piecing site src prev now
 WMid site (sink rec c s cs ss bs buf) prev now = (true ≡ false)
 WMid site (php rec c s cs ss out k pend up) prev now = (true ≡ false)
 WMid site bye prev now = (true ≡ false)
@@ -1100,7 +1143,7 @@ RMid site who (h2s c s cs ss g buf out p) prev now = (g.0.0 ≢ 3)
     × (((w : Wq) × (t : ℕ) × (site.0 ≢ 0) × ((next_want g).0 ≡ Some w)
         × ((b : Brief) → Briefed2 site w b → ⊥)
         × (Ticked prev now t ⊎ ((mid : List Exchange) × Ticked prev mid t × ProbePart (hway site w.4 w.1).0 (hway site w.4 w.1).1 mid now)))
-      ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × PiecePart site p.1 prev now)
+      ⊎ ((p : ℕ × Src) × (want g ≡ Some p) × Piecing site p.1 prev now)
       ⊎ Amid site who prev now)
 RMid site who (h2bye fs) prev now = (true ≡ false)
 
@@ -1773,7 +1816,7 @@ took (resumed _ _ _ _ _ _ _ _) = []
 took (answered _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (chunk _ _ _ _ _ _ _ _ _ _ _ _) = []
-took (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (closing _ _ _ _ _ _ _ _ _) = []
 took (deafened _ _ _ _) = []
@@ -1807,7 +1850,7 @@ took (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2back _ _ _ _ _ _ _ _ _) = []
 took (h2idle _ _ _ _ _ _ _ _ _) = []
 took (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
-took (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+took (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 took (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1835,7 +1878,7 @@ gave (resumed _ _ _ _ _ _ _ _) = []
 gave (answered _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (fanswered _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (chunk _ _ _ _ _ rest _ _ _ _ _ _) = take 16384 rest
-gave (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (closing _ _ _ _ _ _ _ _ _) = []
 gave (deafened _ _ _ _) = []
@@ -1869,7 +1912,7 @@ gave (h2sent _ _ _ _ _ _ _ out _ _ _) = take 16384 out
 gave (h2back _ _ _ _ _ _ _ _ _) = []
 gave (h2idle _ _ _ _ _ _ _ _ _) = []
 gave (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
-gave (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+gave (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2took _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2php _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 gave (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1897,7 +1940,7 @@ tick (resumed _ _ _ _ _ _ _ _) = []
 tick (answered _ _ _ _ _ _ _ _ _ t _ _ _ _) = [ t ]
 tick (fanswered _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _ _) = [ t ]
 tick (chunk _ _ _ _ _ _ _ _ _ _ _ _) = []
-tick (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (fpiece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (fbroke _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (closing _ _ _ _ _ _ _ _ _) = []
 tick (deafened _ _ _ _) = []
@@ -1931,7 +1974,7 @@ tick (h2sent _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2back _ _ _ _ _ _ _ _ _) = []
 tick (h2idle _ _ _ _ _ _ _ _ _) = []
 tick (h2filed _ _ _ _ _ _ _ _ _ _ _ t _ _ _ _ _ _ _ _) = [ t ]
-tick (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
+tick (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = []
 tick (h2took _ _ _ _ _ _ _ _ _ _ t _ _ _ _) = [ t ]
 tick (h2php _ _ _ _ _ _ _ _ _ _ _ _ a _ _) = clocks (a ∷ [])
 tick (h2notify _ _ _ _ _ _ _ _ _ _ _) = []
@@ -1990,19 +2033,32 @@ PhpAns site who rec t h a = ((e : Dec) × To site who rec h e × (((e.0 ≡ 2) �
 -- or a site's head after a lookup, then at most the file's bytes the head counts (fewer when the file
 -- can no longer be read: the connection then ends), or without a site the test sink's (D16), after which
 -- the connection ends, or on a site with PHP one of PhpAns's or a file its lookups chose. The hosts it may name are rec's (HOSTS-PLAN.md H12).
-abbrev pub Ans : Site → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → ℕ → Type 0
-Ans site who rec t h a n = ((a ≡ served (cview site rec) t h) × (n ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req (cview site rec) h ≡ None)) × (for_php site (cview site rec) h ≡ false))
+-- From the source s0, the bytes m were read in pieces and the bytes o sent for them; src is what is left.
+pub data Flows (s0 : Src) : List ℕ → List ℕ → Src → Type 0 where
+  fgo : Flows s0 [] [] s0
+  fmore : (m o b w : List ℕ) (src : Src) → Flows s0 m o src → 0 < src.2 → (0 < length b) × (length b ≤ src.2) × (length b ≤ 16384) → Wire src b w
+    → Flows s0 (m ++ b) (o ++ lined src (length b) w) (fnext src b)
+
+-- The body of a file reply that began at s0, st being its source now, while it is being sent. A reply left before its end keeps its body.
+abbrev pub Filed : Src → List ℕ → Option Src → Type 0
+Filed s0 body st = (m : List ℕ) × (src : Src) × Flows s0 m body src × elim st [ None ↦ ⊤ | Some x ↦ x ≡ src ]
+
+abbrev pub to_come : Option Src → ℕ
+to_come st = elim st [ None ↦ 0 | Some x ↦ x.2 ]
+
+abbrev pub Ans : Site → List ℕ → List ℕ → ℕ → List ℕ → List ℕ → Option Src → Type 0
+Ans site who rec t h a st = ((a ≡ served (cview site rec) t h) × (to_come st ≡ 0) × ((site.0 ≡ 0) ⊎ (site_req (cview site rec) h ≡ None)) × (for_php site (cview site rec) h ≡ false))
   ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (site.0 ≢ 0) × (site_req (cview site rec) h ≡ Some r) × (for_php site (cview site rec) h ≡ false)
-    × (a ≡ (fhead site t r inf).0 ++ body) × (length body + n ≤ (fhead site t r inf).2))
-  ⊎ ((bs : Bs) × (p : (ℕ × ℕ) × List ℕ) × (a ≡ sink_out t bs) × (n ≡ 0) × (site.0 ≡ 0) × (sink_head h ≡ Some p))
-  ⊎ ((n ≡ 0) × PhpAns site who rec t h a)
+    × (a ≡ (fhead site t r inf).0 ++ body) × Filed (fsrc site r inf t) body st)
+  ⊎ ((bs : Bs) × (p : (ℕ × ℕ) × List ℕ) × (a ≡ sink_out t bs) × (to_come st ≡ 0) × (site.0 ≡ 0) × (sink_head h ≡ Some p))
+  ⊎ ((to_come st ≡ 0) × PhpAns site who rec t h a)
   ⊎ ((r : Req) × (inf : Info) × (body : List ℕ) × (e : Dec) × To site who rec h e × (e.0 ≡ 0) × (site_req (cview site rec) h ≡ Some r)
-    × (a ≡ (whead (worn1 site rec h) site t (at_path e.3 r) inf).0 ++ body) × (length body + n ≤ (whead (worn1 site rec h) site t (at_path e.3 r) inf).2))
+    × (a ≡ (whead (zone1 site rec h) (worn1 site rec h) site t (at_path e.3 r) inf).0 ++ body) × Filed (wsrc (zone1 site rec h) (worn1 site rec h) site (at_path e.3 r) inf t) body st)
 
 -- Replies ys, one to each request of hs, the i-th at the i-th clock reading of ts.
 unfoldable pub Fits : Site → List ℕ → List ℕ → List ℕ → List (List ℕ) → List (List ℕ) → Type 0
 Fits site who rec ts [] ys = (ys ≡ [])
-Fits site who rec ts (h ∷ hs) ys = (a : List ℕ) × (rest : List (List ℕ)) × (ys ≡ a ∷ rest) × Ans site who rec (get_or ts 0 0) h a 0
+Fits site who rec ts (h ∷ hs) ys = (a : List ℕ) × (rest : List (List ℕ)) × (ys ≡ a ∷ rest) × Ans site who rec (get_or ts 0 0) h a None
     × Fits site who rec (drop 1 ts) hs rest
 
 -- RFC 9112 9.3.2: what the server sent on a connection, with the rest of the response it is

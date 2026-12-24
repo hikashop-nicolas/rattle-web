@@ -3,10 +3,10 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
     ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌-◌, ◌||◌, ◌∷◌
 from native.List use get_or
-from Rattle.http.specs use count_named, eq_bytes, find, first_named, ieq, prefix, token
-from Rattle.http.specs.Site use low
-from Rattle.http.specs.Extra use among, cut, past_ws
-from Rattle.http.specs.Dress use Fd
+from Rattle.http.specs use Resp, render, count_named, eq_bytes, find, first_named, ieq, prefix, token
+from Rattle.http.specs.Site use low, Info, ctype, sh_close, c200, c206, c304
+from Rattle.http.specs.Extra use Hd, among, cut, past_ws
+from Rattle.http.specs.Dress use Fd, worn_resp, worn_end
 from text.TextBytes use bytes
 
 -- compress (COMPRESSION-PLAN.md): the line in the config, which replies go out compressed, and their fields. Pure.
@@ -180,6 +180,33 @@ file_goes lv v11 rq t n = file_could lv t n && v11 && eqb (count_named rq (bytes
 abbrev pub file_fields : ℕ → Bool → List Fd → List ℕ → ℕ → ℕ → List Fd → List Fd
 file_fields lv v11 rq t n k fs = cond (file_could lv t n && (eqb k 200 || eqb k 206 || eqb k 304))
     (pack false (file_goes lv v11 rq t n) (eqb k 200) fs) fs
+
+-- The replies about a file, z being the level of its site and v11. After a compressed one's head: the level and the CRC register
+-- before the first byte (RFC 1952 8); after any other's, (0, 0).
+abbrev pub code_of : List ℕ → ℕ
+code_of c = cond (eq_bytes c c200) 200 (cond (eq_bytes c c206) 206 (cond (eq_bytes c c304) 304 0))
+
+abbrev pub zs_of : ℕ × Bool → List Fd → List ℕ → Info → List ℕ → ℕ × ℕ
+zs_of z rq name inf c = cond (eqb (code_of c) 200 && file_goes z.0 z.1 rq (ctype name) inf.1) (z.0, 4294967295) (0, 0)
+
+abbrev pub zipped : ℕ × Bool → List Fd → List ℕ → Info → Resp → Resp
+zipped z rq name inf r = (r.0, r.1, file_fields z.0 z.1 rq (ctype name) inf.1 (code_of r.0) r.2, r.3)
+
+-- Over HTTP/2.
+abbrev pub zip_resp : ℕ × Bool → List Hd → ℕ → Bool → List Fd → List ℕ → Bool → List ℕ → Info → Resp × ℕ × ℕ × (ℕ × ℕ)
+zip_resp z hs now hd rq q sl name inf = (zipped z rq name inf (worn_resp hs now hd rq q sl name inf).0,
+    (worn_resp hs now hd rq q sl name inf).1, (worn_resp hs now hd rq q sl name inf).2, zs_of z rq name inf (worn_resp hs now hd rq q sl name inf).0.0)
+
+-- Over HTTP/1.1, where the length is not known before the end: in chunks (Z7).
+abbrev pub in_chunks : ℕ → Resp → Resp
+in_chunks lv r = (r.0, r.1, r.2 ++ cond (eqb lv 0) [] [ (bytes "Transfer-Encoding", bytes "chunked") ], r.3)
+
+-- As site_head (specs/Site.antt), with the lines hs, and compressed or not.
+abbrev pub zip_head : ℕ × Bool → List Hd → ℕ → Bool → Bool → List Fd → List ℕ → Bool → List ℕ → Info → List ℕ × ℕ × ℕ × Bool × (ℕ × ℕ)
+zip_head z hs now keep hd rq q sl name inf =
+    (render (in_chunks (zs_of z rq name inf (worn_end hs now keep hd rq q sl name inf).0.0).0 (zipped z rq name inf (worn_end hs now keep hd rq q sl name inf).0)),
+      (worn_end hs now keep hd rq q sl name inf).1, (worn_end hs now keep hd rq q sl name inf).2, not (sh_close keep inf.0),
+      zs_of z rq name inf (worn_end hs now keep hd rq q sl name inf).0.0)
 
 -- ---- PHP (Z4, Z10, Z11) ----
 

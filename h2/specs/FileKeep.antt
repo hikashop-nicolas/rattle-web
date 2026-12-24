@@ -1,0 +1,255 @@
+-- What is left of a file being sent on a stream changes only as its own pieces go out (COMPRESSION-PLAN.md `unzips-file`):
+-- nothing the client sends and nothing done for another stream moves it on; its stream may end, and then it is gone.
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, take, ℕ,
+    ◌+◌, ◌-◌, ◌≡◌, ◌≢◌, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from std.Path use sym, ap, ◌∙◌
+from Rattle.h2.specs.Engine use St, Ev, recv, sendable, look, grant
+from Rattle.h2.specs use Fr, DATA, END_STREAM, MAX_FRAME
+from Rattle.h2.specs.Serve use C, Rq, R, Fld, complete, pick, with_rqs, open_rq,
+    on_block, on_trailers, on_refused, on_body, on_event, pump, step, stale, note, tail, dec_c, expire,
+    finish_rq, once, ends, push_q, to_once, add_len, take_q, sk_of, qsum, consume, reply_q,
+    new_rq, idle, ev_bytes, php_want, cap_of, big_list, stop, next_want, pop_w, freset,
+    Fp, Fsrc, pdrop, pcut, pfin, pgive, phead, fanswer, answer, give, fp_of, live_f, drop_fp, adv_fp, gave_ok, block_of, h2_fields, want, want_in, fask, fread
+from Rattle.h2.specs.Close use opt-any, bool-cases, opt-fs
+from Rattle.http.specs use Resp
+
+abbrev pub files : C → List Fp
+files c = elim c.9 [ None ↦ [] | Some f ↦ f.1 ]
+
+-- ---- What the client sends ----
+
+answer-files : (c : C) (s : ℕ) (r : Resp) → files (answer c s r).1 ≡ files c
+answer-files c s r = grind
+
+reply-files : (c : C) (s now : ℕ) (q : Rq) → files (reply_q c s now q).1 ≡ files c
+reply-files c s now q = elim (opt-any c.9) [ inl z ↦ grind (answer-files, z) | inr z ↦ grind (answer-files, z.1) ]
+
+complete-files : (c : C) (s now : ℕ) → files (complete c s now).1 ≡ files c
+complete-files c s now = at (pick s c.1).0 refl
+  where
+    at : (o : Option Rq) → (pick s c.1).0 ≡ o → files (complete c s now).1 ≡ files c
+    at None e = rw (e) refl
+    at (Some q) e = rw (e) (reply-files (with_rqs c (pick s c.1).1) s now q)
+
+finish-files : (c : C) (s now : ℕ) → files (finish_rq c s now).1 ≡ files c
+finish-files c s now = grind (complete-files c s now)
+
+once-files : (c : C) (now s e n : ℕ) → files (once c now s e n).1 ≡ files c
+once-files c now s e n = grind (complete-files c s now)
+
+open-files : (c : C) (now s e : ℕ) (fs : List Fld) → files (open_rq c now s e fs).1 ≡ files c
+open-files c now s e fs =
+    let k0 : List Fld = cond (big_list fs) [] fs in
+    elim (opt-any (php_want c.9 e k0)) [
+        inr w ↦ elim (opt-any c.9) [ inl z ↦ grind (w.1, z) | inr z ↦ grind (w.1, z.1) ]
+      | inl n ↦ grind (n, complete-files (c.0, c.1 ++ (new_rq c now s fs ∷ []), c.2, c.3, c.4, c.5, c.6, s, c.8, c.9) s now) ]
+
+block-files : (c : C) (now s e : ℕ) → files (on_block c now s e).1 ≡ files c
+block-files c now s e = elim (opt-fs (dec_c c).0) [
+    inl n ↦ grind (n)
+  | inr d ↦ grind (d.1, open-files (dec_c c).1 now s e d.0) ]
+
+trailers-files : (c : C) (now s e : ℕ) → files (on_trailers c now s e).1 ≡ files c
+trailers-files c now s e = elim (opt-fs (dec_c c).0) [
+    inl n ↦ grind (n)
+  | inr d ↦ grind (d.1, finish-files (dec_c c).1 s now) ]
+
+refused-files : (c : C) → files (on_refused c).1 ≡ files c
+refused-files c = elim (opt-fs (dec_c c).0) [ inl n ↦ grind (n) | inr d ↦ grind (d.1) ]
+
+body-files : (c : C) (now s e : ℕ) (b : List ℕ) → files (on_body c now s e b).1 ≡ files c
+body-files c now s e b =
+    let ka = once-files (with_rqs c (add_len s (length b) c.1)) now s e (length b) in
+    let ko = once-files (with_rqs c (to_once s (length b) c.1)) now s e (length (sk_of s c.1).0 + length b) in
+    let kf = finish-files (with_rqs c (push_q (cap_of c.9) s b c.1)) s now in
+    elim (opt-any c.9) [ inl z ↦ grind (z, ka, ko, kf) | inr z ↦ grind (z.1, ka, kf) ]
+
+event-files : (c : C) (now : ℕ) (ev : Ev) (m : List ℕ) → files (on_event c now ev m).1 ≡ files c
+event-files c now ev m =
+    grind only (block-files c now ev.1 ev.2, trailers-files c now ev.1 ev.2, refused-files c, body-files c now ev.1 ev.2 (ev_bytes ev m))
+
+tail-files : (fs : List Fr) (r : R) → files (tail fs r).1 ≡ files r.1
+tail-files fs r = grind
+
+pub step-files : (c : C) (now : ℕ) (m : List ℕ) → files (step c now m).2 ≡ files c
+step-files c now m =
+    let e = event-files (note c now m (recv c.0 m).3) now (recv c.0 m).2 m in
+    let t = tail-files (recv c.0 m).1 (on_event (note c now m (recv c.0 m).3) now (recv c.0 m).2 m) in
+    grind only (e, t)
+
+pub expire-files : (c : C) (now : ℕ) → files (expire c now).1 ≡ files c
+expire-files c now = grind
+
+pub idle-files : (c : C) → files (idle c).1 ≡ files c
+idle-files c = grind
+
+-- ---- What the host does ----
+
+pub consume-files : (c : C) (now s k : ℕ) → files (consume c now s k).1.1 ≡ files c
+consume-files c now s k = grind (complete-files (with_rqs c (take_q s (length (take k (sk_of s c.1).0)) c.1)) s now)
+
+pub next-files : (c : C) → files (next_want c).1 ≡ files c
+next-files c = elim (opt-any c.9) [ inl z ↦ grind (z) | inr z ↦ go z.0.0 z.0.1 z.0.2 z.0.3 z.1 ]
+  where
+    go : (ws : _) (ps : List Fp) (ns : List (List ℕ)) (fl : List Bool) → c.9 ≡ Some (ws, ps, ns, fl) → files (next_want c).1 ≡ files c
+    go [] ps ns fl e = grind (e)
+    go (w ∷ ws) ps ns fl e = grind (e)
+
+pub stop-files : (c : C) (t s : ℕ) (on : Bool) → files (stop c t s on) ≡ files c
+stop-files c t s on = refl
+pub pdrop-files : (c : C) (s : ℕ) → files (pdrop c s).1 ≡ files c
+pdrop-files c s = refl
+pub pcut-files : (c : C) (s : ℕ) → files (pcut c s).1 ≡ files c
+pcut-files c s = grind
+pub pfin-files : (c : C) (s : ℕ) → files (pfin c s).1 ≡ files c
+pfin-files c s = grind
+pub pgive-files : (c : C) (s : ℕ) (b : List ℕ) → files (pgive c s b).1 ≡ files c
+pgive-files c s b = grind
+pub phead-files : (c : C) (s : ℕ) (r : Resp) → files (phead c s r).1 ≡ files c
+phead-files c s r = grind
+
+-- ---- The files themselves ----
+
+-- What is left of each file being sent on stream v: one at most, as a stream has one reply.
+abbrev pub on : ℕ → List Fp → List Fsrc
+on v [] = []
+on v (p ∷ ps) = cond (eqb p.0 v) (p.1 ∷ []) [] ++ on v ps
+
+on-first : (v : ℕ) (x : Fsrc) (l : List Fsrc) (ps : List Fp) → on v ps ≡ x ∷ l → fp_of v ps ≡ Some x
+on-first v x l [] h = absurd (grind (h))
+on-first v x l (p ∷ ps) h = elim (bool-cases (eqb p.0 v)) [ inl e ↦ grind (e, h) | inr e ↦ grind (e, on-first v x l ps (grind (h, e))) ]
+
+on-none : (v : ℕ) (ps : List Fp) → on v ps ≡ [] → fp_of v ps ≡ None
+on-none v [] h = refl
+on-none v (p ∷ ps) h = elim (bool-cases (eqb p.0 v)) [ inl e ↦ absurd (grind (e, h)) | inr e ↦ grind (e, on-none v ps (grind (h, e))) ]
+
+-- v's file is as it was, or gone.
+abbrev pub Held : ℕ → C → C → Type 0
+Held v c c2 = (on v (files c2) ≡ on v (files c)) ⊎ (on v (files c2) ≡ [])
+
+on-dead : (st : St) (v : ℕ) (qs : List Fp) → sendable (look v st.9).0 ≡ false → on v (live_f st qs) ≡ []
+on-dead st v [] d = refl
+on-dead st v (q ∷ qs) d = elim (bool-cases (eqb q.0 v)) [
+    inl e ↦ (let E : q.0 ≡ v = grind (e) in grind (rw (sym E) at d, on-dead st v qs d))
+  | inr e ↦ elim (bool-cases (sendable (look q.0 st.9).0)) [ inl l ↦ grind (e, l, on-dead st v qs d) | inr l ↦ grind (e, l, on-dead st v qs d) ] ]
+
+on-alive : (st : St) (v : ℕ) (qs : List Fp) → sendable (look v st.9).0 ≡ true → on v (live_f st qs) ≡ on v qs
+on-alive st v [] d = refl
+on-alive st v (q ∷ qs) d = elim (bool-cases (eqb q.0 v)) [
+    inl e ↦ (let E : q.0 ≡ v = grind (e) in grind (rw (sym E) at d, e, on-alive st v qs d))
+  | inr e ↦ elim (bool-cases (sendable (look q.0 st.9).0)) [ inl l ↦ grind (e, l, on-alive st v qs d) | inr l ↦ grind (e, l, on-alive st v qs d) ] ]
+
+on-more : (v : ℕ) (ps : List Fp) (p : Fp) → p.0 ≢ v → on v (ps ++ (p ∷ [])) ≡ on v ps
+on-more v [] p n = elim (bool-cases (eqb p.0 v)) [ inl e ↦ absurd (n (grind (e))) | inr e ↦ grind (e) ]
+on-more v (q ∷ ps) p n = grind (on-more v ps p n)
+
+pub fanswer-held : (c : C) (s v : ℕ) (r : Resp) (src : Fsrc) → s ≢ v → Held v c (fanswer c s r src).1
+fanswer-held c s v r src n = elim (opt-any c.9) [
+    inl z ↦ inr (grind (z, answer-files c s r))
+  | inr z ↦
+      let M = on-more v z.0.1 (s, src) n in
+      elim (bool-cases (sendable (look v c.0.9).0)) [
+          inl l ↦ inl (grind (z.1, answer-files c s r, M, on-alive c.0 v (z.0.1 ++ ((s, src) ∷ [])) l))
+        | inr l ↦ elim (bool-cases (eqb src.2 0)) [
+              inl k ↦ inl (grind (z.1, k, answer-files c s r))
+            | inr k ↦ elim (bool-cases (leb (length (block_of c (h2_fields r))) MAX_FRAME)) [
+                  inl m ↦ inr (grind (z.1, k, m, on-dead c.0 v (z.0.1 ++ ((s, src) ∷ [])) l))
+                | inr m ↦ inl (grind (z.1, k, m)) ] ] ] ]
+
+drop-other : (s v : ℕ) (ps : List Fp) → s ≢ v → on v (drop_fp s ps) ≡ on v ps
+drop-other s v [] n = refl
+drop-other s v (p ∷ ps) n = elim (bool-cases (eqb p.0 s)) [
+    inl e ↦ elim (bool-cases (eqb p.0 v)) [ inl f ↦ absurd (n (grind (e, f))) | inr f ↦ grind (e, f, drop-other s v ps n) ]
+  | inr e ↦ grind (e, drop-other s v ps n) ]
+
+drop-self : (s : ℕ) (ps : List Fp) → on s (drop_fp s ps) ≡ []
+drop-self s [] = refl
+drop-self s (p ∷ ps) = elim (bool-cases (eqb p.0 s)) [ inl e ↦ grind (e, drop-self s ps) | inr e ↦ grind (e, drop-self s ps) ]
+
+adv-other : (s v n : ℕ) (z : ℕ × ℕ) (ps : List Fp) → s ≢ v → on v (adv_fp s n z ps) ≡ on v ps
+adv-other s v n z [] d = refl
+adv-other s v n z (p ∷ ps) d = elim (bool-cases (eqb p.0 s)) [
+    inl e ↦ elim (bool-cases (eqb p.0 v)) [ inl f ↦ absurd (d (grind (e, f))) | inr f ↦ grind (e, f, adv-other s v n z ps d) ]
+  | inr e ↦ grind (e, adv-other s v n z ps d) ]
+
+adv-none : (s n : ℕ) (z : ℕ × ℕ) (ps : List Fp) → on s ps ≡ [] → on s (adv_fp s n z ps) ≡ []
+adv-none s n z [] h = refl
+adv-none s n z (p ∷ ps) h = elim (bool-cases (eqb p.0 s)) [ inl e ↦ absurd (grind (e, h)) | inr e ↦ grind (e, adv-none s n z ps (grind (h, e))) ]
+
+abbrev pub moved_on : Fsrc → ℕ → ℕ × ℕ → Fsrc
+moved_on x n z = (x.0, x.1 + n, x.2 - n, x.3, x.4, x.5, x.6, z)
+
+adv-self : (s n : ℕ) (z : ℕ × ℕ) (x : Fsrc) (ps : List Fp) → on s ps ≡ x ∷ [] → x.1 ≤ 9223372036854775807
+    → on s (adv_fp s n z ps) ≡ moved_on x n z ∷ []
+adv-self s n z x [] h l = absurd (grind (h))
+adv-self s n z x (p ∷ ps) h l = elim (bool-cases (eqb p.0 s)) [
+    inl e ↦ (let P : p.1 ≡ x = grind (h, e) in let N : on s ps ≡ [] = grind (h, e) in grind (e, P, l, adv-none s n z ps N))
+  | inr e ↦ grind (e, adv-self s n z x ps (grind (h, e)) l) ]
+
+pub freset-held : (c : C) (s v : ℕ) → Held v c (freset c s).1
+freset-held c s v = elim (opt-any c.9) [
+    inl z ↦ inr (grind (z))
+  | inr z ↦ elim (bool-cases (eqb s v)) [
+        inl e ↦ (let E : s ≡ v = grind (e) in inr (grind (z.1, E, drop-self s z.0.1)))
+      | inr e ↦ inl (grind (z.1, drop-other s v z.0.1 (λ q. absurd (grind (e, q))))) ] ]
+
+pub give-other : (c : C) (s v n : ℕ) (b : List ℕ) (z : ℕ × ℕ) → s ≢ v → Held v c (give c s n b z).1
+give-other c s v n b z d = elim (opt-any c.9) [
+    inl e ↦ inr (grind (e))
+  | inr f ↦ elim (opt-any (fp_of s f.0.1)) [
+        inl e ↦ inl (grind (f.1, e))
+      | inr p ↦ inl (grind (f.1, p.1, drop-other s v f.0.1 d, adv-other s v n z f.0.1 d)) ] ]
+
+-- n bytes of s's file go out as b: all that was left, and the stream ends; or some, and just those are gone from what is left;
+-- or the windows do not allow it, and the stream is reset.
+abbrev pub Given : C → ℕ → ℕ → List ℕ → ℕ × ℕ → Fsrc → Type 0
+Given c s n b z x =
+    (((give c s n b z).0 ≡ (DATA, END_STREAM, s, b) ∷ []) × (n ≡ x.2) × (on s (files (give c s n b z).1) ≡ []))
+  ⊎ (((give c s n b z).0 ≡ (DATA, 0, s, b) ∷ []) × (n < x.2) × (on s (files (give c s n b z).1) ≡ moved_on x n z ∷ []))
+  ⊎ (((give c s n b z).0 ≡ (freset c s).0) × (on s (files (give c s n b z).1) ≡ []))
+
+pub give-self : (c : C) (s n : ℕ) (b : List ℕ) (z : ℕ × ℕ) (x : Fsrc) → on s (files c) ≡ x ∷ [] → Given c s n b z x
+give-self c s n b z x h = elim (opt-any c.9) [
+    inl e ↦ absurd (grind (h, e))
+  | inr f ↦
+      let O : on s f.0.1 ≡ x ∷ [] = grind (h, f.1) in
+      let P = on-first s x [] f.0.1 O in
+      elim (bool-cases (gave_ok c.0 s n b x)) [
+        inr bad ↦ inr (inr (grind (f.1, P, bad), grind (f.1, P, bad, drop-self s f.0.1)))
+      | inl ok ↦ elim (bool-cases (eqb n x.2)) [
+            inl e ↦ inl (grind (f.1, P, ok, e), grind (e), grind (f.1, P, ok, e, drop-self s f.0.1))
+          | inr e ↦ inr (inl (grind (f.1, P, ok, e), grind (ok, e), grind (f.1, P, ok, e, adv-self s n z x f.0.1 O (grind (ok))))) ] ] ]
+
+-- With none left nothing goes out.
+pub give-none : (c : C) (s n : ℕ) (b : List ℕ) (z : ℕ × ℕ) → on s (files c) ≡ [] → give c s n b z ≡ ([], c)
+give-none c s n b z h = elim (opt-any c.9) [ inl e ↦ grind (e) | inr f ↦ grind (f.1, on-none s f.0.1 (grind (h, f.1))) ]
+
+-- What the host is asked to read is the file being sent, from the place it has reached.
+abbrev pub Asked : ℕ × Fsrc → Fsrc → Type 0
+Asked p x = (m : ℕ) × (p.1 ≡ (x.0, x.1, m, x.3, x.4, x.5, x.6, x.7))
+
+asked-in : (st : St) (x : Fsrc) (p : ℕ × Fsrc) (ps : List Fp) → want_in st ps ≡ Some p → on p.0 ps ≡ x ∷ [] → Asked p x
+asked-in st x p [] h o = absurd (grind (h))
+asked-in st x p (q ∷ ps) h o = elim (bool-cases (ltb 0 (fread q.1.7.0 (grant st q.0 (fask q.1.7.0 q.1.2)).0))) [
+    inl e ↦
+      let g : ℕ = fread q.1.7.0 (grant st q.0 (fask q.1.7.0 q.1.2)).0 in
+      let P : p ≡ (q.0, (q.1.0, q.1.1, g, q.1.3, q.1.4, q.1.5, q.1.6, q.1.7)) = grind (h, e) in
+      let Q : q.1 ≡ x = grind (o, P) in
+      (g, rw (P, Q) refl)
+  | inr e ↦
+      let W : want_in st ps ≡ Some p = grind (h, e) in
+      elim (bool-cases (eqb q.0 p.0)) [
+          inl f ↦ (let N : on p.0 ps ≡ [] = grind (o, f) in absurd (none-in st p ps W N))
+        | inr f ↦ asked-in st x p ps W (grind (o, f)) ] ]
+  where
+    none-in : (st : St) (p : ℕ × Fsrc) (ps : List Fp) → want_in st ps ≡ Some p → on p.0 ps ≡ [] → ⊥
+    none-in st p [] h o = absurd (grind (h))
+    none-in st p (q ∷ ps) h o = elim (bool-cases (ltb 0 (fread q.1.7.0 (grant st q.0 (fask q.1.7.0 q.1.2)).0))) [
+        inl e ↦ (let P : p.0 ≡ q.0 = grind (h, e) in absurd (grind (o, P)))
+      | inr e ↦ elim (bool-cases (eqb q.0 p.0)) [ inl f ↦ absurd (grind (o, f)) | inr f ↦ none-in st p ps (grind (h, e)) (grind (o, f)) ] ]
+
+pub want-asked : (c : C) (p : ℕ × Fsrc) (x : Fsrc) → want c ≡ Some p → on p.0 (files c) ≡ x ∷ [] → Asked p x
+want-asked c p x h o = elim (opt-any c.9) [
+    inl z ↦ absurd (grind (h, z))
+  | inr z ↦ asked-in c.0 x p z.0.1 (grind (h, z.1)) (grind (o, z.1)) ]

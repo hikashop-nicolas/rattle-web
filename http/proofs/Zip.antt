@@ -5,15 +5,18 @@ from RattleGenerated.Prelude use
     ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌, inl, inr, refl
 from Prim.Native.String use String
 from std.Path use sym, ap, ◌∙◌
-from std.List use append_assoc
+from std.List use append_assoc, append-nil
 from native.List use get_or
 from text.TextBytes use bytes
-from Rattle.http.specs use count_named, eq_bytes, ieq, prefix, token
+from Rattle.http.specs use Resp, count_named, eq_bytes, ieq, prefix, token, render
 from Rattle.http.specs.Dress use Fd
 from Rattle.http.specs.Zip use
     Ae, ae0, trim, elem, is_gzip, note, ae_elem, ae_scan, ae_all, w_ae, willing, accepts, file_could, file_goes, file_fields, f_vary, f_ce, shed, retag, pack, risky,
     foreign, same_site, php_could, php_goes, php_fields, own_tag, quotes, quoted, mark, unmark, is_marked, ends_gz, cut_gz, before_q, w_gz, w_wgz,
-    level, zc_err, qval, zips
+    level, zc_err, qval, zips, zip_resp, zip_head, zs_of, code_of, zipped
+from Rattle.http.specs.Dress use worn_resp, worn_end
+from Rattle.http.specs.Site use Info, ctype, site_resp
+from Rattle.http.specs.Extra use Hd
 
 -- ---- only-asked ----
 
@@ -143,6 +146,41 @@ pub off-same-php : (v11 : Bool) (rq : List Fd) (k : ℕ) (c : ℕ × ℕ) (fs : 
 off-same-php v11 rq k c fs = refl
 pub off-same-tag : (v : List ℕ) → own_tag 0 v ≡ v
 off-same-tag v = refl
+
+-- off-same: a site without compress has the replies about files that it had, and nothing is compressed after their heads.
+pub off-same-resp : (v11 : Bool) (hs : List Hd) (now : ℕ) (hd : Bool) (rq : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → zip_resp (0, v11) hs now hd rq q sl name inf ≡ ((worn_resp hs now hd rq q sl name inf).0, (worn_resp hs now hd rq q sl name inf).1, (worn_resp hs now hd rq q sl name inf).2, (0, 0))
+off-same-resp v11 hs now hd rq q sl name inf = grind only
+
+pub off-same-head : (v11 : Bool) (hs : List Hd) (now : ℕ) (keep hd : Bool) (rq : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → (zip_head (0, v11) hs now keep hd rq q sl name inf).0 ≡ render (worn_end hs now keep hd rq q sl name inf).0
+off-same-head v11 hs now keep hd rq q sl name inf =
+    let Z : zs_of (0, v11) rq name inf (worn_end hs now keep hd rq q sl name inf).0.0 ≡ (0, 0) = grind only in
+    rw (Z) (ap (λ l. render ((worn_end hs now keep hd rq q sl name inf).0.0, (worn_end hs now keep hd rq q sl name inf).0.1, l, (worn_end hs now keep hd rq q sl name inf).0.3)) (append-nil (worn_end hs now keep hd rq q sl name inf).0.2))
+
+-- ---- vary-said on the replies ----
+
+-- vary-said on the replies: two requests that the site itself would answer alike, so that differ only in what this file reads,
+-- get the same reply and the same bytes after it, or both replies say Vary: Accept-Encoding.
+pub vary-resp : (lv : ℕ) (v w : Bool) (hs : List Hd) (now : ℕ) (hd : Bool) (rq sq : List Fd) (q : List ℕ) (sl : Bool) (name : List ℕ) (inf : Info)
+    → site_resp now hd rq q sl name inf ≡ site_resp now hd sq q sl name inf
+    → (zip_resp (lv, v) hs now hd rq q sl name inf ≡ zip_resp (lv, w) hs now hd sq q sl name inf)
+      ⊎ ((varies (zip_resp (lv, v) hs now hd rq q sl name inf).0.2 ≡ true) × (varies (zip_resp (lv, w) hs now hd sq q sl name inf).0.2 ≡ true))
+vary-resp lv v w hs now hd rq sq q sl name inf e = rw (e) (go (worn_resp hs now hd sq q sl name inf))
+  where
+    out : Bool → List Fd → Resp × ℕ × ℕ → Resp × ℕ × ℕ × (ℕ × ℕ)
+    out v rq r = (zipped (lv, v) rq name inf r.0, r.1, r.2, zs_of (lv, v) rq name inf r.0.0)
+    go : (r : Resp × ℕ × ℕ) → (out v rq r ≡ out w sq r) ⊎ ((varies (out v rq r).0.2 ≡ true) × (varies (out w sq r).0.2 ≡ true))
+    go r = at (file_could lv (ctype name) inf.1 && (eqb (code_of r.0.0) 200 || eqb (code_of r.0.0) 206 || eqb (code_of r.0.0) 304)) refl
+      where
+        at : (x : Bool) → (file_could lv (ctype name) inf.1 && (eqb (code_of r.0.0) 200 || eqb (code_of r.0.0) 206 || eqb (code_of r.0.0) 304)) ≡ x
+            → (out v rq r ≡ out w sq r) ⊎ ((varies (out v rq r).0.2 ≡ true) × (varies (out w sq r).0.2 ≡ true))
+        at true x = inr (rw (x) (varies-pack false (file_goes lv v rq (ctype name) inf.1) (eqb (code_of r.0.0) 200) r.0.2),
+          rw (x) (varies-pack false (file_goes lv w sq (ctype name) inf.1) (eqb (code_of r.0.0) 200) r.0.2))
+        at false x =
+          let A : zs_of (lv, v) rq name inf r.0.0 ≡ (0, 0) = grind only (x) in
+          let B : zs_of (lv, w) sq name inf r.0.0 ≡ (0, 0) = grind only (x) in
+          inl (rw (x, A, B) refl)
 
 -- ---- own-again (Z10, O7): PHP finds its own tag again ----
 

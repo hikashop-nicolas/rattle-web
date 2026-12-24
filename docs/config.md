@@ -49,6 +49,7 @@ redirect /* 301 https://a.example.com/*
 | `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts: the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 | `redirect` | an old address, a code, a new address | Any number, in any order, in the default site or a `host` site: see [Redirects](#redirects). |
 | `header` | an optional address, a field's name and its value | Any number, in any order, in the default site or a `host` site: see [Extra fields](#extra-fields-on-replies). |
+| `compress` | `on`, `off`, or a level from 1 to 9 | At most once in the default site and in each `host` site; `off` without it: see [Compression](#compression). |
 
 One line is about the whole server, at most once and before the first `host` line:
 
@@ -207,6 +208,23 @@ Refused at start, because these fields describe the message or belong to the ser
 name given twice for the same place, and more than 8192 bytes of fields in a site (each counts its name, its value and 8).
 
 A site with one of these lines takes the longer road for its files, as one with a `redirect` does.
+
+## Compression
+
+`compress on` sends a site's files with gzip to clients that accept it, over HTTP/1.1 and HTTP/2 (COMPRESSION-PLAN.md). `on` is level 2; a higher level makes files smaller and costs more CPU time.
+
+```
+root /srv/www
+compress on
+```
+
+- It takes text-like types of 512 bytes and more: HTML, CSS, JavaScript, JSON, XML, SVG, plain text, CSV, WebAssembly, TTF and OTF fonts and icons. Pictures, videos, WOFF fonts and archives are compressed already and go out as they are.
+- Files are compressed again for each request, and nothing is kept on disk.
+- A request with a `Range`, or over HTTP/1.0, gets the file as it is. So does an HTTP/2 stream whose window is below 1,024 bytes.
+- Every reply about such a file says `Vary: Accept-Encoding`, so that a cache keeps both forms apart.
+- Replies from PHP are not compressed yet.
+
+Refusals at start: `compress: on, off or a level from 1 to 9` and `compress: given twice in a site`.
 
 ## Plain HTTP (PORT80-PLAN.md)
 

@@ -2,10 +2,11 @@
 // Pure; each function is proved equal to its spec in specs/Zip.antt (Z below).
 
 use crate::{ieq, count_named, first_named, find_byte, is_token};
-use crate::site::{low, field};
+use crate::site::{low, field, ctype, sh_close};
 use crate::extra::{cut, past_ws};
 use crate::redir::{word, bytes};
-use crate::dress::Fields;
+use crate::dress::{Fields, Resp, whole, worn_end, worn_resp};
+use crate::extra::Hd;
 use crate::php::pre;
 
 ghost { use Rattle.http.specs.Zip as Z };
@@ -324,6 +325,55 @@ pub fn file_fields(lv: u8, v11: bool, rq: &[(Vec<u8>, Vec<u8>)], t: &[u8], n: u6
 {
     if !file_could(lv, t, n) || !(k == 200 || k == 206 || k == 304) { return fs; }
     pack(false, file_goes(lv, v11, rq, t, n), k == 200, fs)
+}
+
+#[total]
+fn code_of(c: &[u8]) -> usize
+    ensures { result ≡ Z.code_of c.now }
+{
+    if c == b"200" { 200 } else if c == b"206" { 206 } else if c == b"304" { 304 } else { 0 }
+}
+
+// The level and the CRC register that a file's content starts with; (0, _) when it goes out as it is.
+#[total]
+fn zs_of(z: (u8, bool), rq: &[(Vec<u8>, Vec<u8>)], name: &[u8], n: u64, c: &[u8], kind: u8, sec: u64, nsec: u64) -> (u8, u32)
+    ensures { result ≡ Z.zs_of z rq.now name.now (kind, n, sec, nsec) c.now }
+{
+    if code_of(c) == 200 && file_goes(z.0, z.1, rq, ctype(name), n) { (z.0, 0xFFFF_FFFF) } else { (0, 0) }
+}
+
+#[total]
+fn zipped(z: (u8, bool), rq: &[(Vec<u8>, Vec<u8>)], name: &[u8], n: u64, r: Resp, kind: u8, sec: u64, nsec: u64) -> Resp
+    ensures { result ≡ Z.zipped z rq.now name.now (kind, n, sec, nsec) r }
+{
+    let (c, why, fs, t) = r;
+    let k = code_of(c.as_slice());
+    (c, why, file_fields(z.0, z.1, rq, ctype(name), n, k, fs), t)
+}
+
+// A file's reply over HTTP/2: with the lines hs, compressed at level z.0 when it may be.
+#[total]
+pub fn zip_resp(z: (u8, bool), hs: &[Hd], now: u64, hd: bool, rq: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl: bool, name: &[u8],
+    kind: u8, n: u64, sec: u64, nsec: u64) -> (Resp, u64, u64, (u8, u32))
+    ensures { result ≡ Z.zip_resp z hs.now now hd rq.now q.now sl name.now (kind, n, sec, nsec) }
+{
+    let (r, a, c) = worn_resp(hs, now, hd, rq, q, sl, name, kind, n, sec, nsec);
+    let s = zs_of(z, rq, name, n, r.0.as_slice(), kind, sec, nsec);
+    (zipped(z, rq, name, n, r, kind, sec, nsec), a, c, s)
+}
+
+// The same over HTTP/1.1, its head ready to send.
+#[total]
+pub fn zip_head(z: (u8, bool), hs: &[Hd], now: u64, keep: bool, hd: bool, rq: &[(Vec<u8>, Vec<u8>)], q: &[u8], sl: bool, name: &[u8],
+    kind: u8, n: u64, sec: u64, nsec: u64) -> (Vec<u8>, u64, u64, bool, (u8, u32))
+    ensures { result ≡ Z.zip_head z hs.now now keep hd rq.now q.now sl name.now (kind, n, sec, nsec) }
+{
+    let (r, a, c) = worn_end(hs, now, keep, hd, rq, q, sl, name, kind, n, sec, nsec);
+    let s = zs_of(z, rq, name, n, r.0.as_slice(), kind, sec, nsec);
+    let (code, why, fs, t) = zipped(z, rq, name, n, r, kind, sec, nsec);
+    let mut fs = fs;
+    if s.0 != 0 { field(&mut fs, b"Transfer-Encoding", b"chunked"); }
+    (whole(&(code, why, fs, t)), a, c, !sh_close(keep, kind), s)
 }
 
 // ---- PHP (Z4, Z10, Z11) ----

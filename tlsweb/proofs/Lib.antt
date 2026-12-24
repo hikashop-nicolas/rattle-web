@@ -20,6 +20,8 @@ pub mod Redirects
 pub mod Access
 pub mod Params
 pub mod Http1
+pub mod Gz
+pub mod Zipped
 use Rattle.tlsweb.crate.needs as needs
 pub from Rattle.core.specs.Lemmas.Auto use with_lists as default_tactic
 from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, None, pos, Option
@@ -27,7 +29,7 @@ from native.List use take, drop, length-append, get_or, get_elem?
 from Prim.Native.Nat use ◌^◌, suc, zero
 from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, leb, Bool, ◌⊎◌, cond
 from Rattle.tls.specs use keys_of, tk_out_t as tk_out, ap_in_t as ap_in, ap_out_t as ap_out, ap_alert_t as ap_alert, pem_der, p256_key
-from Rattle.tlsweb.specs use Briefed2, Fd, Dumped, Watched, side, deafened, fit, Ups, Same
+from Rattle.tlsweb.specs use Handed, lined, znext, Briefed2, Fd, Dumped, Watched, side, deafened, fit, Ups, Same
 from Rattle.tlsweb.specs use key_path, chain_path, tk_path, Slurped, Ticketed, Boot, Certs, Legal, Sock, Opted, Reused, Prompt, Bound, Accepted, AcceptCall, resting, Oldest, Busy, Vacant, Taken, ours, crowd, same_host, peer_of, nobody, addr, Site
 from Rattle.tlsweb.specs use Chains, Keys, Booted, CLoad, CLoading, CFailed, Slurping, all_certs, cview, cix, cix0, sni_rec, cnone, cdflt, cfile
 from Rattle.http.specs.Site use Hs, Ht, hs_ok, cert_ok, cert_file, site_ix, hfind
@@ -1292,23 +1294,13 @@ fin_step-returns k =
             io = rw (k.requires.plain, T.2, k.new-head.ensures.value, k.new-pend.ensures.value, b.k-bs-field-0-is) (then W (resumed _ _ _ _ _ _ _ _)) })
       ]
 
--- During a file piece: partway (Midway), or the piece move made, read or broken.
+-- During a file piece: partway, or read and its bytes not sent yet (Midway).
 pub piece-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ}
     {rec c s : List ℕ} {cs ss : ℕ} {kp : Bool} {pend ib : List ℕ} {src : Src}
     → Seg ch d site fd x p0 i0 a (writing (rep rec c s cs ss [] kp pend src) []) ib → 0 < src.2 → Piecing site src a now
     → Stopped ch d site fd x p0 i0 now
 unfolding Midway WMid
-piece-stopped S P e = elim e [
-    inl m ↦ inr (inr (_, _, _, S, (refl, (refl, P, m))))
-  | inr g ↦ piece-done S P g.0 g.1
-  ]
-  where
-    piece-done : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 : List ℕ}
-        {rec c s : List ℕ} {cs ss : ℕ} {kp : Bool} {pend ib : List ℕ} {src : Src}
-        → Seg ch d site fd x p0 i0 a (writing (rep rec c s cs ss [] kp pend src) []) ib → 0 < src.2
-        → (got : Option (List ℕ)) → Piece site src a now got → Stopped ch d site fd x p0 i0 now
-    piece-done {src = src} S P None g = at-seg (then S (fbroke _ _ _ _ _ _ _ _ _ src P g))
-    piece-done {site = site} {src = src} S P (Some b) g = at-seg (then S (fpiece _ _ _ _ _ _ _ _ _ _ src P g (piece-len site src _ _ _ g)))
+piece-stopped S P e = inr (inr (_, _, _, S, (refl, (refl, P, e))))
 
 -- ---- answer ----
 
@@ -1331,8 +1323,11 @@ respond-loop-k-preserved k =
     let P = rw (k.in-Some.is) at k.piece.ensures.io in
     let L = k.piece.ensures.plain.fits k.in-Some.field-0 k.in-Some.is in
     let N : k.n.result ≡ length k.in-Some.field-0 = grind (k.n.is, k.len-in-Some.ensures.value) in
-    let SG = then (rw (R.0, Hk) at I.0) (fpiece _ _ _ _ _ _ _ _ _ _ _ k.if-src-gt0.is P L.0) in
-    (rw (R.0, N) SG, I.1, I.2, I.3, I.4, I.5, I.6, I.7)
+    let o = k.args.k.old.src in
+    let src : Src = (o.0, k.loop-k.k-src-field-1, k.loop-k.k-src-field-2, o.3, o.4, o.5, o.6, k.loop-k.k-src-field-7) in
+    let LN : k.lined-h.result ≡ lined src (length k.in-Some.field-0) k.wire-w.result.0 = k.lined-h.ensures.value ∙ rw (N) refl in
+    let SG = then (rw (R.0, Hk) at I.0) (fpiece _ _ _ _ _ _ _ _ _ _ _ _ k.if-src-gt0.is P (L.3 k.if-src-gt0.is, L.0, L.1) k.wire-w.ensures.wire) in
+    (rw (R.0, N, LN, k.wire-w.ensures.next) SG, I.1, I.2, I.3, I.4, I.5, I.6, I.7)
 
 pub respond-returns-then-not-broken {𝓁} : needs.respond-returns-then-not-broken-goal {𝓁}
 respond-returns-then-not-broken k =
@@ -2179,14 +2174,11 @@ h2-probe-stop {mid = mid} {t = t} {w = w} N3 NZ W NB T e = elim e [
   | inr gg ↦ at-seg (then stay (h2filed _ _ _ _ _ _ _ _ _ _ _ _ _ _ N3 NZ W NB T gg.1))
   ]
 
--- During a piece: partway (Midway), or the piece move made.
+-- During a piece: partway, or read and not given yet (Midway).
 pub h2-piece-stop : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a now : List Exchange} {c s : List ℕ} {cs ss : ℕ} {g : C} {buf out ib : List ℕ} {ph : Ph} {p : ℕ × Src}
     → g.0.0 ≢ 3 → want g ≡ Some p → Piecing site p.1 a now → Stopped ch d site fd a (reading (h2s c s cs ss g buf out ph)) ib now
 unfolding Midway RMid
-h2-piece-stop {p = p} N3 W e = elim e [
-    inl m ↦ inr (inr (_, _, _, stay, (N3, inr (inl (p, W, m)))))
-  | inr gg ↦ at-seg (then stay (h2piece _ _ _ _ _ _ _ _ _ _ _ _ N3 W gg.1))
-  ]
+h2-piece-stop {p = p} N3 W e = inr (inr (_, _, _, stay, (N3, inr (inl (p, W, e)))))
 
 -- h2_way: nowhere on a site with PHP.
 abbrev h2-ix : Site → List ℕ → ℕ
@@ -2322,16 +2314,19 @@ pub h2_piece-returns {𝓁} : needs.h2_piece-returns-goal {𝓁}
 h2_piece-returns k =
     let R = k.requires.plain in
     let W : want k.args.k.old.h2 ≡ Some k.in-Some.field-0 = sym k.want.ensures.value ∙ k.in-Some.is in
-    let PV : (k.match-got.value-field-0, k.match-got.value-field-1) ≡ piece2 k.args.k.old.h2 k.in-Some.field-0.0 k.piece-got.result =
+    let g = k.args.k.old.h2 in
+    let p = k.in-Some.field-0 in
+    let PV : (h : Option (ℕ × List ℕ × (ℕ × ℕ))) × Handed p.1 k.piece-got.result h × ((k.match-got.value-field-0, k.match-got.value-field-1) ≡ piece2 g p.0 h) =
       elim k.match-got.branch [
-        inl b ↦ rw (b.in-None-got.is) (grind (b.value-field-0-is, b.value-field-1-is, b.freset-o.ensures.value, k.replace-g.ensures.value))
-      | inr b ↦ rw (b.in-Some-got.is) (grind (b.value-field-0-is, b.value-field-1-is, b.give-o.ensures.value, b.as_slice.ensures.value, k.replace-g.ensures.value))
+        inl b ↦ (None, rw (b.in-None-got.is) refl, grind (b.value-field-0-is, b.value-field-1-is, b.freset-o.ensures.value, k.replace-g.ensures.value))
+      | inr b ↦ (Some (length b.in-Some-got.field-0, b.wire-w.result.0, znext p.1 b.in-Some-got.field-0), rw (b.in-Some-got.is) (b.wire-w.result.0, b.wire-w.ensures.wire, refl),
+          rw (b.value-field-0-is, b.value-field-1-is, b.give-o.ensures.value, b.as_slice.ensures.value, b.len-n.ensures.value, b.wire-w.ensures.next, k.replace-g.ensures.value) refl)
       ] in
-    let S0 = then stay (h2piece _ _ _ _ _ _ _ _ _ _ _ _ R.2 W k.piece-got.ensures.io) in
+    let S0 = then stay (h2piece _ _ _ _ _ _ _ _ _ _ _ _ _ R.2 W k.piece-got.ensures.io PV.1) in
     let HD = rw (k.as_slice-2.ensures.value) at k.extend_from_copies.ensures.value in
     rw (k.end-k) (record {
       plain = (refl, λ _. ((R.1.0, R.1.1, λ h. absurd (grind (h, R.0)), R.1.3), λ h. absurd (grind (h, R.0))), λ h. absurd (grind (h)), λ h. absurd (grind (h)), λ h. absurd (grind (h)), λ h. absurd (grind (h)));
-      io = rw (R.0, HD, ap (λ z. z.0) PV, ap (λ z. z.1) PV) S0 })
+      io = rw (R.0, HD, ap (λ z. z.0) PV.2, ap (λ z. z.1) PV.2) S0 })
 
 -- h2_open: the next record, opened into the bytes not used yet.
 pub h2_open-notify2-always {𝓁} : needs.h2_open-notify2-always-goal {𝓁}

@@ -12,7 +12,7 @@ from Rattle.tlsweb.specs use random, more, again, hangup, sent, replied, refused
 from Rattle.tlsweb.specs use deafened, answered, fanswered, chunk, fpiece, fbroke, closing, kept, notify, fhead, fsrc, fnext, site_req
 from Rattle.tlsweb.specs use h2s, h2bye, keyed2, h2open, h2fed, h2sent, h2back, h2idle, h2notify, h2cut, h2hung, Ph, Hup, Pm, Hstep, hnone, h2php, hact, hbody, hhead, hgive, hend, hfail, hcut, hleave, hstop, mstep, mturn, mnote, mhang, mpop, mwait, mfull, mmoved, mfile, mserved, mown, mdown, mgone, mgo, msized, qpop, qown, qhead, qgive, qend, qcut, qleave, qstop, qnote, fed2, idle2
 from Rattle.tlsweb.specs use Act, rcvd, stepped, idled, filed, pieced, act, h2run, gots, clocks, H2Order, h2_stage, h2_phase,
-    h2first, filed2, piece2, hresp, hsrc, h2filed, h2piece, Src
+    Filed, Flows, fgo, fmore, Wire, lined, zone1, h2first, filed2, piece2, hresp, hsrc, h2filed, h2piece, Src
 from Rattle.tlsweb.specs use sink, sunk, sinkfed, sinkopen, sinkdone, sinknotify, sink_out, sink_head, Bs, no_src, h2took, took2, taken
 from Rattle.http.specs use head_m
 from Rattle.http.specs.Prep use own_reply, early_reply
@@ -69,38 +69,42 @@ get_or-app [] us n l = absurd (grind (l))
 get_or-app (u ∷ ts) us zero l = refl
 get_or-app (u ∷ ts) us (suc n) l = get_or-app ts us n (grind (l))
 
-pub ans-weak : (site : Site) (who : List ℕ) (rec : List ℕ) (t : ℕ) (h a : List ℕ) (n : ℕ) → Ans site who rec t h a n → Ans site who rec t h a 0
-ans-weak site who rec t h a n v = elim v [
+-- A reply cut short or complete keeps what it has.
+pub ans-weak : (site : Site) (who : List ℕ) (rec : List ℕ) (t : ℕ) (h a : List ℕ) (st : Option Src) → Ans site who rec t h a st → Ans site who rec t h a None
+ans-weak site who rec t h a st v = elim v [
     inl x ↦ inl (x.0, refl, x.2, x.3)
   | inr y ↦ elim y [
-        inl x ↦ inr (inl (x.0, x.1, x.2, x.3, x.4, x.5, x.6, grind (x.7)))
+        inl x ↦ inr (inl (x.0, x.1, x.2, x.3, x.4, x.5, x.6, (x.7.0, x.7.1, x.7.2, tt)))
       | inr z ↦ elim z [
             inl x ↦ inr (inr (inl (x.0, x.1, x.2, refl, x.4, x.5)))
           | inr q ↦ elim q [
                 inl x ↦ inr (inr (inr (inl (refl, x.1))))
-              | inr x ↦ inr (inr (inr (inr (x.0, x.1, x.2, x.3, x.4, x.5, x.6, x.7, grind (x.8))))) ] ] ]
+              | inr x ↦ inr (inr (inr (inr (x.0, x.1, x.2, x.3, x.4, x.5, x.6, x.7, (x.8.0, x.8.1, x.8.2, tt))))) ] ] ]
   ]
 
--- A piece of the file read: the reply grows by it, and that much less is to come.
-pub ans-piece : (site : Site) (who : List ℕ) (rec : List ℕ) (t : ℕ) (h a b : List ℕ) (n : ℕ) → Ans site who rec t h a n → 0 < n → length b ≤ n
-    → Ans site who rec t h (a ++ b) (n - length b)
-ans-piece site who rec t h a b n v p l = elim v [
+-- A piece of the file read: what the client gets for it follows, and that much less is to come.
+filed-piece : (s0 : Src) (body b w : List ℕ) (src : Src) → Filed s0 body (Some src) → 0 < src.2 → (0 < length b) × (length b ≤ src.2) × (length b ≤ 16384) → Wire src b w
+    → Filed s0 (body ++ lined src (length b) w) (Some (fnext src b))
+filed-piece s0 body b w src f p l W = (f.0 ++ b, fnext src b, fmore f.0 body b w src (subst (λ z. Flows s0 f.0 body z) (sym f.3) f.2) p l W, refl)
+
+pub ans-piece : (site : Site) (who : List ℕ) (rec : List ℕ) (t : ℕ) (h a b w : List ℕ) (src : Src) → Ans site who rec t h a (Some src) → 0 < src.2 → (0 < length b) × (length b ≤ src.2) × (length b ≤ 16384) → Wire src b w
+    → Ans site who rec t h (a ++ lined src (length b) w) (Some (fnext src b))
+ans-piece site who rec t h a b w src v p l W = elim v [
     inl x ↦ absurd (grind (x.1, p))
   | inr y ↦ elim y [
-        inl x ↦ inr (inl (x.0, x.1, x.2 ++ b, x.3, x.4, x.5,
-          rw (x.6) (app-assoc (fhead site t x.0 x.1).0 x.2 b),
-          rw (len-app x.2 b) (grind (x.7, l))))
+        inl x ↦ inr (inl (x.0, x.1, x.2 ++ lined src (length b) w, x.3, x.4, x.5,
+          rw (x.6) (app-assoc (fhead site t x.0 x.1).0 x.2 (lined src (length b) w)), filed-piece _ x.2 b w src x.7 p l W))
       | inr z ↦ elim z [
             inl x ↦ absurd (grind (x.3, p))
           | inr q ↦ elim q [
                 inl x ↦ absurd (grind (x.0, p))
-              | inr x ↦ inr (inr (inr (inr (x.0, x.1, x.2 ++ b, x.3, x.4, x.5, x.6,
-                  rw (x.7) (app-assoc (whead (worn1 site rec h) site t (at_path x.3.3 x.0) x.1).0 x.2 b),
-                  rw (len-app x.2 b) (grind (x.8, l)))))) ] ] ]
+              | inr x ↦ inr (inr (inr (inr (x.0, x.1, x.2 ++ lined src (length b) w, x.3, x.4, x.5, x.6,
+                  rw (x.7) (app-assoc (whead (zone1 site rec h) (worn1 site rec h) site t (at_path x.3.3 x.0) x.1).0 x.2 (lined src (length b) w)),
+                  filed-piece _ x.2 b w src x.8 p l W)))) ] ] ]
   ]
 
 pub fits-snoc : (site : Site) (who : List ℕ) (rec ts : List ℕ) (hs ys : List (List ℕ)) (h a : List ℕ) → Fits site who rec ts hs ys
-    → Ans site who rec (get_or ts (length hs) 0) h a 0 → Fits site who rec ts (hs ++ (h ∷ [])) (ys ++ (a ∷ []))
+    → Ans site who rec (get_or ts (length hs) 0) h a None → Fits site who rec ts (hs ++ (h ∷ [])) (ys ++ (a ∷ []))
 unfolding Fits
 fits-snoc site who rec ts [] ys h a f v = (a, [], rw (f) refl, v, refl)
 fits-snoc site who rec [] (x ∷ hs) ys h a f v =
@@ -235,11 +239,11 @@ pub clocks-filed : (t s : ℕ) (r : Resp) (src : Src) → clocks (filed t s r sr
 unfolding clocks
 clocks-filed t s r src = refl
 
-pub gots-pieced : (s : ℕ) (got : Option (List ℕ)) → gots (pieced s got ∷ []) ≡ []
+pub gots-pieced : (s : ℕ) (got : Option (ℕ × List ℕ × (ℕ × ℕ))) → gots (pieced s got ∷ []) ≡ []
 unfolding gots
 gots-pieced s gt = refl
 
-pub clocks-pieced : (s : ℕ) (got : Option (List ℕ)) → clocks (pieced s got ∷ []) ≡ []
+pub clocks-pieced : (s : ℕ) (got : Option (ℕ × List ℕ × (ℕ × ℕ))) → clocks (pieced s got ∷ []) ≡ []
 unfolding clocks
 clocks-pieced s gt = refl
 
@@ -288,7 +292,7 @@ pub act-filed : (g : C) (buf : List ℕ) (t s : ℕ) (r : Resp) (src : Src) → 
     → act g buf (filed t s r src) ≡ ((filed2 g s r src).0, (filed2 g s r src).1, buf)
 act-filed g buf t s r src h = grind (h)
 
-pub act-pieced : (g : C) (buf : List ℕ) (s : ℕ) (got : Option (List ℕ)) → g.0.0 ≢ 3
+pub act-pieced : (g : C) (buf : List ℕ) (s : ℕ) (got : Option (ℕ × List ℕ × (ℕ × ℕ))) → g.0.0 ≢ 3
     → act g buf (pieced s got) ≡ ((piece2 g s got).0, (piece2 g s got).1, buf)
 act-pieced g buf s gt h = grind (h)
 
@@ -340,7 +344,7 @@ Inv site who i ts o (fin rr rec t4 x) = (i ≡ []) × (o ≡ []) × (ts ≡ [])
 Inv site who i ts o (req rec c s cs ss head pend) = (done : List (List ℕ)) × (ys : List (List ℕ)) × (length ts ≡ length done)
     × Fits site who rec ts done ys × (o ≡ cat ys) × (cut [] i ≡ (done ++ (cuts head pend).0, (cuts head pend).1))
 Inv site who i ts o (rep rec c s cs ss rest k pend src) = (done : List (List ℕ)) × (h : List ℕ) × (ys : List (List ℕ)) × (a : List ℕ)
-    × (length ts ≡ suc (length done)) × Fits site who rec ts done ys × Ans site who rec (get_or ts (length done) 0) h a src.2
+    × (length ts ≡ suc (length done)) × Fits site who rec ts done ys × Ans site who rec (get_or ts (length done) 0) h a (Some src)
     × (o ++ rest ≡ cat ys ++ a) × ((cut [] i ≡ (done ++ (h ∷ (cut [] pend).0), (cut [] pend).1)) ⊎ ((k ≡ false) × Upto i done h))
 -- The test sink (D16): the requests before it answered, its head h, and no reading taken for it yet.
 Inv site who i ts o (sink rec c s cs ss bs buf) = (done : List (List ℕ)) × (ys : List (List ℕ)) × (h : List ℕ) × (length ts ≡ length done)
@@ -363,7 +367,7 @@ pub keep-inv : (site : Site) (who : List ℕ) (i ts o : List ℕ) (p : Phase) �
 keep-inv site who i ts o p v = rw (app-nil i, app-nil ts, app-nil o) v
 
 -- A reply complete (or cut short): the request and its reply join those done.
-pub done-order : (site : Site) (who : List ℕ) (rec i ts o rest : List ℕ) (done ys : List (List ℕ)) (h a : List ℕ) (n : ℕ)
+pub done-order : (site : Site) (who : List ℕ) (rec i ts o rest : List ℕ) (done ys : List (List ℕ)) (h a : List ℕ) (n : Option Src)
     → length ts ≡ suc (length done) → Fits site who rec ts done ys → Ans site who rec (get_or ts (length done) 0) h a n
     → o ++ rest ≡ cat ys ++ a → Upto i done h
     → InOrder site who i ts (o ++ rest)
@@ -436,7 +440,7 @@ php-cut : (site : Site) (who : List ℕ) (rec i ts o out : List ℕ) (done ys : 
 php-cut site who rec i ts o out done ys h a k e hd u D K Q F q O A U H = rw (app-nil i, app-nil ts) (elim H [
     inl y ↦ (rec, length done, ys, rw (U.1, take-len-app done (h ∷ U.0)) F,
       app-nil o ∙ O ∙ rw (none-app q out (A ∙ y.1)) (app-nil (cat ys)))
-  | inr y ↦ done-order site who rec i ts o [] done ys h q 0 y.1 F
+  | inr y ↦ done-order site who rec i ts o [] done ys h q None y.1 F
       (inr (inr (inr (inl (refl, inl (e, D, inr (inr (K, (a, u, rw (Q) (rw (y.0) at y.2), inr (out, sym A))))))))))
       (app-nil o ∙ O) U ])
 
@@ -479,27 +483,28 @@ move-inv {site = site} {fd = fd} (fanswered {rec = rec} _ _ _ c s cs ss head pen
      rw (len-app ts (t ∷ []), v.2) (grind),
      fits-app site fd.1 rec ts (t ∷ []) v.0 v.1 (grind (v.2)) v.3,
      inr (inl (r, inf, [], NZ, SR, NP, ap (λ z. (fhead site z r inf).0) (sym G) ∙ sym (app-nil (fhead site (get_or (ts ++ (t ∷ [])) (length v.0) 0) r inf).0),
-       rw (G) (grind))),
+       rw (G) ([], _, fgo, refl))),
      rw (app-nil o, v.4) refl,
      inl (rw (app-nil h, E) refl))
 move-inv {site = site} {fd = fd} (chunk {rec = rec} _ c s cs ss rest k pend ib src _ _) h ts o v =
     (v.0, v.1, v.2, v.3, rw (app-nil ts) v.4, rw (app-nil ts) v.5,
-     subst (λ z. Ans site fd.1 rec (get_or z (length v.0) 0) v.1 v.3 src.2) (sym (app-nil ts)) v.6,
+     subst (λ z. Ans site fd.1 rec (get_or z (length v.0) 0) v.1 v.3 (Some src)) (sym (app-nil ts)) v.6,
      rw (app-assoc o (take 16384 rest) (drop 16384 rest), take-append-drop 16384 rest) v.7, rw (app-nil h) v.8)
-move-inv {site = site} {fd = fd} (fpiece {rec = rec} _ _ c s cs ss k pend ib b src P _ L) h ts o v =
-    (v.0, v.1, v.2, v.3 ++ b, rw (app-nil ts) v.4, rw (app-nil ts) v.5,
-     subst (λ z. Ans site fd.1 rec (get_or z (length v.0) 0) v.1 (v.3 ++ b) (src.2 - length b)) (sym (app-nil ts)) (ans-piece site fd.1 rec _ v.1 v.3 b src.2 v.6 P L),
-     rw (app-nil o, sym (app-assoc (cat v.2) v.3 b)) (ap (λ z. z ++ b) (sym (app-nil o) ∙ v.7)),
+move-inv {site = site} {fd = fd} (fpiece {rec = rec} _ _ c s cs ss k pend ib b w src P _ L W) h ts o v =
+    let x = lined src (length b) w in
+    (v.0, v.1, v.2, v.3 ++ x, rw (app-nil ts) v.4, rw (app-nil ts) v.5,
+     subst (λ z. Ans site fd.1 rec (get_or z (length v.0) 0) v.1 (v.3 ++ x) (Some (fnext src b))) (sym (app-nil ts)) (ans-piece site fd.1 rec _ v.1 v.3 b w src v.6 P L W),
+     rw (app-nil o, sym (app-assoc (cat v.2) v.3 x)) (ap (λ z. z ++ x) (sym (app-nil o) ∙ v.7)),
      rw (app-nil h) v.8)
 move-inv {site = site} {fd = fd} (fbroke {rec = rec} _ _ c s cs ss k pend ib src _ _) h ts o v =
-    rw (app-nil h, app-nil ts) (done-order site fd.1 rec h ts o [] v.0 v.2 v.1 v.3 src.2 v.4 v.5 v.6 v.7 (upto-of {i = h} {pend = pend} v.8))
+    rw (app-nil h, app-nil ts) (done-order site fd.1 rec h ts o [] v.0 v.2 v.1 v.3 (Some src) v.4 v.5 v.6 v.7 (upto-of {i = h} {pend = pend} v.8))
 move-inv {site = site} {fd = fd} (closing {rec = rec} _ c s cs ss pend ib src _) h ts o v =
-    rw (app-nil h, app-nil ts) (done-order site fd.1 rec h ts o [] v.0 v.2 v.1 v.3 src.2 v.4 v.5 v.6 v.7 (upto-of {i = h} {pend = pend} v.8))
+    rw (app-nil h, app-nil ts) (done-order site fd.1 rec h ts o [] v.0 v.2 v.1 v.3 (Some src) v.4 v.5 v.6 v.7 (upto-of {i = h} {pend = pend} v.8))
 move-inv {site = site} {fd = fd} (kept {rec = rec} _ c s cs ss pend ib src _) h ts o v = elim v.8 [
     inl C ↦
     (v.0 ++ (v.1 ∷ []), v.2 ++ (v.3 ∷ []),
      rw (app-nil ts, len-app v.0 (v.1 ∷ []), v.4) (grind),
-     subst (λ z. Fits site fd.1 rec z (v.0 ++ (v.1 ∷ [])) (v.2 ++ (v.3 ∷ []))) (sym (app-nil ts)) (fits-snoc site fd.1 rec ts v.0 v.2 v.1 v.3 v.5 (ans-weak site fd.1 rec _ v.1 v.3 src.2 v.6)),
+     subst (λ z. Fits site fd.1 rec z (v.0 ++ (v.1 ∷ [])) (v.2 ++ (v.3 ∷ []))) (sym (app-nil ts)) (fits-snoc site fd.1 rec ts v.0 v.2 v.1 v.3 v.5 (ans-weak site fd.1 rec _ v.1 v.3 (Some src) v.6)),
      rw (cat-snoc v.2 v.3) (sym (app-nil (o ++ [])) ∙ rw (app-nil o) v.7),
      rw (app-nil h, cuts-nf {p = pend} full-nil, C, app-assoc v.0 (v.1 ∷ []) (cut [] pend).0) refl)
   | inr x ↦ absurd (grind (x.0)) ]
@@ -528,11 +533,11 @@ move-inv (sinknotify {rec = rec} _ c s cs ss bs buf ib ib2) h ts o v =
 move-inv {site = site} {fd = fd} (pfile {rec = rec} _ _ _ c s cs ss head pend ib t r inf e F S K R _) h ts o v =
     let E = rw (cuts-f {p = pend} F) at v.5 in
     let G : get_or (ts ++ (t ∷ [])) (length v.0) 0 ≡ t = rw (sym v.2) (get_or-snoc ts t) in
-    (v.0, head, v.1, (whead (worn1 site rec head) site t (at_path e.3 r) inf).0,
+    (v.0, head, v.1, (whead (zone1 site rec head) (worn1 site rec head) site t (at_path e.3 r) inf).0,
      rw (len-app ts (t ∷ []), v.2) (grind),
      fits-app site fd.1 rec ts (t ∷ []) v.0 v.1 (grind (v.2)) v.3,
-     inr (inr (inr (inr (r, inf, [], e, (S.0, S.1, S.2, pend, S.3, S.5, S.6), K, R, ap (λ z. (whead (worn1 site rec head) site z (at_path e.3 r) inf).0) (sym G) ∙ sym (app-nil (whead (worn1 site rec head) site (get_or (ts ++ (t ∷ [])) (length v.0) 0) (at_path e.3 r) inf).0),
-       rw (G) (grind))))),
+     inr (inr (inr (inr (r, inf, [], e, (S.0, S.1, S.2, pend, S.3, S.5, S.6), K, R, ap (λ z. (whead (zone1 site rec head) (worn1 site rec head) site z (at_path e.3 r) inf).0) (sym G) ∙ sym (app-nil (whead (zone1 site rec head) (worn1 site rec head) site (get_or (ts ++ (t ∷ [])) (length v.0) 0) (at_path e.3 r) inf).0),
+       rw (G) ([], _, fgo, refl))))),
      rw (app-nil o, v.4) refl,
      inl (rw (app-nil h, E) refl))
 move-inv {site = site} {fd = fd} (pserved {rec = rec} _ _ _ c s cs ss head pend ib t inf e F S K _ _) h ts o v =
@@ -648,7 +653,7 @@ move-inv {site = site} {fd = fd} (h2filed _ _ _ c s cs ss g buf out ib t w inf N
      rw (h2run-snoc (h2first site v.0) [] v.1 (filed t w.0 (hresp site t w inf).0 (hsrc site t w inf)), v.4,
          act-filed g buf t w.0 (hresp site t w inf).0 (hsrc site t w inf) N, app-nil o,
          app-assoc o out (filed2 g w.0 (hresp site t w inf).0 (hsrc site t w inf)).0) refl)
-move-inv {site = site} {fd = fd} (h2piece _ _ c s cs ss g buf out ib p gt N _ _) h ts o v =
+move-inv {site = site} {fd = fd} (h2piece _ _ c s cs ss g buf out ib p _ gt N _ _ _) h ts o v =
     (v.0, v.1 ++ (pieced p.0 gt ∷ []),
      rw (gots-app v.1 (pieced p.0 gt ∷ []), gots-pieced p.0 gt, v.2) refl,
      rw (clocks-app v.1 (pieced p.0 gt ∷ []), clocks-pieced p.0 gt, v.3) refl,
@@ -684,14 +689,14 @@ stage-order site who h ts o (flight rr rec t4) v _ = ([], 0, [], rw (take0 (cut 
 stage-order site who h ts o (fin rr rec t4 x) v _ = ([], 0, [], rw (take0 (cut [] h).0) refl, rw (v.1) refl)
 stage-order site who h ts o (req rec c s cs ss head pend) v _ =
     (rec, length v.0, v.1, rw (v.5, take-len-app v.0 (cuts head pend).0) v.3, rw (app-nil o) v.4)
-stage-order site who h ts o (rep rec c s cs ss rest k pend src) v _ = done-order site who rec h ts o rest v.0 v.2 v.1 v.3 src.2 v.4 v.5 v.6 v.7 (upto-of {i = h} {pend = pend} v.8)
+stage-order site who h ts o (rep rec c s cs ss rest k pend src) v _ = done-order site who rec h ts o rest v.0 v.2 v.1 v.3 (Some src) v.4 v.5 v.6 v.7 (upto-of {i = h} {pend = pend} v.8)
 stage-order site who h ts o (sink rec c s cs ss bs buf) v _ =
     (rec, length v.0, v.1, rw (v.6.1, take-len-app v.0 (v.2 ∷ v.6.0)) v.4, rw (app-nil o) v.5)
 stage-order site who h ts o (php rec c s cs ss out k pend up) v _ = elim v.13 [
     inl y ↦
       let U = upto-of {i = h} {pend = pend} v.12 in
       (rec, length v.0, v.2, rw (U.1, take-len-app v.0 (v.1 ∷ U.0)) v.8, whole-sent o out (cat v.2) v.9 v.3 v.10 v.11 ∙ rw (y.1) (app-nil (cat v.2)))
-  | inr y ↦ done-order site who rec h ts o out v.0 v.2 v.1 v.3 0 y.1 v.8
+  | inr y ↦ done-order site who rec h ts o out v.0 v.2 v.1 v.3 None y.1 v.8
       (inr (inr (inr (inl (refl, inl (v.4, v.5, inr (inr (v.6, (v.3, up.2, rw (v.7) (rw (y.0) at y.2), inr ([], sym (app-nil v.3))))))))))) (whole-sent o out (cat v.2) v.9 v.3 v.10 v.11)
       (upto-of {i = h} {pend = pend} v.12) ]
 stage-order site who h ts o bye v _ = rw (app-nil o) v

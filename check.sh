@@ -17,7 +17,7 @@ COPYFILE_DISABLE=1 tar --no-xattrs -cf - port80 | docker run "${flags[@]}" -i "$
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - gzip gzprobe | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf gzip gzprobe; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - src specs proofs BUILD.bazel smoke.py tests/conformance.py tests/gzip_zlib.py tests/zip_rules.py Dockerfile.demo | docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
 docker run "${flags[@]}" --name rw-check -e RW_JOBS="$RW_JOBS" "$image" bash -ec '
-bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web //port80:port80 //gzip:gzip //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe
+bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web //port80:port80 //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
 cmp bazel-bin/port80/port80 bazel-bin/port80/port80.verdict
 install -m755 bazel-bin/web/web web/server
