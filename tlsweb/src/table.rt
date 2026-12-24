@@ -1,0 +1,250 @@
+// The table of connections, and what epoll watches for each.
+use std::io;
+use std::os::linux;
+use crate::{Conn, Hup, at};
+
+// Where each sweep ends: no slot is past its deadline. A no-op; the checker proves its requires.
+#[total]
+pub fn swept(conns: &[Conn], now: u64)
+    requires { specs.Every (λ k. k.until < now → k.tag ≡ 0) conns.now }
+{
+}
+
+// Whether a live connection holds this descriptor.
+#[total]
+pub fn holds(conns: &[Conn], fd: u32) -> bool
+    ensures { result ≡ false → specs.Unheld fd (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) }
+{
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag != 0 && conns[i].fd == fd {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Whether two sockaddr_in are of one client: the same IPv4 address.
+#[total]
+fn same_host(p: &[u8], q: &[u8]) -> bool
+    ensures { result ≡ specs.same_host p.now q.now }
+{
+    at(p, 4) == at(q, 4) && at(p, 5) == at(q, 5) && at(p, 6) == at(q, 6) && at(p, 7) == at(q, 7)
+}
+
+// How many live connections this client has (ACCESS-PLAN.md C1).
+#[total]
+fn crowd(conns: &[Conn], who: &[u8]) -> usize
+    ensures { result ≡ specs.crowd who.now (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) (specs.map (λ k. k.peer) conns.now) }
+{
+    let all = conns.len();
+    let mut n = 0;
+    let mut rest = conns;
+    while let Some((k, tail)) = rest.split_first() {
+        if k.tag != 0 && same_host(who, k.peer.as_slice()) { n += 1; }
+        rest = tail;
+    }
+    n
+}
+
+#[total]
+pub fn vacancy(conns: &[Conn]) -> Option<usize>
+    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) i specs.free ≡ specs.free) | None ↦ specs.Taken (specs.map (λ k. k.tag) conns.now) ] }
+{
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// The slot for a new client: a free one, when the client's address has fewer than the limit (0: none).
+#[total]
+pub fn place(conns: &[Conn], who: &[u8], limit: usize) -> Option<usize>
+    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) i specs.free ≡ specs.free) × ((limit ≡ 0) ⊎ (specs.crowd who.now (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) (specs.map (λ k. k.peer) conns.now) < limit)) | None ↦ (limit ≤ specs.crowd who.now (specs.map (λ k. specs.model k.tag (k.fd, k.peer) k.x k.rr k.rec k.t4 (specs.vals (λ y. y.field-0) k.c) (specs.vals (λ y. y.field-0) k.s) k.cs k.ss k.head k.pend k.h2 k.src k.bs k.up k.ph k.inbox k.wb) conns.now) (specs.map (λ k. k.peer) conns.now)) ⊎ specs.Taken (specs.map (λ k. k.tag) conns.now) ] }
+{
+    if limit != 0 && crowd(conns, who) >= limit { return None; }
+    vacancy(conns)
+}
+
+// One of an HTTP/2 connection's requests has this connection to PHP-FPM.
+#[total]
+fn at_php(us: &[Hup], fd: u32) -> bool
+{
+    let mut rest = us;
+    while let Some((u, tail)) = rest.split_first() {
+        if u.1.0 == fd && !u.3 { return true; }
+        rest = tail;
+    }
+    false
+}
+
+// The slot of the live connection with this descriptor.
+#[total]
+pub fn slot_of(conns: &[Conn], fd: u32) -> Option<usize>
+    ensures { elim result [ Some i ↦ i < length conns.now | None ↦ ⊤ ] }
+{
+    let mut i = 0;
+    while i < conns.len() {
+        if conns[i].tag != 0 && (conns[i].fd == fd || (conns[i].tag >= 9 && conns[i].up.0 == fd) || at_php(conns[i].ph.0.as_slice(), fd)) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// epoll_event: EPOLLIN, and the descriptor as its data.
+#[total]
+pub fn event(fd: u32) -> [u8; 12]
+{
+    [1, 0, 0, 0, (fd % 256) as u8, (fd / 256 % 256) as u8, (fd / 65536 % 256) as u8, (fd / 16777216) as u8, 0, 0, 0, 0]
+}
+
+// epoll_event: no events (a paused sink, D13), and the descriptor as its data.
+#[total]
+fn nevent(fd: u32) -> [u8; 12]
+{
+    [0, 0, 0, 0, (fd % 256) as u8, (fd / 256 % 256) as u8, (fd / 65536 % 256) as u8, (fd / 16777216) as u8, 0, 0, 0, 0]
+}
+
+// epoll_event: EPOLLOUT, and the descriptor as its data.
+#[total]
+fn wevent(fd: u32) -> [u8; 12]
+{
+    [4, 0, 0, 0, (fd % 256) as u8, (fd / 256 % 256) as u8, (fd / 65536 % 256) as u8, (fd / 16777216) as u8, 0, 0, 0, 0]
+}
+
+// epoll_event: EPOLLIN, EPOLLOUT, EPOLLRDHUP and EPOLLET (a connection to PHP-FPM), and the descriptor.
+#[total]
+fn uevent(fd: u32) -> [u8; 12]
+{
+    [5, 32, 0, 128, (fd % 256) as u8, (fd / 256 % 256) as u8, (fd / 65536 % 256) as u8, (fd / 16777216) as u8, 0, 0, 0, 0]
+}
+
+// epoll watches a slot's connection to PHP-FPM too.
+#[never_panics]
+pub fn enroll(ep: u32, f: u32) -> bool
+    always io { specs.Own (specs.Enrolling ep f io.old) io.log }
+    ensures io { specs.Enrolling ep f io.old io.new }
+{
+    linux::epoll_ctl_add(ep, 1, f, Some(&uevent(f))) == 0
+}
+
+// epoll watches the connections to PHP-FPM that a slot has beyond its first ones. One it refuses is only polled.
+#[never_panics]
+pub fn enlist(ep: u32, k: &Conn, had: usize)
+    always io { specs.Own (specs.Enlisted ep k.now.ph.0 io.old) io.log }
+    ensures io { specs.Enlisted ep k.now.ph.0 io.old io.new }
+{
+    let mut i = had;
+    while i < k.ph.0.len() {
+        let _ = enroll(ep, k.ph.0[i].1.0);
+        i += 1;
+    }
+}
+
+// The requests that may be at PHP: one of an HTTP/1.1 slot, the share of an HTTP/2 connection.
+#[total]
+pub fn links(conns: &[Conn]) -> usize
+    ensures { (result < 64) → specs.fpm_count (specs.map (λ k. specs.load k.tag k.most) conns.now) ≡ result }
+{
+    let mut n = 0;
+    let mut rest = conns;
+    while let Some((k, tail)) = rest.split_first() {
+        let one: usize = if k.tag >= 9 { 1 } else { 0 };
+        let most = if k.most < 65536 { k.most } else { 65536 };
+        if n < 65536 { n += one + most; }
+        rest = tail;
+    }
+    n
+}
+
+// The client hung up (EPOLLERR or EPOLLHUP on its descriptor).
+#[total]
+pub fn hung(events: &[u8; 768], j: usize) -> bool
+    requires { j < 64 }
+{
+    events[12 * j] / 8 % 4 != 0
+}
+
+// epoll watches a connection for writing (w 1) while a record waits for the socket, for reading (w 2)
+// once it is sent, for nothing (w 3) while a paused sink holds a record.
+#[never_panics]
+pub fn watch(ep: u32, fd: u32, w: u8)
+    always io { specs.Own (specs.Watching ep fd io.old) io.log }
+    ensures io { (io.new ≡ io.old) ⊎ specs.Watching ep fd io.old io.new }
+{
+    if w == 1 {
+        linux::epoll_ctl_mod(ep, 3, fd, Some(&wevent(fd)));
+    } else if w == 2 {
+        linux::epoll_ctl_mod(ep, 3, fd, Some(&event(fd)));
+    } else if w == 3 {
+        linux::epoll_ctl_mod(ep, 3, fd, Some(&nevent(fd)));
+    } else if w == 4 {
+        // A connection to PHP-FPM that has more to do: its next event comes at once.
+        linux::epoll_ctl_mod(ep, 3, fd, Some(&uevent(fd)));
+    }
+}
+
+// watch, and with w 4 or more, the slot's connections to PHP-FPM too: their next events come at once.
+#[never_panics]
+pub fn rewatch(ep: u32, fd: u32, k: &Conn, w: u8)
+    always io { specs.Own (specs.Rewatched ep io.old) io.log }
+    ensures io { specs.Rewatched ep io.old io.new }
+{
+    watch(ep, fd, w % 4);
+    if w >= 4 {
+        if k.tag >= 9 { watch(ep, k.up.0, 4); }
+        let mut rest = k.ph.0.as_slice();
+        while let Some((u, tail)) = rest.split_first() {
+            watch(ep, u.1.0, 4);
+            rest = tail;
+        }
+    }
+}
+
+// An idle connection, which may end to make room (specs.resting).
+#[total]
+pub fn resting(k: &Conn) -> bool
+    ensures { result ≡ specs.resting k.now.tag k.now.bs.0 k.now.park (length k.now.inbox + length k.now.pend + length k.now.head) (length k.now.h2.0.9 + length k.now.h2.1 + length k.now.h2.2 + length k.now.ph.0 + length k.now.ph.1) }
+{
+    k.inbox.len() == 0 && k.pend.len() == 0 && k.head.len() == 0
+        && ((k.tag == 3 && k.bs.0 == 0 && !k.park)
+            || (k.tag == 4 && k.h2.0.9.len() == 0 && k.h2.1.len() == 0 && k.h2.2.len() == 0 && k.ph.0.len() == 0 && k.ph.1.len() == 0))
+}
+
+// The connection that has been idle longest.
+#[total]
+pub fn oldest(conns: &[Conn]) -> Option<usize>
+    ensures { elim result [ Some i ↦ (i < length conns.now) × specs.Oldest (specs.map (λ k. (specs.resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born)) conns.now) i | None ↦ specs.Busy (specs.map (λ k. (specs.resting k.tag k.bs.0 k.park (length k.inbox + length k.pend + length k.head) (length k.h2.0.9 + length k.h2.1 + length k.h2.2 + length k.ph.0 + length k.ph.1), k.born)) conns.now) ] }
+{
+    let mut best: Option<(usize, u64)> = None;
+    let mut i = 0;
+    while i < conns.len() {
+        let one = &conns[i];
+        if resting(one) {
+            best = match best {
+                None => Some((i, one.born)),
+                Some(b) => if b.1 <= one.born { Some(b) } else { Some((i, one.born)) },
+            };
+        }
+        i += 1;
+    }
+    match best {
+        None => None,
+        Some(b) => Some(b.0),
+    }
+}
+
+#[total]
+pub fn data_fd(events: &[u8; 768], j: usize) -> u32
+    requires { j < 64 }
+{
+    let b = 12 * j + 4;
+    (events[b] as u32) + (events[b + 1] as u32) * 256 + (events[b + 2] as u32) * 65536 + ((events[b + 3] % 128) as u32) * 16777216
+}
