@@ -1588,7 +1588,7 @@ Its comment in the source: log-safe: each file is the standard output, or an abs
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `lconf-ok` fail, a step of its proof (`log-safe` uses `lconf-ok`). In [http/specs/Logconf.antt](../http/specs/Logconf.antt), this line
+  It makes `l_files-ok` fail, a step of its proof (`log-safe` uses `l_files-ok`). In [http/specs/Logconf.antt](../http/specs/Logconf.antt), this line
 
   ```text
   lks_ok (k ∷ ks) = lf_ok k.1 &&
@@ -1610,7 +1610,7 @@ pub no-log : (b : List ℕ) → nolog b [] ≡ true → files_of b ≡ []
 
 <details><summary>The deliberate bug that shows the checker would notice</summary>
 
-  It makes `l_scan-q` fail, a step of its proof (`no-log` uses `l_scan-q`). In [http/specs/Logconf.antt](../http/specs/Logconf.antt), this line
+  It makes `qgo` fail, a step of its proof (`no-log` uses `l_scan-q` uses `qgo`). In [http/specs/Logconf.antt](../http/specs/Logconf.antt), this line
 
   ```text
   (bytes "log")) && nolog r [])
