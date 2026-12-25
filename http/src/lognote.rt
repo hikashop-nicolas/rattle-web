@@ -1,0 +1,81 @@
+// What the log keeps of a request, read from its whole head (LOG-PLAN.md phase 3).
+// Guarantees: each function is its spec in specs/Lognote.antt (L below). Leaves to its caller: the reply, and when it is over.
+use crate::{parse_head, split_head};
+use crate::logline::{Said, said, said_of};
+use crate::plan::host_of;
+use crate::site::{Ht, site_ix};
+ghost { use Rattle.http.specs.Lognote as L };
+
+#[total]
+fn eol(c: u8) -> bool
+    ensures { result ≡ L.eol c }
+{
+    c == 13 || c == 10
+}
+
+#[total]
+fn skip(xs: &[u8]) -> &[u8]
+    ensures { result.now ≡ L.skip xs.now }
+{
+    let mut rest = xs;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !eol(c) { return rest; }
+        rest = tail;
+    }
+    rest
+}
+
+#[total]
+fn upto(xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.upto xs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = xs;
+    while let Some((&c, tail)) = rest.split_first() {
+        if eol(c) { return out; }
+        out.push(c);
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn broken(q: bool, xs: &[u8]) -> Said
+    ensures { result ≡ L.broken q xs.now }
+{
+    said(q, upto(skip(xs)).as_slice(), b"", b"", b"")
+}
+
+#[total]
+fn use_of(us: &[(usize, bool)], i: usize) -> (usize, bool)
+    ensures { result ≡ L.use_of us.now i }
+{
+    if i < us.len() { us[i] } else { (0, false) }
+}
+
+#[total]
+fn lost(us: &[(usize, bool)], xs: &[u8]) -> Option<(usize, Said)>
+    ensures { result ≡ L.kept (L.use_of us.now 0) (L.broken (L.use_of us.now 0).1 xs.now) }
+{
+    let u = use_of(us, 0);
+    if u.0 == 0 { return None; }
+    Some((u.0, broken(u.1, xs)))
+}
+
+// For a head xs on a connection that may ask for the names ns: the log of its site (1 + its place), and what is kept. None: no log.
+#[total]
+pub fn noted(ns: &[Vec<u8>], hs: &[Ht], us: &[(usize, bool)], xs: &[u8]) -> Option<(usize, Said)>
+    ensures { result ≡ L.noted ns.now hs.now us.now xs.now }
+{
+    match split_head(xs) {
+        None => lost(us, xs),
+        Some((h, _)) => match parse_head(h.as_slice()) {
+            None => lost(us, xs),
+            Some((rl, fs)) => {
+                let u = use_of(us, site_ix(hs, host_of(ns, rl.as_slice(), fs.as_slice()).as_slice()));
+                if u.0 == 0 { return None; }
+                Some((u.0, said_of(u.1, rl.as_slice(), fs.as_slice())))
+            }
+        },
+    }
+}
