@@ -10,16 +10,19 @@
 # To add a source file, add one row to the table.
 # prefix@NAME: the proof named NAME (in another .antt file) must be among what fails. A mutation of a spec (specs/*.antt) needs it: it shows that the theorem can fail, not only
 # that the code no longer meets the spec.
+# prefix@types: no proof is reached, on purpose: the type of a secret is what refuses it.
 #
 # Every control ends as exactly one of:
 #   refused   the trial failed with a checker diagnostic in the mutated crate
-#             (kind "proof": unproved goals or a failed equation; kind "compile": only type or
-#             name errors, so the contract is guarded by typing alone)
+#             (kind "proof": unproved goals or a failed equation; kind "types", with prefix@types only:
+#             type or privacy errors in the mutated file)
 #   survived  the trial passed: the contract does not catch this mutation
 #   elsewhere (prefix@NAME only) refused, but NAME itself did not fail
+#   unproved  only type or name errors: no proof was tried, so this shows nothing. Often the new text
+#             lost a name that a proof mentions: keep the call or the condition, and change what is in it
 #   harness   anything else (missing script, lock or Docker failure, timeout, no diagnostic,
 #             diagnostics only in other crates, a mutation that does not apply)
-# Survivors, elsewhere, harness errors and setup failures make the run fail.
+# Survivors, elsewhere, unproved, harness errors and setup failures make the run fail.
 #
 # Mutations go to a disposable snapshot of this checkout (tracked and untracked sources), never
 # to the checkout itself: editing or merging here during a run is safe, and an interruption
@@ -189,7 +192,7 @@ while [[ $# -gt 0 ]]; do
         --log-dir) [[ $# -ge 2 ]] || die "--log-dir needs a directory"; logdir="$2"; shift 2 ;;
         --lines) [[ $# -ge 2 ]] || die "--lines needs a list"; lines="$2"; shift 2 ;;
         --slice) [[ $# -ge 2 ]] || die "--slice needs K/N"; slice="$2"; shift 2 ;;
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
         *) break ;;
     esac
 done
@@ -317,6 +320,11 @@ if not mine:
     tail = next((l for l in reversed(lines) if l.strip()), "")
     out("harness", "-", f"exit {status}; no checker diagnostic; last line: {tail}")
 proof = [(m, l) for m, l in mine if goal.search(m) or (l and l.split(":")[0].endswith(".antt") and not typing.search(m))]
+if name == "types":
+    if proof: out("elsewhere", "-", f"a proof refuses it, not the types: {proof[0][0]} @ {proof[0][1] or 'no location'}")
+    here = [(m, l) for m, l in mine if l and l.split(":")[0] == f]
+    if not here: out("unproved", "-", f"{mine[0][0]} @ {mine[0][1] or 'no location'}")
+    out("refused", "types", f"{here[0][0]} @ {here[0][1]}")
 if name != "-":
     # The declaration a diagnostic is in: the last line at or above it that starts in column 0.
     def within(l):
@@ -332,7 +340,7 @@ if name != "-":
     if name in at: out("refused", "proof", f"{at[name][0]} @ {at[name][1]} in {name}")
     out("elsewhere", "-", f"not in {name}; fails in: " + (", ".join(sorted(k for k in at if k)) or mine[0][1] or "?"))
 m, l = (proof or mine)[0]
-out("refused", "proof" if proof else "compile", f"{m} @ {l or 'no location'}")
+out("refused" if proof else "unproved", "proof" if proof else "-", f"{m} @ {l or 'no location'}")
 PY
 }
 
@@ -351,7 +359,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ -n "$p" && "$line" == "$p: "* ]]; then line="${line#"$p: "}"; file=$f; check=$c; break; fi
     done
     id="L$n-$(printf '%s' "$raw" | shasum | cut -c1-8)"
-    [[ "$file" != */specs/* || "$name" != - ]] || die "line $n mutates a spec: say which proof must fail (prefix@NAME)"
+    [[ "$file" != */specs/* || ( "$name" != - && "$name" != types ) ]] || die "line $n mutates a spec: say which proof must fail (prefix@NAME)"
     printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$file" "$check" "$name" "$line" >> "$work/plan"
     [[ " $trials " == *" $check "* ]] || trials="$trials $check"
 done < "$work/controls.txt"
@@ -386,7 +394,7 @@ if [[ "$total" -eq 0 ]]; then
     [[ -n "$sel" ]] || die "no controls in $ctl"
     # An empty selection (a slice past the end, lines without controls) is not a failure.
     printf 'id\toutcome\tkind\tfile\ttrial\trevision\treason\n' > "$logdir/results.tsv"
-    printf 'controls: 0 from %s (%s) at %s\nrefused: 0\nsurvived: 0\nharness: 0\nrefused by compile errors only: 0\n' \
+    printf 'controls: 0 from %s (%s) at %s\nrefused: 0\nsurvived: 0\nelsewhere: 0\nunproved: 0\nharness: 0\nrefused by types, as meant: 0\n' \
         "$ctl" "${sel# }" "$rev" > "$logdir/summary.txt"
     cat "$logdir/summary.txt"; exit 0
 fi
@@ -441,14 +449,13 @@ done < "$work/plan"
 # --- summary -------------------------------------------------------------------------------
 {
     echo "controls: $total from $ctl${sel:+ (${sel# })} at $rev"
-    for o in refused survived elsewhere harness; do
+    for o in refused survived elsewhere unproved harness; do
         echo "$o: $(awk -F'\t' -v o="$o" 'NR > 1 && $2 == o' "$logdir/results.tsv" | wc -l | tr -d ' ')"
     done
-    echo "refused by compile errors only: $(awk -F'\t' 'NR > 1 && $3 == "compile"' "$logdir/results.tsv" | wc -l | tr -d ' ')"
-    for o in survived elsewhere harness; do
+    echo "refused by types, as meant: $(awk -F'\t' 'NR > 1 && $3 == "types"' "$logdir/results.tsv" | wc -l | tr -d ' ')"
+    for o in survived elsewhere unproved harness; do
         awk -F'\t' -v o="$o" 'NR > 1 && $2 == o { print o ": " $1 " " $4 ": " $7 }' "$logdir/results.tsv"
     done
-    awk -F'\t' 'NR > 1 && $3 == "compile" { print "compile-only: " $1 " " $4 ": " $7 }' "$logdir/results.tsv"
 } > "$logdir/summary.txt"
 cat "$logdir/summary.txt"
 bad=$(awk -F'\t' 'NR > 1 && $2 != "refused"' "$logdir/results.tsv" | wc -l | tr -d ' ')

@@ -34,14 +34,13 @@ total=$(($(wc -l < "$out/results.tsv") - 1))
 revs=$(awk -F'\t' 'NR > 1 { print $6 }' "$out/results.tsv" | sort -u | tr '\n' ' ')
 {
     echo "controls: $total from $found shards at ${revs% }"
-    for o in refused survived elsewhere harness; do
+    for o in refused survived elsewhere unproved harness; do
         echo "$o: $(awk -F'\t' -v o="$o" 'NR > 1 && $2 == o' "$out/results.tsv" | wc -l | tr -d ' ')"
     done
-    echo "refused by compile errors only: $(awk -F'\t' 'NR > 1 && $3 == "compile"' "$out/results.tsv" | wc -l | tr -d ' ')"
-    for o in survived elsewhere harness; do
+    echo "refused by types, as meant: $(awk -F'\t' 'NR > 1 && $3 == "types"' "$out/results.tsv" | wc -l | tr -d ' ')"
+    for o in survived elsewhere unproved harness; do
         awk -F'\t' -v o="$o" 'NR > 1 && $2 == o { print o ": " $1 " " $4 ": " $7 }' "$out/results.tsv"
     done
-    awk -F'\t' 'NR > 1 && $3 == "compile" { print "compile-only: " $1 " " $4 ": " $7 }' "$out/results.tsv"
     for m in "${missing[@]+"${missing[@]}"}"; do echo "missing shard: $m"; done
     [[ -z "$dups" ]] || echo "repeated ids: $dups"
     for h in "${heads[@]+"${heads[@]}"}"; do echo "shard: $h"; done

@@ -74,8 +74,8 @@ while IFS=$'\t' read -r id name event st concl url started; do
     if [[ "$name" == "Negative controls" && "$st" == completed ]]; then
         tmp="$(mktemp -d)"
         if gh run download "$id" -R "$repo" -n controls-summary -D "$tmp" 2>/dev/null; then
-            echo "--- merged controls summary (compile-only refusals left out; see the artifact)"
-            grep -v -e '^compile-only:' -e '^shard:' "$tmp/summary.txt" | head -40
+            echo "--- merged controls summary (the full table is in the artifact)"
+            grep -v '^shard:' "$tmp/summary.txt" | head -40
         fi
         rm -rf "$tmp"
     fi

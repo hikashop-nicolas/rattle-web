@@ -37,6 +37,7 @@ case "$c" in
   *SPECLEMMA*) printf 'error: `grind` found no proof.\n   --> http/proofs/Named.antt:6:2\n\nerror: `f` has goals that its tactic doesn'"'"'t prove\n    --> http/src/lib.rt:1:1\n'; exit 1 ;;
   *SPECSYNTAX*) printf 'error: this is neither a signature nor a definition\n   --> http/specs/Php.antt:1:1\n'; exit 1 ;;
   *TYPE*) printf 'error: record `R` has no field `x`\n   --> http/src/lib.rt:3:5\n'; exit 1 ;;
+  *WEBSECRET*) printf 'error: a field here is private\n   --> web/src/main.rt:3:5\n'; exit 1 ;;
   *ELSEWHERE*) printf 'error: `g` has goals that its tactic doesn'"'"'t prove\n   --> tls/src/lib.rt:9:1\n'; exit 1 ;;
   *NOOUT*) echo "Error response from daemon: No such container: rw-dev" >&2; exit 1 ;;
   *UNAVAIL*) echo unavailable >&2; exit 125 ;;
@@ -91,12 +92,14 @@ h2: x ||| y
 web: fn base ||| fn base WEBPROOF
 fn base ||| fn base TACTIC
 fn base ||| fn base FIELD
+web@types: fn base ||| fn base WEBSECRET
+web@types: fn base ||| fn base WEBPROOF
 EOF
 run cls ctl.txt
 check "mixed run exits 1" '[[ $rc -eq 1 ]]'
 check "goal failure is refused/proof" '[[ $(outcome cls 2) == refused/proof ]]'
 check "failed equation in a proof file is refused/proof" '[[ $(outcome cls 3) == refused/proof ]]'
-check "type error in the source is refused/compile" '[[ $(outcome cls 4) == refused/compile ]]'
+check "type error in the source is unproved" '[[ $(outcome cls 4) == unproved/- ]]'
 check "passing trial is survived" '[[ $(outcome cls 5) == survived/- ]]'
 check "diagnostic in another crate is a harness error" '[[ $(outcome cls 6) == harness/- ]]'
 check "Docker failure without diagnostics is a harness error" '[[ $(outcome cls 7) == harness/- ]]'
@@ -106,10 +109,12 @@ check "mutation that does not apply is a harness error" '[[ $(outcome cls 10) ==
 check "missing source file for a prefix is a harness error" '[[ $(outcome cls 11) == harness/- ]]'
 check "web/ diagnostic for web/src/main.rt is refused/proof" '[[ $(outcome cls 12) == refused/proof ]]'
 check "failed tactic in a proof file is refused/proof" '[[ $(outcome cls 13) == refused/proof ]]'
-check "missing name in a proof file is refused/compile" '[[ $(outcome cls 14) == refused/compile ]]'
-check "summary lists compile-only refusals and survivors" 'grep -q "^compile-only: L4-" "$top/cls/logs/run/summary.txt" && grep -q "^survived: L5-" "$top/cls/logs/run/summary.txt"'
-check "one log per control, with revision and outcome" '[[ $(ls "$top/cls/logs/run"/L*.log | wc -l) -eq 13 ]] && grep -q "^status: 1$" "$top/cls/logs/run/L2-"*.log && grep -q "^revision: [0-9a-f]\{40\}+dirty" "$top/cls/logs/run/L2-"*.log'
-check "each mutant runs its trial once (3 baselines + 11 trials)" '[[ $(wc -l < "$top/cls/state/trial-dirs") -eq 14 ]]'
+check "missing name in a proof file is unproved" '[[ $(outcome cls 14) == unproved/- ]]'
+check "prefix@types: a type error in the file is refused/types" '[[ $(outcome cls 15) == refused/types ]]'
+check "prefix@types: a proof failure is elsewhere" '[[ $(outcome cls 16) == elsewhere/- ]]'
+check "summary lists the unproved and the survivors" 'grep -q "^unproved: L4-" "$top/cls/logs/run/summary.txt" && grep -q "^survived: L5-" "$top/cls/logs/run/summary.txt"'
+check "one log per control, with revision and outcome" '[[ $(ls "$top/cls/logs/run"/L*.log | wc -l) -eq 15 ]] && grep -q "^status: 1$" "$top/cls/logs/run/L2-"*.log && grep -q "^revision: [0-9a-f]\{40\}+dirty" "$top/cls/logs/run/L2-"*.log'
+check "each mutant runs its trial once (3 baselines + 13 trials)" '[[ $(wc -l < "$top/cls/state/trial-dirs") -eq 16 ]]'
 check "trials run in the snapshot, not the checkout" '! grep -qx "$top/cls" "$top/cls/state/trial-dirs"'
 check "checkout untouched, snapshot removed" 'pristine cls && notmp cls'
 
@@ -133,7 +138,7 @@ check "a spec mutation that names no proof fails the setup (exit 2)" '[[ $rc -eq
 
 # 3. All refused: success.
 make_repo good
-printf 'fn base ||| fn base GOAL\nfn base ||| fn base TYPE\n' > "$top/good/ctl.txt"
+printf 'fn base ||| fn base GOAL\nfn base ||| fn base TACTIC\n' > "$top/good/ctl.txt"
 run good ctl.txt
 check "all refused exits 0" '[[ $rc -eq 0 ]] && grep -q "^refused: 2" "$top/good/logs/run/summary.txt"'
 
@@ -196,7 +201,7 @@ check "rewriting controls.sh during a run is safe" '[[ $rc -eq 0 && $(outcome se
 
 # 9. Slices and line selections cover each control once; the merge tool joins and judges them.
 make_repo slice
-printf '# head\nfn base ||| fn base GOAL\nweb: fn base ||| fn base WEBPROOF\nfn base ||| fn base TYPE\nweb: fn base ||| fn base WEBPROOF again\nfn base ||| fn base FIELD\n' > "$top/slice/ctl.txt"
+printf '# head\nfn base ||| fn base GOAL\nweb: fn base ||| fn base WEBPROOF\nfn base ||| fn base TACTIC\nweb: fn base ||| fn base WEBPROOF again\nfn base ||| fn base TACTIC two\n' > "$top/slice/ctl.txt"
 for k in 1 2 3 4; do
     run slice --slice "$k/4" ctl.txt; src_rc[$k]=$rc
     mv "$top/slice/logs/run" "$top/slice/logs/s$k"
@@ -212,9 +217,9 @@ check "merge with a missing shard fails" '[[ $rc -ne 0 ]] && grep -q "^missing s
 run slice --slice 1/9 ctl.txt
 check "an empty slice exits 0 with a zero summary" '[[ $rc -eq 0 ]] && grep -q "^refused: 0$" "$top/slice/logs/run/summary.txt"'
 rm -rf "$top/slice/logs/run"
-printf 'fn base ||| fn base GOAL\nfn base ||| fn base SURVIVE\nfn base ||| fn base TYPE\n' > "$top/slice/ctl2.txt"
+printf 'fn base ||| fn base GOAL\nfn base ||| fn base SURVIVE\nfn base ||| fn base TACTIC\n' > "$top/slice/ctl2.txt"
 run slice --lines 1,3 ctl2.txt
-check "--lines runs only the listed lines" '[[ $rc -eq 0 && $(outcome slice 1) == refused/proof && $(outcome slice 3) == refused/compile && -z "$(outcome slice 2)" ]]'
+check "--lines runs only the listed lines" '[[ $rc -eq 0 && $(outcome slice 1) == refused/proof && $(outcome slice 3) == refused/proof && -z "$(outcome slice 2)" ]]'
 mv "$top/slice/logs/run" "$top/slice/logs/l1"
 run slice --lines 2 ctl2.txt
 mv "$top/slice/logs/run" "$top/slice/logs/l2"

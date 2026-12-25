@@ -92,7 +92,7 @@ for r in rows:
         at = f"{SOURCE}:{n}"
         if kind == "types":
             prefix, _, text = rest.partition(" ::: ")
-            hit = [l for l in lines if l.startswith(prefix + ": ") and text in l]
+            hit = [l for l in lines if l.startswith(prefix + "@types: ") and text in l]
             if len(hit) != 1: bad.append(f"{at}: {len(hit)} controls match: {rest}"); continue
             body += ["<details><summary>A deliberate bug that the type checker refuses</summary>", "", "  " + bug(files[prefix], hit[0].split(": ", 1)[1]), "", "</details>", ""]
             continue
