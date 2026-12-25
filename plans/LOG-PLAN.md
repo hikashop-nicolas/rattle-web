@@ -64,6 +64,7 @@ Tested, not proved: that every reply has exactly one line, with the status that 
 3. **HTTP/1.1**: what a connection must remember of its request until the reply is over: files, redirects, refusals, PHP pages, uploads. **Built:** `http/src/lognote.rt` reads what is kept from the request's head, `tlsweb/src/notes.rt` keeps it in the connection, counts
    what is sent and makes the line when the reply is over. Proved in `tlsweb/proofs/Notes.antt`: `own-lines`, `noted-once`, `one-each`, `no-log-no-note`; tested in `tests/log_lines.py`. A visitor who leaves before any reply has the status 499, as with nginx.
    A connection that ends before its request came whole has no line. A request that ends in the round of the event loop in which it came took 0.000 seconds.
+   First measurement on the test server (D10), a 1 KiB file over HTTP/1.1, 7 rounds of each: without a `log` line nothing changes; with one, 155.7 microseconds of processor time became 167.8, 8% more. The limit is 5%. Decided on 25 December 2026: merged as it is, since the log is off by default and not offered yet; it is made cheaper in phase 5, and is not offered before it keeps the limit. Measured with `rigs/php/bench/log.sh`.
 4. **HTTP/2**: the same for each of the streams of a connection, up to 100 at a time. The largest part: a stream's status, size and end are known in different places.
 5. **Tests, cost and the guide**: a reader that stops, hostile requests, a day with changes and stops; fail2ban and GoAccess on a real log; the cost (D10); how long to keep it.
 
