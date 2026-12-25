@@ -106,4 +106,4 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
   minute with visitors, uploads, slow downloads and an HTTP/2 connection while certificates change and copies are replaced: nothing is lost. It found the busy client that held up a stop (phase 1).
   Speed before the plan and after it, on the test server, CPU time per request, mean of 3 runs: a 1 KB file over HTTP/1.1 164 and 166 µs, over HTTP/2 95 and 101 µs; a new
   connection 1,757 and 1,728 µs. Runs of one program differ by about 5%, so only HTTP/2 may have become a little slower.
-- D10, the download: `tools/download.sh` packs the two programs of a checked release with their evidence, the guide and the licences. The first one waits for approval.
+- D10, the download: `tools/download.sh` packs the two programs of a checked release with their evidence, the guide and the licences. The first one, [0.1.0](https://github.com/hikashop-nicolas/rattle-web/releases/tag/v0.1.0), was published on 2026-12-25.
