@@ -1,0 +1,281 @@
+// Certificates of others (RFC 5280), of the one kind that Let's Encrypt's service sends: P-384 keys, signed with P-384 and SHA-384.
+// Guarantees: a form, an algorithm or a critical extension that is not known here is refused, and so is an extension given twice.
+// Leaves to chain.rt: who signed it, and for what it may be used. Proofs: proofs/Certs.antt.
+use crate::der::{item, whole, after};
+use crate::pairs::{from};
+use crate::schedule::{pub_at};
+
+// AlgorithmIdentifier of ecdsa-with-SHA384 (RFC 5758 3.2).
+const ALG: [u8; 12] = [48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 3];
+// Version 3 (RFC 5280 4.1.2.1).
+const V3: [u8; 5] = [160, 3, 2, 1, 2];
+// SubjectPublicKeyInfo of a P-384 key, up to its point (RFC 5480 2): id-ecPublicKey, secp384r1, a BIT STRING.
+const SPKI384: [u8; 23] = [48, 118, 48, 16, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 5, 43, 129, 4, 0, 34, 3, 98, 0];
+// id-kp-serverAuth (RFC 5280 4.2.1.12).
+const SERVER: [u8; 8] = [43, 6, 1, 5, 5, 7, 3, 1];
+
+// An INTEGER without the zero byte that stands in front of a first bit that is set (X.690 8.3).
+#[total]
+fn magnitude(x: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.magnitude x.now }
+{
+    if x.len() > 1 && pub_at(x, 0) == 0 && pub_at(x, 1) >= 128 { from(x, 1) } else { x }
+}
+
+// A positive INTEGER of at most 384 bits, as 48 bytes.
+#[total]
+fn int48(x: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.int48 x.now }
+{
+    let v = magnitude(x);
+    let b = pub_at(x, 0);
+    if v.len() > 48 || (v.len() >= x.len() && (b >= 128 || b == 0)) {
+        return None;
+    }
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(from(&[0; 48], v.len()));
+    o.extend_from_copies(v);
+    Some(o)
+}
+
+// The two numbers of a signature (RFC 3279 2.2.3), 48 bytes each.
+#[total]
+pub fn sig96(l: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sig96 l.now }
+{
+    let Some(b) = whole(48, l) else { return None; };
+    let Some((r, q)) = item(2, b) else { return None; };
+    let Some(s) = whole(2, q) else { return None; };
+    let Some(mut o) = int48(r) else { return None; };
+    let Some(t) = int48(s) else { return None; };
+    o.extend_from_copies(t.as_slice());
+    Some(o)
+}
+
+// Certificate (RFC 5280 4.1): the bytes that were signed, and the signature.
+#[total]
+pub fn signed(c: &[u8]) -> Option<(&[u8], Vec<u8>)>
+    ensures {
+        elim result [
+            None ↦ specs.signed c.now ≡ None
+          | Some p ↦ specs.signed c.now ≡ Some (p.0.now, p.1) ]
+    }
+{
+    let Some(b) = whole(48, c) else { return None; };
+    let Some((_, r)) = item(48, b) else { return None; };
+    let Some(s) = after(&ALG, r) else { return None; };
+    let Some(v) = whole(3, s) else { return None; };
+    let Some(d) = after(&[0], v) else { return None; };
+    let Some(g) = sig96(d) else { return None; };
+    Some((b.split_at(b.len() - r.len()).0, g))
+}
+
+// TBSCertificate (RFC 5280 4.1.2): issuer, validity, subject, the key's point and the extensions, each the content of its item.
+#[total]
+pub fn fields(t: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.fields t.now ≡ None
+          | Some p ↦ specs.fields t.now ≡ Some (p.0.now, p.1.now, p.2.now, p.3.now, p.4.now) ]
+    }
+{
+    let Some(b) = whole(48, t) else { return None; };
+    let Some(b) = after(&V3, b) else { return None; };
+    let Some((_, b)) = item(2, b) else { return None; };
+    let Some(b) = after(&ALG, b) else { return None; };
+    let Some((issuer, b)) = item(48, b) else { return None; };
+    let Some((dates, b)) = item(48, b) else { return None; };
+    let Some((subject, b)) = item(48, b) else { return None; };
+    let Some(b) = after(&SPKI384, b) else { return None; };
+    if b.len() < 97 {
+        return None;
+    }
+    let (key, b) = b.split_at(97);
+    let Some(e) = whole(163, b) else { return None; };
+    let Some(exts) = whole(48, e) else { return None; };
+    Some((issuer, dates, subject, key, exts))
+}
+
+// The number that s writes in decimal digits.
+#[total]
+fn digits(s: &[u8]) -> Option<u64>
+    requires { length s.now ≤ 14 }
+    ensures { (result ≡ specs.digits s.now 0) × (elim result [ None ↦ ⊤ | Some v ↦ v < 10 ^ 14 ]) }
+{
+    let mut v: u64 = 0;
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if c < 48 || c > 57 {
+            return None;
+        }
+        v = v * 10 + ((c - 48) as u64);
+        rest = tail;
+    }
+    Some(v)
+}
+
+// A time of a certificate (RFC 5280 4.1.2.5) as the number YYYYMMDDhhmmss, and what follows it.
+#[total]
+fn moment(l: &[u8]) -> Option<(u64, &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.moment l.now ≡ None
+          | Some p ↦ specs.moment l.now ≡ Some (p.0, p.1.now) ]
+    }
+{
+    let long = pub_at(l, 0) == 24;
+    let Some((s, r)) = item(if long { 24 } else { 23 }, l) else { return None; };
+    let n: usize = if long { 14 } else { 12 };
+    if s.len() != n + 1 || pub_at(s, n) != 90 {
+        return None;
+    }
+    let Some(v) = digits(s.split_at(n).0) else { return None; };
+    if long {
+        return Some((v, r));
+    }
+    Some((v + if v < 500_000_000_000 { 20_000_000_000_000 } else { 19_000_000_000_000 }, r))
+}
+
+// Whether now lies in a validity.
+#[total]
+pub fn in_time(d: &[u8], now: u64) -> bool
+    ensures { result ≡ specs.in_time d.now now }
+{
+    let Some((a, r)) = moment(d) else { return false; };
+    let Some((b, z)) = moment(r) else { return false; };
+    z.len() == 0 && a <= now && now <= b
+}
+
+// One extension at the start of l (RFC 5280 4.1): the last number of its id-ce identifier 2.5.29.k (0 for another one),
+// whether it is critical, its value, and what follows it.
+#[total]
+fn ext(l: &[u8]) -> Option<(u8, bool, &[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.ext l.now ≡ None
+          | Some p ↦ specs.ext l.now ≡ Some (p.0, p.1, p.2.now, p.3.now) ]
+    }
+{
+    let Some((e, rest)) = item(48, l) else { return None; };
+    let Some((o, r)) = item(6, e) else { return None; };
+    let k = if o.len() == 3 && pub_at(o, 0) == 85 && pub_at(o, 1) == 29 { pub_at(o, 2) } else { 0 };
+    if let Some(q) = after(&[1, 1, 255], r) {
+        let Some(v) = whole(4, q) else { return None; };
+        return Some((k, true, v, rest));
+    }
+    let Some(v) = whole(4, r) else { return None; };
+    Some((k, false, v, rest))
+}
+
+// The value of the first extension 2.5.29.k; empty without one.
+#[total]
+fn value_of(l: &[u8], k: u8) -> &[u8]
+    ensures { result.now ≡ specs.value_of (length l.now) l.now k }
+{
+    let mut rest = l;
+    let mut f = l.len();
+    while f > 0 {
+        f -= 1;
+        let Some((j, _, v, r)) = ext(rest) else { return from(l, l.len()); };
+        if j == k {
+            return v;
+        }
+        rest = r;
+    }
+    from(l, l.len())
+}
+
+// The extensions that are read here: keyUsage, subjectAltName, basicConstraints and extKeyUsage.
+#[total]
+fn read_here(k: u8) -> bool
+    ensures { result ≡ specs.read_here k }
+{
+    k == 15 || k == 17 || k == 19 || k == 37
+}
+
+// Whether the extension k may stand before r: read here, not empty and not given again; or another one, not critical and not nameConstraints (30).
+#[total]
+fn ext_fits(k: u8, c: bool, v: &[u8], r: &[u8]) -> bool
+    ensures { result ≡ specs.ext_fits (k, c, v.now, r.now) }
+{
+    if read_here(k) { v.len() != 0 && value_of(r, k).len() == 0 } else { !c && k != 30 }
+}
+
+// Whether every extension is well formed and may stand where it is.
+#[total]
+pub fn exts_ok(l: &[u8]) -> bool
+    ensures { result ≡ specs.exts_ok (length l.now) l.now }
+{
+    let mut rest = l;
+    let mut f = l.len();
+    while f > 0 {
+        f -= 1;
+        if rest.len() == 0 {
+            return true;
+        }
+        let Some((k, c, v, r)) = ext(rest) else { return false; };
+        if !ext_fits(k, c, v, r) {
+            return false;
+        }
+        rest = r;
+    }
+    rest.len() == 0
+}
+
+// Whether a list of items holds one of tag t with content w.
+#[total]
+fn holds(l: &[u8], t: u8, w: &[u8]) -> bool
+    ensures { result ≡ specs.holds (length l.now) l.now t w.now }
+{
+    let mut rest = l;
+    let mut f = l.len();
+    while f > 0 {
+        f -= 1;
+        let g = pub_at(rest, 0);
+        let Some((b, r)) = item(g, rest) else { return false; };
+        if g == t && b == w {
+            return true;
+        }
+        rest = r;
+    }
+    false
+}
+
+// Whether an extension's value is a list that holds that item.
+#[total]
+fn lists(v: &[u8], t: u8, w: &[u8]) -> bool
+    ensures { result ≡ specs.lists v.now t w.now }
+{
+    match whole(48, v) { Some(b) => holds(b, t, w), None => false }
+}
+
+// Whether keyUsage (4.2.1.3) and extKeyUsage (4.2.1.12), where given, allow the use b and servers.
+#[total]
+fn usable(x: &[u8], b: u8) -> bool
+    requires { 0 < b }
+    ensures { result ≡ specs.usable x.now b }
+{
+    let ku = value_of(x, 15);
+    let eku = value_of(x, 37);
+    (ku.len() == 0 || match whole(3, ku) { Some(u) => pub_at(u, 1) / b % 2 == 1, None => false })
+        && (eku.len() == 0 || lists(eku, 6, &SERVER))
+}
+
+// Whether a certificate with extensions x is for a server called name (RFC 9525): one of its DNS names, byte for byte, no wildcard.
+#[total]
+pub fn for_name(x: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.for_name x.now name.now }
+{
+    exts_ok(x) && usable(x, 128) && lists(value_of(x, 17), 130, name)
+}
+
+// Whether a certificate with extensions x may sign others, with below more authorities between it and the server's (4.2.1.9).
+#[total]
+pub fn may_sign(x: &[u8], below: usize) -> bool
+    ensures { result ≡ specs.may_sign x.now below }
+{
+    let Some(b) = whole(48, value_of(x, 19)) else { return false; };
+    let Some(r) = after(&[1, 1, 255], b) else { return false; };
+    let room = r.len() == 0 || match whole(2, r) { Some(n) => n.len() == 1 && pub_at(n, 0) < 128 && below <= pub_at(n, 0) as usize, None => false };
+    room && exts_ok(x) && usable(x, 4)
+}

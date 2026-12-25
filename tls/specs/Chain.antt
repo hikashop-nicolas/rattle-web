@@ -1,0 +1,40 @@
+-- A server's certificate, checked up to an authority that we name (RFC 5280 6.1, without policies and revocation).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, Option, Some, None, ◌&&◌, List, [], cond, leb, length, true, false, ℕ, ◌+◌, ◌∷◌
+from Rattle.tls.specs.Pairs use same
+from Rattle.tls.specs.Sha384 use sha384
+from Rattle.tls.specs.Ecdsa384 use ecdsa384
+from Rattle.tls.specs.Certs use then, signed, fields, in_time, for_name, may_sign
+
+abbrev pub Root : Type 0
+Root = List ℕ × List ℕ
+
+-- The key q signed the certificate c.
+abbrev pub signed_by : List ℕ → List ℕ → Bool
+signed_by q c = elim (signed c) [ None ↦ false | Some p ↦ leb (length p.0) 65535 && ecdsa384 q (sha384 p.0) p.1 ]
+
+-- Issuer, subject, key and extensions of a certificate that is valid at the time now.
+abbrev pub current : List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ × List ℕ)
+current c now = then (signed c) (λ p. then (fields p.0) (λ f. cond (in_time f.1 now) (Some (f.0, f.2, f.3, f.4)) None))
+
+-- An authority of roots, a name and a key each, signed c, whose issuer is i.
+unfoldable pub rooted : List ℕ → List ℕ → List Root → Bool
+rooted c i [] = false
+rooted c i (r ∷ rs) = cond (same r.0 i && signed_by r.1 c) true (rooted c i rs)
+
+-- The issuer of n, if n may sign c, whose issuer is i, with below authorities between n and the server's certificate.
+abbrev pub link : List ℕ → List ℕ → List ℕ → ℕ → ℕ → Option (List ℕ)
+link c i n now below = then (current n now) (λ f. cond (same f.1 i && may_sign f.3 below && signed_by f.2 c) (Some f.0) None)
+
+unfoldable pub leads : List ℕ → List ℕ → List (List ℕ) → ℕ → List Root → ℕ → Bool
+leads c i [] now roots below = rooted c i roots
+leads c i (n ∷ above) now roots below = cond (rooted c i roots) true
+    (elim (link c i n now below) [ None ↦ false | Some j ↦ leads n j above now roots (below + 1) ])
+
+-- The key of the server name; its own certificate is the first of the chain.
+abbrev pub leaf_key : List ℕ → List (List ℕ) → List ℕ → ℕ → List Root → Option (List ℕ)
+leaf_key c above name now roots = then (current c now) (λ f. cond (for_name f.3 name && leads c f.0 above now roots 0) (Some f.2) None)
+
+abbrev pub server_key : List (List ℕ) → List ℕ → ℕ → List Root → Option (List ℕ)
+server_key [] name now roots = None
+server_key (c ∷ above) name now roots = cond (leb (length above) 9) (leaf_key c above name now roots) None

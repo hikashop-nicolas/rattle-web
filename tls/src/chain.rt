@@ -1,0 +1,107 @@
+// A server's certificate, checked up to an authority that we name (RFC 5280 6.1, without policies and revocation).
+// Guarantees: server_key gives a key only if a chain of signatures, each valid now, leads from an authority in roots to a certificate for name.
+// Leaves out: revocation, and the dates of the roots themselves. Proofs: proofs/Chain.antt.
+use crate::certs::{signed, fields, in_time, for_name, may_sign};
+use crate::p384::{ecdsa384};
+use crate::sha384::{sha384};
+
+// Whether the key q signed the certificate c.
+#[total]
+fn signed_by(q: &[u8], c: &[u8]) -> bool
+    ensures { result ≡ specs.signed_by q.now c.now }
+{
+    let Some((t, g)) = signed(c) else { return false; };
+    if t.len() > 65535 {
+        return false;
+    }
+    ecdsa384(q, sha384(t).as_slice(), g.as_slice())
+}
+
+// The fields of the certificate c, if it is valid at the time now.
+#[total]
+fn current(c: &[u8], now: u64) -> Option<(&[u8], &[u8], &[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.current c.now now ≡ None
+          | Some p ↦ specs.current c.now now ≡ Some (p.0.now, p.1.now, p.2.now, p.3.now) ]
+    }
+{
+    let Some((t, _)) = signed(c) else { return None; };
+    let Some((issuer, dates, subject, key, exts)) = fields(t) else { return None; };
+    if !in_time(dates, now) {
+        return None;
+    }
+    Some((issuer, subject, key, exts))
+}
+
+// Whether an authority of roots, a name and a key each, signed c, whose issuer is i.
+#[total]
+fn rooted(c: &[u8], i: &[u8], roots: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.rooted c.now i.now roots.now }
+{
+    let mut rest = roots;
+    while let Some((r, tail)) = rest.split_first() {
+        if r.0.as_slice() == i && signed_by(r.1.as_slice(), c) {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+// The issuer of n, if n may sign c, whose issuer is i, with below authorities between n and the server's certificate.
+#[total]
+fn link<'a>(c: &[u8], i: &[u8], n: &'a [u8], now: u64, below: usize) -> Option<&'a [u8]>
+    ensures {
+        elim result [
+            None ↦ specs.link c.now i.now n.now now below ≡ None
+          | Some p ↦ specs.link c.now i.now n.now now below ≡ Some p.now ]
+    }
+{
+    let Some((issuer, subject, key, exts)) = current(n, now) else { return None; };
+    if subject != i || !may_sign(exts, below) || !signed_by(key, c) {
+        return None;
+    }
+    Some(issuer)
+}
+
+// Whether the certificates above lead from c, whose issuer is i, to an authority of roots.
+#[total]
+fn leads<'a>(c: &'a [u8], i: &'a [u8], above: &'a [Vec<u8>], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { length above.now < 16 }
+    ensures { result ≡ specs.leads c.now i.now above.now now roots.now 0 }
+{
+    let mut cur = c;
+    let mut by = i;
+    let mut below: usize = 0;
+    let mut rest = above;
+    while let Some((n, tail)) = rest.split_first() {
+        if rooted(cur, by, roots) {
+            return true;
+        }
+        let Some(j) = link(cur, by, n.as_slice(), now, below) else { return false; };
+        cur = n.as_slice();
+        by = j;
+        below += 1;
+        rest = tail;
+    }
+    rooted(cur, by, roots)
+}
+
+// The P-384 key of the server name, from the chain that it sent, its own certificate first; now is YYYYMMDDhhmmss in UTC.
+#[total]
+pub fn server_key(chain: &[Vec<u8>], name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.server_key chain.now name.now now roots.now }
+{
+    let Some((c, above)) = chain.split_first() else { return None; };
+    if above.len() > 9 {
+        return None;
+    }
+    let Some((issuer, _, key, exts)) = current(c.as_slice(), now) else { return None; };
+    if !for_name(exts, name) || !leads(c.as_slice(), issuer, above, now, roots) {
+        return None;
+    }
+    let mut k: Vec<u8> = Vec::new();
+    k.extend_from_copies(key);
+    Some(k)
+}

@@ -1,0 +1,130 @@
+-- Certificates of others (RFC 5280): P-384 keys, signed with P-384 and SHA-384.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, drop, eqb, leb, ltb, length, take, true, false, ℕ, ◌*◌, ◌/◌, ◌%◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌
+from native.List use get_or, replicate
+from Rattle.tls.specs.Pairs use same
+from Rattle.tls.specs.Der use item, whole, after
+
+abbrev pub then : {A B : Type 0} → Option A → (A → Option B) → Option B
+then None f = None
+then (Some x) f = f x
+
+-- ecdsa-with-SHA384 (RFC 5758 3.2); version 3; a P-384 key up to its point (RFC 5480 2).
+abbrev pub ALG384 : List ℕ
+ALG384 = 48 ∷ 10 ∷ 6 ∷ 8 ∷ 42 ∷ 134 ∷ 72 ∷ 206 ∷ 61 ∷ 4 ∷ 3 ∷ 3 ∷ []
+
+abbrev pub V3 : List ℕ
+V3 = 160 ∷ 3 ∷ 2 ∷ 1 ∷ 2 ∷ []
+
+abbrev pub SPKI384 : List ℕ
+SPKI384 = 48 ∷ 118 ∷ 48 ∷ 16 ∷ 6 ∷ 7 ∷ 42 ∷ 134 ∷ 72 ∷ 206 ∷ 61 ∷ 2 ∷ 1 ∷ 6 ∷ 5 ∷ 43 ∷ 129 ∷ 4 ∷ 0 ∷ 34 ∷ 3 ∷ 98 ∷ 0 ∷ []
+
+-- A positive INTEGER (X.690 8.3): a zero byte in front exactly when the first bit after it is set.
+abbrev pub magnitude : List ℕ → List ℕ
+magnitude x = cond (ltb 1 (length x) && eqb (get_or x 0 0) 0 && leb 128 (get_or x 1 0)) (drop 1 x) x
+
+abbrev pub positive : List ℕ → Bool
+positive x = ltb (length (magnitude x)) (length x) || (ltb (get_or x 0 0) 128 && ltb 0 (get_or x 0 0))
+
+abbrev pub int48 : List ℕ → Option (List ℕ)
+int48 x = cond (positive x && leb (length (magnitude x)) 48) (Some (drop (length (magnitude x)) (replicate 48 0) ++ magnitude x)) None
+
+abbrev pub sig96 : List ℕ → Option (List ℕ)
+sig96 l = then (whole 48 l) (λ b. then (item 2 b) (λ p. then (whole 2 p.1) (λ s. then (int48 p.0) (λ r. then (int48 s) (λ t. Some (r ++ t))))))
+
+-- Certificate (RFC 5280 4.1): the bytes that were signed, and the signature.
+abbrev pub signed : List ℕ → Option (List ℕ × List ℕ)
+signed c = then (whole 48 c) (λ b. then (item 48 b) (λ p. then (after ALG384 p.1) (λ s. then (whole 3 s) (λ v. then (after (0 ∷ []) v) (λ d.
+    then (sig96 d) (λ g. Some (take (length b - length p.1) b, g)))))))
+
+-- TBSCertificate (RFC 5280 4.1.2): issuer, validity, subject, the key's point, extensions. No unique identifiers.
+abbrev pub fields_after : List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ × List ℕ × List ℕ × List ℕ)
+fields_after i d s b = cond (leb 97 (length b)) (then (whole 163 (drop 97 b)) (λ e. then (whole 48 e) (λ x. Some (i, d, s, take 97 b, x)))) None
+
+abbrev pub fields : List ℕ → Option (List ℕ × List ℕ × List ℕ × List ℕ × List ℕ)
+fields t = then (whole 48 t) (λ a. then (after V3 a) (λ b. then (item 2 b) (λ n. then (after ALG384 n.1) (λ c. then (item 48 c) (λ i. then (item 48 i.1) (λ d.
+    then (item 48 d.1) (λ s. then (after SPKI384 s.1) (λ k. fields_after i.0 d.0 s.0 k))))))))
+
+-- The number that s writes in decimal digits, after v.
+unfoldable pub digits : List ℕ → ℕ → Option ℕ
+digits [] v = Some v
+digits (c ∷ s) v = cond (leb 48 c && leb c 57) (digits s (v * 10 + (c - 48))) None
+
+-- UTCTime YYMMDDhhmmssZ (23) and GeneralizedTime YYYYMMDDhhmmssZ (24), RFC 5280 4.1.2.5, as the number YYYYMMDDhhmmss.
+abbrev pub century : ℕ → ℕ
+century v = v + cond (ltb v 500000000000) 20000000000000 19000000000000
+
+abbrev pub utc_time : List ℕ × List ℕ → Option (ℕ × List ℕ)
+utc_time p = cond (eqb (length p.0) 13 && eqb (get_or p.0 12 0) 90) (then (digits (take 12 p.0) 0) (λ v. Some (century v, p.1))) None
+
+abbrev pub long_time : List ℕ × List ℕ → Option (ℕ × List ℕ)
+long_time p = cond (eqb (length p.0) 15 && eqb (get_or p.0 14 0) 90) (then (digits (take 14 p.0) 0) (λ v. Some (v, p.1))) None
+
+abbrev pub moment : List ℕ → Option (ℕ × List ℕ)
+moment l = cond (eqb (get_or l 0 0) 24) (then (item 24 l) long_time) (then (item 23 l) utc_time)
+
+abbrev pub in_time : List ℕ → ℕ → Bool
+in_time d now = elim (moment d) [ None ↦ false | Some p ↦ elim (moment p.1) [ None ↦ false | Some q ↦ eqb (length q.1) 0 && leb p.0 now && leb now q.0 ] ]
+
+-- One extension (RFC 5280 4.1): k for the identifier 2.5.29.k and 0 for another, whether it is critical, its value, and what follows it.
+abbrev pub arc : List ℕ → ℕ
+arc o = cond (eqb (length o) 3 && eqb (get_or o 0 0) 85 && eqb (get_or o 1 0) 29) (get_or o 2 0) 0
+
+abbrev pub ext_value : ℕ → List ℕ → List ℕ → Option (ℕ × Bool × List ℕ × List ℕ)
+ext_value k r rest = elim (after (1 ∷ 1 ∷ 255 ∷ []) r) [
+    None ↦ then (whole 4 r) (λ v. Some (k, false, v, rest))
+  | Some q ↦ then (whole 4 q) (λ v. Some (k, true, v, rest)) ]
+
+abbrev pub ext : List ℕ → Option (ℕ × Bool × List ℕ × List ℕ)
+ext l = then (item 48 l) (λ p. then (item 6 p.0) (λ o. ext_value (arc o.0) o.1 p.1))
+
+-- The value of the first extension 2.5.29.k, empty without one. The fuel is one step per byte; each step moves two bytes or more.
+unfoldable pub value_of : ℕ → List ℕ → ℕ → List ℕ
+value_of zero l k = []
+value_of (suc f) l k = elim (ext l) [ None ↦ [] | Some e ↦ cond (eqb e.0 k) e.2 (value_of f e.3 k) ]
+
+-- keyUsage, subjectAltName, basicConstraints, extKeyUsage.
+abbrev pub read_here : ℕ → Bool
+read_here k = eqb k 15 || eqb k 17 || eqb k 19 || eqb k 37
+
+-- An extension that is read here is not empty and not given again in r; another one is not critical and not nameConstraints.
+abbrev pub ext_fits : ℕ × Bool × List ℕ × List ℕ → Bool
+ext_fits e = cond (read_here e.0) (ltb 0 (length e.2) && eqb (length (value_of (length e.3) e.3 e.0)) 0) (cond e.1 false (cond (eqb e.0 30) false true))
+
+unfoldable pub exts_ok : ℕ → List ℕ → Bool
+exts_ok zero l = eqb (length l) 0
+exts_ok (suc f) l = cond (eqb (length l) 0) true (elim (ext l) [ None ↦ false | Some e ↦ cond (ext_fits e) (exts_ok f e.3) false ])
+
+-- A list of items holds one of tag t with content w.
+unfoldable pub holds : ℕ → List ℕ → ℕ → List ℕ → Bool
+holds zero l t w = false
+holds (suc f) l t w = elim (item (get_or l 0 0) l) [ None ↦ false | Some p ↦ cond (eqb (get_or l 0 0) t && same p.0 w) true (holds f p.1 t w) ]
+
+abbrev pub lists : List ℕ → ℕ → List ℕ → Bool
+lists v t w = elim (whole 48 v) [ None ↦ false | Some b ↦ holds (length b) b t w ]
+
+-- id-kp-serverAuth (4.2.1.12).
+abbrev pub SERVER : List ℕ
+SERVER = 43 ∷ 6 ∷ 1 ∷ 5 ∷ 5 ∷ 7 ∷ 3 ∷ 1 ∷ []
+
+abbrev pub ext_at : List ℕ → ℕ → List ℕ
+ext_at x k = value_of (length x) x k
+
+-- keyUsage (4.2.1.3) has the use b, 128 to sign and 4 to sign certificates; extKeyUsage has servers; where they are given.
+abbrev pub usable : List ℕ → ℕ → Bool
+usable x b = (eqb (length (ext_at x 15)) 0 || elim (whole 3 (ext_at x 15)) [ None ↦ false | Some u ↦ eqb (get_or u 1 0 / b % 2) 1 ])
+    && (eqb (length (ext_at x 37)) 0 || lists (ext_at x 37) 6 SERVER)
+
+-- subjectAltName (4.2.1.6) has the dNSName (130) name.
+abbrev pub for_name : List ℕ → List ℕ → Bool
+for_name x name = exts_ok (length x) x && usable x 128 && lists (ext_at x 17) 130 name
+
+-- basicConstraints (4.2.1.9): an authority, with room for the authorities below it.
+abbrev pub room : List ℕ → ℕ → Bool
+room r n = eqb (length r) 0 || elim (whole 2 r) [ None ↦ false | Some m ↦ eqb (length m) 1 && ltb (get_or m 0 0) 128 && leb n (get_or m 0 0) ]
+
+abbrev pub authority : List ℕ → ℕ → Bool
+authority v n = elim (whole 48 v) [ None ↦ false | Some b ↦ elim (after (1 ∷ 1 ∷ 255 ∷ []) b) [ None ↦ false | Some r ↦ room r n ] ]
+
+abbrev pub may_sign : List ℕ → ℕ → Bool
+may_sign x n = authority (ext_at x 19) n && exts_ok (length x) x && usable x 4
