@@ -1,0 +1,111 @@
+-- The log lines of the configuration (LOG-PLAN.md): the files they name are safe, and without a log line there is none.
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from native.List use get_or
+from std.Path use sym, ap, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.http.specs use eq_bytes
+from Rattle.http.specs.Site use path_ok, words
+from Rattle.http.specs.Logconf use Lk, Lp, Lf, lk0, lp0, l_err, l_log, q_err, l_query, l_close, l_dir, l_line, l_scan, lconf, l_find, l_add, l_files,
+    files_of, lf_ok, lfs_ok, lks_ok, nolog, quiets
+
+-- ---- The files are safe paths (log-safe) ----
+
+lks_ok-snoc : (xs : List Lk) (x : Lk) → lks_ok xs ≡ true → lf_ok x.1 ≡ true → lks_ok (xs ++ [ x ]) ≡ true
+lks_ok-snoc [] x a b = grind (b)
+lks_ok-snoc (y ∷ ys) x a b = grind (a, lks_ok-snoc ys x (grind (a)) b)
+
+abbrev linv : Lp → Bool
+linv s = lks_ok s.3 && lf_ok s.4.1
+
+pick : (z : Bool) {x y : Lp} → linv x ≡ true → linv y ≡ true → linv (cond z x y) ≡ true
+pick true a b = a
+pick false a b = b
+
+l_log-ok : (s : Lp) (w : List (List ℕ)) → linv s ≡ true → linv (l_log s w) ≡ true
+l_log-ok s w g = grind (g)
+
+l_query-ok : (s : Lp) (w : List (List ℕ)) → linv s ≡ true → linv (l_query s w) ≡ true
+l_query-ok s w g = grind (g)
+
+l_close-ok : (s : Lp) → linv s ≡ true → linv (l_close s) ≡ true
+l_close-ok s g = grind (g, lks_ok-snoc s.3 s.4 (grind (g)) (grind (g)))
+
+l_dir-ok : (s : Lp) (w : List (List ℕ)) → linv s ≡ true → linv (l_dir s w) ≡ true
+l_dir-ok s w g =
+    let d = get_or w 0 [] in
+    pick (eq_bytes d (bytes "log")) (l_log-ok s w g) (pick (eq_bytes d (bytes "log_query")) (l_query-ok s w g)
+      (pick (eq_bytes d (bytes "host")) (l_close-ok s g) g))
+
+l_line-ok : (s : Lp) (l : List ℕ) → linv s ≡ true → linv (l_line s l) ≡ true
+l_line-ok s l g = pick (not (eqb s.1 0)) g (l_dir-ok _ (words l) g)
+
+l_scan-ok : (b cur : List ℕ) (s : Lp) → linv s ≡ true → linv (l_scan b cur s) ≡ true
+l_scan-ok [] cur s g = l_line-ok s cur g
+l_scan-ok (c ∷ r) cur s g = pick (eqb c 10) (l_scan-ok r [] (l_line s cur) (l_line-ok s cur g)) (l_scan-ok r (cur ++ [ c ]) s g)
+
+pub lconf-ok : (b : List ℕ) → lks_ok (lconf b).3 ≡ true
+lconf-ok b = let G = l_close-ok (l_scan b [] lp0) (l_scan-ok b [] lp0 refl) in grind (G)
+
+lfs_ok-snoc : (xs : List Lf) (x : Lf) → lfs_ok xs ≡ true → lf_ok x.0 ≡ true → lfs_ok (xs ++ [ x ]) ≡ true
+lfs_ok-snoc [] x a b = grind (b)
+lfs_ok-snoc (y ∷ ys) x a b = grind (a, lfs_ok-snoc ys x (grind (a)) b)
+
+l_add-ok : (fs : List Lf) (k : Lk) → lfs_ok fs ≡ true → lf_ok k.1 ≡ true → lfs_ok (l_add fs k) ≡ true
+l_add-ok fs k g h = grind (g, lfs_ok-snoc fs (k.1, k.2) g h)
+
+pub l_files-ok : (fs : List Lf) (ks : List Lk) → lfs_ok fs ≡ true → lks_ok ks ≡ true → lfs_ok (l_files fs ks) ≡ true
+l_files-ok fs [] g h = g
+l_files-ok fs (k ∷ ks) g h = l_files-ok (l_add fs k) ks (l_add-ok fs k g (grind (h))) (grind (h))
+
+-- log-safe: each file is the standard output, or an absolute path of plain names.
+pub log-safe : (b : List ℕ) → lfs_ok (files_of b) ≡ true
+log-safe b = l_files-ok [] (lconf b).3 refl (lconf-ok b)
+
+-- ---- Without a log line there is no file (no-log) ----
+
+quiets-snoc : (xs : List Lk) (x : Lk) → quiets xs ≡ true → eqb x.0 0 ≡ true → quiets (xs ++ [ x ]) ≡ true
+quiets-snoc [] x a b = grind (b)
+quiets-snoc (y ∷ ys) x a b = grind (a, quiets-snoc ys x (grind (a)) b)
+
+abbrev qinv : Lp → Bool
+qinv s = quiets s.3 && eqb s.4.0 0
+
+qpick : (z : Bool) {x y : Lp} → qinv x ≡ true → qinv y ≡ true → qinv (cond z x y) ≡ true
+qpick true a b = a
+qpick false a b = b
+
+l_close-q : (s : Lp) → qinv s ≡ true → qinv (l_close s) ≡ true
+l_close-q s g = grind (g, quiets-snoc s.3 s.4 (grind (g)) (grind (g)))
+
+l_query-q : (s : Lp) (w : List (List ℕ)) → qinv s ≡ true → qinv (l_query s w) ≡ true
+l_query-q s w g = grind (g)
+
+l_dir-q : (s : Lp) (w : List (List ℕ)) → eq_bytes (get_or w 0 []) (bytes "log") ≡ false → qinv s ≡ true → qinv (l_dir s w) ≡ true
+l_dir-q s w n g =
+    let d = get_or w 0 [] in
+    rw (n) (qpick (eq_bytes d (bytes "log_query")) (l_query-q s w g) (qpick (eq_bytes d (bytes "host")) (l_close-q s g) g))
+
+l_line-q : (s : Lp) (l : List ℕ) → eq_bytes (get_or (words l) 0 []) (bytes "log") ≡ false → qinv s ≡ true → qinv (l_line s l) ≡ true
+l_line-q s l n g = qpick (not (eqb s.1 0)) g (l_dir-q _ (words l) n g)
+
+qgo : (c : ℕ) (r cur : List ℕ) (s : Lp) → nolog (c ∷ r) cur ≡ true → qinv s ≡ true
+    → ((s2 : Lp) → nolog r [] ≡ true → qinv s2 ≡ true → qinv (l_scan r [] s2) ≡ true)
+    → (nolog r (cur ++ [ c ]) ≡ true → qinv s ≡ true → qinv (l_scan r (cur ++ [ c ]) s) ≡ true)
+    → qinv (l_scan (c ∷ r) cur s) ≡ true
+qgo c r cur s h g A B = go (eqb c 10) refl
+  where
+    go : (z : Bool) → eqb c 10 ≡ z → qinv (l_scan (c ∷ r) cur s) ≡ true
+    go true e = rw (e) (A (l_line s cur) (grind (h, e)) (l_line-q s cur (grind (h, e)) g))
+    go false e = rw (e) (B (grind (h, e)) g)
+
+l_scan-q : (b cur : List ℕ) (s : Lp) → nolog b cur ≡ true → qinv s ≡ true → qinv (l_scan b cur s) ≡ true
+l_scan-q [] cur s h g = l_line-q s cur (grind (h)) g
+l_scan-q (c ∷ r) cur s h g = qgo c r cur s h g (l_scan-q r []) (l_scan-q r (cur ++ [ c ]) s)
+
+l_files-q : (ks : List Lk) → quiets ks ≡ true → l_files [] ks ≡ []
+l_files-q [] h = refl
+l_files-q (k ∷ ks) h = grind (h, l_files-q ks (grind (h)))
+
+pub no-log : (b : List ℕ) → nolog b [] ≡ true → files_of b ≡ []
+no-log b h = let Q = l_close-q (l_scan b [] lp0) (l_scan-q b [] lp0 h refl) in l_files-q (lconf b).3 (grind (Q))

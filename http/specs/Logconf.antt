@@ -1,0 +1,161 @@
+-- The log and log_query lines of the configuration (LOG-PLAN.md D2, D4, D7), read by a pass of their own once the site parser
+-- accepted the file: which files the server writes, and which one each site uses.
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.http.specs use eq_bytes
+from Rattle.http.specs.Site use Cf, Hs, Lc, decs, path_ok, words
+from Rattle.http.specs.Php use onoff
+
+-- What the lines of a site say: (0 nothing, 1 log off, 2 log somewhere; the file, or [] for the standard output; the line;
+-- 0 nothing, 1 log_query on, 2 off; its line).
+abbrev pub Lk : Type 0
+Lk = ℕ × List ℕ × ℕ × ℕ × ℕ
+
+abbrev pub lk0 : Lk
+lk0 = (0, [], 0, 0, 0)
+
+-- (lines read, error, line of the error, the sites before this one, this one)
+abbrev pub Lp : Type 0
+Lp = ℕ × ℕ × ℕ × List Lk × Lk
+
+abbrev pub lp0 : Lp
+lp0 = (0, 0, 0, [], lk0)
+
+abbrev pub l_fail : Lp → ℕ → Lp
+l_fail s e = (s.0, e, s.0, s.3, s.4)
+
+abbrev pub is_off : List ℕ → Bool
+is_off v = eq_bytes v (bytes "off")
+
+-- Errors: 110 bad value, 111 given twice in a site; 112 and 113 the same for log_query.
+abbrev pub l_err : Lp → List (List ℕ) → ℕ
+l_err s w = cond (not (eqb (length w) 2)) 110 (cond (ltb 0 s.4.2) 111
+    (cond (is_off (get_or w 1 []) || eq_bytes (get_or w 1 []) (bytes "stdout") || path_ok (get_or w 1 [])) 0 110))
+
+abbrev pub l_log : Lp → List (List ℕ) → Lp
+l_log s w = cond (eqb (l_err s w) 0)
+    (s.0, s.1, s.2, s.3, (cond (is_off (get_or w 1 [])) 1 2, cond (path_ok (get_or w 1 [])) (get_or w 1 []) [], s.0, s.4.3, s.4.4))
+    (l_fail s (l_err s w))
+
+abbrev pub q_err : Lp → List (List ℕ) → ℕ
+q_err s w = cond (not (eqb (length w) 2)) 112 (cond (ltb 0 s.4.4) 113 (cond (eqb (onoff (get_or w 1 [])) 0) 112 0))
+
+abbrev pub l_query : Lp → List (List ℕ) → Lp
+l_query s w = cond (eqb (q_err s w) 0) (s.0, s.1, s.2, s.3, (s.4.0, s.4.1, s.4.2, onoff (get_or w 1 []), s.0)) (l_fail s (q_err s w))
+
+abbrev pub l_close : Lp → Lp
+l_close s = (s.0, s.1, s.2, s.3 ++ [ s.4 ], lk0)
+
+abbrev pub l_dir : Lp → List (List ℕ) → Lp
+l_dir s w = cond (eq_bytes (get_or w 0 []) (bytes "log")) (l_log s w)
+    (cond (eq_bytes (get_or w 0 []) (bytes "log_query")) (l_query s w)
+      (cond (eq_bytes (get_or w 0 []) (bytes "host")) (l_close s) s))
+
+abbrev pub l_line : Lp → List ℕ → Lp
+l_line s l = cond (not (eqb s.1 0)) s (l_dir (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4) (words l))
+
+abbrev pub l_scan : List ℕ → List ℕ → Lp → Lp
+l_scan [] cur s = l_line s cur
+l_scan (c ∷ r) cur s = cond (eqb c 10) (l_scan r [] (l_line s cur)) (l_scan r (cur ++ [ c ]) s)
+
+-- Every site's lines, the default site's first.
+abbrev pub lconf : List ℕ → Lp
+lconf b = l_close (l_scan b [] lp0)
+
+-- ---- The files, each once, and each site's ----
+
+-- (file, or [] for the standard output; the line that names it first)
+abbrev pub Lf : Type 0
+Lf = List ℕ × ℕ
+
+-- 1 + the place of p among the files, counted from i; 0 when it is not there.
+abbrev pub l_find : List Lf → List ℕ → ℕ → ℕ
+l_find [] p i = 0
+l_find (f ∷ fs) p i = cond (eq_bytes f.0 p) (i + 1) (l_find fs p (i + 1))
+
+abbrev pub l_add : List Lf → Lk → List Lf
+l_add fs k = cond (eqb k.0 2 && eqb (l_find fs k.1 0) 0) (fs ++ [ (k.1, k.2) ]) fs
+
+abbrev pub l_files : List Lf → List Lk → List Lf
+l_files fs [] = fs
+l_files fs (k ∷ ks) = l_files (l_add fs k) ks
+
+-- A site that says nothing does as the lines before the first host line say.
+abbrev pub l_use : Lk → List Lf → Lk → ℕ × Bool
+l_use top fs k = (cond (eqb (cond (eqb k.0 0) top.0 k.0) 2) (l_find fs (cond (eqb k.0 0) top.1 k.1) 0) 0,
+    not (eqb (cond (eqb k.3 0) top.3 k.3) 2))
+
+-- For each site: 0 without a log, else 1 + the place of its file; and whether the part after '?' is written.
+abbrev pub l_uses : Lk → List Lf → List Lk → List (ℕ × Bool)
+l_uses top fs [] = []
+l_uses top fs (k ∷ ks) = l_use top fs k ∷ l_uses top fs ks
+
+abbrev pub files_of : List ℕ → List Lf
+files_of b = l_files [] (lconf b).3
+
+abbrev pub uses_of : List ℕ → List (ℕ × Bool)
+uses_of b = l_uses (get_or (lconf b).3 0 lk0) (files_of b) (lconf b).3
+
+-- ---- No visitor may download a log: its file is in no folder that a site serves ----
+
+abbrev pub starts : List ℕ → List ℕ → Bool
+starts p [] = true
+starts [] (d ∷ ds) = false
+starts (c ∷ cs) (d ∷ ds) = eqb c d && starts cs ds
+
+abbrev pub inside : List ℕ → List ℕ → Bool
+inside p d = ltb 0 (length d) && starts p (d ++ [ 47 ])
+
+abbrev pub in_locs : List ℕ → List Lc → Bool
+in_locs p [] = false
+in_locs p (l ∷ ls) = inside p l.1 || in_locs p ls
+
+abbrev pub in_hosts : List ℕ → List Hs → Bool
+in_hosts p [] = false
+in_hosts p (h ∷ hs) = inside p h.2.0 || in_locs p h.2.4 || in_hosts p hs
+
+abbrev pub served : Cf → List ℕ → Bool
+served c p = inside p c.3.0 || in_locs p c.3.4 || in_hosts p c.4
+
+-- The line of the first file that a site would serve; (false, 0) when there is none.
+abbrev pub l_shown : Cf → List Lf → Bool × ℕ
+l_shown c [] = (false, 0)
+l_shown c (f ∷ fs) = cond (served c f.0) (true, f.1) (l_shown c fs)
+
+-- ---- Messages ----
+
+-- 114: a site would serve the file. 115: it cannot be opened.
+abbrev pub l_reason : ℕ → List ℕ
+l_reason e = cond (eqb e 110) (bytes "log: off, stdout, or the file as an absolute path of plain names")
+    (cond (eqb e 111) (bytes "log: given twice in a site")
+      (cond (eqb e 112) (bytes "log_query: on or off")
+        (cond (eqb e 113) (bytes "log_query: given twice in a site")
+          (cond (eqb e 114) (bytes "log: the file is in a folder that a site serves")
+            (bytes "log: the file cannot be opened")))))
+
+abbrev pub l_msg : ℕ → ℕ → List ℕ
+l_msg e line = bytes "rattle.conf:" ++ (decs line ++ (bytes ": " ++ (l_reason e ++ [ 10 ])))
+
+-- ---- What the proofs say (proofs/Logconf.antt) ----
+
+-- The standard output, or a path of safe names.
+abbrev pub lf_ok : List ℕ → Bool
+lf_ok p = eqb (length p) 0 || path_ok p
+
+abbrev pub lfs_ok : List Lf → Bool
+lfs_ok [] = true
+lfs_ok (f ∷ fs) = lf_ok f.0 && lfs_ok fs
+
+abbrev pub lks_ok : List Lk → Bool
+lks_ok [] = true
+lks_ok (k ∷ ks) = lf_ok k.1 && lks_ok ks
+
+-- No line of the file starts with the word "log" (cur what is read of the first).
+abbrev pub nolog : List ℕ → List ℕ → Bool
+nolog [] cur = not (eq_bytes (get_or (words cur) 0 []) (bytes "log"))
+nolog (c ∷ r) cur = cond (eqb c 10) (not (eq_bytes (get_or (words cur) 0 []) (bytes "log")) && nolog r []) (nolog r (cur ++ [ c ]))
+
+abbrev pub quiets : List Lk → Bool
+quiets [] = true
+quiets (k ∷ ks) = eqb k.0 0 && quiets ks

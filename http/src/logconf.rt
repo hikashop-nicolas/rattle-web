@@ -1,0 +1,294 @@
+// The configuration's log and log_query lines (LOG-PLAN.md D2, D4, D7).
+// Guarantees: specs/Logconf.antt; proofs/Logconf.antt. Leaves to its caller: opening the files.
+use crate::put;
+use crate::phpconf::{bytes, onoff};
+use crate::site::{Cf, Hs, decs, path_ok, words};
+ghost { use Rattle.http.specs.Logconf as L };
+ghost { from native.List use get_or };
+
+// What a site's lines say (specs L.Lk).
+pub type Lk = (u8, Vec<u8>, usize, u8, usize);
+// (lines read, error, line of the error, the sites before this one, this one).
+pub type Lp = (usize, u8, usize, Vec<Lk>, Lk);
+// A file, empty for the standard output, and the line that names it first.
+pub type Lf = (Vec<u8>, usize);
+
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+fn l_fail(s: &mut Lp, e: u8)
+    ensures { s.new ≡ L.l_fail s.old e }
+{
+    s.1 = e;
+    s.2 = s.0;
+}
+
+#[total]
+fn l_err(s: &Lp, w: &[Vec<u8>]) -> u8
+    ensures { result ≡ L.l_err s.now w.now }
+{
+    let v = word(w, 1);
+    if w.len() != 2 { 110 } else if s.4.2 > 0 { 111 } else if v == b"off" || v == b"stdout" || path_ok(v) { 0 } else { 110 }
+}
+
+#[total]
+fn l_log(s: &mut Lp, w: &[Vec<u8>])
+    ensures { s.new ≡ L.l_log s.old w.now }
+{
+    let e = l_err(s, w);
+    if e != 0 { return l_fail(s, e); }
+    let v = word(w, 1);
+    s.4.0 = if v == b"off" { 1 } else { 2 };
+    s.4.1 = if path_ok(v) { bytes(v) } else { Vec::new() };
+    s.4.2 = s.0;
+}
+
+#[total]
+fn q_err(s: &Lp, w: &[Vec<u8>]) -> u8
+    ensures { result ≡ L.q_err s.now w.now }
+{
+    if w.len() != 2 { 112 } else if s.4.4 > 0 { 113 } else if onoff(word(w, 1)) == 0 { 112 } else { 0 }
+}
+
+#[total]
+fn l_query(s: &mut Lp, w: &[Vec<u8>])
+    ensures { s.new ≡ L.l_query s.old w.now }
+{
+    let e = q_err(s, w);
+    if e != 0 { return l_fail(s, e); }
+    s.4.3 = onoff(word(w, 1));
+    s.4.4 = s.0;
+}
+
+#[total]
+fn l_close(s: &mut Lp)
+    ensures { s.new ≡ L.l_close s.old }
+{
+    let k = core::mem::replace(&mut s.4, (0, Vec::new(), 0, 0, 0));
+    s.3.push(k);
+}
+
+#[total]
+fn l_dir(s: &mut Lp, w: &[Vec<u8>])
+    ensures { s.new ≡ L.l_dir s.old w.now }
+{
+    let d = word(w, 0);
+    if d == b"log" { return l_log(s, w); }
+    if d == b"log_query" { return l_query(s, w); }
+    if d == b"host" { return l_close(s); }
+}
+
+#[total]
+fn l_line(s: &mut Lp, l: &[u8])
+    ensures { s.new ≡ L.l_line s.old l.now }
+{
+    if s.1 != 0 { return; }
+    s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
+    let w = words(l);
+    l_dir(s, w.as_slice());
+}
+
+#[total]
+fn lconf_all(b: &[u8]) -> Lp
+    ensures { result ≡ L.lconf b.now }
+{
+    let mut s: Lp = (0, 0, 0, Vec::new(), (0, Vec::new(), 0, 0, 0));
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 10 {
+            l_line(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    l_line(&mut s, cur.as_slice());
+    l_close(&mut s);
+    s
+}
+
+// The log lines of every site, the default site first; error 0: accepted. Run once the site parser accepted the file.
+#[total]
+pub fn lconf(b: &[u8]) -> Lp
+    ensures value { result ≡ L.lconf b.now }
+    ensures ok { L.lks_ok result.3 ≡ true }
+{
+    lconf_all(b)
+}
+
+// ---- The files, each once, and each site's ----
+
+#[total]
+fn l_find(fs: &[Lf], p: &[u8]) -> usize
+    ensures { result ≡ L.l_find fs.now p.now 0 }
+{
+    let mut i: usize = 0;
+    let all = fs.len();
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        i += 1;
+        if f.0.as_slice() == p { return i; }
+        rest = tail;
+    }
+    0
+}
+
+#[total]
+fn l_add(fs: &mut Vec<Lf>, k: &Lk)
+    ensures { fs.new ≡ L.l_add fs.old k.now }
+{
+    if k.0 == 2 && l_find(fs.as_slice(), k.1.as_slice()) == 0 {
+        fs.push((bytes(k.1.as_slice()), k.2));
+    }
+}
+
+#[total]
+pub fn l_files(ks: &[Lk]) -> Vec<Lf>
+    ensures value { result ≡ L.l_files [] ks.now }
+    ensures ok { (L.lks_ok ks.now ≡ true) → (L.lfs_ok result ≡ true) }
+{
+    let mut out: Vec<Lf> = Vec::new();
+    let mut rest = ks;
+    while let Some((k, tail)) = rest.split_first() {
+        l_add(&mut out, k);
+        rest = tail;
+    }
+    out
+}
+
+#[total]
+fn l_use(top: &Lk, fs: &[Lf], k: &Lk) -> (usize, bool)
+    ensures { result ≡ L.l_use top.now fs.now k.now }
+{
+    let from = if k.0 == 0 { top } else { k };
+    let ix = if from.0 == 2 { l_find(fs, from.1.as_slice()) } else { 0 };
+    let q = if k.3 == 0 { top.3 } else { k.3 };
+    (ix, q != 2)
+}
+
+// For each site: 0 without a log, else 1 + the place of its file; and whether the part after '?' is written.
+#[total]
+pub fn l_uses(fs: &[Lf], ks: &[Lk]) -> Vec<(usize, bool)>
+    ensures { result ≡ L.l_uses (get_or ks.now 0 L.lk0) fs.now ks.now }
+{
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    if ks.len() == 0 { return out; }
+    let top = &ks[0];
+    let mut rest = ks;
+    while let Some((k, tail)) = rest.split_first() {
+        out.push(l_use(top, fs, k));
+        rest = tail;
+    }
+    out
+}
+
+// ---- No visitor may download a log ----
+
+#[total]
+fn starts(p: &[u8], d: &[u8]) -> bool
+    ensures { result ≡ L.starts p.now d.now }
+{
+    let mut a = p;
+    let mut b = d;
+    while let Some((&y, tb)) = b.split_first() {
+        match a.split_first() {
+            None => return false,
+            Some((&x, ta)) => {
+                if x != y { return false; }
+                a = ta;
+            }
+        }
+        b = tb;
+    }
+    true
+}
+
+// p is a file in the folder d, at any depth. No folder: no.
+#[total]
+fn inside(p: &[u8], d: &[u8]) -> bool
+    ensures { result ≡ L.inside p.now d.now }
+{
+    if d.len() == 0 { return false; }
+    let mut f = bytes(d);
+    f.push(b'/');
+    starts(p, f.as_slice())
+}
+
+#[total]
+fn in_locs(p: &[u8], ls: &[(Vec<u8>, Vec<u8>, usize)]) -> bool
+    ensures { result ≡ L.in_locs p.now ls.now }
+{
+    let mut rest = ls;
+    while let Some((l, tail)) = rest.split_first() {
+        if inside(p, l.1.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn in_hosts(p: &[u8], hs: &[Hs]) -> bool
+    ensures { result ≡ L.in_hosts p.now hs.now }
+{
+    let mut rest = hs;
+    while let Some((h, tail)) = rest.split_first() {
+        if inside(p, h.2.0.as_slice()) || in_locs(p, h.2.4.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn served(c: &Cf, p: &[u8]) -> bool
+    ensures { result ≡ L.served c.now p.now }
+{
+    inside(p, c.3.0.as_slice()) || in_locs(p, c.3.4.as_slice()) || in_hosts(p, c.4.as_slice())
+}
+
+// The line of the first file that a site would serve.
+#[total]
+pub fn l_shown(c: &Cf, fs: &[Lf]) -> (bool, usize)
+    ensures { result ≡ L.l_shown c.now fs.now }
+{
+    let mut rest = fs;
+    while let Some((f, tail)) = rest.split_first() {
+        if served(c, f.0.as_slice()) { return (true, f.1); }
+        rest = tail;
+    }
+    (false, 0)
+}
+
+// ---- Messages ----
+
+#[total]
+fn l_reason(e: u8) -> &'static [u8]
+    ensures { result.now ≡ L.l_reason e }
+{
+    if e == 110 { b"log: off, stdout, or the file as an absolute path of plain names" }
+    else if e == 111 { b"log: given twice in a site" }
+    else if e == 112 { b"log_query: on or off" }
+    else if e == 113 { b"log_query: given twice in a site" }
+    else if e == 114 { b"log: the file is in a folder that a site serves" }
+    else { b"log: the file cannot be opened" }
+}
+
+// rattle.conf:LINE: REASON and a newline.
+#[total]
+pub fn l_msg(e: u8, line: usize) -> Vec<u8>
+    ensures { result ≡ L.l_msg e line }
+{
+    let mut m: Vec<u8> = Vec::new();
+    put(&mut m, b"rattle.conf:");
+    put(&mut m, decs(line as u64).as_slice());
+    put(&mut m, b": ");
+    put(&mut m, l_reason(e));
+    m.push(10);
+    m
+}
