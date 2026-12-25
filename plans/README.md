@@ -7,7 +7,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 | Plan | What it would bring | Waits for |
 |---|---|---|
-| [LOG-PLAN.md](LOG-PLAN.md) | a log of requests, one line each | decisions D1 to D10 |
+| [LOG-PLAN.md](LOG-PLAN.md) | a log of requests, one line each | nothing: phase 1 of 5 is built |
 
 ## Done
 

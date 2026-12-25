@@ -1,0 +1,177 @@
+// A line of the log of requests (LOG-PLAN.md phase 1). Pure: nothing is written here.
+// Guarantees: each function is its spec in specs/Logline.antt (L below); proofs/Logline.antt says what a line can and cannot hold.
+use crate::{put, find_byte, before_query, first_named, named_host, log_time};
+use crate::site::{decs};
+use crate::addr::{addr_text};
+
+ghost { use Rattle.http.specs.Logline as L };
+
+// What is kept of a request until its reply is over: its line, and the fields after the size (specs.Said). At most 3,922 bytes.
+pub type Said = (Vec<u8>, Vec<u8>);
+
+#[total]
+fn plain(c: u8) -> bool
+    ensures { result ≡ L.plain c }
+{
+    c >= 32 && c <= 126 && c != b'"' && c != b'\\'
+}
+
+#[total]
+fn hexu(d: u8) -> u8
+    requires { d < 16 }
+    ensures { result ≡ L.hexu d }
+{
+    if d < 10 { 48 + d } else { 55 + d }
+}
+
+// s as at most n bytes, and "..." if it does not fit.
+#[total]
+fn esc(out: &mut Vec<u8>, n: usize, s: &[u8])
+    ensures { out.new ≡ out.old ++ L.esc n s.now }
+{
+    let mut left = n;
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        let w: usize = if plain(c) { 1 } else { 4 };
+        if w > left {
+            put(out, b"...");
+            return;
+        }
+        if plain(c) {
+            out.push(c);
+        } else {
+            out.push(92);
+            out.push(120);
+            out.push(hexu(c / 16 % 16));
+            out.push(hexu(c % 16));
+        }
+        left -= w;
+        rest = tail;
+    }
+}
+
+#[total]
+fn field(out: &mut Vec<u8>, n: usize, s: &[u8])
+    ensures { out.new ≡ out.old ++ L.field n s.now }
+{
+    if s.len() == 0 { out.push(45); } else { esc(out, n, s); }
+}
+
+#[total]
+fn proto(s: &[u8]) -> &[u8]
+    ensures { result.now ≡ L.proto s.now }
+{
+    let k = if s.len() > 9 { s.len() - 9 } else { 0 };
+    let v = s.split_at(k).1;
+    if v == b" HTTP/1.1" || v == b" HTTP/1.0" || v == b" HTTP/2.0" { v } else { b"" }
+}
+
+// The line without its query, as log_query off wants it (D7).
+#[total]
+fn no_query(s: &[u8]) -> Vec<u8>
+    ensures { result ≡ L.no_query s.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    match find_byte(s, b'?') {
+        None => put(&mut v, s),
+        Some(i) => {
+            put(&mut v, s.split_at(i).0);
+            put(&mut v, proto(s));
+        }
+    }
+    v
+}
+
+// q: with the part after '?'. For a request that was not understood: what could be read of its first line, and nothing else (D9).
+#[total]
+pub fn said(q: bool, req: &[u8], from: &[u8], agent: &[u8], site: &[u8]) -> Said
+    ensures { result ≡ L.said q req.now from.now agent.now site.now }
+{
+    let mut a: Vec<u8> = Vec::new();
+    if q { field(&mut a, 2496, req); } else { field(&mut a, 2496, no_query(req).as_slice()); }
+    let mut b: Vec<u8> = Vec::new();
+    field(&mut b, 640, if q { from } else { before_query(from) });
+    put(&mut b, b"\" \"");
+    field(&mut b, 512, agent);
+    put(&mut b, b"\" \"");
+    field(&mut b, 256, site);
+    (a, b)
+}
+
+#[total]
+fn or_none(o: Option<&[u8]>) -> &[u8]
+    ensures { result.now ≡ L.or_none (elim o [ None ↦ None | Some v ↦ Some v.now ]) }
+{
+    match o { None => b"", Some(v) => v }
+}
+
+// The same for one that was: rl its first line, over HTTP/2 the one written for PHP.
+#[total]
+pub fn said_of(q: bool, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Said
+    ensures { result ≡ L.said_of q rl.now fields.now }
+{
+    let from = or_none(first_named(fields, b"referer"));
+    let agent = or_none(first_named(fields, b"user-agent"));
+    said(q, rl, from, agent, or_none(named_host(rl, fields)))
+}
+
+#[total]
+fn secs(out: &mut Vec<u8>, ms: u64)
+    ensures { out.new ≡ out.old ++ L.secs ms }
+{
+    put(out, decs(ms / 1000).as_slice());
+    out.push(46);
+    out.push(48 + (ms / 100 % 10) as u8);
+    out.push(48 + (ms / 10 % 10) as u8);
+    out.push(48 + (ms % 10) as u8);
+}
+
+#[total]
+fn front(out: &mut Vec<u8>, a: &[u8], t: u64)
+    ensures { out.new ≡ out.old ++ L.front a.now t }
+{
+    field(out, 45, addr_text(a).as_slice());
+    put(out, b" - - [");
+    put(out, log_time(t).as_slice());
+    put(out, b"] ");
+}
+
+#[total]
+fn middle(out: &mut Vec<u8>, st: u64, n: u64)
+    ensures { out.new ≡ out.old ++ L.middle st n }
+{
+    out.push(32);
+    put(out, decs(st).as_slice());
+    out.push(32);
+    put(out, decs(n).as_slice());
+    out.push(32);
+}
+
+#[total]
+fn tail_of(out: &mut Vec<u8>, ms: u64, cut: bool)
+    ensures { out.new ≡ out.old ++ L.tail_of ms cut }
+{
+    out.push(32);
+    secs(out, ms);
+    if cut { put(out, b" cut"); }
+}
+
+// The line of a reply that is over. a: the visitor's address, t: seconds since 1970, st: the status, n: bytes of content sent,
+// ms: how long it took, cut: it was not sent whole.
+#[total]
+pub fn line(a: &[u8], t: u64, w: &Said, st: u16, n: u64, ms: u64, cut: bool) -> Vec<u8>
+    ensures { result ≡ L.line a.now t w.now st n ms cut }
+{
+    let mut out: Vec<u8> = Vec::new();
+    front(&mut out, a, t);
+    out.push(34);
+    put(&mut out, w.0.as_slice());
+    out.push(34);
+    middle(&mut out, st as u64, n);
+    out.push(34);
+    put(&mut out, w.1.as_slice());
+    out.push(34);
+    tail_of(&mut out, ms, cut);
+    out.push(10);
+    out
+}

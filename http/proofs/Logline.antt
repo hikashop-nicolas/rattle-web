@@ -1,0 +1,323 @@
+-- The log of requests (LOG-PLAN.md): what a line can and cannot hold, whatever a visitor sent.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, refl
+from native.List use length-append
+from std.List use append-nil, append_assoc
+from std.Path use sym, ap, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.http.specs use before_query, eq_bytes, find, first_named, ieq, named_host, absolute_form, target_of, authority_of, w_host,
+    two, four, month_name, year_fuel, tod_part, civil, log_parts, log_time
+from Rattle.http.specs.Site use decs, dgl, p10, digc
+from Rattle.http.specs.Addr use addr_text
+from Rattle.http.specs.Logline use plain, hexu, width, piece, esc, field, proto_ok, proto, no_query, between, said, or_none, said_of, secs, front, middle, tail_of, line
+from Rattle.http.crate.proofs.Chunked use drop-len, take-len
+from Rattle.http.crate.proofs.Response use eq-sound
+
+-- Printable, and no '"'.
+abbrev pub quiet : List ℕ → Bool
+quiet [] = true
+quiet (c ∷ r) = leb 32 c && leb c 126 && not (eqb c 34) && quiet r
+
+-- Printable.
+abbrev pub printed : List ℕ → Bool
+printed [] = true
+printed (c ∷ r) = leb 32 c && leb c 126 && printed r
+
+quiet-app : (a b : List ℕ) → quiet a ≡ true → quiet b ≡ true → quiet (a ++ b) ≡ true
+quiet-app [] b h k = k
+quiet-app (c ∷ a) b h k = grind (h, quiet-app a b (grind (h)) k)
+
+printed-app : (a b : List ℕ) → printed a ≡ true → printed b ≡ true → printed (a ++ b) ≡ true
+printed-app [] b h k = k
+printed-app (c ∷ a) b h k = grind (h, printed-app a b (grind (h)) k)
+
+quiet-printed : (a : List ℕ) → quiet a ≡ true → printed a ≡ true
+quiet-printed [] h = refl
+quiet-printed (c ∷ a) h = grind (h, quiet-printed a (grind (h)))
+
+-- ---- A visitor's bytes ----
+
+hexu-quiet : (d : ℕ) → d < 16 → quiet [ hexu d ] ≡ true
+hexu-quiet d h = grind (h)
+
+piece-quiet : (c : ℕ) → quiet (piece c) ≡ true
+piece-quiet c =
+    let a : c / 16 % 16 < 16 = omega in
+    let b : c % 16 < 16 = omega in
+    grind (hexu-quiet (c / 16 % 16) a, hexu-quiet (c % 16) b)
+
+pub esc-quiet : (n : ℕ) (s : List ℕ) → quiet (esc n s) ≡ true
+esc-quiet n [] = refl
+esc-quiet n (c ∷ r) = go (leb (width c) n) refl (esc-quiet (n - width c) r)
+  where
+    go : (b : Bool) → leb (width c) n ≡ b → quiet (esc (n - width c) r) ≡ true → quiet (esc n (c ∷ r)) ≡ true
+    go false e i = rw (e) refl
+    go true e i = rw (e) (quiet-app (piece c) (esc (n - width c) r) (piece-quiet c) i)
+
+piece-len : (c : ℕ) → length (piece c) ≡ width c
+piece-len c = grind
+
+esc-len : (n : ℕ) (s : List ℕ) → length (esc n s) ≤ n + 3
+esc-len n [] = grind
+esc-len n (c ∷ r) = go (leb (width c) n) refl (esc-len (n - width c) r)
+  where
+    go : (b : Bool) → leb (width c) n ≡ b → length (esc (n - width c) r) ≤ n - width c + 3 → length (esc n (c ∷ r)) ≤ n + 3
+    go false e i = rw (e) (grind tt)
+    go true e i = rw (e, length-append (piece c) (esc (n - width c) r), piece-len c) (grind (e, i))
+
+field-quiet : (n : ℕ) (s : List ℕ) → quiet (field n s) ≡ true
+field-quiet n [] = refl
+field-quiet n (c ∷ r) = grind (esc-quiet n (c ∷ r))
+
+field-len : (n : ℕ) (s : List ℕ) → length (field n s) ≤ n + 3
+field-len n [] = grind
+field-len n (c ∷ r) = grind (esc-len n (c ∷ r))
+
+abbrev pub all_plain : List ℕ → Bool
+all_plain [] = true
+all_plain (c ∷ r) = plain c && all_plain r
+
+-- as-sent: ordinary text that fits is written as it came.
+pub as-sent : (n : ℕ) (s : List ℕ) → all_plain s ≡ true → length s ≤ n → esc n s ≡ s
+as-sent n [] h l = refl
+as-sent n (c ∷ r) h l = grind (h, l, as-sent (n - 1) r (grind (h)) (grind (l)))
+
+-- ---- Numbers and dates ----
+
+dig-quiet : (d : ℕ) (r : List ℕ) → d < 10 → quiet (digc d ∷ r) ≡ quiet r
+dig-quiet d r h = grind (h)
+
+dgl-quiet : (ps : List ℕ) (n : ℕ) (st : Bool) → quiet (dgl ps 10 n st) ≡ true
+dgl-quiet [] n st = let m : n % 10 < 10 = omega in grind (dig-quiet (n % 10) [] m)
+dgl-quiet (p ∷ ps) n st =
+    let m : n / p % 10 < 10 = omega in
+    grind (dig-quiet (n / p % 10) (dgl ps 10 n true) m, dig-quiet 0 (dgl ps 10 n true), dgl-quiet ps n true, dgl-quiet ps n st)
+
+dgl-len : (ps : List ℕ) (b n : ℕ) (st : Bool) → length (dgl ps b n st) ≤ length ps + 1
+dgl-len [] b n st = grind
+dgl-len (p ∷ ps) b n st = grind (dgl-len ps b n true, dgl-len ps b n st)
+
+pub decs-quiet : (n : ℕ) → quiet (decs n) ≡ true
+decs-quiet n = dgl-quiet p10 n false
+
+decs-len : (n : ℕ) → length (decs n) ≤ 20
+decs-len n = grind (dgl-len p10 10 n false)
+
+digit-quiet : (n : ℕ) (r : List ℕ) → quiet ((48 + n % 10) ∷ r) ≡ quiet r
+digit-quiet n r = let m : n % 10 < 10 = omega in grind (m)
+
+two-quiet : (n : ℕ) (r : List ℕ) → quiet (two n ++ r) ≡ quiet r
+two-quiet n r = digit-quiet (n / 10) ((48 + n % 10) ∷ r) ∙ digit-quiet n r
+
+four-quiet : (n : ℕ) (r : List ℕ) → quiet (four n ++ r) ≡ quiet r
+four-quiet n r = digit-quiet (n / 1000) ((48 + n / 100 % 10) ∷ ((48 + n / 10 % 10) ∷ ((48 + n % 10) ∷ r)))
+    ∙ digit-quiet (n / 100) ((48 + n / 10 % 10) ∷ ((48 + n % 10) ∷ r)) ∙ digit-quiet (n / 10) ((48 + n % 10) ∷ r) ∙ digit-quiet n r
+
+month-quiet : (m : ℕ) (r : List ℕ) → quiet (month_name m ++ r) ≡ quiet r
+month-quiet m r = grind
+
+month-len : (m : ℕ) → length (month_name m) ≡ 3
+month-len m = grind
+
+parts-quiet : (t : ℕ) (c : ℕ × ℕ × ℕ) → quiet (log_parts t c) ≡ true
+parts-quiet t c = grind only (two-quiet, four-quiet, month-quiet, append_assoc, quiet)
+
+parts-len : (t : ℕ) (c : ℕ × ℕ × ℕ) → length (log_parts t c) ≡ 26
+parts-len t c = grind (month-len c.1, length-append)
+
+time-quiet : (t : ℕ) → quiet (log_time t) ≡ true
+time-quiet t = parts-quiet t (civil t)
+
+time-len : (t : ℕ) → length (log_time t) ≡ 26
+time-len t = parts-len t (civil t)
+
+secs-quiet : (ms : ℕ) → quiet (secs ms) ≡ true
+secs-quiet ms = quiet-app (decs (ms / 1000)) [ 46, 48 + ms / 100 % 10, 48 + ms / 10 % 10, 48 + ms % 10 ] (decs-quiet (ms / 1000))
+    (grind (digit-quiet (ms / 100) [ 48 + ms / 10 % 10, 48 + ms % 10 ], digit-quiet (ms / 10) [ 48 + ms % 10 ], digit-quiet ms []))
+
+secs-len : (ms : ℕ) → length (secs ms) ≤ 24
+secs-len ms = rw (length-append (decs (ms / 1000)) [ 46, 48 + ms / 100 % 10, 48 + ms / 10 % 10, 48 + ms % 10 ]) (grind (decs-len (ms / 1000)))
+
+-- ---- The parts between the quotes ----
+
+front-quiet : (a : List ℕ) (t : ℕ) → quiet (front a t) ≡ true
+front-quiet a t = quiet-app (field 45 (addr_text a)) (bytes " - - [" ++ (log_time t ++ bytes "] ")) (field-quiet 45 (addr_text a))
+    (quiet-app (bytes " - - [") (log_time t ++ bytes "] ") refl (quiet-app (log_time t) (bytes "] ") (time-quiet t) refl))
+
+front-len : (a : List ℕ) (t : ℕ) → length (front a t) ≤ 82
+front-len a t = rw (length-append (field 45 (addr_text a)) (bytes " - - [" ++ (log_time t ++ bytes "] ")),
+    length-append (log_time t) (bytes "] "), time-len t) (grind (field-len 45 (addr_text a)))
+
+middle-quiet : (st n : ℕ) → quiet (middle st n) ≡ true
+middle-quiet st n = quiet-app (decs st) (32 ∷ (decs n ++ [ 32 ])) (decs-quiet st) (quiet-app (decs n) [ 32 ] (decs-quiet n) refl)
+
+middle-len : (st n : ℕ) → length (middle st n) ≤ 43
+middle-len st n = rw (length-append (decs st) (32 ∷ (decs n ++ [ 32 ])), length-append (decs n) [ 32 ]) (grind (decs-len st, decs-len n))
+
+tail-quiet : (ms : ℕ) (cut : Bool) → quiet (tail_of ms cut) ≡ true
+tail-quiet ms true = quiet-app (secs ms) (bytes " cut") (secs-quiet ms) refl
+tail-quiet ms false = quiet-app (secs ms) [] (secs-quiet ms) refl
+
+tail-len : (ms : ℕ) (cut : Bool) → length (tail_of ms cut) ≤ 29
+tail-len ms true = rw (length-append (secs ms) (bytes " cut")) (grind (secs-len ms))
+tail-len ms false = rw (length-append (secs ms) []) (grind (secs-len ms))
+
+-- ---- Headline 1: one line, whose fields stay between their quotes ----
+
+abbrev pub push : ℕ → List (List ℕ) → List (List ℕ)
+push c [] = [ [ c ] ]
+push c (x ∷ xs) = (c ∷ x) ∷ xs
+
+-- A line cut at every '"', as a program that reads logs does.
+abbrev pub cuts : List ℕ → List (List ℕ)
+cuts [] = [ [] ]
+cuts (c ∷ r) = cond (eqb c 34) ([] ∷ cuts r) (push c (cuts r))
+
+cuts-at : (a r : List ℕ) → quiet a ≡ true → cuts (a ++ (34 ∷ r)) ≡ a ∷ cuts r
+cuts-at [] r h = refl
+cuts-at (c ∷ a) r h = grind (h, cuts-at a r (grind (h)))
+
+cuts-end : (a : List ℕ) → quiet a ≡ true → cuts (a ++ [ 10 ]) ≡ [ a ++ [ 10 ] ]
+cuts-end [] h = refl
+cuts-end (c ∷ a) h = grind (h, cuts-end a (grind (h)))
+
+three : (a b c r : List ℕ) → (a ++ (between ++ (b ++ (between ++ c)))) ++ r ≡ a ++ (34 ∷ (32 ∷ (34 ∷ (b ++ (34 ∷ (32 ∷ (34 ∷ (c ++ r))))))))
+three a b c r = append_assoc a (between ++ (b ++ (between ++ c))) r ∙ ap (λ z. a ++ (between ++ z)) (append_assoc b (between ++ c) r)
+
+-- nine-parts: a reader that cuts the line at its quotes always finds nine parts, each visitor's field whole in its own.
+pub nine-parts : (q : Bool) (req from agent site a : List ℕ) (t st n ms : ℕ) (cut : Bool)
+    → cuts (line a t (said q req from agent site) st n ms cut) ≡
+      [ front a t, field 2496 (cond q req (no_query req)), middle st n, field 640 (cond q from (before_query from)), [ 32 ],
+        field 512 agent, [ 32 ], field 256 site, tail_of ms cut ++ [ 10 ] ]
+nine-parts q req from agent site a t st n ms cut =
+    let R = field 2496 (cond q req (no_query req)) in
+    let F = field 640 (cond q from (before_query from)) in
+    let A = field 512 agent in
+    let S = field 256 site in
+    let Z = tail_of ms cut ++ [ 10 ] in
+    let z5 = cuts-at S Z (field-quiet 256 site) ∙ ap (λ x. S ∷ x) (cuts-end (tail_of ms cut) (tail-quiet ms cut)) in
+    let z4 = cuts-at A (32 ∷ (34 ∷ (S ++ (34 ∷ Z)))) (field-quiet 512 agent) ∙ ap (λ x. A ∷ ([ 32 ] ∷ x)) z5 in
+    let z3 = cuts-at F (32 ∷ (34 ∷ (A ++ (34 ∷ (32 ∷ (34 ∷ (S ++ (34 ∷ Z)))))))) (field-quiet 640 (cond q from (before_query from))) ∙ ap (λ x. F ∷ ([ 32 ] ∷ x)) z4 in
+    let W = F ++ (34 ∷ (32 ∷ (34 ∷ (A ++ (34 ∷ (32 ∷ (34 ∷ (S ++ (34 ∷ Z))))))))) in
+    let z2 = cuts-at (middle st n) W (middle-quiet st n) ∙ ap (λ x. middle st n ∷ x) z3 in
+    let z1 = cuts-at R (middle st n ++ (34 ∷ W)) (field-quiet 2496 (cond q req (no_query req))) ∙ ap (λ x. R ∷ x) z2 in
+    ap (λ x. cuts (front a t ++ (34 ∷ (R ++ (34 ∷ (middle st n ++ (34 ∷ x))))))) (three F A S (34 ∷ Z))
+      ∙ cuts-at (front a t) (R ++ (34 ∷ (middle st n ++ (34 ∷ W)))) (front-quiet a t) ∙ ap (λ x. front a t ∷ x) z1
+
+others : (q : Bool) (req from agent site : List ℕ) → printed (said q req from agent site).1 ≡ true
+others q req from agent site =
+    let P = λ (k : ℕ) (s : List ℕ). quiet-printed (field k s) (field-quiet k s) in
+    let S = printed-app between (field 256 site) refl (P 256 site) in
+    let A = printed-app (field 512 agent) (between ++ field 256 site) (P 512 agent) S in
+    printed-app (field 640 (cond q from (before_query from))) (between ++ (field 512 agent ++ (between ++ field 256 site)))
+      (P 640 (cond q from (before_query from))) (printed-app between (field 512 agent ++ (between ++ field 256 site)) refl A)
+
+abbrev pub body : List ℕ → ℕ → List ℕ × List ℕ → ℕ → ℕ → ℕ → Bool → List ℕ
+body a t w st n ms cut = front a t ++ (34 ∷ (w.0 ++ (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut)))))))
+
+body-line : (a : List ℕ) (t : ℕ) (w : List ℕ × List ℕ) (st n ms : ℕ) (cut : Bool) → line a t w st n ms cut ≡ body a t w st n ms cut ++ [ 10 ]
+body-line a t w st n ms cut = sym (
+    append_assoc (front a t) (34 ∷ (w.0 ++ (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut))))))) [ 10 ]
+      ∙ ap (λ x. front a t ++ (34 ∷ x)) (append_assoc w.0 (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut))))) [ 10 ]
+      ∙ ap (λ x. w.0 ++ (34 ∷ x)) (append_assoc (middle st n) (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut))) [ 10 ]
+      ∙ ap (λ x. middle st n ++ (34 ∷ x)) (append_assoc w.1 (34 ∷ tail_of ms cut) [ 10 ]))))
+
+-- one-line: printable characters, then the only line end.
+pub one-line : (q : Bool) (req from agent site a : List ℕ) (t st n ms : ℕ) (cut : Bool)
+    → (b : List ℕ) × (line a t (said q req from agent site) st n ms cut ≡ b ++ [ 10 ]) × (printed b ≡ true)
+one-line q req from agent site a t st n ms cut =
+    let w = said q req from agent site in
+    let T = quiet-printed (tail_of ms cut) (tail-quiet ms cut) in
+    let W = printed-app w.1 (34 ∷ tail_of ms cut) (others q req from agent site) T in
+    let M = printed-app (middle st n) (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut))) (quiet-printed (middle st n) (middle-quiet st n)) W in
+    let R = printed-app w.0 (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut)))))
+              (quiet-printed w.0 (field-quiet 2496 (cond q req (no_query req)))) M in
+    (body a t w st n ms cut, body-line a t w st n ms cut, printed-app (front a t) (34 ∷ (w.0 ++ (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ tail_of ms cut)))))))
+      (quiet-printed (front a t) (front-quiet a t)) R)
+
+others-len : (q : Bool) (req from agent site : List ℕ) → length (said q req from agent site).1 ≤ 1423
+others-len q req from agent site =
+    rw (length-append (field 640 (cond q from (before_query from))) (between ++ (field 512 agent ++ (between ++ field 256 site))),
+        length-append (field 512 agent) (between ++ field 256 site))
+      (grind (field-len 640 (cond q from (before_query from)), field-len 512 agent, field-len 256 site))
+
+-- line-fits: a line never needs more than one write of 4,096 bytes (D8).
+pub line-fits : (q : Bool) (req from agent site a : List ℕ) (t st n ms : ℕ) (cut : Bool)
+    → length (line a t (said q req from agent site) st n ms cut) ≤ 4096
+line-fits q req from agent site a t st n ms cut =
+    let w = said q req from agent site in
+    let Z = tail_of ms cut ++ [ 10 ] in
+    rw (length-append (front a t) (34 ∷ (w.0 ++ (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ Z))))))),
+        length-append w.0 (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ Z))))),
+        length-append (middle st n) (34 ∷ (w.1 ++ (34 ∷ Z))), length-append w.1 (34 ∷ Z), length-append (tail_of ms cut) [ 10 ])
+      (grind (front-len a t, field-len 2496 (cond q req (no_query req)), middle-len st n, others-len q req from agent site, tail-len ms cut))
+
+-- ---- Headline 2: only the request's line, its site, Referer and User-Agent ----
+
+first-skip : (xs ys : List (List ℕ × List ℕ)) (n v k : List ℕ) → ieq n k ≡ false → first_named (xs ++ ((n, v) ∷ ys)) k ≡ first_named (xs ++ ys) k
+first-skip [] ys n v k h = grind (h)
+first-skip (x ∷ xs) ys n v k h = grind (first-skip xs ys n v k h)
+
+-- other-fields: a field of any other name (Cookie, Authorization) can be taken away, and the line is the same.
+pub other-fields : (q : Bool) (rl : List ℕ) (xs ys : List (List ℕ × List ℕ)) (n v : List ℕ)
+    → ieq n (bytes "referer") ≡ false → ieq n (bytes "user-agent") ≡ false → ieq n (bytes "host") ≡ false
+    → said_of q rl (xs ++ ((n, v) ∷ ys)) ≡ said_of q rl (xs ++ ys)
+other-fields q rl xs ys n v a b c =
+    rw (first-skip xs ys n v (bytes "referer") a, first-skip xs ys n v (bytes "user-agent") b, first-skip xs ys n v (bytes "host") c) refl
+
+-- ---- Headline 3: log_query off (D7) ----
+
+abbrev pub no63 : List ℕ → Bool
+no63 [] = true
+no63 (c ∷ r) = not (eqb c 63) && no63 r
+
+find-mark : (p r : List ℕ) → no63 p ≡ true → find 63 (p ++ (63 ∷ r)) ≡ Some (length p)
+find-mark [] r h = refl
+find-mark (c ∷ p) r h = grind (h, find-mark p r (grind (h)))
+
+before-mark : (p r : List ℕ) → no63 p ≡ true → before_query (p ++ (63 ∷ r)) ≡ p
+before-mark p r h = rw (find-mark p r h) (take-len p (63 ∷ r))
+
+last-nine : (a v : List ℕ) → length v ≡ 9 → drop (length (a ++ v) - 9) (a ++ v) ≡ v
+last-nine a v h = 
+    let e : length (a ++ v) - 9 ≡ length a = grind (length-append a v, h) in
+    rw (e) (drop-len a v)
+
+none-of : (a b c : Bool) → (a || b || c) ≡ true → a ≡ false → b ≡ false → c ≡ false → true ≡ false
+none-of a b c h x y z = grind (h, x, y, z)
+
+proto-nine : (v : List ℕ) → proto_ok v ≡ true → length v ≡ 9
+proto-nine v h = go (eq_bytes v (bytes " HTTP/1.1")) (eq_bytes v (bytes " HTTP/1.0")) (eq_bytes v (bytes " HTTP/2.0")) refl refl refl h
+  where
+    go : (a b c : Bool) → eq_bytes v (bytes " HTTP/1.1") ≡ a → eq_bytes v (bytes " HTTP/1.0") ≡ b → eq_bytes v (bytes " HTTP/2.0") ≡ c
+        → proto_ok v ≡ true → length v ≡ 9
+    go true b c x y z g = ap length (eq-sound v (bytes " HTTP/1.1") x)
+    go false true c x y z g = ap length (eq-sound v (bytes " HTTP/1.0") y)
+    go false false true x y z g = ap length (eq-sound v (bytes " HTTP/2.0") z)
+    go false false false x y z g = absurd (grind (none-of (eq_bytes v (bytes " HTTP/1.1")) (eq_bytes v (bytes " HTTP/1.0")) (eq_bytes v (bytes " HTTP/2.0")) g x y z))
+
+query-out : (p x v : List ℕ) → no63 p ≡ true → proto_ok v ≡ true → no_query (p ++ (63 ∷ (x ++ v))) ≡ p ++ v
+query-out p x v h k =
+    let s = p ++ (63 ∷ (x ++ v)) in
+    let A : s ≡ (p ++ (63 ∷ x)) ++ v = sym (append_assoc p (63 ∷ x) v) in
+    let D : drop (length s - 9) s ≡ v = rw (A) (last-nine (p ++ (63 ∷ x)) v (proto-nine v k)) in
+    let P : proto s ≡ v = rw (D, k) refl in
+    let N : no_query s ≡ take (length p) s ++ proto s = rw (find-mark p (x ++ v) h) refl in
+    N ∙ rw (take-len p (63 ∷ (x ++ v)), P) refl
+
+-- no-query: with it, the line is that of the same request without anything after '?', in its address and in Referer. v: the protocol.
+pub no-query : (p x v f y agent site : List ℕ) → no63 p ≡ true → no63 f ≡ true → proto_ok v ≡ true
+    → said false (p ++ (63 ∷ (x ++ v))) (f ++ (63 ∷ y)) agent site ≡ said true (p ++ v) f agent site
+no-query p x v f y agent site h g k = rw (query-out p x v h k, before-mark f y g) refl
+
+-- ---- One line, as it is written ----
+
+-- 25 December 2026 14:03:11 is 1798207391; a browser that tries to end its field and start a line.
+pub time-line : log_time 1798207391 ≡ bytes "25/Dec/2026:14:03:11 +0000"
+unfolding year_fuel
+time-line = refl
+
+pub hostile : field 512 [ 97, 34, 10, 92, 255 ] ≡ bytes "a\\x22\\x0A\\x5C\\xFF"
+hostile = refl

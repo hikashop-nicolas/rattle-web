@@ -1,0 +1,90 @@
+-- A line of the log of requests (LOG-PLAN.md D3, D6 to D9): the "combined" form of nginx and Apache, then the site and the seconds.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ,
+    ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from text.TextBytes use bytes
+from Rattle.http.specs use before_query, eq_bytes, find, first_named, named_host, log_time
+from Rattle.http.specs.Site use decs
+from Rattle.http.specs.Addr use addr_text
+
+-- ---- What a visitor can fill ----
+
+-- Written as it is: a printable character, but no '"' and no '\'.
+abbrev pub plain : ℕ → Bool
+plain c = leb 32 c && leb c 126 && not (eqb c 34) && not (eqb c 92)
+
+-- A digit of \x0A.
+abbrev pub hexu : ℕ → ℕ
+hexu d = cond (ltb d 10) (48 + d) (55 + d)
+
+abbrev pub width : ℕ → ℕ
+width c = cond (plain c) 1 4
+
+-- Byte c as it is written: itself, or \x and its two digits.
+abbrev pub piece : ℕ → List ℕ
+piece c = cond (plain c) [ c ] [ 92, 120, hexu (c / 16 % 16), hexu (c % 16) ]
+
+-- As much of the text as n bytes hold, then "..." when something is missing.
+abbrev pub esc : ℕ → List ℕ → List ℕ
+esc n [] = []
+esc n (c ∷ r) = cond (leb (width c) n) (piece c ++ esc (n - width c) r) [ 46, 46, 46 ]
+
+-- An empty field is a "-".
+abbrev pub field : ℕ → List ℕ → List ℕ
+field n s = cond (eqb (length s) 0) [ 45 ] (esc n s)
+
+-- ---- log_query off (D7) ----
+
+-- The end of a request line: " HTTP/1.1", " HTTP/1.0" or " HTTP/2.0".
+abbrev pub proto_ok : List ℕ → Bool
+proto_ok v = eq_bytes v (bytes " HTTP/1.1") || eq_bytes v (bytes " HTTP/1.0") || eq_bytes v (bytes " HTTP/2.0")
+
+abbrev pub proto : List ℕ → List ℕ
+proto s = cond (proto_ok (drop (length s - 9) s)) (drop (length s - 9) s) []
+
+-- A request line without what follows the first '?', but with its protocol.
+abbrev pub no_query : List ℕ → List ℕ
+no_query s = elim (find 63 s) [ None ↦ s | Some i ↦ take i s ++ proto s ]
+
+-- ---- What is kept of a request until its reply is over ----
+
+-- The request's line, and what follows the size: the page it came from, the browser, the site (its outer quotes come with the line).
+abbrev pub Said : Type 0
+Said = List ℕ × List ℕ
+
+-- '" "'
+abbrev pub between : List ℕ
+between = [ 34, 32, 34 ]
+
+-- q: with the part after '?'.
+abbrev pub said : Bool → List ℕ → List ℕ → List ℕ → List ℕ → Said
+said q req from agent site = (field 2496 (cond q req (no_query req)),
+    field 640 (cond q from (before_query from)) ++ (between ++ (field 512 agent ++ (between ++ field 256 site))))
+
+abbrev pub or_none : Option (List ℕ) → List ℕ
+or_none o = elim o [ None ↦ [] | Some v ↦ v ]
+
+-- Of a request that was understood: rl its first line, fs its fields.
+abbrev pub said_of : Bool → List ℕ → List (List ℕ × List ℕ) → Said
+said_of q rl fs = said q rl (or_none (first_named fs (bytes "referer"))) (or_none (first_named fs (bytes "user-agent"))) (or_none (named_host rl fs))
+
+-- ---- The line ----
+
+-- Milliseconds as seconds: 0.182.
+abbrev pub secs : ℕ → List ℕ
+secs ms = decs (ms / 1000) ++ [ 46, 48 + ms / 100 % 10, 48 + ms / 10 % 10, 48 + ms % 10 ]
+
+-- What stands before, between and after the two parts above. a: the visitor's address, t: the time, st: the status,
+-- n: bytes of content sent, ms: how long it took, cut: the reply was not sent whole (D6).
+abbrev pub front : List ℕ → ℕ → List ℕ
+front a t = field 45 (addr_text a) ++ (bytes " - - [" ++ (log_time t ++ bytes "] "))
+
+abbrev pub middle : ℕ → ℕ → List ℕ
+middle st n = 32 ∷ (decs st ++ (32 ∷ (decs n ++ [ 32 ])))
+
+abbrev pub tail_of : ℕ → Bool → List ℕ
+tail_of ms cut = 32 ∷ (secs ms ++ cond cut (bytes " cut") [])
+
+abbrev pub line : List ℕ → ℕ → Said → ℕ → ℕ → ℕ → Bool → List ℕ
+line a t w st n ms cut = front a t ++ (34 ∷ (w.0 ++ (34 ∷ (middle st n ++ (34 ∷ (w.1 ++ (34 ∷ (tail_of ms cut ++ [ 10 ]))))))))

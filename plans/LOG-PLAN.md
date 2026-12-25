@@ -3,7 +3,7 @@
 Today tlsweb only adds up: so many requests, so many PHP failures. When a page fails, nobody can see which one, when, or who asked. This plan adds a log, one line for each request, as nginx writes.
 D5 of RUNNING-PLAN.md left it for a plan of its own, because it holds visitors' addresses, grows fast and touches every reply.
 
-Status: open. D1 to D10 wait for a decision.
+Status: D1 to D10 accepted on 25 December 2026, as recommended (D4: a file of one's choice). Phase 1 is built, phases 2 to 5 are open.
 
 ## How it would work
 
@@ -56,7 +56,8 @@ Tested, not proved: that every reply has exactly one line, with the status that 
 
 ## Phases
 
-1. **The line** (http): the escaping, the date, the form and the cut, with proofs 1 and 2. Nothing uses it yet.
+1. **The line** (http): the escaping, the date, the form and the cut, with proofs 1 and 2. Nothing uses it yet. **Built:** `http/src/logline.rt`, `http/proofs/Logline.antt` (`nine-parts`, `one-line`, `line-fits`, `other-fields`, `no-query`, `as-sent`).
+   Room for the request's line 2,496 bytes, `Referer` 640, the browser 512, the site 256. What a connection keeps of a request until its reply is over is at most 3,922 bytes. The site is written as the visitor asked for it, with its port if there is one.
 2. **Writing it** (tlsweb): gathering, asking, writing, counting what is lost; the counters' line goes the same way. `log`, `log_query` and the sites' own files in `rattle.conf`; opening them at the start and again on HUP. Proofs 3 and 4.
 3. **HTTP/1.1**: what a connection must remember of its request until the reply is over: files, redirects, refusals, PHP pages, uploads.
 4. **HTTP/2**: the same for each of the streams of a connection, up to 100 at a time. The largest part: a stream's status, size and end are known in different places.
