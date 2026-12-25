@@ -5,7 +5,9 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-Nothing at the moment.
+| Plan | What it would bring | Waits for |
+|---|---|---|
+| [ACME-PLAN.md](ACME-PLAN.md) | certificates that the project gets and renews itself | its decisions, C1 to C10 |
 
 ## Done
 

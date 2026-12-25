@@ -1,0 +1,94 @@
+# Automatic certificates · plan of 25 December 2026
+
+Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
+HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
+
+Status: a proposal. C1 to C10 are open.
+
+## How it would work
+
+```
+acme letsencrypt
+acme_terms accepted
+acme_webroot /srv/acme
+
+host example.com www.example.com
+root /srv/example
+cert auto
+```
+
+A third small program, `certs`, runs beside `tlsweb` and `port80` and reads the same file. For each site with `cert auto` that has no certificate, or whose certificate should be renewed, it:
+
+1. makes a new key and asks Let's Encrypt for a certificate for the site's names;
+2. writes the answer to the challenge into the `acme_webroot` folder, where `port80` already serves it;
+3. waits until Let's Encrypt has read it, sends the request and fetches the certificate;
+4. checks it, and puts the key and the certificate in the site's folder, both at once.
+
+tlsweb sees the new pair within a minute and uses it for new connections. Nothing restarts. certbot and lego keep working as today, for sites with a `cert` folder.
+
+## What the others do
+
+Read on 25 December 2026, from their documentation.
+
+| | nginx | Caddy | Here, as proposed |
+|---|---|---|---|
+| Where | a module of its own, inside the server | inside the server | a program of its own |
+| Turned on by | `acme_issuer` and `acme_certificate` | any site with a name | `acme` and `cert auto` |
+| Challenges | HTTP-01, TLS-ALPN-01 | both, and DNS-01 with a plugin | HTTP-01 |
+| Authority | the address one gives | Let's Encrypt, then ZeroSSL | Let's Encrypt, or its test service |
+| Terms of service | `accept_terms_of_service` | not found in the page read | `acme_terms accepted` |
+| Advice on when to renew (ARI, RFC 9773) | yes | yes, by its library | yes |
+
+## What Let's Encrypt asks for
+
+- **P-384 and SHA-384.** Its service signs with P-384 keys only: tried on 25 December 2026 on the real and the test service, which both refuse P-256 and RSA. Every signature up to `ISRG Root X2` is P-384 with SHA-384.
+  So the client needs one new curve and one new hash, and no RSA. X25519, AES-128-GCM and TLS 1.3 are accepted, and those exist here. Signing with P-256, which the account key needs, exists too.
+- **ZeroSSL needs RSA**, tried the same day.
+- **Shorter lives.** Certificates last 90 days today, 64 from 10 February 2027 and 45 from 16 February 2028. Nobody will renew by hand.
+- **Limits.** 5 failed checks for each name in an hour, 5 certificates for the same names in a week, 50 for each registered domain in a week. A client that repeats a mistake quickly locks its owner out.
+- **No mail** any more when a certificate is about to expire (since June 2025). The program has to say it.
+
+## What would be proved
+
+1. The keys, of the account and of the sites, reach their own file and the signature, nothing else: no request, no line on stderr.
+2. Nothing is sent to the authority, beyond the TLS handshake, before its certificate was checked: the chain to a root in the program, the name, the dates, and the handshake's signature.
+3. The program writes only to the challenge folder, the account's folder and the folders of sites with `cert auto`.
+4. A certificate is put in place only if it is for the new key and for the names of the site. Otherwise the old pair stays.
+5. The time between two attempts keeps below the limits, whatever the authority answers.
+6. tlsweb still never opens a connection to anyone but PHP, and uses a pair only if its certificate is for its key, as today.
+7. SHA-384 is the standard's. For P-384: the check accepts exactly what the standard's equation accepts, in the way it is proved for P-256 today.
+
+Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test server, and once by hand with the test service. That a certificate which was refused really was wrong.
+
+## Decisions
+
+| | Question | Choices | Recommendation |
+|---|---|---|---|
+| C1 | A program of its own, or inside tlsweb? | own / inside, as Caddy and nginx | **Own.** It talks to the outside, reads JSON and certificates of others, and may write keys. tlsweb does none of that today, and its proofs say so. One more program to start; the guide's Docker and systemd files do it |
+| C2 | Which authorities? | Let's Encrypt / others too | **Let's Encrypt, and its test service (`acme letsencrypt-staging`).** Others need RSA, which can come later. Caddy has a second one if the first fails; here certbot remains the way out |
+| C3 | Which challenge? | HTTP-01 / TLS-ALPN-01 / DNS-01 | **HTTP-01.** `port80` answers it already, with proofs. It needs port 80 open. No certificates for `*.example.com`: that needs DNS-01 and access to each DNS provider |
+| C4 | On by itself, as with Caddy? | by itself / by a line | **By a line for each site**, `cert auto`. Nothing changes for who has certificates, and nobody contacts an outside service without knowing |
+| C5 | Let's Encrypt's terms? | the `acme` line counts as a yes / a line of its own | **A line of its own**, `acme_terms accepted`, as nginx has. Without it `certs` does not start and says why |
+| C6 | How does tlsweb learn of a new certificate? | HUP / it looks by itself | **It looks at the files once a minute**, only for sites with `cert auto`. In containers one program cannot signal another. HUP keeps working |
+| C7 | A site whose first certificate is not there yet? | tlsweb does not start / it starts without | **It starts, and refuses connections for that name until the certificate comes**, some seconds later as a rule. The other sites work. A missing `cert` folder still stops the start |
+| C8 | When to renew? | a fixed time / ask the authority | **Ask twice a day (ARI)**, and if there is no answer, when a third of the time is left. A new key each time |
+| C9 | After a failure? | - | **Wait an hour, then twice as long each time, one day at most.** Each failure writes a line that says what the authority answered; a certificate with less than a week left writes one every day |
+| C10 | Which roots does the program trust? | the system's list / its own | **Two of its own: `ISRG Root X2` (until 2035) and `Root YE`.** A few lines instead of 150 authorities, none of which should speak for Let's Encrypt. If Let's Encrypt changes roots, renewing stops until an update, with a month's warning on stderr, and certbot can take over |
+
+## Phases
+
+1. **SHA-384 and P-384** (tls): the hash and the check of a signature, with proofs 7 and the standards' test vectors.
+2. **Certificates of others** (tls): reading a chain, its names and dates, and checking it to a root. The largest risk, since these bytes come from outside.
+3. **The client's side of TLS 1.3** (tls): the handshake seen from the other end, tried against OpenSSL, nginx and tlsweb itself.
+4. **ACME itself**: a small JSON reader, the signed requests, the certificate request, name lookup, and proofs 1, 2 and 5. Tried against Pebble.
+5. **The program and tlsweb's side**: the lines of `rattle.conf`, writing files, looking once a minute, starting without a certificate; proofs 3, 4 and 6.
+6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
+
+Each phase is merged on its own. Nothing is offered in the guide before phase 6.
+
+## Not in this plan
+
+- Certificates for a visitor's name on demand, as Caddy can.
+- Wildcards (DNS-01), addresses instead of names, other authorities.
+- Several machines sharing one account. Several copies of tlsweb on one machine are fine: one `certs` serves them all.
+- Revoking a certificate. certbot can do it with the site's key.
