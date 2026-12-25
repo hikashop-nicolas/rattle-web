@@ -11,23 +11,25 @@ tc_images . --no-h2
 tc_volume
 flags=("${tc_flags[@]}")
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - http | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf http; mkdir http; tar -xf - -C . '
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - tls | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf tls; mkdir tls; tar -xf - -C . '
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - tls tlsprobe | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf tls tlsprobe; mkdir tls; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - h2 | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf h2; mkdir h2; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - port80 | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf port80; mkdir port80; tar -xf - -C . '
 COPYFILE_DISABLE=1 tar --no-xattrs -cf - gzip gzprobe | docker run "${flags[@]}" -i "$image" bash -ec 'rm -rf gzip gzprobe; tar -xf - -C . '
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C web src specs proofs BUILD.bazel smoke.py Dockerfile.demo -C .. tests/conformance.py tests/gzip_zlib.py tests/zip_rules.py | docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C web src specs proofs BUILD.bazel smoke.py Dockerfile.demo -C .. tests/conformance.py tests/gzip_zlib.py tests/zip_rules.py tests/p384_openssl.py | docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
 docker run "${flags[@]}" --name rw-check -e RW_JOBS="$RW_JOBS" "$image" bash -ec '
-bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web //port80:port80 //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe
+bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off //http:http //tls:tls //h2:h2 //web:web //port80:port80 //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //tlsprobe:tlsprobe
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
 cmp bazel-bin/port80/port80 bazel-bin/port80/port80.verdict
 install -m755 bazel-bin/web/web web/server
-install -m755 bazel-bin/gzprobe/gzprobe web/gzprobe'
+install -m755 bazel-bin/gzprobe/gzprobe web/gzprobe
+install -m755 bazel-bin/tlsprobe/tlsprobe web/tlsprobe'
 docker run "${flags[@]}" --network none "$image" bash -ec '
 cd web
 python3 smoke.py ./server
 python3 tests/conformance.py ./server
 python3 tests/gzip_zlib.py ./gzprobe
 python3 tests/zip_rules.py ./gzprobe
+python3 tests/p384_openssl.py ./tlsprobe
 cp Dockerfile.demo Dockerfile
 sha256sum server Dockerfile > verified.sha256
 cat verified.sha256'
