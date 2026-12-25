@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. Phase 1 is built: SHA-384, and the check of a P-384 signature.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. Phases 1 and 2 are built: SHA-384, the check of a P-384 signature, and the check of another server's certificates up to a root.
 
 ## How it would work
 
@@ -79,6 +79,10 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
 
 1. **SHA-384 and P-384** (tls): the hash and the check of a signature, with proofs 7 and the standards' test vectors.
 2. **Certificates of others** (tls): reading a chain, its names and dates, and checking it to a root. The largest risk, since these bytes come from outside.
+   Built as `server_key` in `tls/src/chain.rt`. It takes the one kind of certificate that Let's Encrypt's service sends, and refuses every other: P-384 with SHA-384, exact names, no wildcard, nine authorities above the server's at most, each in its order.
+   Proved: a key comes out only for a chain that is valid at that time, names the server and leads by signatures to a root (`server-key-sound`), and every item is the one encoding of its content (`item-exact`).
+   Tried against OpenSSL with 6,000 certificates damaged before they were signed: it accepts nothing that OpenSSL refuses, but for damage in what nobody reads (the server's subject, serial numbers, unknown identifiers) and in the server's key, which the signature check of the handshake refuses.
+   Left out: revocation (Let's Encrypt has no OCSP any more, and its service's certificates live 90 days), and the end dates of the two roots.
 3. **The client's side of TLS 1.3** (tls): the handshake seen from the other end, tried against OpenSSL, nginx and tlsweb itself.
 4. **ACME itself**: a small JSON reader, the signed requests, the certificate request, name lookup, and proofs 1, 2 and 5. Tried against Pebble.
 5. **The program and tlsweb's side**: the lines of `rattle.conf`, writing files, looking once a minute, starting without a certificate; proofs 3, 4 and 6.
