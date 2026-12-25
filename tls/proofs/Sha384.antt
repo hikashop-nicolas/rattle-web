@@ -1,0 +1,69 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Sha384 ⦃this_target : ThisTarget⦄ where
+
+-- SHA-384: the code computes what specs/Sha384.antt states, for a message below 2^60 bytes.
+from RattleGenerated.Prelude use ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌++◌, ◌≤◌, refl, length, take, drop
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from native.List use replicate, length-append
+from std.List use append_assoc
+from Rattle.tls.crate.proofs.Sha use length-drop, take-plus
+from Rattle.tls.crate.needs use sha384-compress64-loop-ks-preserved-goal, sha384-compress64-returns-goal, sha384-run64-loop-rest-preserved-goal,
+    sha384-run64-returns-goal, sha384-pad384-returns-goal
+from Rattle.tls.specs use S8, W16, compress64, blocks64, block64, round64, slide64
+
+pub div128-step : (n : ℕ) → 128 ≤ n → n / 128 ≡ suc ((n - 128) / 128)
+div128-step n h = omega (h)
+
+pub compress64-nil : (s : S8) (w : W16) → compress64 s w [] ≡ s
+unfolding Rattle.tls.specs.compress64
+compress64-nil s w = refl
+
+pub compress64-cons : (s : S8) (w : W16) (k : ℕ) (ks : List ℕ) → compress64 s w (k ∷ ks) ≡ compress64 (round64 s k w.0.0) (slide64 w) ks
+unfolding Rattle.tls.specs.compress64
+compress64-cons s w k ks = refl
+
+pub blocks64-step : (n : ℕ) (s : S8) (xs : List ℕ) → blocks64 (suc n) s xs ≡ blocks64 n (block64 s (take 128 xs)) (drop 128 xs)
+unfolding Rattle.tls.specs.blocks64
+blocks64-step n s xs = refl
+
+pub blocks64-zero : (s : S8) (xs : List ℕ) → blocks64 0 s xs ≡ s
+unfolding Rattle.tls.specs.blocks64
+blocks64-zero s xs = refl
+
+pub sha384-compress64-loop-ks-preserved {𝓁} : sha384-compress64-loop-ks-preserved-goal {𝓁}
+sha384-compress64-loop-ks-preserved k =
+    let e : k.loop-ks.ks.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let c = compress64-cons k.loop-ks.s k.loop-ks.w k.in-Some.field-0.0.now k.in-Some.field-0.1.now in
+    rw (k.round64-s.ensures.value, k.slide64-w.ensures.value) (sym c ∙ ap (compress64 k.loop-ks.s k.loop-ks.w) (sym e) ∙ k.loop-ks.invariant)
+
+pub sha384-compress64-returns {𝓁} : sha384-compress64-returns-goal {𝓁}
+sha384-compress64-returns k =
+    let e : k.loop-ks.ks.now ≡ [] = grind (k.split_first.ensures.value, k.in-None) in
+    sym (compress64-nil k.loop-ks.s k.loop-ks.w) ∙ ap (compress64 k.loop-ks.s k.loop-ks.w) (sym e) ∙ k.loop-ks.invariant
+
+pub sha384-run64-loop-rest-preserved {𝓁} : sha384-run64-loop-rest-preserved-goal {𝓁}
+sha384-run64-loop-rest-preserved k =
+    let rest = k.loop-rest.rest.now in
+    let big : 128 ≤ length rest = grind only (k.loop-rest-test, k.len) in
+    let step = blocks64-step ((length rest - 128) / 128) k.loop-rest.s rest in
+    let fuel = div128-step (length rest) big in
+    let e2 : k.split_at-b.result.1.now ≡ drop 128 rest = k.split_at-b.ensures.rest in
+    let e1 : k.block64-s.result ≡ block64 k.loop-rest.s (take 128 rest) =
+      k.block64-s.ensures.value ∙ ap (block64 k.loop-rest.s) k.split_at-b.ensures.front in
+    let e3 : length (drop 128 rest) ≡ length rest - 128 = length-drop 128 rest in
+    rw (e2, e1, e3) (sym step ∙ ap (λ n. blocks64 n k.loop-rest.s rest) (sym fuel) ∙ k.loop-rest.invariant)
+
+pub sha384-run64-returns {𝓁} : sha384-run64-returns-goal {𝓁}
+sha384-run64-returns k =
+    let small : length k.loop-rest.rest.now / 128 ≡ 0 = grind only (k.loop-rest-test, k.len) in
+    grind only (k.loop-rest.invariant, small, blocks64-zero)
+
+pub sha384-pad384-returns {𝓁} : sha384-pad384-returns-goal {𝓁}
+sha384-pad384-returns k =
+    let m = k.args.m.now in
+    let z = (239 - length m % 128) % 128 + 8 in
+    let p2 : k.borrow-push.new ≡ m ++ (128 ∷ []) = grind (k.push.ensures.value, k.extend_from_copies.ensures.value, k.new-p.ensures.value) in
+    let p3 : k.borrow-resize_with_copies.new ≡ (m ++ (128 ∷ [])) ++ replicate z 0 =
+      grind (k.resize_with_copies.ensures.value, k.n, k.len, k.len-2, p2, take-plus k.borrow-push.new z) in
+    grind (k.extend_from_copies-2.ensures.value, k.to_be_bytes.ensures.value, k.len-3.ensures.value, p3, append_assoc)

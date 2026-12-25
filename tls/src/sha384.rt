@@ -1,0 +1,161 @@
+// SHA-384 (FIPS 180-4), for signatures that others made: its input is public, so nothing here is held as a secret.
+// Guarantees: the result of specs/Sha384.antt, for any message below 2^60 bytes. Proofs: proofs/Sha384.antt.
+ghost { from native.List use get_or, replicate };
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian };
+
+type D8 = (u64, u64, u64, u64, u64, u64, u64, u64);
+type D16 = (D8, D8);
+
+const K512: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817];
+
+// 6.4.2 step 3.
+#[total]
+fn round64(s: D8, k: u64, w: u64) -> D8
+    ensures { result ≡ specs.round64 s k w }
+{
+    let b1 = s.4.rotate_right(14) ^ s.4.rotate_right(18) ^ s.4.rotate_right(41);
+    let c = (s.4 & s.5) ^ ((s.4 ^ 0xffff_ffff_ffff_ffff) & s.6);
+    let t1 = s.7.wrapping_add(b1).wrapping_add(c).wrapping_add(k).wrapping_add(w);
+    let b0 = s.0.rotate_right(28) ^ s.0.rotate_right(34) ^ s.0.rotate_right(39);
+    let m = (s.0 & s.1) ^ (s.0 & s.2) ^ (s.1 & s.2);
+    (t1.wrapping_add(b0.wrapping_add(m)), s.0, s.1, s.2, s.3.wrapping_add(t1), s.4, s.5, s.6)
+}
+
+// 6.4.2 step 1: the next word of the message schedule.
+#[total]
+fn slide64(w: D16) -> D16
+    ensures { result ≡ specs.slide64 w }
+{
+    let a = w.1.6.rotate_right(19) ^ w.1.6.rotate_right(61) ^ (w.1.6 >> 6);
+    let b = w.0.1.rotate_right(1) ^ w.0.1.rotate_right(8) ^ (w.0.1 >> 7);
+    let n = a.wrapping_add(w.1.1).wrapping_add(b).wrapping_add(w.0.0);
+    ((w.0.1, w.0.2, w.0.3, w.0.4, w.0.5, w.0.6, w.0.7, w.1.0), (w.1.1, w.1.2, w.1.3, w.1.4, w.1.5, w.1.6, w.1.7, n))
+}
+
+#[total]
+fn compress64(s0: D8, w0: D16) -> D8
+    ensures { result ≡ specs.compress64 s0 w0 specs.K512 }
+{
+    let mut s = s0;
+    let mut w = w0;
+    let mut ks: &[u64] = &K512;
+    while let Some((&k, tail)) = ks.split_first() {
+        s = round64(s, k, w.0.0);
+        w = slide64(w);
+        ks = tail;
+    }
+    s
+}
+
+// The byte at i; 0 past the end.
+#[total]
+fn at8(b: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or b.now i 0 }
+{
+    if i < b.len() { b[i] } else { 0 }
+}
+
+#[total]
+pub fn be4(b: &[u8], i: usize) -> u64
+    requires { i < 256 }
+    ensures { (result ≡ specs.be32 b.now i) × (result < 4294967296) }
+{
+    (at8(b, i) as u64) * 16777216 + (at8(b, i + 1) as u64) * 65536 + (at8(b, i + 2) as u64) * 256 + (at8(b, i + 3) as u64)
+}
+
+#[total]
+fn be64(b: &[u8], i: usize) -> u64
+    requires { i < 128 }
+    ensures { result ≡ specs.be64 b.now i }
+{
+    be4(b, i) * 4294967296 + be4(b, i + 4)
+}
+
+#[total]
+fn load64(b: &[u8]) -> D16
+    ensures { result ≡ specs.load64 b.now }
+{
+    ((be64(b, 0), be64(b, 8), be64(b, 16), be64(b, 24), be64(b, 32), be64(b, 40), be64(b, 48), be64(b, 56)),
+        (be64(b, 64), be64(b, 72), be64(b, 80), be64(b, 88), be64(b, 96), be64(b, 104), be64(b, 112), be64(b, 120)))
+}
+
+#[total]
+fn block64(s: D8, b: &[u8]) -> D8
+    ensures { result ≡ specs.block64 s b.now }
+{
+    let t = compress64(s, load64(b));
+    (s.0.wrapping_add(t.0), s.1.wrapping_add(t.1), s.2.wrapping_add(t.2), s.3.wrapping_add(t.3),
+        s.4.wrapping_add(t.4), s.5.wrapping_add(t.5), s.6.wrapping_add(t.6), s.7.wrapping_add(t.7))
+}
+
+// The whole 128-byte blocks of m from the state s0.
+#[total]
+fn run64(s0: D8, m: &[u8]) -> D8
+    ensures { result ≡ specs.blocks64 (length m.now / 128) s0 m.now }
+{
+    let mut s = s0;
+    let mut rest: &[u8] = m;
+    while rest.len() >= 128 {
+        let (b, r) = rest.split_at(128);
+        s = block64(s, b);
+        rest = r;
+    }
+    s
+}
+
+#[total]
+fn pad384(m: &[u8]) -> Vec<u8>
+    requires { length m.now < 1152921504606846976 }
+    ensures { result ≡ specs.pad384 m.now }
+{
+    let mut p: Vec<u8> = Vec::new();
+    p.extend_from_copies(m);
+    p.push(128);
+    let n = p.len() + ((239 - m.len() % 128) % 128 + 8);
+    p.resize_with_copies(n, 0);
+    p.extend_from_copies(&((m.len() as u64) * 8).to_be_bytes());
+    p
+}
+
+#[total]
+fn digest384(s: D8) -> Vec<u8>
+    ensures { result ≡ specs.digest384 s }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_copies(&s.0.to_be_bytes());
+    out.extend_from_copies(&s.1.to_be_bytes());
+    out.extend_from_copies(&s.2.to_be_bytes());
+    out.extend_from_copies(&s.3.to_be_bytes());
+    out.extend_from_copies(&s.4.to_be_bytes());
+    out.extend_from_copies(&s.5.to_be_bytes());
+    out
+}
+
+#[total]
+pub fn sha384(m: &[u8]) -> Vec<u8>
+    requires { length m.now < 1152921504606846976 }
+    ensures { result ≡ specs.sha384 m.now }
+{
+    let p = pad384(m);
+    digest384(run64((0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939, 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4), p.as_slice()))
+}

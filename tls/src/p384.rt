@@ -1,0 +1,309 @@
+// P-384 and the check of ECDSA signatures (SP 800-186, FIPS 186-5), for certificates of others.
+// Keys, hashes and signatures are public here, so branches may depend on them; nothing in this file may touch a secret.
+// Guarantees: the answer of specs/Ecdsa384.antt. Proofs: proofs/P384.antt. Written to be short more than fast.
+use crate::sha384::be4;
+ghost { from native.List use get_or };
+
+// A number below 2^384 on four limbs of 96 bits, the lowest first: sums and carries fit in u128.
+type F4 = (u128, u128, u128, u128);
+
+const T: u128 = 0x1_0000_0000_0000_0000_0000_0000;
+
+// (a + b) mod m, for a below m and b at most m.
+#[total]
+fn add_mod(a: F4, b: F4, m: F4) -> F4
+    requires { (specs.ok96 a ≡ true) × (specs.ok96 b ≡ true) × (specs.ok96 m ≡ true) × (specs.fv96 a < specs.fv96 m) × (specs.fv96 b ≤ specs.fv96 m) }
+    ensures { (specs.fv96 result ≡ (specs.fv96 a + specs.fv96 b) % specs.fv96 m) × (specs.ok96 result ≡ true) × (specs.fv96 result < specs.fv96 m) }
+{
+    let s0 = a.0 + b.0;
+    let s1 = a.1 + b.1 + s0 / T;
+    let s2 = a.2 + b.2 + s1 / T;
+    let s3 = a.3 + b.3 + s2 / T;
+    // The sum less m, plus 2^384.
+    let d0 = s0 % T + T - m.0;
+    let d1 = s1 % T + (T - 1) + d0 / T - m.1;
+    let d2 = s2 % T + (T - 1) + d1 / T - m.2;
+    let d3 = s3 + (T - 1) + d2 / T - m.3;
+    if d3 >= T { (d0 % T, d1 % T, d2 % T, d3 - T) } else { (s0 % T, s1 % T, s2 % T, s3) }
+}
+
+// m - b, for b at most m.
+#[total]
+fn less(m: F4, b: F4) -> F4
+    requires { (specs.ok96 m ≡ true) × (specs.ok96 b ≡ true) × (specs.fv96 b ≤ specs.fv96 m) }
+    ensures { (specs.fv96 result ≡ specs.fv96 m - specs.fv96 b) × (specs.ok96 result ≡ true) }
+{
+    let d0 = m.0 + T - b.0;
+    let d1 = m.1 + (T - 1) + d0 / T - b.1;
+    let d2 = m.2 + (T - 1) + d1 / T - b.2;
+    let d3 = m.3 + (T - 1) + d2 / T - b.3;
+    (d0 % T, d1 % T, d2 % T, d3 % T)
+}
+
+// Half of a, and whether a was odd.
+#[total]
+fn halve(a: F4) -> (F4, bool)
+    requires { specs.ok96 a ≡ true }
+    ensures { (specs.fv96 result.0 ≡ specs.fv96 a / 2) × (result.1 ≡ eqb (specs.fv96 a % 2) 1) × (specs.ok96 result.0 ≡ true) }
+{
+    const H: u128 = 0x8000_0000_0000_0000_0000_0000;
+    ((a.0 / 2 + a.1 % 2 * H, a.1 / 2 + a.2 % 2 * H, a.2 / 2 + a.3 % 2 * H, a.3 / 2), a.0 % 2 == 1)
+}
+
+// r 2^24 + d b mod m, not always below m. What lies above 2^384 comes back times 2^384 - m, which is small for p and for n.
+#[total]
+fn step(r: F4, d: u128, b: F4, m: F4) -> F4
+    requires { (specs.ok96 r ≡ true) × (d < 16777216) × (specs.ok96 b ≡ true) × (specs.ok96 m ≡ true) × (2 ^ 384 ≤ specs.fv96 m + 2 ^ 190) }
+    ensures { (specs.fv96 result % specs.fv96 m ≡ (specs.fv96 r * 16777216 + d * specs.fv96 b) % specs.fv96 m) × (specs.ok96 result ≡ true) }
+{
+    const D: u128 = 0x100_0000;
+    let c0 = T - m.0;
+    let c1 = (T - 1) - m.1;
+    let t0 = r.0 * D + d * b.0;
+    let t1 = r.1 * D + d * b.1 + t0 / T;
+    let t2 = r.2 * D + d * b.2 + t1 / T;
+    let t3 = r.3 * D + d * b.3 + t2 / T;
+    let h = t3 / T;
+    let u0 = t0 % T + h * c0;
+    let u1 = t1 % T + h * c1 + u0 / T;
+    let u2 = t2 % T + u1 / T;
+    let u3 = t3 % T + u2 / T;
+    if u3 < T {
+        return (u0 % T, u1 % T, u2 % T, u3);
+    }
+    let v0 = u0 % T + c0;
+    let v1 = u1 % T + c1 + v0 / T;
+    (v0 % T, v1 % T, u2 % T + v1 / T, u3 - T)
+}
+
+// r 2^96 + x b mod m, the same way.
+#[total]
+fn steps(r: F4, x: u128, b: F4, m: F4) -> F4
+    requires { (specs.ok96 r ≡ true) × (x < 2 ^ 96) × (specs.ok96 b ≡ true) × (specs.ok96 m ≡ true) × (2 ^ 384 ≤ specs.fv96 m + 2 ^ 190) }
+    ensures { (specs.fv96 result % specs.fv96 m ≡ (specs.fv96 r * 2 ^ 96 + x * specs.fv96 b) % specs.fv96 m) × (specs.ok96 result ≡ true) }
+{
+    const D: u128 = 0x100_0000;
+    let r1 = step(r, x / 0x100_0000_0000_0000_0000, b, m);
+    let r2 = step(r1, x / 0x1_0000_0000_0000 % D, b, m);
+    let r3 = step(r2, x / D % D, b, m);
+    step(r3, x % D, b, m)
+}
+
+// a b mod m, for p and n: any m close below 2^384.
+#[total]
+fn mul_mod(a: F4, b: F4, m: F4) -> F4
+    requires { (specs.ok96 a ≡ true) × (specs.ok96 b ≡ true) × (specs.ok96 m ≡ true) × (2 ^ 384 ≤ specs.fv96 m + 2 ^ 190) }
+    ensures { (specs.fv96 result ≡ (specs.fv96 a * specs.fv96 b) % specs.fv96 m) × (specs.ok96 result ≡ true) × (specs.fv96 result < specs.fv96 m) }
+{
+    let r3 = steps((0, 0, 0, 0), a.3, b, m);
+    let r2 = steps(r3, a.2, b, m);
+    let r1 = steps(r2, a.1, b, m);
+    let r0 = steps(r1, a.0, b, m);
+    if below(r0, m) { r0 } else { less(r0, m) }
+}
+
+// a^e mod m, for a below m and m above 1.
+#[total]
+fn power(a: F4, e: F4, m: F4) -> F4
+    requires { (specs.ok96 a ≡ true) × (specs.ok96 e ≡ true) × (specs.ok96 m ≡ true) × (specs.fv96 a < specs.fv96 m) × (2 ^ 384 ≤ specs.fv96 m + 2 ^ 190) }
+    ensures { (specs.fv96 result ≡ specs.power 384 (specs.fv96 m) (specs.fv96 a) (specs.fv96 e) 1) × (specs.ok96 result ≡ true) × (specs.fv96 result < specs.fv96 m) }
+{
+    let mut r: F4 = (1, 0, 0, 0);
+    let mut x = a;
+    let mut y = e;
+    let mut i: u32 = 384;
+    while i > 0 {
+        let (h, odd) = halve(y);
+        if odd { r = mul_mod(r, x, m); }
+        x = mul_mod(x, x, m);
+        y = h;
+        i -= 1;
+    }
+    r
+}
+
+const P: F4 = (0x0000000000000000ffffffff, 0xfffffffffffffffeffffffff, 0xffffffffffffffffffffffff, 0xffffffffffffffffffffffff);
+const P2: F4 = (0x0000000000000000fffffffd, 0xfffffffffffffffeffffffff, 0xffffffffffffffffffffffff, 0xffffffffffffffffffffffff);
+const N: F4 = (0x48b0a77aecec196accc52973, 0xc7634d81f4372ddf581a0db2, 0xffffffffffffffffffffffff, 0xffffffffffffffffffffffff);
+const N2: F4 = (0x48b0a77aecec196accc52971, 0xc7634d81f4372ddf581a0db2, 0xffffffffffffffffffffffff, 0xffffffffffffffffffffffff);
+const B: F4 = (0x8a2ed19d2a85c8edd3ec2aef, 0x0314088f5013875ac656398d, 0xe3f82d19181d9c6efe814112, 0xb3312fa7e23ee7e4988e056b);
+const ZERO: F4 = (0, 0, 0, 0);
+const ONE: F4 = (1, 0, 0, 0);
+
+#[total]
+fn qa(a: F4, b: F4) -> F4
+    requires { (specs.ok96 a ≡ true) × (specs.fv96 a < specs.P384) × (specs.ok96 b ≡ true) × (specs.fv96 b < specs.P384) }
+    ensures { (specs.fv96 result ≡ specs.qa (specs.fv96 a) (specs.fv96 b)) × (specs.ok96 result ≡ true) × (specs.fv96 result < specs.P384) }
+{
+    add_mod(a, b, P)
+}
+
+#[total]
+fn qs(a: F4, b: F4) -> F4
+    requires { (specs.ok96 a ≡ true) × (specs.fv96 a < specs.P384) × (specs.ok96 b ≡ true) × (specs.fv96 b < specs.P384) }
+    ensures { (specs.fv96 result ≡ specs.qs (specs.fv96 a) (specs.fv96 b)) × (specs.ok96 result ≡ true) × (specs.fv96 result < specs.P384) }
+{
+    add_mod(a, less(P, b), P)
+}
+
+#[total]
+fn qm(a: F4, b: F4) -> F4
+    requires { (specs.ok96 a ≡ true) × (specs.fv96 a < specs.P384) × (specs.ok96 b ≡ true) × (specs.fv96 b < specs.P384) }
+    ensures { (specs.fv96 result ≡ specs.qm (specs.fv96 a) (specs.fv96 b)) × (specs.ok96 result ≡ true) × (specs.fv96 result < specs.P384) }
+{
+    mul_mod(a, b, P)
+}
+
+// A point (X : Y : Z), as in ecdsa.rt, with plain numbers below p.
+type P3 = (F4, F4, F4);
+
+#[total]
+fn end384(t3: F4, t4: F4, x3: F4, z3: F4, y3: F4, t0: F4) -> P3
+    requires { (specs.ok96 t3 ≡ true) × (specs.fv96 t3 < specs.P384) × (specs.ok96 t4 ≡ true) × (specs.fv96 t4 < specs.P384) × (specs.ok96 x3 ≡ true) × (specs.fv96 x3 < specs.P384) × (specs.ok96 z3 ≡ true) × (specs.fv96 z3 < specs.P384) × (specs.ok96 y3 ≡ true) × (specs.fv96 y3 < specs.P384) × (specs.ok96 t0 ≡ true) × (specs.fv96 t0 < specs.P384) }
+    ensures { ((specs.fv96 result.0, specs.fv96 result.1, specs.fv96 result.2) ≡ specs.end384 (specs.fv96 t3) (specs.fv96 t4) (specs.fv96 x3) (specs.fv96 z3) (specs.fv96 y3) (specs.fv96 t0)) × (specs.ok96 result.0 ≡ true) × (specs.fv96 result.0 < specs.P384) × (specs.ok96 result.1 ≡ true) × (specs.fv96 result.1 < specs.P384) × (specs.ok96 result.2 ≡ true) × (specs.fv96 result.2 < specs.P384) }
+{
+    (qs(qm(t3, x3), qm(t4, y3)), qa(qm(x3, z3), qm(t0, y3)), qa(qm(t4, z3), qm(t3, t0)))
+}
+
+#[total]
+fn mid384(t0: F4, t1: F4, t2: F4, t3: F4, t4: F4, x3: F4, y3: F4) -> P3
+    requires { (specs.ok96 t0 ≡ true) × (specs.fv96 t0 < specs.P384) × (specs.ok96 t1 ≡ true) × (specs.fv96 t1 < specs.P384) × (specs.ok96 t2 ≡ true) × (specs.fv96 t2 < specs.P384) × (specs.ok96 t3 ≡ true) × (specs.fv96 t3 < specs.P384) × (specs.ok96 t4 ≡ true) × (specs.fv96 t4 < specs.P384) × (specs.ok96 x3 ≡ true) × (specs.fv96 x3 < specs.P384) × (specs.ok96 y3 ≡ true) × (specs.fv96 y3 < specs.P384) }
+    ensures { ((specs.fv96 result.0, specs.fv96 result.1, specs.fv96 result.2) ≡ specs.mid384 (specs.fv96 t0) (specs.fv96 t1) (specs.fv96 t2) (specs.fv96 t3) (specs.fv96 t4) (specs.fv96 x3) (specs.fv96 y3)) × (specs.ok96 result.0 ≡ true) × (specs.fv96 result.0 < specs.P384) × (specs.ok96 result.1 ≡ true) × (specs.fv96 result.1 < specs.P384) × (specs.ok96 result.2 ≡ true) × (specs.fv96 result.2 < specs.P384) }
+{
+    let xt = qa(x3, qa(x3, x3));
+    let tt = qa(qa(t2, t2), t2);
+    let yc = qs(qs(y3, tt), t0);
+    end384(t3, t4, qa(t1, xt), qs(t1, xt), qa(qa(yc, yc), yc), qs(qa(qa(t0, t0), t0), tt))
+}
+
+// Complete: doubling and the point at infinity need no branch.
+#[total]
+fn add384(p: P3, q: P3) -> P3
+    requires { (specs.ok96 p.0 ≡ true) × (specs.fv96 p.0 < specs.P384) × (specs.ok96 p.1 ≡ true) × (specs.fv96 p.1 < specs.P384) × (specs.ok96 p.2 ≡ true) × (specs.fv96 p.2 < specs.P384) × (specs.ok96 q.0 ≡ true) × (specs.fv96 q.0 < specs.P384) × (specs.ok96 q.1 ≡ true) × (specs.fv96 q.1 < specs.P384) × (specs.ok96 q.2 ≡ true) × (specs.fv96 q.2 < specs.P384) }
+    ensures { ((specs.fv96 result.0, specs.fv96 result.1, specs.fv96 result.2) ≡ specs.add384 (specs.fv96 p.0, specs.fv96 p.1, specs.fv96 p.2) (specs.fv96 q.0, specs.fv96 q.1, specs.fv96 q.2)) × (specs.ok96 result.0 ≡ true) × (specs.fv96 result.0 < specs.P384) × (specs.ok96 result.1 ≡ true) × (specs.fv96 result.1 < specs.P384) × (specs.ok96 result.2 ≡ true) × (specs.fv96 result.2 < specs.P384) }
+{
+    let t0 = qm(p.0, q.0);
+    let t1 = qm(p.1, q.1);
+    let t2 = qm(p.2, q.2);
+    let t3 = qs(qm(qa(p.0, p.1), qa(q.0, q.1)), qa(t0, t1));
+    let t4 = qs(qm(qa(p.1, p.2), qa(q.1, q.2)), qa(t1, t2));
+    let y = qs(qm(qa(p.0, p.2), qa(q.0, q.2)), qa(t0, t2));
+    mid384(t0, t1, t2, t3, t4, qs(y, qm(B, t2)), qm(B, y))
+}
+
+// k p.
+#[total]
+fn mul384(k: F4, p: P3) -> P3
+    requires { (specs.ok96 k ≡ true) × (specs.ok96 p.0 ≡ true) × (specs.fv96 p.0 < specs.P384) × (specs.ok96 p.1 ≡ true) × (specs.fv96 p.1 < specs.P384) × (specs.ok96 p.2 ≡ true) × (specs.fv96 p.2 < specs.P384) }
+    ensures { ((specs.fv96 result.0, specs.fv96 result.1, specs.fv96 result.2) ≡ specs.mul384 384 (specs.fv96 k) (specs.fv96 p.0, specs.fv96 p.1, specs.fv96 p.2) specs.O384) × (specs.ok96 result.0 ≡ true) × (specs.fv96 result.0 < specs.P384) × (specs.ok96 result.1 ≡ true) × (specs.fv96 result.1 < specs.P384) × (specs.ok96 result.2 ≡ true) × (specs.fv96 result.2 < specs.P384) }
+{
+    let mut q: P3 = (ZERO, ONE, ZERO);
+    let mut x = p;
+    let mut y = k;
+    let mut i: u32 = 384;
+    while i > 0 {
+        let (h, odd) = halve(y);
+        if odd { q = add384(q, x); }
+        x = add384(x, x);
+        y = h;
+        i -= 1;
+    }
+    q
+}
+
+// Whether a is below b: b - a - 1 does not borrow.
+#[total]
+fn below(a: F4, b: F4) -> bool
+    requires { (specs.ok96 a ≡ true) × (specs.ok96 b ≡ true) }
+    ensures { result ≡ leb (specs.fv96 a + 1) (specs.fv96 b) }
+{
+    let d0 = b.0 + (T - 1) - a.0;
+    let d1 = b.1 + (T - 1) + d0 / T - a.1;
+    let d2 = b.2 + (T - 1) + d1 / T - a.2;
+    b.3 + (T - 1) + d2 / T - a.3 >= T
+}
+
+#[total]
+fn equal(a: F4, b: F4) -> bool
+    requires { (specs.ok96 a ≡ true) × (specs.ok96 b ≡ true) }
+    ensures { result ≡ eqb (specs.fv96 a) (specs.fv96 b) }
+{
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
+
+#[total]
+fn on384(x: F4, y: F4) -> bool
+    requires { (specs.ok96 x ≡ true) × (specs.fv96 x < specs.P384) × (specs.ok96 y ≡ true) × (specs.fv96 y < specs.P384) }
+    ensures { result ≡ specs.on384 (specs.fv96 x) (specs.fv96 y) }
+{
+    equal(qm(y, y), qa(qm(x, qs(qm(x, x), (3, 0, 0, 0))), B))
+}
+
+#[total]
+fn last384(p: P3, r: F4) -> bool
+    requires { (specs.ok96 p.0 ≡ true) × (specs.fv96 p.0 < specs.P384) × (specs.ok96 p.1 ≡ true) × (specs.fv96 p.1 < specs.P384) × (specs.ok96 p.2 ≡ true) × (specs.fv96 p.2 < specs.P384) × (specs.ok96 r ≡ true) }
+    ensures { result ≡ specs.last384 (specs.fv96 p.0, specs.fv96 p.1, specs.fv96 p.2) (specs.fv96 r) }
+{
+    if !below(ZERO, p.2) {
+        return false;
+    }
+    equal(mul_mod(ONE, qm(p.0, power(p.2, P2, P)), N), r)
+}
+
+// The point u G + v Q of the check, u = e / s and v = r / s.
+#[total]
+fn point384(x: F4, y: F4, e: F4, r: F4, w: F4) -> P3
+    requires { (specs.ok96 x ≡ true) × (specs.fv96 x < specs.P384) × (specs.ok96 y ≡ true) × (specs.fv96 y < specs.P384) × (specs.ok96 e ≡ true) × (specs.ok96 r ≡ true) × (specs.ok96 w ≡ true) × (specs.fv96 w < specs.N384) }
+    ensures { ((specs.fv96 result.0, specs.fv96 result.1, specs.fv96 result.2) ≡ specs.point384 (specs.fv96 x) (specs.fv96 y) (specs.fv96 e) (specs.fv96 r) (specs.fv96 w)) × (specs.ok96 result.0 ≡ true) × (specs.fv96 result.0 < specs.P384) × (specs.ok96 result.1 ≡ true) × (specs.fv96 result.1 < specs.P384) × (specs.ok96 result.2 ≡ true) × (specs.fv96 result.2 < specs.P384) }
+{
+    let g: P3 = ((0xbf55296c3a545e3872760ab7, 0x59f741e082542a385502f25d, 0xf320ad746e1d3b628ba79b98, 0xaa87ca22be8b05378eb1c71e),
+        (0x1d7e819d7a431d7c90ea0e5f, 0xe9da3113b5f0b8c00a60b1ce, 0x9292dc29f8f41dbd289a147c, 0x3617de4a96262c6f5d9e98bf), ONE);
+    add384(mul384(mul_mod(w, e, N), g), mul384(mul_mod(w, r, N), (x, y, ONE)))
+}
+
+#[total]
+fn verify384(x: F4, y: F4, e: F4, r: F4, s: F4) -> bool
+    requires { (specs.ok96 x ≡ true) × (specs.ok96 y ≡ true) × (specs.ok96 e ≡ true) × (specs.ok96 r ≡ true) × (specs.ok96 s ≡ true) }
+    ensures { result ≡ specs.verify384 (specs.fv96 x) (specs.fv96 y) (specs.fv96 e) (specs.fv96 r) (specs.fv96 s) }
+{
+    if !below(x, P) || !below(y, P) {
+        return false;
+    }
+    if !on384(x, y) {
+        return false;
+    }
+    if !below(ZERO, r) || !below(r, N) || !below(ZERO, s) || !below(s, N) {
+        return false;
+    }
+    last384(point384(x, y, e, r, power(s, N2, N)), r)
+}
+
+#[total]
+fn be96(b: &[u8], i: usize) -> u128
+    requires { i < 200 }
+    ensures { (result ≡ specs.be96 b.now i) × (result < 2 ^ 96) }
+{
+    (be4(b, i) as u128) * 0x1_0000_0000_0000_0000 + (be4(b, i + 4) as u128) * 0x1_0000_0000 + (be4(b, i + 8) as u128)
+}
+
+#[total]
+fn be384(b: &[u8], i: usize) -> F4
+    requires { i < 100 }
+    ensures { (specs.fv96 result ≡ specs.be384 b.now i) × (specs.ok96 result ≡ true) }
+{
+    (be96(b, i + 36), be96(b, i + 24), be96(b, i + 12), be96(b, i))
+}
+
+// Whether sig (r, then s, 48 bytes each) is a signature of the SHA-384 hash h under the key q (an uncompressed point).
+#[total]
+pub fn ecdsa384(q: &[u8], h: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.ecdsa384 q.now h.now sig.now }
+{
+    if q.len() != 97 || h.len() != 48 || sig.len() != 96 {
+        return false;
+    }
+    if q[0] != 4 {
+        return false;
+    }
+    verify384(be384(q, 1), be384(q, 49), be384(h, 0), be384(sig, 0), be384(sig, 48))
+}

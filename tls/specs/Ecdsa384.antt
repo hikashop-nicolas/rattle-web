@@ -1,0 +1,103 @@
+-- P-384 (SP 800-186 3.2.1.4) and the check of an ECDSA signature (FIPS 186-5 6.4.2) of a SHA-384 hash.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌&&◌, Bool, List, [], cond, eqb, leb, length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.List use get_or
+from Rattle.tls.specs.Sha use be32
+from Rattle.tls.specs.Ecdsa use Pt
+
+-- A number below 2^384 on four limbs of 96 bits, the lowest first.
+abbrev pub F4 : Type 0
+F4 = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub fv96 : F4 → ℕ
+fv96 f = f.0 + f.1 * 2 ^ 96 + f.2 * 2 ^ 192 + f.3 * 2 ^ 288
+
+abbrev pub ok96 : F4 → Bool
+ok96 f = leb (f.0 + 1) (2 ^ 96) && leb (f.1 + 1) (2 ^ 96) && leb (f.2 + 1) (2 ^ 96) && leb (f.3 + 1) (2 ^ 96)
+
+-- The field's prime, the order of the base point, b, and the base point.
+abbrev pub P384 : ℕ
+P384 = 2 ^ 384 - 2 ^ 128 - 2 ^ 96 + 2 ^ 32 - 1
+
+abbrev pub N384 : ℕ
+N384 = 39402006196394479212279040100143613805079739270465446667946905279627659399113263569398956308152294913554433653942643
+
+abbrev pub B384 : ℕ
+B384 = 27580193559959705877849011840389048093056905856361568521428707301988689241309860865136260764883745107765439761230575
+
+abbrev pub G384 : Pt
+G384 = (26247035095799689268623156744566981891852923491109213387815615900925518854738050089022388053975719786650872476732087,
+    8325710961489029985546751289520108179287853048861315594709205902480503199884419224438643760392947333078086511627871, 1)
+
+-- acc * a^e mod m, for e below 2^n: squares and multiplies, lowest bit first (proofs/P384.antt, power-is).
+unfoldable pub power : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+power zero m a e acc = acc
+power (suc n) m a e acc = power n m ((a * a) % m) (e / 2) (cond (eqb (e % 2) 1) ((acc * a) % m) acc)
+
+-- 1/a mod the prime m, as a^(m - 2).
+abbrev pub inv384 : ℕ → ℕ → ℕ
+inv384 m a = power 384 m a (m - 2) 1
+
+abbrev pub qa : ℕ → ℕ → ℕ
+qa a b = (a + b) % P384
+
+abbrev pub qs : ℕ → ℕ → ℕ
+qs a b = (a + P384 - b) % P384
+
+abbrev pub qm : ℕ → ℕ → ℕ
+qm a b = (a * b) % P384
+
+-- Renes, Costello, Batina 2016, algorithm 4 (complete addition, a = -3), in the stages of specs/Ecdsa.antt.
+abbrev pub end384 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Pt
+end384 t3 t4 x3 z3 y3 t0 = (qs (qm t3 x3) (qm t4 y3), qa (qm x3 z3) (qm t0 y3), qa (qm t4 z3) (qm t3 t0))
+
+abbrev pub mid384 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Pt
+mid384 t0 t1 t2 t3 t4 x3 y3 =
+    end384 t3 t4 (qa t1 (qa x3 (qa x3 x3))) (qs t1 (qa x3 (qa x3 x3)))
+      (qa (qa (qs (qs y3 (qa (qa t2 t2) t2)) t0) (qs (qs y3 (qa (qa t2 t2) t2)) t0)) (qs (qs y3 (qa (qa t2 t2) t2)) t0))
+      (qs (qa (qa t0 t0) t0) (qa (qa t2 t2) t2))
+
+abbrev pub start384 : Pt → Pt → ℕ → ℕ → ℕ → Pt
+start384 p q t0 t1 t2 =
+    mid384 t0 t1 t2 (qs (qm (qa p.0 p.1) (qa q.0 q.1)) (qa t0 t1)) (qs (qm (qa p.1 p.2) (qa q.1 q.2)) (qa t1 t2))
+      (qs (qs (qm (qa p.0 p.2) (qa q.0 q.2)) (qa t0 t2)) (qm B384 t2))
+      (qm B384 (qs (qm (qa p.0 p.2) (qa q.0 q.2)) (qa t0 t2)))
+
+abbrev pub add384 : Pt → Pt → Pt
+add384 p q = start384 p q (qm p.0 q.0) (qm p.1 q.1) (qm p.2 q.2)
+
+-- q + k p, for k below 2^n, lowest bit first.
+unfoldable pub mul384 : ℕ → ℕ → Pt → Pt → Pt
+mul384 zero k p q = q
+mul384 (suc n) k p q = mul384 n (k / 2) (add384 p p) (cond (eqb (k % 2) 1) (add384 q p) q)
+
+abbrev pub O384 : Pt
+O384 = (0, 1, 0)
+
+-- y^2 = x^3 - 3 x + b.
+abbrev pub on384 : ℕ → ℕ → Bool
+on384 x y = eqb (qm y y) (qa (qm x (qs (qm x x) 3)) B384)
+
+-- 6.4.2 steps 5 to 9: the point is not the one at infinity, and its x is r mod n.
+abbrev pub last384 : Pt → ℕ → Bool
+last384 p r = leb 1 p.2 && eqb (qm p.0 (inv384 P384 p.2) % N384) r
+
+abbrev pub point384 : ℕ → ℕ → ℕ → ℕ → ℕ → Pt
+point384 x y e r w = add384 (mul384 384 ((w * e) % N384) G384 O384) (mul384 384 ((w * r) % N384) (x, y, 1) O384)
+
+-- The signature (r, s) of the hash e under the public key (x, y).
+abbrev pub verify384 : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+verify384 x y e r s = leb (x + 1) P384 && leb (y + 1) P384 && on384 x y && leb 1 r && leb (r + 1) N384 && leb 1 s && leb (s + 1) N384
+  && last384 (point384 x y e r (inv384 N384 s)) r
+
+-- The 48 bytes at i as a number, big-endian.
+abbrev pub be96 : List ℕ → ℕ → ℕ
+be96 b i = be32 b i * 2 ^ 64 + be32 b (i + 4) * 2 ^ 32 + be32 b (i + 8)
+
+abbrev pub be384 : List ℕ → ℕ → ℕ
+be384 b i = fv96 (be96 b (i + 36), be96 b (i + 24), be96 b (i + 12), be96 b i)
+
+-- As bytes: the key as an uncompressed point (SEC 1 2.3.3), the hash, and r then s in 48 bytes each.
+abbrev pub ecdsa384 : List ℕ → List ℕ → List ℕ → Bool
+ecdsa384 q h sig = eqb (length q) 97 && eqb (get_or q 0 0) 4 && eqb (length h) 48 && eqb (length sig) 96
+  && verify384 (be384 q 1) (be384 q 49) (be384 h 0) (be384 sig 0) (be384 sig 48)

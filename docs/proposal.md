@@ -265,7 +265,7 @@ The code today:
 rattle-web/
 ├── http/          HTTP/1.1 library: reader, parser, framing, replies (src/, specs/, proofs/)
 ├── src/           the plain HTTP web server (Milestone 1, loopback)
-├── tls/           TLS 1.3: ChaCha20-Poly1305, AES-GCM, X25519, P-256, SHA-256, handshake, records, resumption, ALPN
+├── tls/           TLS 1.3: ChaCha20-Poly1305, AES-GCM, X25519, P-256, P-384 (checks only), SHA-256, SHA-384, handshake, records, resumption, ALPN
 ├── tlsweb/        the live HTTPS server: event loop, connections, timeouts
 ├── h2/            HTTP/2: frames, connection engine, HPACK, served by tlsweb
 ├── garden/        echo server for the HTTP Garden differential tests (never deployed)

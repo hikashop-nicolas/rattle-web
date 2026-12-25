@@ -1,0 +1,303 @@
+from RattleGenerated.Prelude use ThisTarget
+mod P384 ⦃this_target : ThisTarget⦄ where
+
+-- P-384: numbers mod p and mod n, points, and the check of a signature.
+from RattleGenerated.Prelude use ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌≤◌, refl, cond, eqb, true, false, inl, inr, ◌⊎◌, Bool
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from native.Nat use add-mod, mul-mod, mod-mod, mod-lt, mod_self
+from Rattle.tls.crate.proofs.P256 use mod-small, mod-once
+from Rattle.tls.crate.needs use p384-add_mod-returns-goal, p384-step-returns-then-u3-goal, p384-step-returns-goal, p384-steps-returns-goal, p384-mul_mod-returns-goal, p384-power-loop-i-preserved-goal,
+    p384-power-returns-goal, p384-mul384-loop-i-preserved-goal, p384-mul384-returns-goal
+from Rattle.tls.specs use Pt, power, mul384, add384, fv96, ok96, O384
+
+pub power-step : (n m a e acc : ℕ) → power (suc n) m a e acc ≡ power n m ((a * a) % m) (e / 2) (cond (eqb (e % 2) 1) ((acc * a) % m) acc)
+unfolding Rattle.tls.specs.power
+power-step n m a e acc = refl
+
+pub power-zero : (m a e acc : ℕ) → power 0 m a e acc ≡ acc
+unfolding Rattle.tls.specs.power
+power-zero m a e acc = refl
+
+pub mul384-step : (n k : ℕ) (p q : Pt) → mul384 (suc n) k p q ≡ mul384 n (k / 2) (add384 p p) (cond (eqb (k % 2) 1) (add384 q p) q)
+unfolding Rattle.tls.specs.mul384
+mul384-step n k p q = refl
+
+pub mul384-zero : (k : ℕ) (p q : Pt) → mul384 0 k p q ≡ q
+unfolding Rattle.tls.specs.mul384
+mul384-zero k p q = refl
+
+pub p384-add_mod-returns {𝓁} : p384-add_mod-returns-goal {𝓁}
+p384-add_mod-returns k =
+    let r = k.requires in
+    let A = fv96 k.args.a in
+    let B = fv96 k.args.b in
+    let M = fv96 k.args.m in
+    let T : ℕ = 2 ^ 96 in
+    let su : fv96 (k.s0.result % T, k.s1.result % T, k.s2.result % T, k.s3.result) ≡ A + B = grind (k.s0.is, k.s1.is, k.s2.is, k.s3.is) in
+    elim k.if-d3.branch [
+      inl b ↦
+        let d : fv96 k.if-d3.value + M ≡ A + B = grind (b.value-is, b.if-d3.is, su, k.d0.is, k.d1.is, k.d2.is, k.d3.is, r) in
+        (grind (d, r, mod-once (A + B) M (grind (d)) (grind (r))), grind (b.value-is, d, r, b.if-d3.is), grind (d, r))
+    | inr b ↦
+        let v : fv96 k.if-d3.value ≡ A + B = grind (b.value-is, su) in
+        let l : A + B < M = grind (b.if-d3.is, su, k.d0.is, k.d1.is, k.d2.is, k.d3.is, r) in
+        (grind (v, mod-small (A + B) M l), grind (b.value-is, v, l, r), grind (v, l))
+    ]
+
+pub either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+-- Reducing first changes nothing.
+pub fold-mod : (R X h m : ℕ) → ((R % m) + (X % m) * h) % m ≡ (R + X * h) % m
+fold-mod R X h m =
+    let a1 = add-mod (R % m) ((X % m) * h) m in
+    let a2 = mod-mod R m in
+    let a3 = mul-mod (X % m) h m in
+    let a4 = mod-mod X m in
+    let a5 = mul-mod X h m in
+    let a6 = add-mod R (X * h) m in
+    grind (a1, a2, a3, a4, a5, a6)
+
+pub two-suc : (j : ℕ) → 2 ^ suc j ≡ 2 * 2 ^ j
+two-suc j = grind
+
+pub half-lt : (y p : ℕ) → y < 2 * p → y / 2 < p
+half-lt y p h = omega (h)
+
+pub odd-is : (y : ℕ) → eqb (y % 2) 1 ≡ true → y ≡ 2 * (y / 2) + 1
+odd-is y h = grind (h)
+
+pub even-is : (y : ℕ) → eqb (y % 2) 1 ≡ false → y ≡ 2 * (y / 2)
+even-is y h = grind (h)
+
+-- What is known to be equal mod m stays so in a step of Horner's rule.
+pub horner : (x y k z m : ℕ) → x % m ≡ y % m → (x * k + z) % m ≡ (y * k + z) % m
+horner x y k z m h =
+    let a1 = add-mod (x * k) z m in
+    let a2 = add-mod (y * k) z m in
+    let a3 = mul-mod x k m in
+    let a4 = mul-mod y k m in
+    grind only (a1, a2, a3, a4, h)
+
+pub drop-times : (x k m : ℕ) → (x + k * m) % m ≡ x % m
+drop-times x zero m = grind
+drop-times x (suc k) m =
+    let e : x + suc k * m ≡ (x + k * m) + m = grind in
+    let a = add-mod (x + k * m) m m in
+    let b = add-mod x (k * m) m in
+    let c = drop-times x k m in
+    rw e (grind (a, b, c, mod_self m, mod-mod (x + k * m) m))
+
+-- X = V + q m, seen mod m.
+pub less-times : (V q m X : ℕ) → V + q * m ≡ X → V % m ≡ X % m
+less-times V q m X h = sym (drop-times V q m) ∙ ap (λ n. n % m) h
+
+-- A step in which nothing is left above 2^384 after the first fold.
+pub p384-step-returns-then-u3 {𝓁} : p384-step-returns-then-u3-goal {𝓁}
+p384-step-returns-then-u3 k =
+    let r = k.requires in
+    let d = k.args.d in
+    let R = fv96 k.args.r in
+    let B = fv96 k.args.b in
+    let M = fv96 k.args.m in
+    let T : ℕ = 2 ^ 96 in
+    let X = R * 16777216 + d * B in
+    let h = k.h.result in
+    let ts : fv96 (k.t0.result % T, k.t1.result % T, k.t2.result % T, k.t3.result) ≡ X =
+      grind (k.t0.is, k.t1.is, k.t2.is, k.t3.is) in
+    let cs : k.c0.result + k.c1.result * T + M ≡ 2 ^ 384 = grind (k.c0.is, k.c1.is, r) in
+    let hs : h * (k.c0.result + k.c1.result * T + M) ≡ h * 2 ^ 384 = ap (λ n. h * n) cs in
+    let us : fv96 (k.u0.result % T, k.u1.result % T, k.u2.result % T, k.u3.result) + h * M ≡ X =
+      grind (ts, hs, k.h.is, k.u0.is, k.u1.is, k.u2.is, k.u3.is) in
+    (less-times (fv96 (k.u0.result % T, k.u1.result % T, k.u2.result % T, k.u3.result)) h M X us, grind (k.if-u3.is))
+
+-- The second fold cannot carry again: after a carry out of 2^384 little is left above the third limb.
+pub p384-step-returns {𝓁} : p384-step-returns-goal {𝓁}
+p384-step-returns k =
+    let r = k.requires in
+    let d = k.args.d in
+    let R = fv96 k.args.r in
+    let B = fv96 k.args.b in
+    let M = fv96 k.args.m in
+    let T : ℕ = 2 ^ 96 in
+    let X = R * 16777216 + d * B in
+    let h = k.h.result in
+    let ts : fv96 (k.t0.result % T, k.t1.result % T, k.t2.result % T, k.t3.result) ≡ X =
+      grind (k.t0.is, k.t1.is, k.t2.is, k.t3.is) in
+    let cs : k.c0.result + k.c1.result * T + M ≡ 2 ^ 384 = grind (k.c0.is, k.c1.is, r) in
+    let hs : h * (k.c0.result + k.c1.result * T + M) ≡ h * 2 ^ 384 = ap (λ n. h * n) cs in
+    let us : fv96 (k.u0.result % T, k.u1.result % T, k.u2.result % T, k.u3.result) + h * M ≡ X =
+      grind (ts, hs, k.h.is, k.u0.is, k.u1.is, k.u2.is, k.u3.is) in
+    let V = fv96 (k.v0.result % T, k.v1.result % T, k.u2.result % T + k.v1.result / T, k.u3.result - T) in
+    let e : V + suc h * M ≡ X = grind (us, cs, k.v0.is, k.v1.is, k.if-u3.is) in
+    (less-times V (suc h) M X e, grind (k.v0.is, k.v1.is, k.u2.is, k.u3.is, k.h.is, k.t3.is, cs, r, k.if-u3.is))
+
+-- Four digits of 24 bits make a limb.
+pub digits : (x : ℕ) → x < 2 ^ 96 →
+    ((x / 2 ^ 72 * 16777216 + x / 2 ^ 48 % 16777216) * 16777216 + x / 16777216 % 16777216) * 16777216 + x % 16777216 ≡ x
+digits x h = omega (h)
+
+pub p384-steps-returns {𝓁} : p384-steps-returns-goal {𝓁}
+p384-steps-returns k =
+    let R = fv96 k.args.r in
+    let B = fv96 k.args.b in
+    let M = fv96 k.args.m in
+    let x = k.args.x in
+    let D : ℕ = 16777216 in
+    let a = x / 2 ^ 72 in
+    let b = x / 2 ^ 48 % D in
+    let c = x / D % D in
+    let d = x % D in
+    let e1 = k.step-r1.ensures.value.0 in
+    let e2 = k.step-r2.ensures.value.0 ∙ horner (fv96 k.step-r1.result) (R * D + a * B) D (b * B) M e1 in
+    let e3 = k.step-r3.ensures.value.0 ∙ horner (fv96 k.step-r2.result) ((R * D + a * B) * D + b * B) D (c * B) M e2 in
+    let e4 = k.step.ensures.value.0 ∙ horner (fv96 k.step-r3.result) (((R * D + a * B) * D + b * B) * D + c * B) D (d * B) M e3 in
+    let f : ((((R * D + a * B) * D + b * B) * D + c * B) * D + d * B) ≡ R * 2 ^ 96 + (((a * D + b) * D + c) * D + d) * B = grind in
+    let g : (((a * D + b) * D + c) * D + d) ≡ x = digits x k.requires.1 in
+    (e4 ∙ ap (λ n. n % M) (f ∙ ap (λ n. R * 2 ^ 96 + n * B) g), k.step.ensures.value.1)
+
+pub p384-mul_mod-returns {𝓁} : p384-mul_mod-returns-goal {𝓁}
+p384-mul_mod-returns k =
+    let A = k.args.a in
+    let B = fv96 k.args.b in
+    let M = fv96 k.args.m in
+    let T : ℕ = 2 ^ 96 in
+    let V = fv96 k.steps-r0.result in
+    let e3 = k.steps-r3.ensures.value.0 in
+    let e2 = k.steps-r2.ensures.value.0 ∙ horner (fv96 k.steps-r3.result) (0 * T + A.3 * B) T (A.2 * B) M e3 in
+    let e1 = k.steps-r1.ensures.value.0 ∙ horner (fv96 k.steps-r2.result) ((0 * T + A.3 * B) * T + A.2 * B) T (A.1 * B) M e2 in
+    let e0 = k.steps-r0.ensures.value.0 ∙ horner (fv96 k.steps-r1.result) (((0 * T + A.3 * B) * T + A.2 * B) * T + A.1 * B) T (A.0 * B) M e1 in
+    let f : ((((0 * T + A.3 * B) * T + A.2 * B) * T + A.1 * B) * T + A.0 * B) ≡ fv96 A * B = grind in
+    let v : V % M ≡ (fv96 A * B) % M = e0 ∙ ap (λ n. n % M) f in
+    let ok = k.steps-r0.ensures.value.1 in
+    let top : V < 2 ^ 384 = grind (ok) in
+    elim k.if-below.branch [
+      inl b ↦
+        let l : V < M = grind (b.if-below.is, k.below.ensures.value) in
+        (grind only (b.value-is, sym (mod-small V M l), v), grind (b.value-is, ok), grind (b.value-is, l))
+    | inr b ↦
+        let l : M ≤ V = grind (b.if-below.is, k.below.ensures.value) in
+        let two : V < 2 * M = grind (top, k.requires) in
+        let w = b.less.ensures.value in
+        let once : V % M ≡ V - M = mod-once V M l two in
+        (grind only (b.value-is, w.0, once, v), grind (b.value-is, w.1), grind (b.value-is, w.0, l, two))
+    ]
+
+pub p384-power-loop-i-preserved {𝓁} : p384-power-loop-i-preserved-goal {𝓁}
+p384-power-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let M = fv96 k.args.m in
+    let R = fv96 k.loop-i.r in
+    let X = fv96 k.loop-i.x in
+    let Y = fv96 k.loop-i.y in
+    let hv = k.halve-h.ensures.value in
+    let xx = k.mul_mod-x.ensures.value in
+    let j : k.loop-i.i ≡ suc k.i.result = grind (k.loop-i-test, k.i.is) in
+    let st = sym (power-step k.i.result M X Y R) ∙ ap (λ n. power n M X Y R) (sym j) ∙ inv.0 in
+    elim k.if-odd.branch [
+      inl b ↦
+        let rr = b.mul_mod-r.ensures.value in
+        let e : fv96 k.if-odd.r ≡ cond (eqb (Y % 2) 1) ((R * X) % M) R = grind (b.r-is, rr.0, hv.1, b.if-odd.is) in
+        (rw (e, xx.0, hv.0) st, grind (b.r-is, rr.1), xx.1, hv.2, grind (b.r-is, rr.2), xx.2)
+    | inr b ↦
+        let e : fv96 k.if-odd.r ≡ cond (eqb (Y % 2) 1) ((R * X) % M) R = grind (b.r-is, hv.1, b.if-odd.is) in
+        (rw (e, xx.0, hv.0) st, grind (b.r-is, inv.1), xx.1, hv.2, grind (b.r-is, inv.4), xx.2)
+    ]
+
+pub p384-power-returns {𝓁} : p384-power-returns-goal {𝓁}
+p384-power-returns k =
+    let inv = k.loop-i.invariant in
+    let z : k.loop-i.i ≡ 0 = grind (k.loop-i-test) in
+    let M = fv96 k.args.m in
+    let R = fv96 k.loop-i.r in
+    let X = fv96 k.loop-i.x in
+    let Y = fv96 k.loop-i.y in
+    (sym (power-zero M X Y R) ∙ ap (λ n. power n M X Y R) (sym z) ∙ inv.0, inv.1, inv.4)
+
+pub p384-mul384-loop-i-preserved {𝓁} : p384-mul384-loop-i-preserved-goal {𝓁}
+p384-mul384-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let Q : Pt = (fv96 k.loop-i.q.0, fv96 k.loop-i.q.1, fv96 k.loop-i.q.2) in
+    let X : Pt = (fv96 k.loop-i.x.0, fv96 k.loop-i.x.1, fv96 k.loop-i.x.2) in
+    let Y = fv96 k.loop-i.y in
+    let hv = k.halve-h.ensures.value in
+    let xx = k.add384-x.ensures.value in
+    let j : k.loop-i.i ≡ suc k.i.result = grind (k.loop-i-test, k.i.is) in
+    let st = sym (mul384-step k.i.result Y X Q) ∙ ap (λ n. mul384 n Y X Q) (sym j) ∙ inv.0 in
+    elim k.if-odd.branch [
+      inl b ↦
+        let rr = b.add384-q.ensures.value in
+        let e : (fv96 k.if-odd.q.0, fv96 k.if-odd.q.1, fv96 k.if-odd.q.2) ≡ cond (eqb (Y % 2) 1) (add384 Q X) Q =
+          rw (b.q-is, sym hv.1, b.if-odd.is) rr.0 in
+        (rw (e, xx.0, hv.0) st, hv.2, xx.1, xx.2, xx.3, xx.4, xx.5, xx.6,
+         rw b.q-is rr.1, rw b.q-is rr.2, rw b.q-is rr.3, rw b.q-is rr.4, rw b.q-is rr.5, rw b.q-is rr.6)
+    | inr b ↦
+        let e : (fv96 k.if-odd.q.0, fv96 k.if-odd.q.1, fv96 k.if-odd.q.2) ≡ cond (eqb (Y % 2) 1) (add384 Q X) Q =
+          rw (b.q-is, sym hv.1, b.if-odd.is) refl in
+        (rw (e, xx.0, hv.0) st, hv.2, xx.1, xx.2, xx.3, xx.4, xx.5, xx.6,
+         rw b.q-is inv.8, rw b.q-is inv.9, rw b.q-is inv.10, rw b.q-is inv.11, rw b.q-is inv.12, rw b.q-is inv.13)
+    ]
+
+pub p384-mul384-returns {𝓁} : p384-mul384-returns-goal {𝓁}
+p384-mul384-returns k =
+    let inv = k.loop-i.invariant in
+    let z : k.loop-i.i ≡ 0 = grind (k.loop-i-test) in
+    let Q : Pt = (fv96 k.loop-i.q.0, fv96 k.loop-i.q.1, fv96 k.loop-i.q.2) in
+    let X : Pt = (fv96 k.loop-i.x.0, fv96 k.loop-i.x.1, fv96 k.loop-i.x.2) in
+    let Y = fv96 k.loop-i.y in
+    (sym (mul384-zero Y X Q) ∙ ap (λ n. mul384 n Y X Q) (sym z) ∙ inv.0, inv.8, inv.9, inv.10, inv.11, inv.12, inv.13)
+
+
+pub pow-mod : (x q m : ℕ) → ((x % m) ^ q) % m ≡ (x ^ q) % m
+pow-mod x zero m = grind
+pow-mod x (suc q) m =
+    let a1 = mul-mod ((x % m) ^ q) (x % m) m in
+    let a2 = mod-mod x m in
+    let a3 = mul-mod (x ^ q) x m in
+    grind (pow-mod x q m, a1, a2, a3)
+
+pub pow-square : (a q : ℕ) → (a * a) ^ q ≡ a ^ (2 * q)
+pow-square a zero = grind
+pow-square a (suc q) =
+    let e : 2 * suc q ≡ suc (suc (2 * q)) = grind in
+    rw e (grind (pow-square a q))
+
+-- acc a^e from the square: (acc t) ((a a) % m)^q is acc t a^(2 q) mod m.
+pub pow-fold : (a c q m : ℕ) → (c * ((a * a) % m) ^ q) % m ≡ (c * a ^ (2 * q)) % m
+pow-fold a c q m =
+    let b1 = mul-mod c (((a * a) % m) ^ q) m in
+    let b2 = pow-mod (a * a) q m in
+    let b3 = mul-mod c (a ^ (2 * q)) m in
+    grind only (b1, b2, b3, pow-square a q)
+
+-- What power computes, for every exponent below 2^n; so inv384 m a is a^(m - 2) mod m.
+pub power-is : (n m a e acc : ℕ) → e < 2 ^ n → power n m a e acc % m ≡ (acc * a ^ e) % m
+power-is zero m a e acc h =
+    let z : e ≡ 0 = grind (h) in
+    rw z (grind (power-zero m a 0 acc))
+power-is (suc n) m a e acc h =
+    let q = e / 2 in
+    let hq = half-lt e (2 ^ n) (grind (h, two-suc n)) in
+    let t : (eqb (e % 2) 1 ≡ true) ⊎ (eqb (e % 2) 1 ≡ false) = either (eqb (e % 2) 1) in
+    elim t [
+      inl o ↦
+        let y1 : e ≡ suc (2 * q) = grind (odd-is e o) in
+        let i1 = power-is n m ((a * a) % m) q ((acc * a) % m) hq in
+        let i2 = pow-fold a ((acc * a) % m) q m in
+        let c1 = mul-mod ((acc * a) % m) (a ^ (2 * q)) m in
+        let c2 = mod-mod (acc * a) m in
+        let c3 = mul-mod (acc * a) (a ^ (2 * q)) m in
+        let r : acc * a ^ suc (2 * q) ≡ (acc * a) * a ^ (2 * q) = grind in
+        let st : power (suc n) m a e acc ≡ power n m ((a * a) % m) q ((acc * a) % m) =
+          power-step n m a e acc ∙ ap (λ b. power n m ((a * a) % m) q (cond b ((acc * a) % m) acc)) o in
+        grind only (st, i1, i2, c1, c2, c3, r, ap (λ x. acc * a ^ x) y1)
+    | inr o ↦
+        let y1 = even-is e o in
+        let i1 = power-is n m ((a * a) % m) q acc hq in
+        let i2 = pow-fold a acc q m in
+        let st : power (suc n) m a e acc ≡ power n m ((a * a) % m) q acc =
+          power-step n m a e acc ∙ ap (λ b. power n m ((a * a) % m) q (cond b ((acc * a) % m) acc)) o in
+        grind only (st, i1, i2, ap (λ x. acc * a ^ x) y1)
+    ]

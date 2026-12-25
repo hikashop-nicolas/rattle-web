@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. Phase 1 is open.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. Phase 1 is built: SHA-384, and the check of a P-384 signature.
 
 ## How it would work
 
