@@ -1,7 +1,7 @@
 // A line of the log of requests (LOG-PLAN.md phase 1). Pure: nothing is written here.
 // Guarantees: each function is its spec in specs/Logline.antt (L below); proofs/Logline.antt says what a line can and cannot hold.
 use crate::{put, find_byte, before_query, first_named, named_host, log_time};
-use crate::site::{decs};
+use crate::site::{put_dec};
 use crate::addr::{addr_text};
 
 ghost { use Rattle.http.specs.Logline as L };
@@ -24,11 +24,27 @@ fn hexu(d: u8) -> u8
     if d < 10 { 48 + d } else { 55 + d }
 }
 
-// s as at most n bytes, and "..." if it does not fit.
+#[total]
+fn all_plain(s: &[u8]) -> bool
+    ensures { result ≡ L.all_plain s.now }
+{
+    let mut rest = s;
+    while let Some((&c, tail)) = rest.split_first() {
+        if !plain(c) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// s as at most n bytes, and "..." if it does not fit. Ordinary text goes over in one piece.
 #[total]
 fn esc(out: &mut Vec<u8>, n: usize, s: &[u8])
     ensures { out.new ≡ out.old ++ L.esc n s.now }
 {
+    if s.len() <= n && all_plain(s) {
+        put(out, s);
+        return;
+    }
     let mut left = n;
     let mut rest = s;
     while let Some((&c, tail)) = rest.split_first() {
@@ -87,9 +103,9 @@ fn no_query(s: &[u8]) -> Vec<u8>
 pub fn said(q: bool, req: &[u8], from: &[u8], agent: &[u8], site: &[u8]) -> Said
     ensures { result ≡ L.said q req.now from.now agent.now site.now }
 {
-    let mut a: Vec<u8> = Vec::new();
+    let mut a: Vec<u8> = Vec::with_capacity(64);
     if q { field(&mut a, 2496, req); } else { field(&mut a, 2496, no_query(req).as_slice()); }
-    let mut b: Vec<u8> = Vec::new();
+    let mut b: Vec<u8> = Vec::with_capacity(256);
     field(&mut b, 640, if q { from } else { before_query(from) });
     put(&mut b, b"\" \"");
     field(&mut b, 512, agent);
@@ -119,7 +135,7 @@ pub fn said_of(q: bool, rl: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> Said
 fn secs(out: &mut Vec<u8>, ms: u64)
     ensures { out.new ≡ out.old ++ L.secs ms }
 {
-    put(out, decs(ms / 1000).as_slice());
+    put_dec(out, ms / 1000);
     out.push(46);
     out.push(48 + (ms / 100 % 10) as u8);
     out.push(48 + (ms / 10 % 10) as u8);
@@ -141,9 +157,9 @@ fn middle(out: &mut Vec<u8>, st: u64, n: u64)
     ensures { out.new ≡ out.old ++ L.middle st n }
 {
     out.push(32);
-    put(out, decs(st).as_slice());
+    put_dec(out, st);
     out.push(32);
-    put(out, decs(n).as_slice());
+    put_dec(out, n);
     out.push(32);
 }
 
@@ -162,7 +178,7 @@ fn tail_of(out: &mut Vec<u8>, ms: u64, cut: bool)
 pub fn line(a: &[u8], t: u64, w: &Said, st: u16, n: u64, ms: u64, cut: bool) -> Vec<u8>
     ensures { result ≡ L.line a.now t w.now st n ms cut }
 {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(256);
     front(&mut out, a, t);
     out.push(34);
     put(&mut out, w.0.as_slice());

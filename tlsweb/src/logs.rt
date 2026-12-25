@@ -138,13 +138,14 @@ fn cut_lines(xs: &[u8], n: usize) -> u64
     lost
 }
 
-// Writes what waits, until there is no room. The result: lines lost to an error, such as a full disk.
+// Writes what waits, until there is no room: all of it if now says so, else once a piece is full (a write costs as much as a line).
+// The result: lines lost to an error, such as a full disk.
 #[never_panics]
-fn pour(f: u32, q: &mut Vec<Vec<u8>>) -> u64
+fn pour(f: u32, q: &mut Vec<Vec<u8>>, now: bool) -> u64
     always io { specs.Own (specs.Pours f io.old) io.log }
     ensures io { specs.Pours f io.old io.new }
 {
-    if q.len() == 0 { return 0; }
+    if q.len() == 0 || (!now && q.len() == 1) { return 0; }
     let all = core::mem::replace(q, Vec::new());
     let mut lost: u64 = 0;
     let mut full = false;
@@ -164,11 +165,11 @@ fn pour(f: u32, q: &mut Vec<Vec<u8>>) -> u64
 
 // One log: what waits is written; again (HUP): its path is opened again, and the old file closed. If that fails, the old one stays.
 #[never_panics]
-fn one(o: &mut Out, again: bool) -> u64
+fn one(o: &mut Out, again: bool, now: bool) -> u64
     always io { specs.Own (specs.OnePart (o.old.0, o.old.1) io.old) io.log }
     ensures io { specs.One (o.old.0, o.old.1) io.old io.new (o.new.0, o.new.1) }
 {
-    let lost = pour(o.1, &mut o.2);
+    let lost = pour(o.1, &mut o.2, now);
     // The standard output has no path.
     if !again || !path_ok(o.0.as_slice()) { return lost; }
     match open(o.0.as_slice()) {
@@ -188,16 +189,16 @@ fn one(o: &mut Out, again: bool) -> u64
     lost
 }
 
-// Every log, once in each round. The result: lines lost.
+// Every log, once in each round; now: with the lines that could wait for more. The result: lines lost.
 #[never_panics]
-pub fn tend(os: &mut Vec<Out>, again: bool) -> u64
+pub fn tend(os: &mut Vec<Out>, again: bool, now: bool) -> u64
     always io { specs.Own (specs.Tending (specs.map (λ o. (o.0, o.1)) os.old) io.old) io.log }
     ensures io { specs.Tended (specs.map (λ o. (o.0, o.1)) os.old) io.old (specs.map (λ o. (o.0, o.1)) os.new) io.new }
 {
     let mut lost: u64 = 0;
     let mut i: usize = 0;
     while i < os.len() {
-        lost = more(lost, one(&mut os[i], again));
+        lost = more(lost, one(&mut os[i], again, now));
         i += 1;
     }
     lost

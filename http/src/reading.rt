@@ -358,6 +358,15 @@ fn lstep(code: usize, line: &mut Vec<u8>, c: u8) -> usize
     code
 }
 
+// Whether xs, whose last byte is c, ends in CRLFCRLF: no more than c is read unless it is a line feed.
+#[total]
+fn ended(xs: &[u8], c: u8) -> bool
+    requires { c ≡ specs.lastb xs.now }
+    ensures { result ≡ specs.complete xs.now }
+{
+    c == 10 && xs.ends_with(b"\r\n\r\n")
+}
+
 /// One byte more: buf is everything read so far, the new byte last. Whether to stop.
 #[total]
 pub fn advance(st: &mut RState, buf: &[u8]) -> bool
@@ -366,7 +375,7 @@ pub fn advance(st: &mut RState, buf: &[u8]) -> bool
     if st.0 == 0 {
         let last = match buf.split_last() { None => 0, Some((&b, _)) => b };
         let text = st.1 == 1 || !(last == 13 || last == 10);
-        if text && buf.ends_with(b"\r\n\r\n") { *st = enter(buf); }
+        if text && ended(buf, last) { *st = enter(buf); }
         else {
             st.1 = if text { 1 } else { 0 };
             let code = lstep(st.2, &mut st.3.1, last);
@@ -405,14 +414,18 @@ pub fn split_head(xs: &[u8]) -> Option<(Vec<u8>, &[u8])>
           | Some p ↦ specs.split_head xs.now ≡ Some (p.0, p.1.now) ]
     }
 {
-    let mut seen: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
     let mut text = false;
     let mut rest = xs;
     while let Some((&c, tail)) = rest.split_first() {
         rest = tail;
-        seen.push(c);
+        i += 1;
         if c != 13 && c != 10 { text = true; }
-        if text && seen.as_slice().ends_with(b"\r\n\r\n") { return Some((seen, rest)); }
+        if c == 10 && text && ended(xs.split_at(i).0, c) {
+            let mut seen: Vec<u8> = Vec::with_capacity(i);
+            seen.extend_from_copies(xs.split_at(i).0);
+            return Some((seen, rest));
+        }
     }
     None
 }
