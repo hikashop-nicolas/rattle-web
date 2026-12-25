@@ -48,6 +48,10 @@ def many(line, host=HOST):
 def cpu():
     """The server's CPU time so far, in ms, once it has gone back to waiting."""
     time.sleep(.002)
+    # Once it sleeps: Linux adds up the time of a turn at its end.
+    for _ in range(1000):
+        if open("/proc/%d/stat" % srv.pid).read().rsplit(")", 1)[1].split()[0] == "S": break
+        time.sleep(.001)
     with open("/proc/%d/schedstat" % srv.pid) as f:
         return int(f.read().split()[0]) / 1e6
 
