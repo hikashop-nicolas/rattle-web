@@ -107,7 +107,7 @@ docker kill -s USR1 NAME
 ```
 
 ```
-tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over the limit per address 12, no place 0, idle ones ended to make room 0, timed out 310, requests 412877, PHP failed 3
+tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over the limit per address 12, no place 0, idle ones ended to make room 0, timed out 310, requests 412877, PHP failed 3, log lines lost 0
 ```
 
 | Number | What it is | When it is high |
@@ -122,9 +122,22 @@ tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over
 | `timed out` | connections closed in the middle of something because the client was too slow | Scanners do this all day. A jump with real visitors is a network problem |
 | `requests` | requests that got a reply, whatever its status: files, PHP pages, redirects, refusals | Its growth between two lines is your traffic |
 | `PHP failed` | requests for which PHP could not be reached, died, took too long, or had no free place in time: the visitor got a 502, 503 or 504, or half a page. An error page that PHP itself writes is not one | Any growth: read the log of PHP-FPM, which has the reason |
+| `log lines lost` | lines that did not get into a [log](#log), because its reader was too slow or the disk was full | Look at the disk, or at what reads the log |
 
-The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. Something has to read stderr, as Docker and systemd do: if nobody
-empties a full pipe, the server waits there. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.
+The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. If nobody reads stderr and its pipe is full, a line is lost
+and the server goes on: before each line it asks Linux whether there is room. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.
+
+<a id="log"></a>**A log of requests** is being built ([LOG-PLAN.md](../plans/LOG-PLAN.md)). The lines for it are read already and the files are opened, but **no request is written yet**.
+
+| Name | Value | Default |
+|---|---|---|
+| `log` | a file as an absolute path of safe segments, `stdout`, or `off`. At most once before the first `host` line, for all sites, and at most once in each `host` site, for that one | `off` |
+| `log_query` | `on`, or `off` to leave out the part of an address after `?`. In the same places | `on` |
+
+Several sites, and several copies of tlsweb, may share a file. The server makes a missing one with mode 0640, never the folder, and always writes at the end. On HUP it opens every path again,
+so that `logrotate` can rename the files; if one cannot be opened, the old one stays in use and a line on stderr says so. The files lie outside every folder that a site serves, so that no visitor
+can download them; a symbolic link that leads into one is not noticed. Refusals, with exit code 27: `log: off, stdout, or the file as an absolute path of plain names`, `log: the file is in a folder that a
+site serves`, `log: the file cannot be opened`, `log_query: on or off`, and for both `given twice in a site`.
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
