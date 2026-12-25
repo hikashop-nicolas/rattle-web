@@ -114,6 +114,16 @@ fn digits(s: &[u8]) -> Option<u64>
     Some(v)
 }
 
+// Whether MMDDhhmmss, the last ten digits of v, can be a date and a time of the day. Not checked: how many days that month has.
+#[total]
+fn calendar(v: u64) -> bool
+    ensures { result ≡ specs.calendar v }
+{
+    let month = v / 100_000_000 % 100;
+    let day = v / 1_000_000 % 100;
+    1 <= month && month <= 12 && 1 <= day && day <= 31 && v / 10_000 % 100 < 24 && v / 100 % 100 < 60 && v % 100 < 60
+}
+
 // A time of a certificate (RFC 5280 4.1.2.5) as the number YYYYMMDDhhmmss, and what follows it.
 #[total]
 fn moment(l: &[u8]) -> Option<(u64, &[u8])>
@@ -130,6 +140,9 @@ fn moment(l: &[u8]) -> Option<(u64, &[u8])>
         return None;
     }
     let Some(v) = digits(s.split_at(n).0) else { return None; };
+    if !calendar(v) {
+        return None;
+    }
     if long {
         return Some((v, r));
     }
@@ -257,16 +270,18 @@ fn usable(x: &[u8], b: u8) -> bool
 {
     let ku = value_of(x, 15);
     let eku = value_of(x, 37);
-    (ku.len() == 0 || match whole(3, ku) { Some(u) => pub_at(u, 1) / b % 2 == 1, None => false })
+    (ku.len() == 0 || match whole(3, ku) { Some(u) => pub_at(u, 0) < 8 && pub_at(u, 1) / b % 2 == 1, None => false })
         && (eku.len() == 0 || lists(eku, 6, &SERVER))
 }
 
 // Whether a certificate with extensions x is for a server called name (RFC 9525): one of its DNS names, byte for byte, no wildcard.
+// Its basicConstraints, if given, only has to be a sequence: a server's certificate signs nothing here.
 #[total]
 pub fn for_name(x: &[u8], name: &[u8]) -> bool
     ensures { result ≡ specs.for_name x.now name.now }
 {
-    exts_ok(x) && usable(x, 128) && lists(value_of(x, 17), 130, name)
+    let bc = value_of(x, 19);
+    exts_ok(x) && usable(x, 128) && (bc.len() == 0 || whole(48, bc).is_some()) && lists(value_of(x, 17), 130, name)
 }
 
 // Whether a certificate with extensions x may sign others, with below more authorities between it and the server's (4.2.1.9).

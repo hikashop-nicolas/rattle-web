@@ -50,15 +50,20 @@ unfoldable pub digits : List ℕ → ℕ → Option ℕ
 digits [] v = Some v
 digits (c ∷ s) v = cond (leb 48 c && leb c 57) (digits s (v * 10 + (c - 48))) None
 
+-- The last ten digits MMDDhhmmss can be a date and a time of the day. How many days that month has is left out.
+abbrev pub calendar : ℕ → Bool
+calendar v = leb 1 (v / 100000000 % 100) && leb (v / 100000000 % 100) 12 && leb 1 (v / 1000000 % 100) && leb (v / 1000000 % 100) 31
+    && ltb (v / 10000 % 100) 24 && ltb (v / 100 % 100) 60 && ltb (v % 100) 60
+
 -- UTCTime YYMMDDhhmmssZ (23) and GeneralizedTime YYYYMMDDhhmmssZ (24), RFC 5280 4.1.2.5, as the number YYYYMMDDhhmmss.
 abbrev pub century : ℕ → ℕ
 century v = v + cond (ltb v 500000000000) 20000000000000 19000000000000
 
 abbrev pub utc_time : List ℕ × List ℕ → Option (ℕ × List ℕ)
-utc_time p = cond (eqb (length p.0) 13 && eqb (get_or p.0 12 0) 90) (then (digits (take 12 p.0) 0) (λ v. Some (century v, p.1))) None
+utc_time p = cond (eqb (length p.0) 13 && eqb (get_or p.0 12 0) 90) (then (digits (take 12 p.0) 0) (λ v. cond (calendar v) (Some (century v, p.1)) None)) None
 
 abbrev pub long_time : List ℕ × List ℕ → Option (ℕ × List ℕ)
-long_time p = cond (eqb (length p.0) 15 && eqb (get_or p.0 14 0) 90) (then (digits (take 14 p.0) 0) (λ v. Some (v, p.1))) None
+long_time p = cond (eqb (length p.0) 15 && eqb (get_or p.0 14 0) 90) (then (digits (take 14 p.0) 0) (λ v. cond (calendar v) (Some (v, p.1)) None)) None
 
 abbrev pub moment : List ℕ → Option (ℕ × List ℕ)
 moment l = cond (eqb (get_or l 0 0) 24) (then (item 24 l) long_time) (then (item 23 l) utc_time)
@@ -112,12 +117,15 @@ ext_at x k = value_of (length x) x k
 
 -- keyUsage (4.2.1.3) has the use b, 128 to sign and 4 to sign certificates; extKeyUsage has servers; where they are given.
 abbrev pub usable : List ℕ → ℕ → Bool
-usable x b = (eqb (length (ext_at x 15)) 0 || elim (whole 3 (ext_at x 15)) [ None ↦ false | Some u ↦ eqb (get_or u 1 0 / b % 2) 1 ])
+usable x b = (eqb (length (ext_at x 15)) 0 || elim (whole 3 (ext_at x 15)) [ None ↦ false | Some u ↦ ltb (get_or u 0 0) 8 && eqb (get_or u 1 0 / b % 2) 1 ])
     && (eqb (length (ext_at x 37)) 0 || lists (ext_at x 37) 6 SERVER)
 
--- subjectAltName (4.2.1.6) has the dNSName (130) name.
+abbrev pub sequence : List ℕ → Bool
+sequence v = elim (whole 48 v) [ None ↦ false | Some b ↦ true ]
+
+-- subjectAltName (4.2.1.6) has the dNSName (130) name; basicConstraints, if given, is a sequence.
 abbrev pub for_name : List ℕ → List ℕ → Bool
-for_name x name = exts_ok (length x) x && usable x 128 && lists (ext_at x 17) 130 name
+for_name x name = exts_ok (length x) x && usable x 128 && (eqb (length (ext_at x 19)) 0 || sequence (ext_at x 19)) && lists (ext_at x 17) 130 name
 
 -- basicConstraints (4.2.1.9): an authority, with room for the authorities below it.
 abbrev pub room : List ℕ → ℕ → Bool

@@ -1,9 +1,10 @@
 //! tlsprobe: a question a line on standard input, one line of answer (tests/p384_openssl.py). Words are in hexadecimal.
 //! sha384 MESSAGE: its hash. ecdsa384 KEY HASH SIGNATURE: 1 when the signature is good, else 0.
+//! chain NAME NOW ROOT KEY CERT...: the key of the server's certificate, or none (tests/chain_openssl.py). NOW is a number, YYYYMMDDhhmmss.
 #![targets("x86_64-linux")]
 
 use std::io::{self, Read, Write};
-use tls::{ecdsa384, sha384};
+use tls::{ecdsa384, server_key, sha384};
 
 fn digit(c: u8) -> u8 {
     if c >= b'a' { c.wrapping_sub(87) } else { c.wrapping_sub(48) }
@@ -28,6 +29,31 @@ fn part(w: &[Vec<u8>], i: usize) -> &[u8] {
     match w.get(i) { Some(v) => v.as_slice(), None => b"" }
 }
 
+fn put(out: &mut Vec<u8>, l: &[u8]) {
+    for &b in l {
+        for d in [b / 16, b % 16] { out.push(if d < 10 { d.wrapping_add(48) } else { d.wrapping_add(87) }); }
+    }
+}
+
+fn copy(l: &[u8]) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::new();
+    for &b in l { o.push(b); }
+    o
+}
+
+fn chain(w: &[Vec<u8>], out: &mut Vec<u8>) {
+    let mut now: u64 = 0;
+    for &b in part(w, 2) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
+    let roots = [(copy(part(w, 3)), copy(part(w, 4)))];
+    let mut certs: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 5;
+    while i < w.len() { certs.push(copy(part(w, i))); i = i.wrapping_add(1); }
+    match server_key(certs.as_slice(), part(w, 1), now, &roots) {
+        Some(k) => put(out, k.as_slice()),
+        None => out.extend_from_slice(b"none"),
+    }
+}
+
 #[unconfined]
 fn main() {
     let mut all: Vec<u8> = Vec::new();
@@ -42,9 +68,9 @@ fn main() {
         if part(w, 0) == b"sha384" {
             let m = part(w, 1);
             if m.len() >= 1 << 60 { return; }
-            for b in sha384(m) {
-                for d in [b / 16, b % 16] { out.push(if d < 10 { d.wrapping_add(48) } else { d.wrapping_add(87) }); }
-            }
+            put(&mut out, sha384(m).as_slice());
+        } else if part(w, 0) == b"chain" {
+            chain(w, &mut out);
         } else {
             out.push(if ecdsa384(part(w, 1), part(w, 2), part(w, 3)) { b'1' } else { b'0' });
         }

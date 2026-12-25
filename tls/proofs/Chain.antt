@@ -6,7 +6,9 @@ from RattleGenerated.Prelude use true, false, Some, None, List, ℕ, [], ◌∷�
 from Prim.Native.Nat use suc
 from RattleGenerated.Prelude use length, ◌<◌
 from Rattle.tls.crate.needs use chain-rooted-returns-then-signed_by-goal, chain-rooted-loop-rest-preserved-goal, chain-rooted-returns-goal, chain-leads-returns-then-rooted-goal, chain-leads-returns-else-link-goal, chain-leads-loop-rest-preserved-goal, chain-leads-returns-goal
-from Rattle.tls.specs use rooted, leads, link, signed_by, same, Root
+from RattleGenerated.Prelude use Bool, Option, inl, inr, ◌⊎◌
+from Rattle.tls.crate.proofs.Pairs use same-sound
+from Rattle.tls.specs use rooted, leads, link, signed_by, same, Root, signed, fields, in_time, may_sign, for_name, current, server_key, ecdsa384, sha384
 
 pub ro-step : (c i : List ℕ) (r : Root) (rs : List Root) → rooted c i (r ∷ rs) ≡ cond (same r.0 i && signed_by r.1 c) true (rooted c i rs)
 unfolding Rattle.tls.specs.rooted
@@ -65,3 +67,107 @@ pub chain-leads-returns {𝓁} : chain-leads-returns-goal {𝓁}
 chain-leads-returns k =
     let z : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None) in
     grind (k.loop-rest.invariant.0, z, le-nil k.loop-rest.cur.now k.loop-rest.by.now k.args.now k.args.roots.now k.loop-rest.below, k.rooted-2.ensures.value)
+
+-- ---- What an accepted chain means ----
+
+-- The key q signed c: the bytes that c gives as signed, hashed with SHA-384, under FIPS 186-5's equation.
+abbrev pub Vouches : List ℕ → List ℕ → Type 0
+Vouches q c = (t : List ℕ) × (g : List ℕ) × (signed c ≡ Some (t, g)) × (ecdsa384 q (sha384 t) g ≡ true)
+
+-- c is a certificate that is valid at the time now, with issuer i, subject s, key k and extensions x, read from the signed bytes.
+abbrev pub Says : List ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Says c now i s k x = (t : List ℕ) × (g : List ℕ) × (d : List ℕ) × (signed c ≡ Some (t, g)) × (fields t ≡ Some (i, d, s, k, x)) × (in_time d now ≡ true)
+
+-- r is one of the roots.
+abbrev pub Among : Root → List Root → Type 0
+Among r [] = ⊥
+Among r (a ∷ rs) = (r ≡ a) ⊎ Among r rs
+
+abbrev pub Anchored : List ℕ → List ℕ → List Root → Type 0
+Anchored c i roots = (r : Root) × Among r roots × (r.0 ≡ i) × Vouches r.1 c
+
+-- From c, whose issuer is i, up to a root: a root signed it, or the next certificate names i, may sign, signed it, and leads up itself.
+abbrev pub Path : List ℕ → List ℕ → List (List ℕ) → ℕ → List Root → ℕ → Type 0
+Path c i [] now roots below = Anchored c i roots
+Path c i (n ∷ above) now roots below = Anchored c i roots
+    ⊎ ((j : List ℕ) × (k : List ℕ) × (x : List ℕ) × Says n now j i k x × (may_sign x below ≡ true) × Vouches k c × Path n j above now roots (below + 1))
+
+vouches : (q c : List ℕ) → signed_by q c ≡ true → Vouches q c
+vouches q c h = go (signed c) refl h
+  where
+    go : (o : Option (List ℕ × List ℕ)) → signed c ≡ o → signed_by q c ≡ true → Vouches q c
+    go None e h = absurd (grind only (h, e))
+    go (Some p) e h = (p.0, p.1, e, grind only (h, e))
+
+says : (c : List ℕ) (now : ℕ) (f : List ℕ × List ℕ × List ℕ × List ℕ) → current c now ≡ Some f → Says c now f.0 f.1 f.2 f.3
+says c now f h = go (signed c) refl
+  where
+    go : (o : Option (List ℕ × List ℕ)) → signed c ≡ o → Says c now f.0 f.1 f.2 f.3
+    go None e = absurd (grind only (h, e))
+    go (Some p) e = go2 (fields p.0) refl
+      where
+        go2 : (o : Option (List ℕ × List ℕ × List ℕ × List ℕ × List ℕ)) → fields p.0 ≡ o → Says c now f.0 f.1 f.2 f.3
+        go2 None e2 = absurd (grind only (h, e, e2))
+        go2 (Some y) e2 = go3 (in_time y.1 now) refl
+          where
+            go3 : (b : Bool) → in_time y.1 now ≡ b → Says c now f.0 f.1 f.2 f.3
+            go3 false e3 = absurd (grind only (h, e, e2, e3))
+            go3 true e3 =
+                let E : f ≡ (y.0, y.2, y.3, y.4) = grind only (h, e, e2, e3) in
+                (p.0, p.1, y.1, e, grind only (e2, E), e3)
+
+anchored : (c i : List ℕ) (roots : List Root) → rooted c i roots ≡ true → Anchored c i roots
+anchored c i [] h = absurd (grind only (h, ro-nil c i))
+anchored c i (r ∷ rs) h = go (same r.0 i && signed_by r.1 c) refl (λ m. anchored c i rs m)
+  where
+    go : (b : Bool) → (same r.0 i && signed_by r.1 c) ≡ b → (rooted c i rs ≡ true → Anchored c i rs) → Anchored c i (r ∷ rs)
+    go true e next =
+        let A : same r.0 i ≡ true = grind only (e) in
+        let B : signed_by r.1 c ≡ true = grind only (e) in
+        (r, inl refl, same-sound r.0 i A, vouches r.1 c B)
+    go false e next =
+        let a = next (grind only (h, e, ro-step c i r rs)) in
+        (a.0, inr a.1, a.2, a.3)
+
+leads-sound : (c i : List ℕ) (above : List (List ℕ)) (now : ℕ) (roots : List Root) (below : ℕ) → leads c i above now roots below ≡ true
+    → Path c i above now roots below
+leads-sound c i [] now roots below h = anchored c i roots (grind only (h, le-nil c i now roots below))
+leads-sound c i (n ∷ above) now roots below h = go (rooted c i roots) refl (λ j m. leads-sound n j above now roots (below + 1) m)
+  where
+    go : (b : Bool) → rooted c i roots ≡ b → ((j : List ℕ) → leads n j above now roots (below + 1) ≡ true → Path n j above now roots (below + 1))
+        → Path c i (n ∷ above) now roots below
+    go true e next = inl (anchored c i roots e)
+    go false e next = go2 (current n now) refl
+      where
+        go2 : (o : Option (List ℕ × List ℕ × List ℕ × List ℕ)) → current n now ≡ o → Path c i (n ∷ above) now roots below
+        go2 None e2 = absurd (grind only (h, e, e2, le-step c i n above now roots below))
+        go2 (Some f) e2 = go3 (same f.1 i && may_sign f.3 below && signed_by f.2 c) refl
+          where
+            go3 : (b : Bool) → (same f.1 i && may_sign f.3 below && signed_by f.2 c) ≡ b → Path c i (n ∷ above) now roots below
+            go3 false e3 = absurd (grind only (h, e, e2, e3, le-step c i n above now roots below))
+            go3 true e3 =
+                let S : f.1 ≡ i = same-sound f.1 i (grind only (e3)) in
+                let M : may_sign f.3 below ≡ true = grind only (e3) in
+                let V : signed_by f.2 c ≡ true = grind only (e3) in
+                let L : leads n f.0 above now roots (below + 1) ≡ true = grind only (h, e, e2, e3, le-step c i n above now roots below) in
+                let W = says n now f e2 in
+                inr (f.0, f.2, f.3, (W.0, W.1, W.2, W.3, grind only (W.4, S), W.5), M, vouches f.2 c V, next f.0 L)
+
+-- A key that server_key gives is the key of a certificate that is valid now, is for that name, and leads up to a root.
+pub server-key-sound : (c : List ℕ) (above : List (List ℕ)) (name : List ℕ) (now : ℕ) (roots : List Root) (k : List ℕ)
+    → server_key (c ∷ above) name now roots ≡ Some k
+    → ((i : List ℕ) × (s : List ℕ) × (x : List ℕ) × Says c now i s k x × (for_name x name ≡ true) × Path c i above now roots 0)
+server-key-sound c above name now roots k h = go (current c now) refl
+  where
+    go : (o : Option (List ℕ × List ℕ × List ℕ × List ℕ)) → current c now ≡ o
+        → ((i : List ℕ) × (s : List ℕ) × (x : List ℕ) × Says c now i s k x × (for_name x name ≡ true) × Path c i above now roots 0)
+    go None e = absurd (grind only (h, e))
+    go (Some f) e = go2 (for_name f.3 name && leads c f.0 above now roots 0) refl
+      where
+        go2 : (b : Bool) → (for_name f.3 name && leads c f.0 above now roots 0) ≡ b
+            → ((i : List ℕ) × (s : List ℕ) × (x : List ℕ) × Says c now i s k x × (for_name x name ≡ true) × Path c i above now roots 0)
+        go2 false e2 = absurd (grind only (h, e, e2))
+        go2 true e2 =
+            let K : f.2 ≡ k = grind only (h, e, e2) in
+            let W = says c now f e in
+            (f.0, f.1, f.3, (W.0, W.1, W.2, W.3, grind only (W.4, K), W.5), grind only (e2), leads-sound c f.0 above now roots 0 (grind only (e2)))
