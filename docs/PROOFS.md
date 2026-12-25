@@ -1853,7 +1853,7 @@ Its comment in the source: own-lines: whatever waited for the log at place i, be
   is changed to
 
   ```text
-  Written t ms w0 os w n → 0 < o.0 →
+  Written t ms w0 os w n → o.0 ≡ o.0 →
   ```
 
 </details>
