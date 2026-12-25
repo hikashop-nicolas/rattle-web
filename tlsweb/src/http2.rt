@@ -63,6 +63,7 @@ fn h2_flush(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Sit
         return 0;
     }
     let n = if k.head.len() > 16384 { 16384 } else { k.head.len() };
+    if site.4.6.len() != 0 { crate::streams::leave(&mut k.flow, &mut k.told, &k.head, n); }
     k.wb = tls::app_seal_k(k.s.as_slice(), &k.ks, k.ss, k.head.as_slice().split_at(n).0);
     k.ss = k.ss + 1;
     k.head = after(k.head.as_slice(), 16384);
@@ -95,13 +96,16 @@ fn h2_feed(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site
     }
 {
     let now = tick();
+    let mut asks: Vec<h2::serve::Ask> = Vec::new();
+    crate::streams::news(&mut k.flow, site, &k.pend);
     let g = core::mem::replace(&mut k.h2, h2::serve::start());
-    let (n, o1, g1) = h2::serve::step(g, now, k.pend.as_slice());
+    let (n, o1, g1) = h2::serve::step(g, now, k.pend.as_slice(), site.4.6.len() != 0, &mut asks);
     let (o2, g2) = h2::serve::expire(g1, now);
     k.h2 = g2;
     k.head.extend_from_copies(o1.as_slice());
     k.head.extend_from_copies(o2.as_slice());
     k.pend = after(k.pend.as_slice(), n);
+    crate::streams::open(&mut k.flow, site, &k.rec, &k.peer, &asks);
     k.sums.0 = tally::more(k.sums.0, tally::heads(o1.as_slice()));
     if n == 0 && k.h2.0.0 != 3 {
         // whole guessed wrong: never loop on it (closed, the next move sends what waits).
@@ -403,13 +407,16 @@ pub fn h2_wake(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &
     }
 {
     let t = tick();
+    let mut asks: Vec<h2::serve::Ask> = Vec::new();
+    crate::streams::news(&mut k.flow, site, &k.pend);
     let g = core::mem::replace(&mut k.h2, h2::serve::start());
-    let (n, o1, g1) = h2::serve::step(g, t, k.pend.as_slice());
+    let (n, o1, g1) = h2::serve::step(g, t, k.pend.as_slice(), site.4.6.len() != 0, &mut asks);
     let (o2, g2) = h2::serve::expire(g1, t);
     k.h2 = g2;
     k.head.extend_from_copies(o1.as_slice());
     k.head.extend_from_copies(o2.as_slice());
     k.pend = after(k.pend.as_slice(), n);
+    crate::streams::open(&mut k.flow, site, &k.rec, &k.peer, &asks);
     k.sums.0 = tally::more(k.sums.0, tally::heads(o1.as_slice()));
     // Only the test sink: on a site, what a stream holds is for PHP.
     if k.h2.0.0 != 3 && site.0 == 0 {

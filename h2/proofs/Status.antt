@@ -1,0 +1,100 @@
+-- The status that a log reads from a reply's first block is the one that was put there (LOG-PLAN.md phase 4).
+-- Proves: status-read, for every value the encoder can send, with a table size update in front of it or none.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    None, Some, Option, List, Bool, [], true, false, length, eqb, cond, leb, ltb, not, ℕ, ◌||◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌≡◌, ◌++◌, ◌∷◌, ◌&&◌, ◌<◌, ◌≤◌, refl, inl, inr, ◌⊎◌
+from native.List use get_or, length-append
+from std.List use append_assoc
+from std.Path use sym, ap, ◌∙◌
+from Rattle.h2.specs.Hpack use Field, STATIC, sfind_from, nfind_from, henc_field, hlit_enc, hstr, ienc, henc, hint, leq, number, status_at, first_status, icont
+from Rattle.h2.specs.Serve use size_update, w_status
+from Rattle.h2.crate.proofs.Hpack use static-length, leq-sound
+from Rattle.h2.crate.proofs.HpackHuffman use all_below, all_below-at
+from Rattle.h2.crate.proofs.HpackTheorems use bytes, at-mid, sfind-sound, hstr-lit, hint-ienc, ienc-pos, ienc-head, icont-small, icont-big
+
+-- The static table has the name :status at 8 to 14 only.
+abbrev pub named : ℕ → Bool
+named i = not (leq (get_or STATIC i ([], [])).0 w_status) || (leb 7 i && leb i 13)
+
+named-all : all_below 61 named ≡ true
+unfolding all_below leq
+named-all = refl
+
+leq-same : (a : List ℕ) → leq a a ≡ true
+unfolding leq
+leq-same [] = refl
+leq-same (x ∷ a) = grind (leq-same a)
+
+name-at : nfind_from STATIC 1 w_status ≡ 8
+unfolding nfind_from leq
+name-at = refl
+
+pub field-read : (v p q : List ℕ) → bytes v ≡ true → length (henc v) < 268435456
+    → status_at (p ++ (henc_field (w_status, v) ++ q)) (length p) ≡ number v
+field-read v p q hb hl =
+    let k = sfind_from STATIC 1 (w_status, v) in
+    let c : (0 < k) ⊎ (k ≡ 0) = omega in
+    elim c [
+      inl kp ↦
+        let sd = sfind-sound STATIC 1 (w_status, v) kp (omega) in
+        let lt : k - 1 < 61 = omega (sd.0, sd.1, static-length) in
+        let nm = all_below-at 61 named (k - 1) named-all lt in
+        let is : leq (get_or STATIC (k - 1) ([], [])).0 w_status ≡ true = ap (λ e. leq e.0 w_status) sd.2 ∙ leq-same w_status in
+        let r : (7 ≤ k - 1) × (k - 1 ≤ 13) = grind (nm, is) in
+        let he : henc_field (w_status, v) ≡ [ 128 + k ] = grind (kp, r.0, r.1) in
+        let at = at-mid p [ 128 + k ] q 0 (omega) in
+        let ix : 128 + k - 129 ≡ k - 1 = omega (kp) in
+        grind (he, at, sd.2, ix, r.0, r.1, kp)
+    | inr k0 ↦
+        let he : henc_field (w_status, v) ≡ [ 8 ] ++ hlit_enc v = grind (k0, name-at) in
+        let at = at-mid p [ 8 ] (hlit_enc v ++ q) 0 (omega) in
+        let sp : p ++ (henc_field (w_status, v) ++ q) ≡ (p ++ [ 8 ]) ++ (hlit_enc v ++ q) = grind (he, append_assoc p [ 8 ] (hlit_enc v ++ q)) in
+        let sp0 : p ++ (henc_field (w_status, v) ++ q) ≡ p ++ ([ 8 ] ++ (hlit_enc v ++ q)) = grind (he) in
+        let lp = length-append p [ 8 ] in
+        let hs = hstr-lit v (p ++ [ 8 ]) q hb hl in
+        grind (sp, sp0, at, lp, hs) ]
+
+-- And its first byte is not that of a size update.
+field-front : (v q : List ℕ) → (leb 32 (get_or (henc_field (w_status, v) ++ q) 0 0) && ltb (get_or (henc_field (w_status, v) ++ q) 0 0) 64) ≡ false
+field-front v q =
+    let k = sfind_from STATIC 1 (w_status, v) in
+    let c : (0 < k) ⊎ (k ≡ 0) = omega in
+    elim c [
+      inl kp ↦
+        let at = at-mid [] (ienc 128 127 k) q 0 (ienc-pos 128 127 k) in
+        let hd = ienc-head 128 127 k in
+        let he : henc_field (w_status, v) ≡ ienc 128 127 k = grind (kp) in
+        grind (he, at, hd)
+    | inr k0 ↦ grind (k0, name-at) ]
+
+-- A table size update is an integer under 001 like any other.
+update-is : (n : ℕ) → n ≤ 4096 → size_update n ≡ ienc 32 31 n
+update-is n h =
+    let c : (n < 31) ⊎ (31 ≤ n) = omega in
+    elim c [
+      inl l ↦ grind (l)
+    | inr g ↦
+        let y = n - 31 in
+        let d : (y < 128) ⊎ (128 ≤ y) = omega in
+        elim d [
+          inl l ↦ grind (l, g, icont-small 4 y l)
+        | inr b ↦
+            let z : y / 128 < 128 = omega (h) in
+            let w : y / 128 % 256 ≡ y / 128 = omega (z) in
+            grind (b, g, icont-big 4 y b, icont-small 3 (y / 128) z, w) ] ]
+
+pub status-read : (due : Bool) (n : ℕ) (v q : List ℕ) → n ≤ 4096 → bytes v ≡ true → length (henc v) < 268435456
+    → first_status (cond due (size_update n) [] ++ (henc_field (w_status, v) ++ q)) ≡ number v
+status-read false n v q hn hb hl =
+    let F = field-read v [] q hb hl in
+    let H = field-front v q in
+    grind (F, H)
+status-read true n v q hn hb hl =
+    let X = henc_field (w_status, v) ++ q in
+    let u = update-is n hn in
+    let hi = hint-ienc 32 31 n [] X (λ x h. omega (h)) (omega) (omega) (omega (hn)) in
+    let hd = ienc-head 32 31 n in
+    let at = at-mid [] (ienc 32 31 n) X 0 (ienc-pos 32 31 n) in
+    let F = field-read v (ienc 32 31 n) q hb hl in
+    grind (u, hi, hd, at, F)

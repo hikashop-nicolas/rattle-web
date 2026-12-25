@@ -1,10 +1,11 @@
-// What a connection notes of its request, and the line it becomes when the reply is over (LOG-PLAN.md phase 3, HTTP/1.1).
+// What a connection notes of its request, and the line it becomes when the reply is over (LOG-PLAN.md phases 3 and 4).
 // Guarantees: noting changes nothing else, a line is http's line of what was noted, and lines go to the logs of the config only.
 // Leaves to its callers: when a request is read, what is sent, and when a reply is over. Proofs: proofs/Notes.antt.
 use http::addr::client;
 use http::logline::{Said, line};
 use http::lognote::noted;
 use crate::{Conn, Site, copy, tick};
+use crate::streams;
 use crate::logs::{Out, add};
 use crate::tally::more;
 
@@ -87,7 +88,7 @@ pub fn over(k: &mut Note, told: &mut Vec<Over>, cut: bool, stuck: bool)
 // What a slot that ended leaves to be written, before another connection takes it.
 #[total]
 pub fn left(k: &Conn) -> Vec<Over>
-    ensures { result ≡ specs.adding k.now.note k.now.told true (not (eqb (length k.now.wb) 0)) }
+    ensures { result ≡ specs.unended k.now.flow.0 (specs.adding k.now.note k.now.told true (not (eqb (length k.now.wb) 0))) }
 {
     let mut out: Vec<Over> = Vec::new();
     let mut rest = k.told.as_slice();
@@ -98,6 +99,7 @@ pub fn left(k: &Conn) -> Vec<Over>
     let n = &k.note;
     let mut m: Note = (n.0, copy(n.1.as_slice()), (copy(n.2.0.as_slice()), copy(n.2.1.as_slice())), n.3, n.4, n.5);
     over(&mut m, &mut out, true, k.wb.len() > 0);
+    streams::close(k.flow.0.as_slice(), &mut out);
     out
 }
 
@@ -109,7 +111,7 @@ fn any(conns: &[Conn]) -> bool
 {
     let mut rest = conns;
     while let Some((k, tail)) = rest.split_first() {
-        if k.told.len() > 0 || (k.tag == 0 && k.note.0 != 0) { return true; }
+        if k.told.len() > 0 || (k.tag == 0 && k.note.0 != 0) || k.flow.2 || (k.tag == 0 && k.flow.0.len() > 0) { return true; }
         rest = tail;
     }
     false
@@ -137,7 +139,7 @@ fn tell(told: &[Over], outs: &mut Vec<Out>, t: u64, ms: u64) -> u64
 // A slot's turn: the time of a request that came in this round, and the lines of the replies that ended in it.
 #[total]
 fn turn(k: &mut Conn, outs: &mut Vec<Out>, t: u64, ms: u64) -> u64
-    ensures { (record k.new { note = k.old.note; told = k.old.told }) ≡ k.old }
+    ensures { (record k.new { note = k.old.note; told = k.old.told; flow = k.old.flow }) ≡ k.old }
     ensures { specs.names outs.new ≡ specs.names outs.old }
 {
     if k.note.0 != 0 {
@@ -147,6 +149,12 @@ fn turn(k: &mut Conn, outs: &mut Vec<Out>, t: u64, ms: u64) -> u64
         } else if k.note.5 == 0 {
             k.note.5 = ms;
         }
+    }
+    if k.tag == 0 && k.flow.0.len() > 0 {
+        streams::close(k.flow.0.as_slice(), &mut k.told);
+        k.flow = streams::none();
+    } else if k.flow.2 {
+        streams::look(&mut k.flow, &mut k.told, &k.h2, k.head.len() == 0, ms);
     }
     if k.told.len() == 0 { return 0; }
     let told = core::mem::replace(&mut k.told, Vec::new());
@@ -158,7 +166,7 @@ fn turn(k: &mut Conn, outs: &mut Vec<Out>, t: u64, ms: u64) -> u64
 pub fn gather(conns: &mut Vec<Conn>, outs: &mut Vec<Out>, ms: u64) -> u64
     always io { specs.Own (specs.Tending (specs.map (λ o. (o.0, o.1)) outs.old) io.old) io.log }
     ensures io { specs.Tended (specs.map (λ o. (o.0, o.1)) outs.old) io.old (specs.map (λ o. (o.0, o.1)) outs.new) io.new }
-    ensures { specs.alike conns.new conns.old (λ k. record k { note = (0, [], ([], []), 0, (0, 0, 0), 0); told = [] }) }
+    ensures { specs.alike conns.new conns.old (λ k. record k { note = (0, [], ([], []), 0, (0, 0, 0), 0); told = []; flow = ([], 0, false) }) }
 {
     if outs.len() == 0 { return 0; }
     let t = if any(conns.as_slice()) { tick() } else { 0 };

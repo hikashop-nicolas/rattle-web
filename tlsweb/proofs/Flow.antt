@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Flow ⦃this_target : ThisTarget⦄ where
+
+-- The notes of the streams of an HTTP/2 connection (src/streams.rt; LOG-PLAN.md phase 4).
+-- Proves: a frame that leaves changes the note of its own stream (frame-own) and of no other (frame-others); the one that ends a
+--   reply gives its line (frame-line); over all the frames that leave, each request noted is still open or has one line (each-one-line),
+--   and when the connection goes, each that is open gets one (all-told).
+-- Assumes: nothing. Tested, not proved: that every request is noted, and that what is sealed in a record reaches the client.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌≡◌, inl, inr, refl, Some, None, Option, ◌++◌, ◌+◌, cond, true, false, eqb, Bool, ◌⊎◌
+from Rattle.tlsweb.specs use leftn, lefts, Left, Open, Leaf, NoteV, OverV, framed, ended, hit, last, adding, unended, Every
+from std.List use append_assoc, append-nil
+from native.List use length-append
+from std.Path use sym, ap, ◌∙◌
+
+pub streams-frame-loop-x-preserved {𝓁} : needs.streams-frame-loop-x-preserved-goal {𝓁}
+streams-frame-loop-x-preserved known = grind (known, append_assoc)
+
+pub streams-frame-returns {𝓁} : needs.streams-frame-returns-goal {𝓁}
+streams-frame-returns known = grind (known, append-nil)
+
+pub streams-leave-loop-i-init {𝓁} : needs.streams-leave-loop-i-init-goal {𝓁}
+streams-leave-loop-i-init k = (leftn, refl)
+
+pub streams-leave-loop-i-preserved {𝓁} : needs.streams-leave-loop-i-preserved-goal {𝓁}
+streams-leave-loop-i-preserved k =
+    rw (k.frame-k.ensures.value, k.frame-k.ensures.unnamed-2, k.replace-ns.ensures.value) (lefts _ _ _ k.loop-i.invariant.0, k.loop-i.invariant.1)
+
+pub streams-begin-returns {𝓁} : needs.streams-begin-returns-goal {𝓁}
+streams-begin-returns k =
+    let A = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value, k.as_slice-4.ensures.value, k.as_slice-5.ensures.value) at k.asked.ensures.value in
+    elim k.match-asked.branch [
+      inl n ↦ rw (n.end-o, sym A, n.in-None.is) (sym (append-nil k.args.o.old))
+    | inr n ↦ rw (sym A, n.in-Some.is, n.push.ensures.value, n.client.ensures.value, n.as_slice-in-Some.ensures.value) refl ]
+
+-- ---- What the lines say ----
+
+-- What is noted of stream s.
+abbrev pub note_of : ℕ → Open → Option NoteV
+note_of s [] = None
+note_of s (x ∷ r) = cond (eqb x.0 s) (Some x.1) (note_of s r)
+
+pub frame-others : (ns : Open) (f : Leaf) (s : ℕ) → ¬ (s ≡ f.2) → note_of s (framed ns f) ≡ note_of s ns
+frame-others [] f s h = refl
+frame-others (x ∷ r) f s h = grind (h, frame-others r f s h)
+
+pub frame-own : (ns : Open) (f : Leaf) (n : NoteV) → note_of f.2 ns ≡ Some n → last f ≡ false → note_of f.2 (framed ns f) ≡ Some (hit n f)
+frame-own [] f n h l = absurd (grind (h))
+frame-own (x ∷ r) f n h l = elim (cases (eqb x.0 f.2)) [
+    inl e ↦ grind (h, l, e)
+  | inr e ↦ let I = frame-own r f n (grind (h, e)) l in grind (I, e) ]
+  where
+    cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    cases true = inl refl
+    cases false = inr refl
+
+pub frame-line : (ns : Open) (f : Leaf) (n : NoteV) (told : List OverV) → note_of f.2 ns ≡ Some n → last f ≡ true
+    → ended ns f told ≡ adding (hit n f) told (eqb f.0 3) false
+frame-line [] f n told h l = absurd (grind (h))
+frame-line (x ∷ r) f n told h l = elim (cases (eqb x.0 f.2)) [
+    inl e ↦ grind (h, l, e)
+  | inr e ↦ let I = frame-line r f n told (grind (h, e)) l in grind (I, e) ]
+  where
+    cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    cases true = inl refl
+    cases false = inr refl
+
+abbrev pub Real : Open → Type 0
+Real ns = Every (λ x. ¬ (x.1.0 ≡ 0)) ns
+
+added : (n : NoteV) (told : List OverV) (c s : Bool) → ¬ (n.0 ≡ 0) → length (adding n told c s) ≡ length told + 1
+added n told c s h = grind (h, length-append)
+
+framed-real : (ns : Open) (f : Leaf) → Real ns → Real (framed ns f)
+unfolding Every
+framed-real [] f V = tt
+framed-real (x ∷ r) f V = go (framed-real r f V.1) (eqb x.0 f.2) refl (last f) refl
+  where
+    go : Real (framed r f) → (a : Bool) → eqb x.0 f.2 ≡ a → (b : Bool) → last f ≡ b → Real (framed (x ∷ r) f)
+    go I false p b q = rw (p) (V.0, I)
+    go I true p true q = rw (p, q) V.1
+    go I true p false q = rw (p, q) (V.0, V.1)
+
+framed-sum : (ns : Open) (f : Leaf) (told : List OverV) → Real ns → length (ended ns f told) + length (framed ns f) ≡ length told + length ns
+unfolding Every
+framed-sum [] f told V = refl
+framed-sum (x ∷ r) f told V = go (framed-sum r f told V.1) (eqb x.0 f.2) refl (last f) refl
+  where
+    go : length (ended r f told) + length (framed r f) ≡ length told + length r → (a : Bool) → eqb x.0 f.2 ≡ a → (b : Bool) → last f ≡ b → length (ended (x ∷ r) f told) + length (framed (x ∷ r) f) ≡ length told + length (x ∷ r)
+    go I false p b q = grind (p, I)
+    go I true p true q = let J = added (hit x.1 f) told (eqb f.0 3) false V.0 in grind (p, q, J)
+    go I true p false q = grind (p, q)
+
+-- each-one-line: none is lost and none is told twice.
+pub each-one-line : {n0 : Open} {t0 : List OverV} {n : Open} {t : List OverV} → Left n0 t0 n t → Real n0 → Real n × (length t + length n ≡ length t0 + length n0)
+each-one-line leftn V = (V, refl)
+each-one-line (lefts ns told f L) V = let I = each-one-line L V in (framed-real ns f I.0, framed-sum ns f told I.0 ∙ I.1)
+
+-- all-told: when the connection goes.
+pub all-told : (ns : Open) (told : List OverV) → Real ns → length (unended ns told) ≡ length told + length ns
+unfolding Every
+all-told [] told V = grind tt
+all-told (x ∷ r) told V = let I = all-told r (adding x.1 told true false) V.1 in let J = added x.1 told true false V.0 in grind (I, J)

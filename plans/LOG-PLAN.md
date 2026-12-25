@@ -3,7 +3,7 @@
 Today tlsweb only adds up: so many requests, so many PHP failures. When a page fails, nobody can see which one, when, or who asked. This plan adds a log, one line for each request, as nginx writes.
 D5 of RUNNING-PLAN.md left it for a plan of its own, because it holds visitors' addresses, grows fast and touches every reply.
 
-Status: D1 to D10 accepted on 25 December 2026, as recommended (D4: a file of one's choice). Phases 1 to 3 are built, phases 4 and 5 are open.
+Status: D1 to D10 accepted on 25 December 2026, as recommended (D4: a file of one's choice). Phases 1 to 4 are built, phase 5 is open.
 
 ## How it would work
 
@@ -65,10 +65,13 @@ Tested, not proved: that every reply has exactly one line, with the status that 
    what is sent and makes the line when the reply is over. Proved in `tlsweb/proofs/Notes.antt`: `own-lines`, `noted-once`, `one-each`, `no-log-no-note`; tested in `tests/log_lines.py`. A visitor who leaves before any reply has the status 499, as with nginx.
    A connection that ends before its request came whole has no line. A request that ends in the round of the event loop in which it came took 0.000 seconds.
    First measurement on the test server (D10), a 1 KiB file over HTTP/1.1, 7 rounds of each: without a `log` line nothing changes; with one, 155.7 microseconds of processor time became 167.8, 8% more. The limit is 5%. Decided on 25 December 2026: merged as it is, since the log is off by default and not offered yet; it is made cheaper in phase 5, and is not offered before it keeps the limit. Measured with `rigs/php/bench/log.sh`.
-4. **HTTP/2**: the same for each of the streams of a connection, up to 100 at a time. The largest part: a stream's status, size and end are known in different places.
+4. **HTTP/2**: the same for each of the streams of a connection, up to 100 at a time. The largest part: a stream's status, size and end are known in different places. **Built:** they are read in one place instead, from the frames that leave (`tlsweb/src/streams.rt`), so files, PHP pages and refusals need nothing of their own. The h2 crate tells
+   each request that opens (`step`, `Ask`) and reads the status back from the head that it wrote (`first_status`). Proved in `tlsweb/proofs/Flow.antt`: `frame-others`, `frame-own`, `frame-line`, `each-one-line`, `all-told`; in `h2/proofs/Status.antt`: `status-read`. Tested in `tests/log_lines.py`.
+   A frame counts when its first byte goes into a record, so for a connection that is lost a line may have up to 32 KiB more than what left. A request that the client gives up before a reply has the status 499. One that the server resets has 400 (malformed), 408 (its content did not come in 30 seconds) or 500; also 500 for an upload to PHP that stops for 10 seconds, although the client is to blame, since the server resets it with INTERNAL_ERROR.
+   Streams refused because 100 are open have no line: the client sends them again. Nor has a request whose fields are over 8,192 bytes as they are sent: the connection ends before it is read.
 5. **Tests, cost and the guide**: a reader that stops, hostile requests, a day with changes and stops; fail2ban and GoAccess on a real log; the cost (D10); how long to keep it.
 
-After phase 3 it is not offered yet: with HTTP/2 missing it would leave out most visitors.
+After phase 4 it is not offered yet: first it has to keep the limit of D10.
 
 ## Known limits
 

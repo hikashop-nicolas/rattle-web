@@ -3,6 +3,7 @@ from RattleGenerated.Prelude use
     ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, length, take, drop, true, false, not, ℕ,
     ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use get_or
+from text.TextBytes use bytes
 from Rattle.h2.specs use
     render_all, frame_parse, payload, flag, b2, b4, be4, Fr, MAX_FRAME, MAX_LIST, PROTOCOL_ERROR, INTERNAL_ERROR, COMPRESSION_ERROR,
     SETTINGS_TIMEOUT, HEADERS, CONTINUATION, NO_ERROR, SETTINGS, END_STREAM, END_HEADERS, ACK, DATA, FLOW_CONTROL_ERROR
@@ -854,6 +855,41 @@ abbrev pub tail : List Fr → R → R
 tail fs r = cond (eqb r.1.0.0 3) (fs ++ r.0, r.1) (fs ++ r.0 ++ (pump r.1).0, (pump r.1).1)
 
 -- What the bytes m received at time now lead to: (bytes used, frames to send, next state).
+-- ---- For a log (LOG-PLAN.md phase 4) ----
+
+-- A request as its head came: the stream, its first line as HTTP/1.1 would have it, and the fields a log wants.
+abbrev pub Ask : Type 0
+Ask = ℕ × List ℕ × List Fld
+
+abbrev pub got : List Fld → List ℕ → List ℕ
+got fs n = elim (first_named fs n) [ None ↦ [] | Some v ↦ v ]
+
+-- " HTTP/2.0"
+abbrev pub ask_line : List ℕ → List ℕ → List ℕ
+ask_line m t = cond (eqb (length m) 0) [] (m ++ (32 ∷ (t ++ bytes " HTTP/2.0")))
+
+abbrev pub ask_host : List Fld → List ℕ
+ask_host fs = cond (eqb (length (got fs (bytes ":authority"))) 0) (got fs (bytes "host")) (got fs (bytes ":authority"))
+
+abbrev pub ask_of : ℕ → List Fld → Ask
+ask_of s fs = (s, ask_line (got fs (bytes ":method")) (got fs (bytes ":path")),
+  cond (eqb (length (ask_host fs)) 0) [] ((bytes "host", ask_host fs) ∷ [])
+    ++ ((bytes "referer", got fs (bytes "referer")) ∷ (bytes "user-agent", got fs (bytes "user-agent")) ∷ []))
+
+-- The request that a field block opens; one over the list size has no field left.
+abbrev pub asks_block : C → ℕ → List Ask
+asks_block c s = elim (dec_c c).0 [
+    None ↦ []
+  | Some fs ↦ cond (ltb c.7 s) (ask_of s (cond (big_list fs) [] fs) ∷ []) [] ]
+
+abbrev pub asks_event : C → Ev → List Ask
+asks_event c ev = cond (eqb ev.0 1) (asks_block c ev.1) []
+
+-- The request that a step opens.
+abbrev pub asks : C → ℕ → List ℕ → List Ask
+asks c now m = cond (stale c m) [] (cond (eqb (recv c.0 m).0 0) [] (cond (eqb (recv c.0 m).3.0 3) []
+  (asks_event (note c now m (recv c.0 m).3) (recv c.0 m).2)))
+
 abbrev pub step : C → ℕ → List ℕ → ℕ × List Fr × C
 step c now m = cond (stale c m) (9 + (elim (frame_parse m) [ None ↦ 0 | Some v ↦ v.5 ]), (cut c PROTOCOL_ERROR).0, (cut c PROTOCOL_ERROR).1)
     (cond (eqb (recv c.0 m).0 0) (0, [], with_eng c (recv c.0 m).3)

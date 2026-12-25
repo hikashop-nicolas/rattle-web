@@ -3,7 +3,7 @@
 use crate::engine::{Ev, drop_strm, sub};
 use crate::{rst_frame, window_frame};
 use crate::answers::{cut, malformed, answer};
-use crate::fields::{Fld, Rq, Fs, Conn, BODY_MAX, WINDOW, decode, skim, walk, digits, cl_ok, h2_answer, h2_want};
+use crate::fields::{Ask, Fld, bytes, Rq, Fs, Conn, BODY_MAX, WINDOW, decode, skim, walk, digits, cl_ok, h2_answer, h2_want};
 ghost { use Rattle.h2.specs.Serve as S };
 ghost { from Rattle.h2.specs use render_all };
 
@@ -216,15 +216,67 @@ fn dec_c(c: Conn) -> (Option<(bool, Vec<Fld>)>, Conn)
     (r, (e, q, p, enc, due, seen, t0, top, hp2, fz))
 }
 
+// ---- For a log (LOG-PLAN.md phase 4) ----
+
 #[total]
-fn on_block(c: Conn, now: u64, s: usize, end: usize) -> (Vec<u8>, Conn)
+fn got<'a>(fs: &'a [Fld], n: &[u8]) -> &'a [u8]
+    ensures { result.now ≡ S.got fs.now n.now }
+{
+    match http::first_named(fs, n) { None => b"", Some(v) => v }
+}
+
+#[total]
+fn ask_line(m: &[u8], t: &[u8]) -> Vec<u8>
+    ensures { result ≡ S.ask_line m.now t.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if m.len() == 0 { return out; }
+    out.extend_from_copies(m);
+    out.push(32);
+    out.extend_from_copies(t);
+    out.extend_from_copies(b" HTTP/2.0");
+    out
+}
+
+#[total]
+fn ask_host(fs: &[Fld]) -> &[u8]
+    ensures { result.now ≡ S.ask_host fs.now }
+{
+    let a = got(fs, b":authority");
+    if a.len() == 0 { got(fs, b"host") } else { a }
+}
+
+// The request of stream s as a log wants it, whatever is wrong with it.
+#[total]
+fn ask_of(s: usize, fs: &[Fld]) -> Ask
+    ensures { result ≡ S.ask_of s fs.now }
+{
+    let mut out: Vec<Fld> = Vec::new();
+    let h = ask_host(fs);
+    if h.len() != 0 { out.push((bytes(b"host"), bytes(h))); }
+    out.push((bytes(b"referer"), bytes(got(fs, b"referer"))));
+    out.push((bytes(b"user-agent"), bytes(got(fs, b"user-agent"))));
+    (s, ask_line(got(fs, b":method"), got(fs, b":path")), out)
+}
+
+// asks: the request that opens here, if log says so.
+#[total]
+fn on_block(c: Conn, now: u64, s: usize, end: usize, log: bool, asks: &mut Vec<Ask>) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.on_block c now s end) }
+    ensures { asks.new ≡ asks.old ++ cond log (S.asks_block c s) [] }
 {
     let top = c.7;
     let (r, c2) = dec_c(c);
     match r {
         None => cut(c2, 9),
-        Some((big, kept)) => { if top < s { open_rq(c2, now, s, end, big, kept) } else { (Vec::new(), c2) } }
+        Some((big, kept)) => {
+            if top < s {
+                if log { asks.push(ask_of(s, kept.as_slice())); }
+                open_rq(c2, now, s, end, big, kept)
+            } else {
+                (Vec::new(), c2)
+            }
+        }
     }
 }
 
@@ -488,10 +540,11 @@ fn on_body(c: Conn, now: u64, s: usize, end: usize, b: &[u8]) -> (Vec<u8>, Conn)
 }
 
 #[total]
-pub fn on_event(c: Conn, now: u64, ev: Ev, m: &[u8]) -> (Vec<u8>, Conn)
+pub fn on_event(c: Conn, now: u64, ev: Ev, m: &[u8], log: bool, asks: &mut Vec<Ask>) -> (Vec<u8>, Conn)
     ensures { result ≡ S.rb (S.on_event c now ev m.now) }
+    ensures { asks.new ≡ asks.old ++ cond log (S.asks_event c ev) [] }
 {
-    if ev.0 == 1 { return on_block(c, now, ev.1, ev.2); }
+    if ev.0 == 1 { return on_block(c, now, ev.1, ev.2, log, asks); }
     if ev.0 == 2 { return on_trailers(c, now, ev.1, ev.2); }
     if ev.0 == 3 { return on_refused(c); }
     if ev.0 == 4 {

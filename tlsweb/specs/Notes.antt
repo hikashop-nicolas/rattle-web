@@ -1,12 +1,16 @@
 -- What a connection notes of its request, and what that becomes in the log (LOG-PLAN.md phase 3, D6). HTTP/1.1.
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, leb, true, false, length, ℕ, ◌∷◌, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌≡◌, ◌&&◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, leb, true, false, length, ℕ, ◌∷◌, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌≡◌, ◌&&◌, ◌||◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, get_or, set
 from std.List use map
 from Rattle.http.specs use split_head
 from Rattle.http.specs.Addr use client
 from Rattle.http.specs.Logline use Said, line
-from Rattle.http.specs.Lognote use noted
+from Rattle.http.specs.Lognote use noted, asked as asked2
+from Rattle.http.specs.Site use sview
+from Rattle.h2.specs use b4, flag
+from Rattle.h2.specs.Hpack use first_status
+from Rattle.h2.specs.Serve use Ask
 from Rattle.tlsweb.specs.Conn use Site
 from Rattle.tlsweb.specs.Tally use cap
 from Rattle.std.specs.System.Io use joined as cat
@@ -53,6 +57,57 @@ ending n cut stuck = (n.0, n.1, n.2, (cond (eqb n.3 0) 499 n.3, content n.4 stuc
 
 abbrev pub adding : NoteV → List OverV → Bool → Bool → List OverV
 adding n told cut stuck = cond (eqb n.0 0) told (told ++ (ending n cut stuck ∷ []))
+
+-- ---- The requests of an HTTP/2 connection (phase 4) ----
+
+-- (stream, what is noted of its request): bytes sent are those of its DATA frames.
+abbrev pub Open : Type 0
+Open = List (ℕ × NoteV)
+
+-- (the open ones, the bytes of a frame begun that are still to leave, whether the round has to look at them)
+abbrev pub Flow : Type 0
+Flow = Open × ℕ × Bool
+
+-- A frame that leaves: (type, flags, stream, payload).
+abbrev pub Leaf : Type 0
+Leaf = ℕ × ℕ × ℕ × List ℕ
+
+-- A request that came, on a connection that may ask for the names ns.
+abbrev pub opening : List (List ℕ) → Site → List ℕ → Ask → Open
+opening ns site peer q = elim (asked2 ns site.3 site.4.7 q.1 q.2) [ None ↦ [] | Some u ↦ (q.0, (u.0, client peer, u.1, 0, (0, 0, 0), 0)) ∷ [] ]
+
+-- The status of a stream we reset before it had one, by the error code (RFC 9113 7): 408 for a body that did not come in time,
+-- 500 for what went wrong here, else 400.
+abbrev pub blame : ℕ → ℕ
+blame c = cond (eqb c 8) 408 (cond (eqb c 2) 500 400)
+
+-- What a frame of its stream changes in a note: HEADERS (1) begin with the status, DATA (0) is content, RST_STREAM (3) ends it.
+abbrev pub hit : NoteV → Leaf → NoteV
+hit n f = (n.0, n.1, n.2,
+  cond (eqb n.3 0) (cond (eqb f.0 1) (first_status f.3) (cond (eqb f.0 3) (blame (b4 f.3 0)) 0)) n.3,
+  (cond (eqb f.0 0) (cap (length f.3 + n.4.0)) n.4.0, n.4.1, n.4.2), n.5)
+
+-- Whether the reply is over with it: END_STREAM on HEADERS or DATA, or RST_STREAM.
+abbrev pub last : Leaf → Bool
+last f = eqb f.0 3 || (leb f.0 1 && flag f.1 1)
+
+abbrev pub framed : Open → Leaf → Open
+framed [] f = []
+framed (x ∷ r) f = cond (eqb x.0 f.2) (cond (last f) r ((x.0, hit x.1 f) ∷ r)) (x ∷ framed r f)
+
+abbrev pub ended : Open → Leaf → List OverV → List OverV
+ended [] f told = told
+ended (x ∷ r) f told = cond (eqb x.0 f.2) (cond (last f) (adding (hit x.1 f) told (eqb f.0 3) false) told) (ended r f told)
+
+-- Frames leave, one after the other.
+pub data Left (ns0 : Open) (told0 : List OverV) : Open → List OverV → Type 0 where
+  leftn : Left ns0 told0 ns0 told0
+  lefts : (ns : Open) (told : List OverV) (f : Leaf) → Left ns0 told0 ns told → Left ns0 told0 (framed ns f) (ended ns f told)
+
+-- The connection is gone: what is open was not sent whole.
+abbrev pub unended : Open → List OverV → List OverV
+unended [] told = told
+unended (x ∷ r) told = unended r (adding x.1 told true false)
 
 -- ---- Into the logs ----
 

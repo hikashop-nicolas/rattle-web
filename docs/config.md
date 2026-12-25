@@ -127,7 +127,7 @@ tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over
 The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. If nobody reads stderr and its pipe is full, a line is lost
 and the server goes on: before each line it asks Linux whether there is room. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.
 
-<a id="log"></a>**A log of requests** is being built ([LOG-PLAN.md](../plans/LOG-PLAN.md)). Requests over HTTP/1.1 are written; **those over HTTP/2, which most browsers use, are not yet**.
+<a id="log"></a>**A log of requests** is being built ([LOG-PLAN.md](../plans/LOG-PLAN.md)). Requests over HTTP/1.1 and HTTP/2 are written. **What it costs in processor time is not brought down yet.**
 
 | Name | Value | Default |
 |---|---|---|
@@ -146,7 +146,8 @@ One line for each reply, when it is over, in the "combined" form of nginx and Ap
 ```
 
 The bytes are those of the content, without the head. ` cut` at the end marks a reply that did not leave whole, and the status 499 a visitor who left before any reply, as with nginx. A request that could not be read
-has its first line and `-` in the other fields, in the log of the default site. Everything but plain printable characters is written as `\x0A`, and what is too long ends in `...`.
+has its first line and `-` in the other fields, in the log of the default site. Over HTTP/2 each request of a connection has a line of its own,
+with `HTTP/2.0`; one that the server resets before a reply has the mark `cut` and the status 400 (malformed), 408 (its content did not come in time) or 500 (the rest, also an upload to PHP that stopped for 10 seconds). Everything but plain printable characters is written as `\x0A`, and what is too long ends in `...`.
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.
