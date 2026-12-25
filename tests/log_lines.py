@@ -37,12 +37,12 @@ class Server:
             if self.p.poll() is not None: break
         raise SystemExit("FAIL server did not listen")
     def new(self, n=1, p="/logs/all.log", wait=5):
-        """The lines since the last question: n of them, and a moment for one too many."""
+        """The lines since the last question: n of them, and a moment for one too many. USR1: they do not wait for more."""
         k = self.seen.get(p, 0)
         for _ in range(int(wait / .05)):
             if len(lines(p)) >= k + n: break
-            time.sleep(.05)
-        time.sleep(.15); a = lines(p); self.seen[p] = len(a); return a[k:]
+            self.p.send_signal(signal.SIGUSR1); time.sleep(.05)
+        self.p.send_signal(signal.SIGUSR1); time.sleep(.15); a = lines(p); self.seen[p] = len(a); return a[k:]
     def stop(self): self.p.send_signal(signal.SIGTERM); return self.p.wait(40)
 
 X = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); X.check_hostname = False; X.verify_mode = ssl.CERT_NONE; X.set_alpn_protocols(["http/1.1"])
@@ -88,7 +88,11 @@ ROOT = "/srv/site"
 write(ROOT + "/a.txt", b"0123456789"); write(ROOT + "/big.bin", bytes(BIG)); write(ROOT + "/dir/index.html", b"dir\n"); write("/srv/a/a.txt", b"a\n"); write("/srv/b/a.txt", b"b\n")
 
 # ---- a reply, its line ----
-s = Server("log /logs/all.log\n"); time.sleep(.2); check("a connection without a request has no line", lines() == [], lines())
+s = Server("log /logs/all.log\n"); check("a connection without a request has no line", s.new(0) == [])
+one("/a.txt"); t = time.monotonic()
+while not lines() and time.monotonic() - t < 5: time.sleep(.02)
+check("a line waits for others, two seconds at most", len(s.new()) == 1 and time.monotonic() - t < 2.3, time.monotonic() - t)
+one("/a.txt"); check("a stop writes those that wait", s.stop() == 0 and len(lines()) == 2, lines()); os.remove("/logs/all.log"); s = Server("log /logs/all.log\n")
 r = one("/a.txt", extra="Referer: https://from.example.com/x?y=1\r\nUser-Agent: Test/1.0 (a b)\r\nCookie: secret=1\r\nAuthorization: Basic c2VjcmV0\r\n"); a = s.new()
 l = a[0]; check("a file", len(a) == 1 and (l.who, l.req, l.st, l.n, l.ref, l.agent, l.site, l.cut) ==
     (b"127.0.0.2", b"GET /a.txt HTTP/1.1", 200, 10, b"https://from.example.com/x?y=1", b"Test/1.0 (a b)", b"localhost", False), a)
@@ -141,7 +145,7 @@ for name, path, k, want in [("no such page", "/none", {}, 404), ("a folder witho
         ("nothing new", "/a.txt", {"extra": [("if-none-match", "*")]}, 304), ("HEAD", "/a.txt", {"method": "HEAD"}, 200), ("a big file", "/big.bin", {}, 200), ("a name of nobody", "/a.txt", {"host": "other.example.net"}, 421),
         ("a page of PHP", "/index.php?slow", {}, 200), ("a 404 that PHP wrote", "/index.php?404", {}, 404), ("PHP dies before its reply", "/index.php?gone", {}, 502), ("an upload", "/index.php", {"method": "POST", "body": b}, 200)]:
     l = same("HTTP/2: " + name, two(path, **k), want, *({200, 404} if want == 421 else {308} if want == 301 else ()))
-    check("  its first line", l and l.req == ("%s %s HTTP/2.0" % (k.get("method", "GET"), path)).encode() and (1 <= l.s < 2.5) == ("slow" in path), l)
+    check("  its first line", l and l.req == ("%s %s HTTP/2.0" % (k.get("method", "GET"), path)).encode() and (1 if "slow" in path else 0) <= l.s < 2.5, l)
 two("/index.php?cut"); l = s.new()[0]; check("HTTP/2: PHP dies in the middle: cut", l.st == 200 and l.cut, l)
 with H2() as t: t.t.sendall(frame(4, 0, 0, struct.pack(">HI", 1, 100))); t.rest(.2); r = t.ask("/none")
 l = s.new()[0]; check("HTTP/2: the status is read behind a table size update", (l.st, l.n) == (404, len(r.body)), (l, r))
@@ -192,7 +196,7 @@ for _ in range(60):
     try: b += os.read(r, 1 << 20)
     except BlockingIOError: pass
     time.sleep(.05); one("/a.txt"); n += 1
-time.sleep(.3)
+s.p.send_signal(signal.SIGUSR1); s.p.stderr.readline(); time.sleep(.3)
 try: b += os.read(r, 1 << 20)
 except BlockingIOError: pass
 s.p.send_signal(signal.SIGUSR1); lost = int(re.search(rb"log lines lost (\d+)\n", s.p.stderr.readline())[1]); got = len([L(x) for x in b.split(b"\n")[:-1]])
