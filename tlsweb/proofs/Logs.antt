@@ -1,0 +1,323 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Logs ⦃this_target : ThisTarget⦄ where
+
+-- The logs (src/logs.rs; LOG-PLAN.md D2, D4, D5).
+-- Proves: nothing is written to a log without the question whether there is room, and then at most 4,096 bytes (asked-first); the
+--   files are those of the log lines at any time (configured-logs, life-logs), written at their end; without one, nothing is asked,
+--   opened or written (no-lines-no-logs, no-logs-no-calls); what waits is whole lines, in their order (logs-add).
+-- Assumes: nothing.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use List, Bool, ◌⊎◌, [], ◌∷◌, ◌++◌, ℕ, ◌≡◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌&&◌, refl, inl, inr, Some, None, length, true, false, cond, eqb
+from Prim.Native.Nat use suc, zero
+from text.TextBytes use bytes
+from native.List use get_elem?, get_or, set, take, drop, map-set, set-get_or, length-append
+from RattleIntegers.Integer use positive_part
+from std.Path use ap, sym, subst, ◌∙◌
+from std.List use append_assoc, append-nil
+from RattleStatements.Proofs.OwnCalls use own_steps
+from Rattle.std.specs.Lemmas.Io use take-drop
+from RattleSpecs.SystemCalls use no_entries, next_entry
+from Rattle.http.specs.Logconf use Lf
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.http.specs.Site use path_ok
+from Rattle.tlsweb.specs use files_of, l_shown, conf, stays_msg, Lo, GOpen, Logged, Poured, Roomy, One, Tended, Life, begins, runs, shuts, renews, remains, tended, Configured, Site, Chains, Keys, Door, Arrivals, Live, gnone, gout, gfile, lfs_ok, pollfd, map, cat, pnone, pmore, tnone, tmore
+from Rattle.tlsweb.crate.proofs.Table use at-map, atleast3
+from Rattle.tlsweb.crate.proofs.Order use cat-snoc
+
+nil-of : (xs : List Lf) → length xs ≡ 0 → xs ≡ []
+nil-of [] h = refl
+nil-of (x ∷ r) h = absurd (grind (h))
+
+map-snoc : {A B : Type 0} (f : A → B) (l : List A) (x : A) → map f (l ++ [ x ]) ≡ map f l ++ [ f x ]
+map-snoc f [] x = refl
+map-snoc f (y ∷ l) x = ap (λ r. f y ∷ r) (map-snoc f l x)
+
+at-some : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → get_elem? (map f l) i ≡ Some (f x)
+at-some f [] i x h = absurd (grind (h))
+at-some f (y ∷ l) zero x h = grind (h)
+at-some f (y ∷ l) (suc i) x h = at-some f l i x (grind (h))
+
+or-of : (l : List ℕ) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+or-of [] i v h = absurd (grind (h))
+or-of (x ∷ l) zero v h = grind (h)
+or-of (x ∷ l) (suc i) v h = or-of l i v (grind (h))
+
+-- Text added to the last of some texts, or as a new one.
+cat-last : (l : List (List ℕ)) (i : ℕ) (x t : List ℕ) → length l ≡ suc i → get_elem? l i ≡ Some x → cat (set l i (x ++ t)) ≡ cat l ++ t
+cat-last [] i x t n h = absurd (grind (n))
+cat-last (y ∷ []) zero x t n h = grind (h, append-nil y, append-nil (y ++ t))
+cat-last (y ∷ z ∷ l) zero x t n h = absurd (grind (n))
+cat-last (y ∷ l) (suc i) x t n h = grind (cat-last l i x t (grind (n)) (grind (h)), append_assoc y (cat l) t)
+
+-- ---- The start ----
+
+pub logs-open-returns {𝓁} : needs.logs-open-returns-goal {𝓁}
+logs-open-returns k =
+    let P : k.as_slice.result.now ≡ k.args.p.now ++ [ 0 ] = grind (k.as_slice.ensures.value, k.cstr-c.ensures.value) in
+    let IO = rw (P) at k.openat-raw.ensures.io in
+    elim k.after-if-raw-lt3.branch [
+      inl a ↦ rw (a.value-is) (record { plain = tt; io = IO.0 })
+    | inr a ↦
+        let A3 = atleast3 _ a.if-raw-lt3.is in
+        rw (a.value-is) (record { plain = tt; io = (IO.0, sym IO.1.0 ∙ A3.0, A3.1) })
+    ]
+
+pub logs-open_all-loop-rest-init {𝓁} : needs.logs-open_all-loop-rest-init-goal {𝓁}
+logs-open_all-loop-rest-init k = ([], refl, rw (k.new-out.ensures.value) gnone, k.requires.plain)
+
+path-of : (x : Lf) (r : List Lf) → lfs_ok (x ∷ r) ≡ true → ¬ (length x.0 ≡ 0) → path_ok x.0 ≡ true
+path-of x r h n = grind (h, n)
+
+pub logs-open_all-open-requires {𝓁} : needs.logs-open_all-open-requires-goal {𝓁}
+logs-open_all-open-requires k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let OK : lfs_ok (X ∷ T) ≡ true = subst (λ r. lfs_ok r ≡ true) REST inv.3 in
+    record { plain = rw (k.as_slice.ensures.value) (path-of X T OK (grind (k.if-len-eq0.is, k.len.ensures.value))); io = tt }
+
+pub logs-open_all-open-always {𝓁} : needs.logs-open_all-open-always-goal {𝓁}
+logs-open_all-open-always k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let FS : k.args.fs.now ≡ inv.0 ++ (X ∷ T) = inv.1 ∙ ap (λ r. inv.0 ++ r) REST in
+    own_steps λ _ e. (inv.0, T, k.loop-rest.out, k.loop-rest.io, inv.2,
+      inr (X, FS, grind (k.if-len-eq0.is, k.len.ensures.value), rw (k.as_slice.ensures.value) at e))
+
+pub logs-open_all-returns-in-None {𝓁} : needs.logs-open_all-returns-in-None-goal {𝓁}
+logs-open_all-returns-in-None k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let FS : k.args.fs.now ≡ inv.0 ++ (X ∷ T) = inv.1 ∙ ap (λ r. inv.0 ++ r) REST in
+    record { plain = tt; io = (inv.0, T, k.loop-rest.out, k.loop-rest.io, X, inv.2, FS, grind (k.if-len-eq0.is, k.len.ensures.value),
+      rw (k.as_slice.ensures.value) at (rw k.in-None-open.is at k.open.ensures).io, k.end-bad) }
+
+pub logs-open_all-loop-rest-preserved {𝓁} : needs.logs-open_all-loop-rest-preserved-goal {𝓁}
+logs-open_all-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let OK : lfs_ok (X ∷ T) ≡ true = subst (λ r. lfs_ok r ≡ true) REST inv.3 in
+    let FS = inv.1 ∙ rw (REST) (sym (append_assoc inv.0 [ X ] T)) in
+    elim k.if-len-eq0.branch [
+      inl a ↦
+        let PU : a.borrow-push.new ≡ k.loop-rest.out ++ [ ([], 1) ] = grind (a.push.ensures.value, a.new.ensures.value) in
+        rw (a.out-is, a.io-is, PU) (inv.0 ++ [ X ], FS, gout _ _ _ X inv.2 (grind (a.if-len-eq0.is, k.len.ensures.value)), grind (OK))
+    | inr a ↦
+        let PU : a.borrow-push-in-Some.new ≡ k.loop-rest.out ++ [ (X.0, a.in-Some-open.field-0) ] =
+          grind (a.push-in-Some.ensures.value, a.copy.ensures.value, a.as_slice-in-Some.ensures.value) in
+        rw (a.out-is, a.io-is, PU) (inv.0 ++ [ X ], FS, gfile _ _ _ _ X _ inv.2 (grind (a.if-len-eq0.is, k.len.ensures.value))
+          (rw (a.as_slice.ensures.value) at (rw a.in-Some-open.is at a.open.ensures).io), grind (OK))
+    ]
+
+pub logs-open_all-returns {𝓁} : needs.logs-open_all-returns-goal {𝓁}
+logs-open_all-returns k =
+    let inv = k.loop-rest.invariant in
+    let E : k.loop-rest.rest.now ≡ [] = nil-of _ (grind (k.split_first.ensures.value, k.in-None.is)) in
+    let EQ : k.args.fs.now ≡ inv.0 = inv.1 ∙ ap (λ r. inv.0 ++ r) E ∙ append-nil inv.0 in
+    record { plain = tt; io = rw (EQ) inv.2 }
+
+pub logs-start-returns-then-g-ne0 {𝓁} : needs.logs-start-returns-then-g-ne0-goal {𝓁}
+logs-start-returns-then-g-ne0 k = record { plain = tt; io = inl (refl, grind (k.if-g-ne0.is, k.lconf-g.ensures.value), k.end-msg ∙ k.l_msg-msg.ensures.value ∙ rw (k.lconf-g.ensures.value) refl) }
+
+pub logs-start-returns-then-shown {𝓁} : needs.logs-start-returns-then-shown-goal {𝓁}
+logs-start-returns-then-shown k =
+    let FS : k.as_slice-2.result.now ≡ files_of k.args.b.now = k.as_slice-2.ensures.value ∙ k.l_files-fs.ensures.value ∙ rw (k.as_slice.ensures.value, k.lconf-g.ensures.value) refl in
+    let SH : k.l_shown-shown.result ≡ l_shown (conf k.args.b.now) (files_of k.args.b.now) = k.l_shown-shown.ensures.value ∙ rw (FS, k.requires.plain) refl in
+    record { plain = tt; io = inr (inl (refl, ap (λ r. r.0) (sym SH) ∙ k.if-shown.is, k.end-msg ∙ k.l_msg-msg-then-shown.ensures.value ∙ rw (SH) refl)) }
+
+pub logs-outs-loop-rest-preserved {𝓁} : needs.logs-outs-loop-rest-preserved-goal {𝓁}
+logs-outs-loop-rest-preserved k =
+    let F : List ℕ × ℕ × List (List ℕ) → List ℕ × ℕ = λ o. (o.0, o.1) in
+    let X = k.in-Some.field-0.0.now in
+    let T = k.in-Some.field-0.1.now in
+    let REST : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let P : k.borrow-push.new ≡ k.loop-rest.out ++ [ (X.0, X.1, []) ] =
+      grind (k.push.ensures.value, k.copy.ensures.value, k.as_slice.ensures.value, k.new.ensures.value) in
+    rw (P, map-snoc F k.loop-rest.out (X.0, X.1, []), append_assoc (map F k.loop-rest.out) [ X ] T) (rw (REST) at k.loop-rest.invariant)
+
+pub logs-outs-returns {𝓁} : needs.logs-outs-returns-goal {𝓁}
+logs-outs-returns k =
+    let REST : k.loop-rest.rest.now ≡ [] = nil-of _ (grind (k.split_first.ensures.value, k.in-None.is)) in
+    sym (append-nil _) ∙ rw (REST) at k.loop-rest.invariant
+
+-- ---- One write ----
+
+pub logs-say-poll-n-requires {𝓁} : needs.logs-say-poll-n-requires-goal {𝓁}
+logs-say-poll-n-requires k = record { plain = record { buffer_1_not_empty = omega; buffer_1 = grind (k.pollfd-e.range-length);
+  buffer_1_form = rw (k.pollfd-e.ensures.value) (next_entry no_entries) }; io = tt }
+
+pub logs-say-write-always {𝓁} : needs.logs-say-write-always-goal {𝓁}
+logs-say-write-always k =
+    let (it, gave) = rw (k.pollfd-e.ensures.value) at k.poll-n.ensures.io in
+    let G = get_or it.call.received 0 [] in
+    let NB : k.borrow-poll.new ≡ G ++ drop (length G) (pollfd k.args.f) = sym (take-drop (length G) k.borrow-poll.new) ∙ rw (gave.1.0.1, gave.1.1.0) refl in
+    let R = ap (λ l. get_or l 6 0) (sym NB) ∙ or-of _ 6 _ k.element-e.is ∙ k.if-e-ne4.is in
+    own_steps λ _ e. inr (_, it, (sym gave.0 ∙ k.if-n-ne1.is, R), grind (k.if-len-gt4096.is, k.len-else-len-eq0.ensures.value), e)
+
+pub logs-say-returns {𝓁} : needs.logs-say-returns-goal {𝓁}
+logs-say-returns k =
+    let (it, gave) = rw (k.pollfd-e.ensures.value) at k.poll-n.ensures.io in
+    let G = get_or it.call.received 0 [] in
+    let NB : k.borrow-poll.new ≡ G ++ drop (length G) (pollfd k.args.f) = sym (take-drop (length G) k.borrow-poll.new) ∙ rw (gave.1.0.1, gave.1.1.0) refl in
+    let R = ap (λ l. get_or l 6 0) (sym NB) ∙ or-of _ 6 _ k.element-e.is ∙ k.if-e-ne4.is in
+    record { plain = tt; io = inr (inr (_, it, (sym gave.0 ∙ k.if-n-ne1.is, R), grind (k.if-len-gt4096.is, k.len-else-len-eq0.ensures.value), k.write.ensures.io.0)) }
+
+-- ---- A round of the loop ----
+
+pub logs-pour-returns-then-len-eq0 {𝓁} : needs.logs-pour-returns-then-len-eq0-goal {𝓁}
+logs-pour-returns-then-len-eq0 k = record { plain = tt; io = pnone }
+
+pub logs-pour-loop-rest-init {𝓁} : needs.logs-pour-loop-rest-init-goal {𝓁}
+logs-pour-loop-rest-init k = pnone
+
+pub logs-pour-say-always {𝓁} : needs.logs-pour-say-always-goal {𝓁}
+logs-pour-say-always k = own_steps λ _ e. pmore _ _ _ k.loop-rest.invariant (inr e)
+
+pub logs-pour-loop-rest-preserved {𝓁} : needs.logs-pour-loop-rest-preserved-goal {𝓁}
+logs-pour-loop-rest-preserved k = elim k.if-not-full.branch [
+      inl a ↦ rw (a.io-is) (pmore _ _ _ k.loop-rest.invariant a.say.ensures.io)
+    | inr a ↦ rw (a.io-is) k.loop-rest.invariant
+    ]
+
+pub logs-pour-returns {𝓁} : needs.logs-pour-returns-goal {𝓁}
+logs-pour-returns k = record { plain = tt; io = k.loop-rest.invariant }
+
+pub logs-one-pour-lost-always {𝓁} : needs.logs-one-pour-lost-always-goal {𝓁}
+logs-one-pour-lost-always k = own_steps λ _ e. inr (_, (_, e, inl (refl, refl)))
+
+-- A path that is good is not empty.
+some-path : (p : List ℕ) → path_ok p ≡ true → 0 < length p
+some-path [] h = absurd (grind (h))
+some-path (c ∷ p) h = omega
+
+pub logs-one-say-always {𝓁} : needs.logs-one-say-always-goal {𝓁}
+logs-one-say-always k =
+    let N = some-path k.args.o.old.0 (grind (k.if-not-path_ok.is, k.path_ok.ensures.value, k.as_slice.ensures.value)) in
+    let M : k.as_slice-in-None-2.result.now ≡ stays_msg k.args.o.old.0 = grind (k.as_slice-in-None-2.ensures.value, k.push.ensures.value, k.extend_from_copies-in-None.ensures.value,
+            k.extend_from_copies.ensures.value, k.new-m.ensures.value, k.as_slice-in-None.ensures.value,
+            append_assoc (bytes "tlsweb: the log cannot be opened again, the old file stays in use: ") k.args.o.old.0 [ 10 ]) in
+    own_steps λ _ e. inr (_, (_, k.pour-lost.ensures.io, inr (inr (_, N, rw (k.as_slice-2.ensures.value) at (rw k.in-None.is at k.open.ensures).io,
+      inr (rw (M) at e), refl))))
+
+pub logs-one-close-always {𝓁} : needs.logs-one-close-always-goal {𝓁}
+logs-one-close-always k =
+    let N = some-path k.args.o.old.0 (grind (k.if-not-path_ok.is, k.path_ok.ensures.value, k.as_slice.ensures.value)) in
+    own_steps λ _ e. inr (_, (_, k.pour-lost.ensures.io, inr (inl (_, _, N, rw (k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.open.ensures).io, e, refl))))
+
+pub logs-one-returns {𝓁} : needs.logs-one-returns-goal {𝓁}
+logs-one-returns k =
+    let N = some-path k.args.o.old.0 (grind (k.if-not-path_ok.is, k.path_ok.ensures.value, k.as_slice.ensures.value)) in
+    elim k.match-open.branch [
+      inl a ↦
+        let M : a.as_slice-in-None-2.result.now ≡ stays_msg k.args.o.old.0 = grind (a.as_slice-in-None-2.ensures.value, a.push.ensures.value, a.extend_from_copies-in-None.ensures.value,
+            a.extend_from_copies.ensures.value, a.new-m.ensures.value, a.as_slice-in-None.ensures.value,
+            append_assoc (bytes "tlsweb: the log cannot be opened again, the old file stays in use: ") k.args.o.old.0 [ 10 ]) in
+        rw (k.end-o, a.o-field-1-is, a.io-is) (record { plain = tt; io = (_, k.pour-lost.ensures.io, inr (inr (_, N,
+          rw (k.as_slice-2.ensures.value) at (rw a.in-None.is at k.open.ensures).io, rw (M) at a.say.ensures.io, refl))) })
+    | inr a ↦ rw (k.end-o, a.o-field-1-is, a.io-is) (record { plain = tt; io = (_, k.pour-lost.ensures.io, inr (inl (_, _, N,
+          rw (k.as_slice-2.ensures.value) at (rw a.in-Some.is at k.open.ensures).io, a.close.ensures.io.0, refl))) })
+    ]
+
+pub logs-tend-loop-i-init {𝓁} : needs.logs-tend-loop-i-init-goal {𝓁}
+logs-tend-loop-i-init k = tnone
+
+pub logs-tend-one-always {𝓁} : needs.logs-tend-one-always-goal {𝓁}
+logs-tend-one-always k =
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value.is in
+    own_steps λ _ e. (_, _, k.loop-i.invariant, inr (k.loop-i.i, _, at-some (λ o. (o.0, o.1)) k.loop-i.os k.loop-i.i _ EL, e))
+
+pub logs-tend-loop-i-preserved {𝓁} : needs.logs-tend-loop-i-preserved-goal {𝓁}
+logs-tend-loop-i-preserved k =
+    let F : List ℕ × ℕ × List (List ℕ) → List ℕ × ℕ = λ o. (o.0, o.1) in
+    let i = k.loop-i.i in
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value.is in
+    let C : k.borrow-deref_mut.new ≡ set k.loop-i.os i k.borrow-one.new = sym k.deref_mut.ensures.after ∙ k.end-value ∙ rw (k.deref_mut.ensures.before) refl in
+    rw (C, map-set F k.loop-i.os i k.borrow-one.new) (tmore _ _ _ i _ _ k.loop-i.invariant (at-some F k.loop-i.os i _ EL) k.one.ensures.io)
+
+pub logs-tend-returns {𝓁} : needs.logs-tend-returns-goal {𝓁}
+logs-tend-returns k = rw (k.end-os) (record { plain = tt; io = k.loop-i.invariant })
+
+-- ---- What waits ----
+
+pub logs-add-returns-then-len-len-clause-unnamed-2 {𝓁} : needs.logs-add-returns-then-len-len-clause-unnamed-2-goal {𝓁}
+logs-add-returns-then-len-len-clause-unnamed-2 k =
+    let L = k.args.o.old.2 in
+    let N : length L ≡ suc (k.len-n.result - 1) = grind (k.len-n.ensures.value, k.if-n-gt0.is) in
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value-2.is in
+    let C : k.borrow-deref_mut.new ≡ set L (k.len-n.result - 1) k.borrow-extend_from_copies.new = sym k.deref_mut.ensures.after ∙ k.end-value ∙ rw (k.deref_mut.ensures.before) refl in
+    rw (k.end-o, C, k.extend_from_copies.ensures.value) (cat-last L _ _ k.args.line.now N EL)
+
+pub logs-add-returns-clause-unnamed-2 {𝓁} : needs.logs-add-returns-clause-unnamed-2-goal {𝓁}
+logs-add-returns-clause-unnamed-2 k = rw (k.end-o, k.push.ensures.value, k.copy.ensures.value) (cat-snoc k.args.o.old.2 k.args.line.now)
+
+-- ---- Proof 3 of the plan ----
+
+-- What is written to a log or, while the server runs, as counters: right after a yes to the question, at most 4,096 bytes, and one call.
+pub asked-first : {f : ℕ} {xs : List ℕ} {a now : List Exchange} → Poured f xs a now
+    → (p w : Exchange) × ((a ++ [ p ]) ++ [ w ] ≡ now) × Roomy f p × (p.request.name ≡ "poll") × (w.request.arguments ≡ [ f, length xs ]) × (length xs ≤ 4096)
+asked-first (mid, it, R, L, W) = (it.call, W.call, ap (λ l. l ++ [ W.call ]) it.is_next ∙ W.is_next, R, ap (λ r. r.name) it.is_call.0, W.arguments, L)
+
+-- ---- Proof 4 of the plan ----
+
+nil-text : (p : List ℕ) → length p ≡ 0 → p ≡ []
+nil-text [] h = refl
+nil-text (x ∷ r) h = absurd (grind (h))
+
+-- The files opened are those of the log lines, in their order.
+pub opened-named : {a now : List Exchange} {fs : List Lf} {ls : Lo} → GOpen a now fs ls → map (λ l. l.0) ls ≡ map (λ x. x.0) fs
+opened-named gnone = refl
+opened-named (gout now fs ls x o e) = map-snoc (λ l. l.0) ls ([], 1) ∙ rw (opened-named o) (ap (λ p. map (λ x. x.0) fs ++ [ p ]) (sym (nil-text x.0 e)) ∙ sym (map-snoc (λ x. x.0) fs x))
+opened-named (gfile prev next fs ls x f o n w) = map-snoc (λ l. l.0) ls (x.0, f) ∙ rw (opened-named o) (sym (map-snoc (λ x. x.0) fs x))
+
+one-path : {x y : List ℕ × ℕ} {a now : List Exchange} → One x a now y → y.0 ≡ x.0
+one-path (_, _, inl (_, e)) = ap (λ z. z.0) e
+one-path (_, _, inr (inl (_, _, _, _, _, e))) = ap (λ z. z.0) e
+one-path (_, _, inr (inr (_, _, _, _, e))) = ap (λ z. z.0) e
+
+-- Writing to them, and opening them again on HUP, keeps their paths.
+pub tended-paths : {fs : Lo} {a : List Exchange} {fs2 : Lo} {now : List Exchange} → Tended fs a fs2 now → map (λ l. l.0) fs2 ≡ map (λ l. l.0) fs
+tended-paths tnone = refl
+tended-paths (tmore ls prev now i x y T E O) =
+    map-set (λ l. l.0) ls i y ∙ ap (set (map (λ l. l.0) ls) i) (one-path O ∙ sym (at-map ls i x (λ l. l.0) [] E)) ∙ set-get_or (map (λ l. l.0) ls) i [] ∙ tended-paths T
+
+-- At any point of the server's life its logs are the files of the start, by path.
+pub life-logs : {site : Site} {ep : ℕ} {ch : Chains} {d : Keys} {g : Door} {fs : Lo} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
+    → Life site ep ch d g fs t w p now → map (λ l. l.0) fs ≡ map (λ l. l.0) site.4.6
+life-logs (begins _) = refl
+life-logs (runs L _) = life-logs L
+life-logs (shuts L _) = life-logs L
+life-logs (renews L _) = life-logs L
+life-logs (remains L _) = life-logs L
+life-logs (tended L T) = tended-paths T ∙ life-logs L
+
+-- And those of the start are the ones that the log lines of /config/rattle.conf name.
+pub configured-logs : (a now : List Exchange) (site : Site) → Configured a now site
+    → (site.4.6 ≡ []) ⊎ ((b : List ℕ) × (map (λ l. l.0) site.4.6 ≡ map (λ x. x.0) (files_of b)))
+configured-logs a now site c = elim c [
+    inl x ↦ inl (rw (x.1) refl)
+  | inr x ↦ inr (x.0, opened-named x.17.2)
+  ]
+
+opened-empty : {a now : List Exchange} {fs : List Lf} {ls : Lo} → GOpen a now fs ls → fs ≡ [] → (ls ≡ []) × (now ≡ a)
+opened-empty gnone h = (refl, refl)
+opened-empty (gout now fs ls x o e) h = absurd (grind (h, length-append fs [ x ]))
+opened-empty (gfile prev next fs ls x f o n w) h = absurd (grind (h, length-append fs [ x ]))
+
+opened-none : {a now : List Exchange} {ls : Lo} → GOpen a now [] ls → (ls ≡ []) × (now ≡ a)
+opened-none G = opened-empty G refl
+
+-- No log line (http/proofs/Logconf.antt, no-log), no log.
+pub no-lines-no-logs : {b : List ℕ} {a now : List Exchange} {ls : Lo} {us : List (ℕ × Bool)} → files_of b ≡ [] → Logged b a now ls us → (ls ≡ []) × (now ≡ a)
+no-lines-no-logs h (_, _, G, _) = opened-none (rw (h) at G)
+
+-- Without a log nothing is asked, opened or written for one.
+pub no-logs-no-calls : {a : List Exchange} {fs : Lo} {now : List Exchange} → Tended [] a fs now → (fs ≡ []) × (now ≡ a)
+no-logs-no-calls tnone = (refl, refl)
+no-logs-no-calls (tmore ls prev now i x y T E O) = let (N, _) = no-logs-no-calls T in absurd (grind (rw (N) at E))

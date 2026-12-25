@@ -33,6 +33,8 @@ mod listen;
 mod stop;
 // The certificates again, on HUP.
 mod renew;
+// The logs: their files, and what waits to go into them.
+mod logs;
 // The counters and their line.
 mod tally;
 // Starting up: the configuration, the folders, the certificates (STATIC-PLAN.md D2, HOSTS-PLAN.md H9, H10).
@@ -55,8 +57,9 @@ mod records;
 // as (names, root descriptor, index, locations) (HOSTS-PLAN.md H5), then every site's PHP options (block 0
 // the default site's), server_port and every site's
 // root folder as a path (PHP-PLAN.md D1, D11, D30), connections_per_address (ACCESS-PLAN.md C1), and whether to
-// listen on IPv6 (IPV6-PLAN.md D3), and the seconds between two lines of counters (RUNNING-PLAN.md D4).
-type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool, usize));
+// listen on IPv6 (IPV6-PLAN.md D3), the seconds between two lines of counters (RUNNING-PLAN.md D4),
+// the logs as opened at the start, and which one each site uses (LOG-PLAN.md D2).
+type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool, usize, Vec<logs::Lo>, Vec<(usize, bool)>));
 
 // The test sink (BODIES-PLAN.md D16): what its handlers take a second per connection, what it holds at once.
 const SINK_RATE: u64 = 1048576;
@@ -833,6 +836,8 @@ fn main() -> u8
     let mut made: u64 = 0;
     let mut slow: u64 = 0;
     let mut due: u64 = 0;
+    let mut outs = logs::outs(&site.4.6);
+    let mut lost: u64 = 0;
     loop {
         // A request read behind one just answered does not wait for the next event (REDIRECTS-PLAN.md O12).
         let rest = nap(&conns);
@@ -882,7 +887,9 @@ fn main() -> u8
         due = tick.1;
         // On USR1, every so often, and at the end.
         let say = signal == 10 || tick.0 || (site.4.5 != 0 && (empty || (late && now != 0)));
-        tally::report(conns.as_slice(), seen, made, slow, door, say);
+        // The logs before the counters, which say how many lines were lost.
+        lost = tally::more(lost, logs::tend(&mut outs, signal == 1));
+        tally::report(conns.as_slice(), seen, made, slow, lost, door, say);
         if late && now != 0 {
             stop::done(conns.as_slice());
             return 0;

@@ -1,0 +1,109 @@
+-- The logs (LOG-PLAN.md D2, D4, D5): the files opened at the start and again on HUP, and how anything is written to one, or to the
+-- standard error while the server runs: first the question whether there is room, then at most 4,096 bytes.
+-- They are read, not proved: compare them with the Linux manual, open(2), poll(2) and pipe(7).
+from RattleGenerated.Prelude use List, ℕ, Option, Some, [], ◌∷◌, ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, Bool, true, false, drop, eqb, length, pos
+from Prim.Native.Nat use ◌%◌
+from RattleGenerated.Prelude use ◌/◌
+from native.List use get_elem?, get_or, set
+from std.List use map
+from text.TextBytes use bytes
+from Rattle.http.specs.Site use Cf, conf
+from Rattle.http.specs.Logconf use Lf, files_of, l_msg, l_shown, lconf, uses_of
+from Rattle.std.specs.System.Linux use Appends, request as syscall
+from Rattle.std.specs.System.Io use Exchange, Writes
+
+-- The files in use: (path, or [] for the standard output; descriptor).
+abbrev pub Lo : Type 0
+Lo = List (List ℕ × ℕ)
+
+-- openat(AT_FDCWD, path, O_WRONLY | O_CREAT | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0640): what is written goes to the end of
+-- the file, whoever else writes there; and a pipe without a reader does not hold the start.
+abbrev pub LogAsk : List ℕ → List Exchange → List Exchange → Type 0
+LogAsk p a now = Appends (syscall "openat" [ 4294967196,527681,416 ] [ p ++ [ 0 ] ]) a now
+
+abbrev pub LogOpened : List ℕ → ℕ → List Exchange → List Exchange → Type 0
+LogOpened p f a now = (it : LogAsk p a now) × (it.call.result ≡ pos f) × (3 ≤ f)
+
+-- ---- The start ----
+
+-- The files fs opened in the order of the config. The standard output is open already.
+pub data GOpen (a : List Exchange) : List Exchange → List Lf → Lo → Type 0 where
+  gnone : GOpen a a [] []
+  gout : (now : List Exchange) (fs : List Lf) (ls : Lo) (x : Lf) → GOpen a now fs ls → length x.0 ≡ 0 → GOpen a now (fs ++ [ x ]) (ls ++ [ ([], 1) ])
+  gfile : (prev next : List Exchange) (fs : List Lf) (ls : Lo) (x : Lf) (f : ℕ) → GOpen a prev fs ls → 0 < length x.0
+    → LogOpened x.0 f prev next → GOpen a next (fs ++ [ x ]) (ls ++ [ (x.0, f) ])
+
+abbrev pub GOpening : List Lf → List Exchange → List Exchange → Type 0
+GOpening fs a now = (done rest : List Lf) × (ls : Lo) × (prev : List Exchange) × GOpen a prev done ls
+    × (((now ≡ prev) × (fs ≡ done ++ rest)) ⊎ ((x : Lf) × (fs ≡ done ++ (x ∷ rest)) × (0 < length x.0) × LogAsk x.0 prev now))
+
+abbrev pub GFailed : List Lf → List Exchange → List Exchange → ℕ → Type 0
+GFailed fs a now line = (done rest : List Lf) × (ls : Lo) × (prev : List Exchange) × (x : Lf) × GOpen a prev done ls
+    × (fs ≡ done ++ (x ∷ rest)) × (0 < length x.0) × LogAsk x.0 prev now × (line ≡ x.1)
+
+-- The log lines of the config b are good and no site would serve a log: the files are opened, us says which site uses which.
+abbrev pub Logged : List ℕ → List Exchange → List Exchange → Lo → List (ℕ × Bool) → Type 0
+Logged b a now ls us = (eqb (lconf b).1 0 ≡ true) × ((l_shown (conf b) (files_of b)).0 ≡ false) × GOpen a now (files_of b) ls × (us ≡ uses_of b)
+
+abbrev pub Unlogged : List ℕ → List Exchange → List Exchange → List ℕ → Type 0
+Unlogged b a now msg = ((now ≡ a) × (eqb (lconf b).1 0 ≡ false) × (msg ≡ l_msg (lconf b).1 (lconf b).2))
+  ⊎ ((now ≡ a) × ((l_shown (conf b) (files_of b)).0 ≡ true) × (msg ≡ l_msg 114 (l_shown (conf b) (files_of b)).1))
+  ⊎ ((line : ℕ) × GFailed (files_of b) a now line × (msg ≡ l_msg 115 line))
+
+-- ---- One write ----
+
+-- A struct pollfd: the descriptor, POLLOUT, and no answer yet.
+abbrev pub pollfd : ℕ → List ℕ
+pollfd f = [ f % 256, f / 256 % 256, f / 65536 % 256, f / 16777216 % 256, 4, 0, 0, 0 ]
+
+-- poll, without waiting: is there room?
+abbrev pub Query : ℕ → List Exchange → List Exchange → Type 0
+Query f a now = Appends (syscall "poll" [ 1,0 ] [ pollfd f ]) a now
+
+-- Yes, and nothing else (POLLOUT alone: no error, and a pipe whose reader is still there).
+abbrev pub Roomy : ℕ → Exchange → Type 0
+Roomy f call = (call.result ≡ pos 1)
+  × (get_or (get_or call.received 0 [] ++ drop (length (get_or call.received 0 [])) (pollfd f)) 6 0 ≡ 4)
+
+-- After a yes, one write of at most 4,096 bytes: what a pipe with room takes without waiting (pipe(7), PIPE_BUF).
+abbrev pub Poured : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Poured f xs a now = (mid : List Exchange) × (it : Query f a mid) × Roomy f it.call × (length xs ≤ 4096) × Writes f xs mid now
+
+-- The question alone (the answer was no, or came just now), or the question and the write.
+abbrev pub Say : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Say f xs a now = Query f a now ⊎ Poured f xs a now
+
+-- Or not even the question, for a text too long.
+abbrev pub Says : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Says f xs a now = (now ≡ a) ⊎ Say f xs a now
+
+-- ---- A round of the loop ----
+
+-- What waits for a log is written, piece by piece.
+pub data Pours (f : ℕ) (a : List Exchange) : List Exchange → Type 0 where
+  pnone : Pours f a a
+  pmore : (prev now : List Exchange) (xs : List ℕ) → Pours f a prev → Says f xs prev now → Pours f a now
+
+abbrev pub stays_msg : List ℕ → List ℕ
+stays_msg p = bytes "tlsweb: the log cannot be opened again, the old file stays in use: " ++ (p ++ [ 10 ])
+
+-- One log: what waits is written; and on HUP the path is opened again and the old file closed, or the old one stays and the standard
+-- error says so.
+abbrev pub One : List ℕ × ℕ → List Exchange → List Exchange → List ℕ × ℕ → Type 0
+One x a now y = (m : List Exchange) × Pours x.1 a m
+  × (((now ≡ m) × (y ≡ x))
+    ⊎ ((f : ℕ) × (k : List Exchange) × (0 < length x.0) × LogOpened x.0 f m k × Appends (syscall "close" [ x.1 ] []) k now × (y ≡ (x.0, f)))
+    ⊎ ((k : List Exchange) × (0 < length x.0) × LogAsk x.0 m k × Says 2 (stays_msg x.0) k now × (y ≡ x)))
+
+abbrev pub OnePart : List ℕ × ℕ → List Exchange → List Exchange → Type 0
+OnePart x a now = ((m : List Exchange) × Pours x.1 a m × (0 < length x.0) × LogAsk x.0 m now) ⊎ ((y : List ℕ × ℕ) × One x a now y)
+
+-- Some logs, in any order.
+pub data Tended (ls0 : Lo) (a : List Exchange) : Lo → List Exchange → Type 0 where
+  tnone : Tended ls0 a ls0 a
+  tmore : (ls : Lo) (prev now : List Exchange) (i : ℕ) (x y : List ℕ × ℕ) → Tended ls0 a ls prev → get_elem? ls i ≡ Some x → One x prev now y
+    → Tended ls0 a (set ls i y) now
+
+abbrev pub Tending : Lo → List Exchange → List Exchange → Type 0
+Tending ls0 a now = (ls : Lo) × (prev : List Exchange) × Tended ls0 a ls prev
+  × ((now ≡ prev) ⊎ ((i : ℕ) × (x : List ℕ × ℕ) × (get_elem? ls i ≡ Some x) × OnePart x prev now))

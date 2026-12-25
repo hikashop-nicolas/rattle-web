@@ -1,0 +1,221 @@
+// The logs (LOG-PLAN.md D2, D4, D5): their files, and what waits to go into them.
+// Guarantees: only the files of the config's log lines are opened for writing, at their end, and every write comes after Linux said that
+//   there is room (specs/Logs.antt). Proofs: proofs/Logs.antt.
+// Leaves to its caller: the lines.
+use std::io;
+use std::os::linux;
+use http::logconf::{Lf, l_files, l_msg, l_shown, l_uses, lconf};
+use http::site::path_ok;
+use crate::copy;
+use crate::tally::more;
+
+// Path (empty for the standard output) and descriptor.
+pub type Lo = (Vec<u8>, u32);
+// Path, descriptor, and what waits: whole lines, in pieces of at most 4,096 bytes.
+pub type Out = (Vec<u8>, u32, Vec<Vec<u8>>);
+
+// What one write may hold (PIPE_BUF), and how many pieces may wait.
+const PIECE: usize = 4096;
+const PIECES: usize = 16;
+
+// ---- The start ----
+
+#[never_panics]
+fn open(p: &[u8]) -> Option<u32>
+    requires { specs.path_ok p.now ≡ true }
+    always io { specs.Own (specs.LogAsk p.now io.old) io.log }
+    ensures io { elim result [ Some f ↦ specs.LogOpened p.now f io.old io.new | None ↦ specs.LogAsk p.now io.old io.new ] }
+{
+    let c = http::site::cstr(p);
+    let raw = linux::openat(0xffff_ff9c, c.as_slice(), 0x8_0d41, 0x1a0);
+    if raw < 3 || raw > 0x7fff_ffff { None } else { Some(raw as u32) }
+}
+
+#[never_panics]
+fn open_all(fs: &[Lf], bad: &mut usize) -> Option<Vec<Lo>>
+    requires { specs.lfs_ok fs.now ≡ true }
+    always io { specs.Own (specs.GOpening fs.now io.old) io.log }
+    ensures io { elim result [ Some ls ↦ specs.GOpen io.old io.new fs.now ls | None ↦ specs.GFailed fs.now io.old io.new bad.new ] }
+{
+    let mut out: Vec<Lo> = Vec::new();
+    let mut rest = fs;
+    while let Some((x, tail)) = rest.split_first() {
+        if x.0.len() == 0 {
+            out.push((Vec::new(), 1));
+        } else {
+            match open(x.0.as_slice()) {
+                None => {
+                    *bad = x.1;
+                    return None;
+                }
+                Some(f) => out.push((copy(x.0.as_slice()), f)),
+            }
+        }
+        rest = tail;
+    }
+    Some(out)
+}
+
+// The files of the log lines of the config b, which the site parser read as c, opened; and which site uses which. None: msg says why.
+#[never_panics]
+pub fn start(b: &[u8], c: &http::site::Cf, msg: &mut Vec<u8>) -> Option<(Vec<Lo>, Vec<(usize, bool)>)>
+    requires { c.now ≡ specs.conf b.now }
+    always io { specs.Own (specs.GOpening (specs.files_of b.now) io.old) io.log }
+    ensures io { elim result [ Some r ↦ specs.Logged b.now io.old io.new r.0 r.1 | None ↦ specs.Unlogged b.now io.old io.new msg.new ] }
+{
+    let g = lconf(b);
+    if g.1 != 0 {
+        *msg = l_msg(g.1, g.2);
+        return None;
+    }
+    let fs = l_files(g.3.as_slice());
+    let shown = l_shown(c, fs.as_slice());
+    if shown.0 {
+        *msg = l_msg(114, shown.1);
+        return None;
+    }
+    let mut bad: usize = 0;
+    match open_all(fs.as_slice(), &mut bad) {
+        None => {
+            *msg = l_msg(115, bad);
+            None
+        }
+        Some(ls) => Some((ls, l_uses(fs.as_slice(), g.3.as_slice()))),
+    }
+}
+
+// The logs as the loop keeps them: nothing waits yet.
+#[total]
+pub fn outs(ls: &Vec<Lo>) -> Vec<Out>
+    ensures { specs.map (λ o. (o.0, o.1)) result ≡ ls.now }
+{
+    let mut out: Vec<Out> = Vec::new();
+    let mut rest = ls.as_slice();
+    while let Some((x, tail)) = rest.split_first() {
+        out.push((copy(x.0.as_slice()), x.1, Vec::new()));
+        rest = tail;
+    }
+    out
+}
+
+// ---- One write ----
+
+#[total]
+fn pollfd(f: u32) -> [u8; 8]
+    ensures { result ≡ specs.pollfd f }
+{
+    [(f % 256) as u8, (f / 256 % 256) as u8, (f / 65536 % 256) as u8, (f / 16777216 % 256) as u8, 4, 0, 0, 0]
+}
+
+// Writes xs if there is room: how many bytes went out, 0 on an error; None without room. Never waits.
+#[never_panics]
+pub fn say(f: u32, xs: &[u8]) -> Option<usize>
+    always io { specs.Own (specs.Say f xs.now io.old) io.log }
+    ensures io { specs.Says f xs.now io.old io.new }
+{
+    if xs.len() == 0 || xs.len() > PIECE { return Some(0); }
+    let mut e = pollfd(f);
+    let n = linux::poll(&mut e, 1, 0);
+    if n != 1 || e[6] != 4 { return None; }
+    match io::write(f, xs) {
+        Err(_) => Some(0),
+        Ok(n) => Some(n),
+    }
+}
+
+// ---- A round of the loop ----
+
+// Line ends in what is left of xs after its first n bytes: the lines that did not go out whole.
+#[total]
+fn cut_lines(xs: &[u8], n: usize) -> u64
+{
+    let mut lost: u64 = 0;
+    let mut rest = if n <= xs.len() { xs.split_at(n).1 } else { b"" };
+    while let Some((&c, tail)) = rest.split_first() {
+        if c == 10 { lost = more(lost, 1); }
+        rest = tail;
+    }
+    lost
+}
+
+// Writes what waits, until there is no room. The result: lines lost to an error, such as a full disk.
+#[never_panics]
+fn pour(f: u32, q: &mut Vec<Vec<u8>>) -> u64
+    always io { specs.Own (specs.Pours f io.old) io.log }
+    ensures io { specs.Pours f io.old io.new }
+{
+    if q.len() == 0 { return 0; }
+    let all = core::mem::replace(q, Vec::new());
+    let mut lost: u64 = 0;
+    let mut full = false;
+    let mut rest = all.as_slice();
+    while let Some((xs, tail)) = rest.split_first() {
+        if !full {
+            match say(f, xs.as_slice()) {
+                None => full = true,
+                Some(n) => lost = more(lost, cut_lines(xs.as_slice(), n)),
+            }
+        }
+        if full { q.push(copy(xs.as_slice())); }
+        rest = tail;
+    }
+    lost
+}
+
+// One log: what waits is written; again (HUP): its path is opened again, and the old file closed. If that fails, the old one stays.
+#[never_panics]
+fn one(o: &mut Out, again: bool) -> u64
+    always io { specs.Own (specs.OnePart (o.old.0, o.old.1) io.old) io.log }
+    ensures io { specs.One (o.old.0, o.old.1) io.old io.new (o.new.0, o.new.1) }
+{
+    let lost = pour(o.1, &mut o.2);
+    // The standard output has no path.
+    if !again || !path_ok(o.0.as_slice()) { return lost; }
+    match open(o.0.as_slice()) {
+        None => {
+            let mut m: Vec<u8> = Vec::new();
+            m.extend_from_copies(b"tlsweb: the log cannot be opened again, the old file stays in use: ");
+            m.extend_from_copies(o.0.as_slice());
+            m.push(10);
+            let _ = say(2, m.as_slice());
+        }
+        Some(f) => {
+            // No owning file object exists for this descriptor. Never retry close.
+            unsafe { linux::close(o.1) };
+            o.1 = f;
+        }
+    }
+    lost
+}
+
+// Every log, once in each round. The result: lines lost.
+#[never_panics]
+pub fn tend(os: &mut Vec<Out>, again: bool) -> u64
+    always io { specs.Own (specs.Tending (specs.map (λ o. (o.0, o.1)) os.old) io.old) io.log }
+    ensures io { specs.Tended (specs.map (λ o. (o.0, o.1)) os.old) io.old (specs.map (λ o. (o.0, o.1)) os.new) io.new }
+{
+    let mut lost: u64 = 0;
+    let mut i: usize = 0;
+    while i < os.len() {
+        lost = more(lost, one(&mut os[i], again));
+        i += 1;
+    }
+    lost
+}
+
+// A line for the log o: false when too much waits already, and the line is lost.
+#[total]
+pub fn add(o: &mut Out, line: &[u8]) -> bool
+    ensures { (o.new.0 ≡ o.old.0) × (o.new.1 ≡ o.old.1) }
+    ensures { specs.cat o.new.2 ≡ cond result (specs.cat o.old.2 ++ line.now) (specs.cat o.old.2) }
+{
+    let n = o.2.len();
+    if line.len() > PIECE { return false; }
+    if n > 0 && o.2[n - 1].len() <= PIECE - line.len() {
+        o.2[n - 1].extend_from_copies(line);
+        return true;
+    }
+    if n >= PIECES { return false; }
+    o.2.push(copy(line));
+    true
+}
