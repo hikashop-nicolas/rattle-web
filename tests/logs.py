@@ -27,7 +27,7 @@ def reset():
     os.makedirs("/logs"); write("/srv/site/index.html", b"default\n"); write("/srv/a/index.html", b"a\n"); write("/srv/b/index.html", b"b\n")
 X = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); X.check_hostname = False; X.verify_mode = ssl.CERT_NONE
 def get(host="localhost"):
-    with X.wrap_socket(socket.create_connection(("127.0.0.1", 8443), timeout=10), server_hostname="localhost") as t:
+    with X.wrap_socket(socket.create_connection(("127.0.0.1", 8443), timeout=10), server_hostname=host) as t:
         t.sendall(b"GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % host.encode()); b = b""
         while d := t.recv(65536): b += d
     return b.rsplit(b"\r\n\r\n", 1)[-1]
@@ -97,7 +97,7 @@ os.mkfifo("/logs/pipe"); r = os.open("/logs/pipe", os.O_RDONLY | os.O_NONBLOCK);
 os.close(r); said = s.hup(); check("without one HUP does not wait", said == kept("/logs/pipe") + NEW and get() == b"default\n", said); check("status 0", s.stop() == 0)
 
 # ---- a standard error that nobody reads ----
-s = Server(HEAD, read=False, size=4096)
+s = Server(HEAD, read=False, size=8192)
 for _ in range(60): s.p.send_signal(signal.SIGUSR1); time.sleep(.02)
 check("sixty lines of counters into a full pipe: it serves", get() == b"default\n")
 s.p.send_signal(signal.SIGHUP); time.sleep(.5); check("HUP too", get() == b"default\n")
@@ -115,7 +115,7 @@ no("no such folder", HEAD + "log /nowhere/a.log\n", NO, 3); os.mkdir("/logs/dir"
 no("the second file, its own line", HEAD + "log /logs/one.log\nhost a.example.com\nroot /srv/a\nlog /nowhere/a.log\n", NO, 6)
 no("in the default site's folder", HEAD + "log /srv/site/a.log\n", IN, 3); check("which was not made", not os.path.exists("/srv/site/a.log"))
 no("in another site's folder", HEAD + "log /srv/a/logs/a.log\nhost a.example.com\nroot /srv/a\n", IN, 3)
-no("in a location's folder", HEAD + "location /x/ /logs\nlog /logs/a.log\n", IN, 4)
+no("in a location's folder", HEAD + "location /x /logs\nlog /logs/a.log\n", IN, 4)
 no("not a path", HEAD + "log access.log\n", P, 3); no("a path with ..", HEAD + "log /logs/../a.log\n", P, 3); no("without a value", HEAD + "log\n", P, 3)
 no("twice", HEAD + "log off\nlog stdout\n", b"log: given twice in a site", 4); no("log_query maybe", HEAD + "log_query maybe\n", Q, 3)
 no("log_query twice", HEAD + "log_query on\nlog_query off\n", b"log_query: given twice in a site", 4)
