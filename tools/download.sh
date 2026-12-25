@@ -22,6 +22,9 @@ cp "$up/LICENSE" "$up/NOTICE" "$to/licences/rattle/"; cp "$up/rattle/NOTICE" "$t
     mkdir -p "$to/licences/rattle/$(dirname "$f")"; cp "$up/rattle/$f" "$to/licences/rattle/$f"
 done
 chmod -R u+w,go+rX "$to"
+# The evidence may name the folder of this checkout: a download names no folder of the computer that made it.
+sed "s|$PWD/||g" "$from/evidence.txt" > "$to/evidence.txt"
+if grep -rIlE "/(Users|home)/[a-z]" "$to"; then echo "download: the files above name a folder of a user" >&2; exit 1; fi
 (cd "$to" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | sed 's|^\./||' | tr '\n' '\0' | xargs -0 shasum -a 256 > SHA256SUMS)
 COPYFILE_DISABLE=1 tar --no-xattrs -C out/download --uid 0 --gid 0 --uname root --gname root -czf "$to.tar.gz" "$name"
 (cd out/download && shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256")

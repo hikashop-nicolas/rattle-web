@@ -246,7 +246,7 @@ else
 fi
 if [[ -n "$ctl" ]]; then
     if said="$(controls_verdict "$ctl" "$rev" "$work/snap/conformance/controls.txt")"; then
-        note "controls_summary: $ctl ($said, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
+        note "controls_summary: ${ctl#"$PWD/"} ($said, written $(date -r "$ctl" -u +%Y-%m-%dT%H:%M:%SZ))"
     else
         bad "controls in $ctl: $said"
     fi
