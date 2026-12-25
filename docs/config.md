@@ -127,7 +127,7 @@ tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over
 The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. If nobody reads stderr and its pipe is full, a line is lost
 and the server goes on: before each line it asks Linux whether there is room. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.
 
-<a id="log"></a>**A log of requests** is being built ([LOG-PLAN.md](../plans/LOG-PLAN.md)). The lines for it are read already and the files are opened, but **no request is written yet**.
+<a id="log"></a>**A log of requests** is being built ([LOG-PLAN.md](../plans/LOG-PLAN.md)). Requests over HTTP/1.1 are written; **those over HTTP/2, which most browsers use, are not yet**.
 
 | Name | Value | Default |
 |---|---|---|
@@ -138,6 +138,15 @@ Several sites, and several copies of tlsweb, may share a file. The server makes 
 so that `logrotate` can rename the files; if one cannot be opened, the old one stays in use and a line on stderr says so. The files lie outside every folder that a site serves, so that no visitor
 can download them; a symbolic link that leads into one is not noticed. Refusals, with exit code 27: `log: off, stdout, or the file as an absolute path of plain names`, `log: the file is in a folder that a
 site serves`, `log: the file cannot be opened`, `log_query: on or off`, and for both `given twice in a site`.
+
+One line for each reply, when it is over, in the "combined" form of nginx and Apache with two more fields: the site as the visitor asked for it, and the seconds from the request to the end of the reply.
+
+```
+203.0.113.7 - - [25/Dec/2026:10:15:02 +0000] "GET /blog/ HTTP/1.1" 200 18332 "https://example.com/" "Mozilla/5.0 (X11)" "rattle-web.example.com" 0.182
+```
+
+The bytes are those of the content, without the head. ` cut` at the end marks a reply that did not leave whole, and the status 499 a visitor who left before any reply, as with nginx. A request that could not be read
+has its first line and `-` in the other fields, in the log of the default site. Everything but plain printable characters is written as `\x0A`, and what is too long ends in `...`.
 
 A safe segment is not empty, does not start with `.`, has no `/`, `\`, NUL or other control byte, and
 is at most 255 bytes.

@@ -88,11 +88,11 @@ n = len(os.listdir("/proc/%d/fd" % s.p.pid)); [s.hup() for _ in range(20)]; k = 
 os.rename("/logs/a.log", "/logs/a.log.1"); os.mkdir("/logs/a.log"); said = s.hup()
 check("a path that cannot be opened: a line says so", said == kept("/logs/a.log") + NEW, said); check("the old file stays in use", s.paths() == ["/logs/a.log.1", "/logs/all.log", "/logs/old.log"], s.files())
 check("and it serves", get("a.example.com") == b"a\n"); os.rmdir("/logs/a.log"); said = s.hup(); check("the next HUP opens it", said == NEW and s.paths() == ["/logs/a.log", "/logs/all.log", "/logs/old.log"], (said, s.files()))
-check("nothing else is in the files", all(os.path.getsize("/logs/" + x) == 0 for x in ("all.log", "a.log", "all.log.1", "a.log.1"))); check("status 0", s.stop() == 0)
+z = {x: open("/logs/" + x, "rb").read().count(b"\n") for x in ("all.log", "a.log", "all.log.1", "a.log.1")}; check("each request is in the file of its time", z == {"all.log": 0, "a.log": 0, "all.log.1": 1, "a.log.1": 2}, z); check("status 0", s.stop() == 0)
 
 # ---- the standard output ----
 r, w = os.pipe(); s = Server(HEAD + "log stdout\n", stdout=w); os.close(w); check("log stdout opens no file", s.paths() == [], s.files()); said = s.hup(); check("nor on HUP", said == NEW and s.paths() == [], said)
-check("status 0", s.stop() == 0); check("nothing is written yet", os.read(r, 10) == b""); os.close(r)
+check("status 0", s.stop() == 0); check("nothing is written without a request", os.read(r, 10) == b""); os.close(r)
 os.mkfifo("/logs/pipe"); r = os.open("/logs/pipe", os.O_RDONLY | os.O_NONBLOCK); s = Server(HEAD + "log /logs/pipe\n"); check("a named pipe with a reader is good", s.paths() == ["/logs/pipe"], s.files())
 os.close(r); said = s.hup(); check("without one HUP does not wait", said == kept("/logs/pipe") + NEW and get() == b"default\n", said); check("status 0", s.stop() == 0)
 
