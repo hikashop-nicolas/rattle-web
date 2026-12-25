@@ -18,8 +18,8 @@ def check(name, ok, info=""):
     fail |= not ok
 
 LINE = re.compile(rb"tlsweb: open (\d+), at PHP (\d+), waiting for PHP (\d+) \| since start: accepted (\d+), over the limit per address (\d+), "
-                  rb"no place (\d+), idle ones ended to make room (\d+), timed out (\d+), requests (\d+), PHP failed (\d+)\n")
-NAMES = "open php waiting accepted over noplace room late requests failed".split()
+                  rb"no place (\d+), idle ones ended to make room (\d+), timed out (\d+), requests (\d+), PHP failed (\d+), log lines lost (\d+)\n")
+NAMES = "open php waiting accepted over noplace room late requests failed lost".split()
 
 class Server:
     def __init__(self, conf):
