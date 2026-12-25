@@ -59,4 +59,6 @@ at() { local f=$1; shift; $D unpause $P-$f >/dev/null; "$@"; $D pause $P-$f >/de
 for i in 1 2 3; do for f in old new log; do
   at $f load "$f, file #$i" $f a.localhost /small.txt "${h1[@]}"
 done; done
-for f in old new; do at $f load "$f, file" $f a.localhost /small.txt "${h2[@]}"; done
+for i in 1 2 3; do for f in old new log; do
+  at $f load "$f, file #$i" $f a.localhost /small.txt "${h2[@]}"
+done; done

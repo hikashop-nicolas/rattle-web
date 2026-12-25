@@ -69,6 +69,7 @@ Tested, not proved: that every reply has exactly one line, with the status that 
    each request that opens (`step`, `Ask`) and reads the status back from the head that it wrote (`first_status`). Proved in `tlsweb/proofs/Flow.antt`: `frame-others`, `frame-own`, `frame-line`, `each-one-line`, `all-told`; in `h2/proofs/Status.antt`: `status-read`. Tested in `tests/log_lines.py`.
    A frame counts when its first byte goes into a record, so for a connection that is lost a line may have up to 32 KiB more than what left. A request that the client gives up before a reply has the status 499. One that the server resets has 400 (malformed), 408 (its content did not come in 30 seconds) or 500; also 500 for an upload to PHP that stops for 10 seconds, although the client is to blame, since the server resets it with INTERNAL_ERROR.
    Streams refused because 100 are open have no line: the client sends them again. Nor has a request whose fields are over 8,192 bytes as they are sent: the connection ends before it is read.
+   First measurement (D10), the same file over HTTP/2: without a `log` line nothing changes; with one, 97.8 microseconds became 107.5 (medians of 8 rounds of each), 10% more. It is made cheaper in phase 5 with the rest, and is not offered before it keeps the limit.
 5. **Tests, cost and the guide**: a reader that stops, hostile requests, a day with changes and stops; fail2ban and GoAccess on a real log; the cost (D10); how long to keep it.
 
 After phase 4 it is not offered yet: first it has to keep the limit of D10.
