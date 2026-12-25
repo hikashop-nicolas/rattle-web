@@ -113,7 +113,8 @@ def http2():
 copies = [Copy(), Copy()]
 threads = [loop(f) for f in (visitor, visitor, visitor, download, download, upload, upload, http2)]
 changes, ends, i, end = 0, [], 0, time.monotonic() + SECS
-while time.monotonic() < end:
+# Five rounds at least: a round is as long as the slowest download, and four of them can fill the time on a slow machine.
+while time.monotonic() < end or (len(ends) < 5 and time.monotonic() < end + 60):
     time.sleep(2); good.add(pair()); ok = all(c.hup() for c in copies); changes += ok
     if not ok: bad.append(("change", copies[0].out[-200:], copies[1].out[-200:]))
     time.sleep(1); old = copies[i]; old.p.send_signal(signal.SIGTERM); t = time.monotonic(); rc = old.p.wait(60); old.r.join(5)
