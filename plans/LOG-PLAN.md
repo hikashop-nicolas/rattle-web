@@ -7,7 +7,7 @@ Status: open. D1 to D10 wait for a decision.
 
 ## How it would work
 
-A line in `rattle.conf` turns it on: `log on`. From then on, each reply gives one line on the standard output, when it is over:
+A line in `rattle.conf` turns it on and says where: `log /var/log/rattle-web/access.log`. From then on, each reply adds one line to that file, when it is over:
 
 ```
 203.0.113.7 - - [25/Dec/2026:14:03:11 +0000] "GET /shop/?page=2 HTTP/2.0" 200 18211 "https://www.example.com/" "Mozilla/5.0 (X11; ...)" "www.example.com" 0.182
@@ -16,11 +16,15 @@ A line in `rattle.conf` turns it on: `log on`. From then on, each reply gives on
 Visitor's address, two empty fields that the form asks for, date, request, status, bytes of content sent, the page the visitor came from, the browser, the site, seconds taken. Up to the browser this is
 the "combined" form of nginx and Apache, which most tools for reading logs know. The last two fields are ours.
 
-**Where it goes.** The server writes to its standard output; errors and counters stay on the standard error. So nothing new is opened, and who runs the server chooses: Docker and systemd keep it by themselves,
-and systemd can put it in a file. The guide says how to limit its size: by default Docker keeps everything.
+**Where it goes.** To the file that the `log` line names, as with nginx's `access_log`. A site can name a file of its own. `log stdout` writes to the standard output instead, for who lets Docker or systemd keep it.
+The server opens the files at the start, creates those that are missing, readable by its user and group only, and always adds at the end. Several copies can share one file: Linux adds each write whole, so their lines do not mix.
+A file that cannot be opened stops the start, with a line that says which.
+
+**Keeping it small.** The server never cuts or removes a log. `logrotate`, which most Linux systems have, renames the file every day or week and sends HUP; the server then opens the path again. nginx does this on USR1, which here writes
+the counters. If the new file cannot be opened, the old one stays in use and a line says so. The guide gets a ready `logrotate` file.
 
 **Without holding visitors up.** The lines of one round of the event loop are gathered and written together, at most 4,096 bytes at a time. Before each write the server asks Linux (`poll`, without waiting)
-whether there is room. If whoever reads the log is too slow, lines are lost, and the counters' line says how many. Today a reader that stops can block the server through the counters' line; they go the same way
+whether there is room. If whoever reads the log is too slow, or the disk is full, lines are lost, and the counters' line says how many. Today a reader that stops can block the server through the counters' line; they go the same way
 afterwards, so that known limit goes too.
 
 **What a visitor can put in it.** The address of the page, the browser and the site's name come from the visitor. Everything but plain printable characters, and `"` and `\`, is written as `\x0A`, as nginx does. So nobody
@@ -30,8 +34,8 @@ can start a line of their own or end a field early.
 
 1. A line is one line: exactly one line end, the last byte, and each field a visitor fills stays between its quotes, whatever was sent.
 2. A line is made of the request's first line, its site, `Referer` and `User-Agent`, the visitor's address, the status and numbers. No other header can reach it: no cookie, no password sent in `Authorization`. No key either.
-3. No write to the log without the question whether there is room, and never more than 4,096 bytes after a yes. That such a write does not wait is what Linux says, an assumption.
-4. With `log off`, not one byte more is written than today.
+3. No write to a log without the question whether there is room, and never more than 4,096 bytes after a yes. That such a write does not wait on the standard output is what Linux says, an assumption.
+4. The only files the server ever writes to are the ones that `log` lines name, and only at their end. Without a `log` line, not one byte more is written than today.
 
 Tested, not proved: that every reply has exactly one line, with the status that the visitor got, and that the bytes and the time are right.
 
@@ -39,13 +43,13 @@ Tested, not proved: that every reply has exactly one line, with the status that 
 
 | | Question | nginx, Caddy | Recommended |
 |---|---|---|---|
-| D1 | On or off unless configured? | nginx: on. Caddy: off | **Off, `log on` turns it on.** It holds visitors' addresses, which privacy law cares about, and it grows without end if nobody limits it. The guide's example has the line |
-| D2 | For all sites or one by one? | both: one by one | **Both:** one line at the top for all, and `log on` or `log off` in a site changes it there |
+| D1 | On or off unless configured? | nginx: on. Caddy: off | **Off, a `log` line turns it on.** It holds visitors' addresses, which privacy law cares about, and it grows without end if nobody limits it. The guide's example has the line |
+| D2 | For all sites or one by one? | both: one by one | **Both:** one line at the top for all; a site can have its own file, or `log off` |
 | D3 | Which form? | nginx: combined. Caddy: JSON | **Combined, with the site and the time at the end** |
-| D4 | Where to? | nginx: a file (its Docker image: standard output). Caddy: standard error, or a file | **Standard output.** A file of our own would need opening again when it is renamed, a limit on its size and a folder that may be written to, all left to Docker and systemd here |
+| D4 | Where to? | nginx: a file, `access_log PATH` (its Docker image sends it to the standard output). Caddy: standard error, or a file | **A file whose path you choose, or `log stdout`.** Opened again on HUP, for `logrotate` |
 | D5 | When the reader is too slow? | nginx: waits | **Lose lines and count them.** A visitor matters more than a line |
 | D6 | When is the line written? | both: when the reply is over | **The same.** Only then are the size and the time known. A page cut in the middle has the bytes that left and the mark `cut` at the end of the line |
-| D7 | The part after `?` in the address | both: written | **Written, and `log short` leaves it out,** for the browser's `Referer` too. It is needed to find which page failed, but can hold secrets: the link WordPress sends to reset a password has its key there |
+| D7 | The part after `?` in the address | both: written | **Written, and `log_query off` leaves it out,** for the browser's `Referer` too. It is needed to find which page failed, but can hold secrets: the link WordPress sends to reset a password has its key there |
 | D8 | How long may a line be? | nginx: no limit of its own | **4,096 bytes.** Longer fields are cut and end in `...`; the address of the page comes first. A line must fit in one write (D5) |
 | D9 | Requests that never became one, and port80? | nginx: status 400, and port 80 too | **A broken request gets a line, with what could be read. A failed TLS handshake does not.** port80 stays without a log: it only sends visitors to https, where the line is |
 | D10 | How much may it cost? | - | **At most 5% more processor time for a small file, measured on the test server.** If it is more, the form is made cheaper before it is merged |
@@ -53,7 +57,7 @@ Tested, not proved: that every reply has exactly one line, with the status that 
 ## Phases
 
 1. **The line** (http): the escaping, the date, the form and the cut, with proofs 1 and 2. Nothing uses it yet.
-2. **Writing it** (tlsweb): gathering, asking, writing, counting what is lost; the counters' line goes the same way. `log`, `log short` and the sites' own line in `rattle.conf`. Proofs 3 and 4.
+2. **Writing it** (tlsweb): gathering, asking, writing, counting what is lost; the counters' line goes the same way. `log`, `log_query` and the sites' own files in `rattle.conf`; opening them at the start and again on HUP. Proofs 3 and 4.
 3. **HTTP/1.1**: what a connection must remember of its request until the reply is over: files, redirects, refusals, PHP pages, uploads.
 4. **HTTP/2**: the same for each of the streams of a connection, up to 100 at a time. The largest part: a stream's status, size and end are known in different places.
 5. **Tests, cost and the guide**: a reader that stops, hostile requests, a day with changes and stops; fail2ban and GoAccess on a real log; the cost (D10); how long to keep it.
@@ -62,7 +66,9 @@ After phase 3 it is not offered yet: with HTTP/2 missing it would leave out most
 
 ## Known limits
 
-- With several copies of the server each writes its own log. systemd's journal and `docker compose logs` show them together.
+- A disk that is slow for a moment can hold the server up for that moment, as with nginx: Linux has no "is there room" for files. The question before a write helps for the standard output only.
+- A log inside a site's folder could be downloaded by visitors. The start refuses a path that begins with a site's `root`; a link that leads there is not seen.
+- Requests on one connection are written in the order they end, and the lines of several copies in the order they are written, so times can be slightly out of order.
 - A crash or a cut of power loses the lines of the last round.
 - Time is what the server sees: until the last byte was given to Linux, not until it reached the visitor.
 
