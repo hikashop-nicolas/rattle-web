@@ -1,0 +1,74 @@
+-- What a connection notes of its request, and what that becomes in the log (LOG-PLAN.md phase 3, D6). HTTP/1.1.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, leb, true, false, length, ℕ, ◌∷◌, ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌≡◌, ◌&&◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, get_or, set
+from std.List use map
+from Rattle.http.specs use split_head
+from Rattle.http.specs.Addr use client
+from Rattle.http.specs.Logline use Said, line
+from Rattle.http.specs.Lognote use noted
+from Rattle.tlsweb.specs.Conn use Site
+from Rattle.tlsweb.specs.Tally use cap
+from Rattle.std.specs.System.Io use joined as cat
+
+-- (1 + the log's place or 0, address, the request, status or 0, (bytes sent, of its head, of the last record), when it came)
+abbrev pub NoteV : Type 0
+NoteV = ℕ × List ℕ × Said × ℕ × (ℕ × ℕ × ℕ) × ℕ
+
+-- (1 + the log's place, address, the request, (status, bytes of content, cut), when it came)
+abbrev pub OverV : Type 0
+OverV = ℕ × List ℕ × Said × (ℕ × ℕ × Bool) × ℕ
+
+abbrev pub no_note : NoteV
+no_note = (0, [], ([], []), 0, (0, 0, 0), 0)
+
+abbrev pub asked : Site → List (List ℕ) → List ℕ → Option (ℕ × Said)
+asked site ns head = cond (eqb (length site.4.6) 0) None (noted ns site.3 site.4.7 head)
+
+-- The first request noted stays until its reply is over.
+abbrev pub jotted : NoteV → Option (ℕ × Said) → List ℕ → NoteV
+jotted n q peer = cond (eqb n.0 0) (elim q [ None ↦ n | Some u ↦ (u.0, client peer, u.1, 0, (0, 0, 0), 0) ]) n
+
+abbrev pub dig : List ℕ → ℕ → ℕ
+dig xs i = cond (leb 48 (get_or xs i 0) && leb (get_or xs i 0) 57) (get_or xs i 0 - 48) 0
+
+-- HTTP/1.1 200: the number is what the visitor gets.
+abbrev pub status_of : List ℕ → ℕ
+status_of xs = dig xs 9 * 100 + dig xs 10 * 10 + dig xs 11
+
+abbrev pub head_len : List ℕ → ℕ
+head_len xs = elim (split_head xs) [ None ↦ length xs | Some h ↦ length h.0 ]
+
+-- k bytes more go out, the first of xs.
+abbrev pub sending : NoteV → List ℕ → ℕ → NoteV
+sending n xs k = cond (eqb n.0 0) n
+  (n.0, n.1, n.2, cond (eqb n.3 0) (status_of xs) n.3, (cap (k + n.4.0), cond (eqb n.3 0) (head_len xs) n.4.1, k), n.5)
+
+-- The bytes of content that left: not the head, nor a last record that did not.
+abbrev pub content : ℕ × ℕ × ℕ → Bool → ℕ
+content c stuck = cond stuck (c.0 - c.2) c.0 - c.1
+
+abbrev pub ending : NoteV → Bool → Bool → OverV
+ending n cut stuck = (n.0, n.1, n.2, (cond (eqb n.3 0) 499 n.3, content n.4 stuck, cut), n.5)
+
+abbrev pub adding : NoteV → List OverV → Bool → Bool → List OverV
+adding n told cut stuck = cond (eqb n.0 0) told (told ++ (ending n cut stuck ∷ []))
+
+-- ---- Into the logs ----
+
+abbrev pub line_of : OverV → ℕ → ℕ → List ℕ
+line_of o t ms = line o.1 t o.2 o.3.0 o.3.1 (cond (eqb o.4 0) 0 (ms - o.4)) o.3.2
+
+-- The logs, with what waits for each.
+abbrev pub Wait : Type 0
+Wait = List (List ℕ × ℕ × List ℕ)
+
+abbrev pub wait : List (List ℕ × ℕ × List (List ℕ)) → Wait
+wait os = map (λ o. (o.0, o.1, cat o.2)) os
+
+-- The replies, in their order: the line of each is added whole to its own log, or it is lost and counted.
+pub data Written (t ms : ℕ) (w0 : Wait) : List OverV → Wait → ℕ → Type 0 where
+  wnone : Written t ms w0 [] w0 0
+  wline : (os : List OverV) (o : OverV) (w : Wait) (n i : ℕ) (x : List ℕ × ℕ × List ℕ) → Written t ms w0 os w n → o.0 ≡ suc i → get_elem? w i ≡ Some x
+    → Written t ms w0 (os ++ (o ∷ [])) (set w i (x.0, x.1, x.2 ++ line_of o t ms)) n
+  wlost : (os : List OverV) (o : OverV) (w : Wait) (n : ℕ) → Written t ms w0 os w n → Written t ms w0 (os ++ (o ∷ [])) w (cap (1 + n))
