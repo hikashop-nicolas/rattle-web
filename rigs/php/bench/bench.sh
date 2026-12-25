@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # PHP and static-file benchmark, on a quiet Linux host with Docker and 4 cores (never the development Mac).
-#   ./bench.sh DIR php|static|all [SECONDS]
+#   ./bench.sh DIR php|static|all|pages [SECONDS]
+# pages: how long visitors wait, tlsweb beside nginx, with the median, p95 and p99 of every request (ROUNDS=2, fronts alternating).
 # DIR (made by pack.sh) holds new/tlsweb, old/tlsweb (static only), srv.tar.gz and wp.sql.gz.
 # Everything runs in throwaway containers named rwp7-* on an internal network, with no published port, low CPU weight
 # and memory caps; the exit trap removes the containers, volumes and network.
@@ -112,14 +113,47 @@ load() { # load LABEL FRONT PATH SECONDS h2load-options: one result line
     END { printf "%-34s %10s req/s  mean %-8s max %-8s ok %-8s failed %s non-2xx %s  front CPU %.0f us/req  %s %s\n", l, rps, mean, max, ok, bad, other, (ok ? us / ok : 0), p, c }' <<<"$out"
 }
 
+spread() { # spread LABEL FRONT PATH SECONDS h2load-options: how the waits are spread, in ms, without what the end cuts (status 0)
+  local label=$1 f=$2 path=$3 s=$4 out; shift 4
+  out=$(client sh -c 'h2load -t1 --warm-up-time=2 --tls13-ciphers=TLS_AES_128_GCM_SHA256 --log-file=/tmp/log "$@" >/tmp/out 2>&1; grep "^requests:" /tmp/out
+    echo waits; cut -f2,3 /tmp/log | sort -n -k2' sh -D "$s" --connect-to "$(ip "$f"):8443" "$@" "https://wp.localhost$path") || true
+  awk -v l="$label" -v s="$s" '
+    /^requests:/ { bad = $10 + $12 } /^waits/ { on = 1; next } on && $1 == 0 { next } on { n++; w[n] = $2 / 1000; if ($1 != 200) other++ }
+    function at(q,  i) { i = int(n * q + 0.999999); return w[i < 1 ? 1 : i] }
+    END { if (!n) { print l " no answers"; exit }
+      printf "%-40s %8.1f req/s  p50 %8.2f  p95 %8.2f  p99 %8.2f  max %8.2f ms  n %-6d failed %d non-200 %d\n", l, n / s, at(.5), at(.95), at(.99), w[n], n, bad, other }' <<<"$out"
+}
+
 if [ "$what" != static ]; then
   # The seeded site's own throwaway database password, from its config; never printed.
   pw="$(tar -xzOf "$dir/srv.tar.gz" wordpress/wp-config.php | sed -n "s/.*'DB_PASSWORD', *'\([^']*\)'.*/\1/p")"
   umask 077; printf 'MARIADB_RANDOM_ROOT_PASSWORD=1\nMARIADB_DATABASE=wp\nMARIADB_USER=rig\nMARIADB_PASSWORD=%s\n' "$pw" > "$dir/conf/db.env"; umask 022
+  chmod 644 "$dir/wp.sql.gz" # the database server reads it as its own user; the folder stays closed
   $D run -d --name $P-db "${low[@]}" --network-alias db --cpuset-cpus 1,2 --memory 512m --env-file "$dir/conf/db.env" \
     -v "$dir/wp.sql.gz":/docker-entrypoint-initdb.d/wp.sql.gz:ro "$DB" >/dev/null
   for _ in $(seq 90); do $D exec $P-db healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1 && break; sleep 1; done
+  $D exec $P-db healthcheck.sh --connect --innodb_initialized >/dev/null || { echo "the database does not start" >&2; exit 1; }
   $D run -d --name $P-fpm "${low[@]}" --cpuset-cpus 1,2 --memory 900m -v $P-srv:/srv -v $P-sock:/run/fpm "$FPM" >/dev/null
+  if [ "$what" = pages ]; then
+    css=/wp-includes/css/dashicons.min.css
+    for f in nginx tlsweb; do
+      if [ $f = nginx ]; then front $f nginx; else front $f "$dir/new/tlsweb" rattle.conf; fi
+      wait_up $f / 200; wait_up $f $css 200
+    done
+    for i in $(seq "${ROUNDS:-2}"); do for f in nginx tlsweb; do
+      spread "$f, page, 1 visitor #$i" $f / 15 -c1 -m1
+      spread "$f, page, 8 visitors #$i" $f / "$secs" -c8 -m1
+      spread "$f, page, 32 visitors #$i" $f / "$secs" -c32 -m1
+      spread "$f, page, 8 visitors, HTTP/1.1 #$i" $f / "$secs" --h1 -c8
+      spread "$f, one-line script, 8 visitors #$i" $f /hello.php 6 -c8 -m1
+      spread "$f, 59 KB file, 1 visitor #$i" $f $css 5 -c1 -m1
+      spread "$f, 59 KB file, 32 visitors #$i" $f $css 6 -c32 -m1
+      spread "$f, page beside files, 8 visitors #$i" $f / 20 -c8 -m1 > "$dir/beside" & beside=$!
+      sleep 3; spread "$f, 59 KB file beside pages #$i" $f $css 12 -c4 -m1 --rps 25
+      wait $beside; cat "$dir/beside"
+    done; done
+    exit 0
+  fi
   echo "== PHP: 8 FPM workers on 2 cores, 8 requests at a time (HTTP/1.1: 8 connections; HTTP/2: 2 connections of 4 streams), $secs s each"
   for path in /hello.php /; do
     for f in nginx tlsweb; do

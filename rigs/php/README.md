@@ -307,7 +307,7 @@ What the two applications use on nginx or Apache and tlsweb does not have. None 
 ## Benchmark
 
 `bench/pack.sh DIR NEW_TLSWEB [OLD_TLSWEB]` packs the seeded WordPress site and the binaries from the running rig;
-`bench/bench.sh DIR php|static|all` runs on another machine with Docker and 4 cores (never on the development Mac), in
+`bench/bench.sh DIR php|static|all|pages` runs on another machine with Docker and 4 cores (never on the development Mac), in
 throwaway containers on a private network without a published port, and removes them. DIR holds the rig's throwaway
 passwords: delete it afterwards. The images it pulls stay until removed by hand.
 
@@ -325,6 +325,23 @@ worker, the same 8 PHP-FPM workers have two cores, the client one; 8 requests at
 
 PHP decides the time of a WordPress page, so both fronts give the same within 3 %; tlsweb uses about 4 to 5 times nginx's CPU
 to send it. The CPU figures include the warm-up's requests, so they are a little high, for both alike.
+
+**How long visitors wait.** `bench/bench.sh DIR pages` times every request and gives the median and the slowest 5 % and 1 %. 25 December 2026, version 0.1.0, same machine
+and limits, HTTP/2 unless said, two rounds with the fronts alternating (both shown), 15 to 20 s for a page and 5 to 12 s for the rest, milliseconds:
+
+| | nginx: median | p95 | p99 | tlsweb: median | p95 | p99 |
+|---|---|---|---|---|---|---|
+| WordPress's home page, 1 visitor | 74, 77 | 142, 141 | 208, 154 | 81, 83 | 149, 151 | 195, 159 |
+| the same, 8 visitors | 293, 263 | 476, 408 | 518, 429 | 273, 279 | 403, 413 | 506, 466 |
+| the same, 8 visitors, HTTP/1.1 | 277, 282 | 428, 421 | 525, 468 | 292, 283 | 435, 408 | 524, 452 |
+| the same, 32 visitors | 1101, 1132 | 1311, 1374 | 1403, 1467 | 1110, 1123 | 1332, 1319 | 1420, 1425 |
+| a one-line script, 8 visitors | 0.89, 0.89 | 1.4, 1.4 | 3.3, 2.0 | 0.78, 0.75 | 1.3, 1.2 | 2.3, 2.4 |
+| a 59 KB file, 1 visitor | 0.18, 0.22 | 0.29, 0.34 | 0.59, 0.55 | 1.8, 1.9 | 3.1, 2.9 | 4.4, 3.4 |
+| a 59 KB file, 32 visitors | 5.8, 5.8 | 6.6, 7.9 | 8.7, 10 | 57, 56 | 74, 72 | 104, 87 |
+| a 59 KB file, 100 a second, while 8 visitors load pages | 0.85, 0.88 | 3.0, 3.1 | 6.4, 9.8 | 10, 11 | 26, 25 | 41, 35 |
+
+PHP decides the time of a page: there the two are alike, the slowest pages included. Files are another matter: with one core each, nginx sent 5,300 of these files a second and tlsweb 560.
+p99 of a page rests on 160 to 590 requests, so it moves from round to round. Neither server failed a request.
 
 `bench/redirects.sh OLD_TLSWEB NEW_TLSWEB` measures what `redirect` lines cost, in the same way; the results are in REDIRECTS-PLAN.md.
 `bench/access.sh OLD_TLSWEB NEW_TLSWEB` does the same for `allow`, `deny` and `header` lines (ACCESS-PLAN.md K4), and
