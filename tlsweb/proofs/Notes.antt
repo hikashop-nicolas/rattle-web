@@ -1,0 +1,97 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Notes ⦃this_target : ThisTarget⦄ where
+
+-- What the log keeps in a connection (LOG-PLAN.md phase 3) is no part of what the other proofs speak of: a table whose notes changed is
+-- the same table to them.
+use Rattle.tlsweb.crate.needs as needs
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌≡◌, inl, inr, refl, Some, ◌<◌, ◌-◌
+from native.List use get_elem?, get_or, map-set, set, set-get_or
+from std.Path use sym, ap, ◌∙◌
+from RattleStatements.Proofs.OwnCalls use own_steps
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.tlsweb.contracts use Conn-Value
+from Rattle.tlsweb.specs use Booked, Chains, Keys, Site, Door, Arrivals, Lo, Every, alike, names, tnone, tclock, map
+from Rattle.tlsweb.crate.proofs.Table use at-map, ck, cm, pr
+from Rattle.tlsweb.crate.proofs.Admit use tg
+
+-- A connection without its notes.
+abbrev pub st : Conn-Value → Conn-Value
+st k = record k { note = (0, [], ([], []), 0, (0, 0, 0), 0); told = [] }
+
+map-st : {B : Type 0} (F : Conn-Value → B) → ((k : Conn-Value) → F (st k) ≡ F k) → (l : List Conn-Value) → map F (map st l) ≡ map F l
+map-st F h [] = refl
+map-st F h (x ∷ l) = ap (λ y. y ∷ map F (map st l)) (h x) ∙ ap (λ t. F x ∷ t) (map-st F h l)
+
+pub alike-map : {B : Type 0} (F : Conn-Value → B) → ((k : Conn-Value) → F (st k) ≡ F k) → (l2 l : List Conn-Value) → alike l2 l st → map F l2 ≡ map F l
+alike-map F h l2 l E = sym (map-st F h l2) ∙ ap (map F) E ∙ map-st F h l
+
+every-in : {P : Conn-Value → Type 0} → ((k : Conn-Value) → P k → P (st k)) → (l : List Conn-Value) → Every P l → Every P (map st l)
+unfolding Every
+every-in h [] E = tt
+every-in h (x ∷ l) E = (h x E.0, every-in h l E.1)
+
+every-out : {P : Conn-Value → Type 0} → ((k : Conn-Value) → P (st k) → P k) → (l : List Conn-Value) → Every P (map st l) → Every P l
+unfolding Every
+every-out h [] E = tt
+every-out h (x ∷ l) E = (h x E.0, every-out h l E.1)
+
+pub alike-every : {P : Conn-Value → Type 0} → ((k : Conn-Value) → P k → P (st k)) → ((k : Conn-Value) → P (st k) → P k)
+    → (l2 l : List Conn-Value) → alike l2 l st → Every P l → Every P l2
+alike-every h g l2 l E V = every-out g l2 (rw (E) (every-in h l V))
+
+-- The life of the server, and the state of its connections.
+pub alike-booked : {ch : Chains} {d : Keys} {site : Site} {g : Door} {ep : ℕ} {fs : Lo} {t : Arrivals} (l2 l : List Conn-Value) {now : List Exchange}
+    → alike l2 l st → Booked ch d site g ep fs t (map cm l) (map pr l) now → Booked ch d site g ep fs t (map cm l2) (map pr l2) now
+alike-booked l2 l E B = rw (alike-map cm (λ k. refl) l2 l E, alike-map pr (λ k. refl) l2 l E) B
+
+pub alike-calm : (l2 l : List Conn-Value) → alike l2 l st → Every ck l → Every ck l2
+alike-calm = alike-every (λ k c. c) (λ k c. c)
+
+pub alike-free : (l2 l : List Conn-Value) → alike l2 l st → Every (λ k. k.tag ≡ 0) l → Every (λ k. k.tag ≡ 0) l2
+alike-free = alike-every (λ k c. c) (λ k c. c)
+
+pub alike-tg : (l2 l : List Conn-Value) → alike l2 l st → map tg l2 ≡ map tg l
+alike-tg l2 l E = alike-map tg (λ k. refl) l2 l E
+
+-- ---- The round's lines ----
+
+-- A place of the table changed, and f sees no change there.
+same-set : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (x y : A) (e : B) → get_elem? l i ≡ Some x → f y ≡ f x → map f (set l i y) ≡ map f l
+same-set f l i x y e E H = map-set f l i y ∙ ap (set (map f l) i) (H ∙ sym (at-map l i x f e E)) ∙ set-get_or (map f l) i e
+
+pub notes-tell-loop-rest-preserved {𝓁} : needs.notes-tell-loop-rest-preserved-goal {𝓁}
+notes-tell-loop-rest-preserved k =
+    elim k.after-if-o-ge1.branch [
+      inl a ↦
+        let EL = rw (a.deref_mut.ensures.before) at a.element-value.is in
+        let i = k.in-Some.field-0.0.now.0 - 1 in
+        let C : a.borrow-deref_mut.new ≡ set k.loop-rest.outs i a.borrow-add.new = sym a.deref_mut.ensures.after ∙ a.end-value ∙ rw (a.deref_mut.ensures.before) refl in
+        let V = a.add.ensures.value in
+        let H : (a.borrow-add.new.0, a.borrow-add.new.1) ≡ (a.element-value.value.0, a.element-value.value.1) = rw (V.0, V.1) refl in
+        rw (a.outs-is, C) (same-set (λ o. (o.0, o.1)) k.loop-rest.outs i _ a.borrow-add.new ([], 0) EL H ∙ k.loop-rest.invariant)
+    | inr a ↦ rw (a.outs-is) k.loop-rest.invariant ]
+
+pub notes-gather-returns-then-len-eq0 {𝓁} : needs.notes-gather-returns-then-len-eq0-goal {𝓁}
+notes-gather-returns-then-len-eq0 k = rw (k.end-outs, k.end-conns) (record { plain = refl; io = tnone })
+
+some-logs : (os : List (List ℕ × ℕ × List (List ℕ))) (n : ℕ) → n ≡ length os → ¬ (n ≡ 0) → 0 < length (names os)
+some-logs [] n E N = absurd (N E)
+some-logs (x ∷ r) n E N = grind tt
+
+pub notes-gather-tick-t-always {𝓁} : needs.notes-gather-tick-t-always-goal {𝓁}
+notes-gather-tick-t-always k =
+    own_steps λ _ e. (_, _, tclock _ _ _ tnone (some-logs k.args.outs.old _ k.len.ensures.value k.if-len-eq0.is) e, inl refl)
+
+pub notes-gather-loop-i-init {𝓁} : needs.notes-gather-loop-i-init-goal {𝓁}
+notes-gather-loop-i-init k =
+    elim k.if-any.branch [
+      inl a ↦ rw (a.io-is) (tclock _ _ _ tnone (some-logs k.args.outs.old _ k.len.ensures.value k.if-len-eq0.is) a.tick-t.ensures.io.0, refl)
+    | inr a ↦ rw (a.io-is) (tnone, refl) ]
+
+pub notes-gather-loop-i-preserved {𝓁} : needs.notes-gather-loop-i-preserved-goal {𝓁}
+notes-gather-loop-i-preserved k =
+    let i = k.loop-i.i in
+    let EL = rw (k.deref_mut.ensures.before) at k.element-value.is in
+    let C : k.borrow-deref_mut.new ≡ set k.loop-i.conns i k.borrow-turn.new = sym k.deref_mut.ensures.after ∙ k.end-value ∙ rw (k.deref_mut.ensures.before) refl in
+    let H : st k.borrow-turn.new ≡ st k.element-value.value = ap st k.turn.ensures.value in
+    rw (C, k.turn.ensures.unnamed-2) (k.loop-i.invariant.0, same-set st k.loop-i.conns i _ k.borrow-turn.new k.element-value.value EL H ∙ k.loop-i.invariant.1)

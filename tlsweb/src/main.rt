@@ -35,6 +35,8 @@ mod stop;
 mod renew;
 // The logs: their files, and what waits to go into them.
 mod logs;
+// What a connection notes of its request, and the line it becomes.
+mod notes;
 // The counters and their line.
 mod tally;
 // Starting up: the configuration, the folders, the certificates (STATIC-PLAN.md D2, HOSTS-PLAN.md H9, H10).
@@ -139,6 +141,9 @@ struct Conn {
     most: usize,
     // How many more records it may send before the others have their turn (more).
     turn: usize,
+    // HTTP/1.1: what the log keeps of the request until its reply is over, and the replies that are (LOG-PLAN.md phase 3).
+    note: notes::Note,
+    told: Vec<notes::Over>,
     // Requests answered and PHP failures in this slot, also those of the connections before (RUNNING-PLAN.md phase 3).
     sums: (u64, u64),
 }
@@ -155,6 +160,8 @@ fn vacant() -> Conn
         up: (0, false, php::idle()),
         ph: (Vec::new(), Vec::new()),
         most: 0,
+        note: notes::none(),
+        told: Vec::new(),
         sums: (0, 0),
         turn: TURN,
     }
@@ -739,8 +746,16 @@ fn expire(k: &mut Conn, chain: &[Vec<Vec<u8>>], d: &[Vec<Secret8>], site: &Site,
 // Seconds of a struct timespec (the low 32 bits are enough to compare deadlines).
 #[total]
 fn seconds(t: &[u8; 16]) -> u64
+    ensures { result ≤ 4294967295 }
 {
     (t[0] as u64) + (t[1] as u64) * 256 + (t[2] as u64) * 65536 + (t[3] as u64) * 16777216
+}
+
+// The same clock in milliseconds, for the log.
+#[total]
+fn millis(t: &[u8; 16]) -> u64
+{
+    seconds(t) * 1000 + ((t[8] as u64) + (t[9] as u64) * 256 + (t[10] as u64) * 65536 + (t[11] as u64) * 16777216) / 1000000
 }
 
 #[never_panics]
@@ -888,6 +903,7 @@ fn main() -> u8
         // On USR1, every so often, and at the end.
         let say = signal == 10 || tick.0 || (site.4.5 != 0 && (empty || (late && now != 0)));
         // The logs before the counters, which say how many lines were lost.
+        lost = tally::more(lost, notes::gather(&mut conns, &mut outs, millis(&clock)));
         lost = tally::more(lost, logs::tend(&mut outs, signal == 1));
         tally::report(conns.as_slice(), seen, made, slow, lost, door, say);
         if late && now != 0 {
