@@ -101,7 +101,7 @@ If phase 4 turns out too costly, phases 1 to 3 and 5 stand without it.
   the server's own, or a page cut in the middle; an error page that PHP writes is not one. What the two numbers say is tested, not proved.
 - Phase 4, new certificates on HUP: built 24 December 2026. `tests/new_certs.py` runs it. It cost less than feared: a pair is used in one step of a connection only, the
   answer to its ClientHello, so the record of the loop's life got two more events (a change, and a change that failed) and the proofs of the connections did not change.
-  Not checked, at a start either: that a certificate belongs to the key beside it. nginx refuses such a pair. It needs the public key of the certificate, so it is work of its own.
+  Not checked, at a start either: that a certificate belongs to the key beside it. nginx refuses such a pair. It needs the public key of the certificate, so it is work of its own. Done on 25 December 2026 (`tls/src/pairs.rt`, `life-fits`): at a start such a pair is refused, on HUP the old ones stay.
 - Phase 5, the guide and the day: `docs/running.md`, whose Docker and systemd halves were followed step by step on a fresh Debian 13. `tests/whole_day.py` runs two copies for a
   minute with visitors, uploads, slow downloads and an HTTP/2 connection while certificates change and copies are replaced: nothing is lost. It found the busy client that held up a stop (phase 1).
   Speed before the plan and after it, on the test server, CPU time per request, mean of 3 runs: a 1 KB file over HTTP/1.1 164 and 166 µs, over HTTP/2 95 and 101 µs; a new

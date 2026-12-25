@@ -4,16 +4,18 @@ mod Renew ⦃this_target : ThisTarget⦄ where
 -- New certificates without a restart (RUNNING-PLAN.md D6): src/renew.rt.
 -- Proves: what comes back was read whole from /certs and the host sites' folders, in the order of the start, and passed the checks of
 --   the start; or nothing comes back, and the server goes on as it was. At any point of the loop's life the pairs in use were read whole
---   and checked in one go (life-pairs), and a name gets its own site's (life-cix). The loop's side: Count.antt (life-certs), Turns.antt.
+--   and checked in one go (life-pairs), a name gets its own site's (life-cix), and every certificate belongs to its key (life-fits). The loop's side: Count.antt (life-certs), Turns.antt.
 -- Assumes: nothing.
 use Rattle.tlsweb.crate.needs as needs
-from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ℕ, ◌≡◌, ◌≤◌, ◌+◌, refl, inl, inr, Some, None, length, true, false
+from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ℕ, ◌≡◌, ◌≤◌, ◌+◌, refl, inl, inr, Option, Some, None, length, true, false
 from RattleGenerated.Prelude use ◌&&◌, eqb, leb
+from Prim.Native.Nat use suc, zero
 from native.List use take, drop, get_elem?, length-append, length-take, length-drop
 from Rattle.tls.specs use dsum, PK8, k_ok
-from Rattle.tls.specs use pem_der, p256_key
-from Rattle.tlsweb.specs use Ticketed, vals, Site, Chains, Keys, Door, Arrivals, Live, Life, begins, runs, shuts, renews, remains, Pair, CLoad, cix, cix0
+from Rattle.tls.specs use pem_der, p256_key, pair_key, cert_fits
+from Rattle.tlsweb.specs use Ticketed, owned, all_owned, vals, Site, Chains, Keys, Door, Arrivals, Live, Life, begins, runs, shuts, renews, remains, Pair, CLoad, cnone, cdflt, cfile, Ht, cix, cix0
 from Rattle.std.specs.System.Io use Exchange
+from Rattle.tlsweb.crate.proofs.Php use take-all
 from std.Path use sym, ap, ◌∙◌, subst
 from RattleStatements.Proofs.OwnCalls use own_steps
 from Rattle.tlsweb.crate.proofs.Table use boot-of, lg-renew
@@ -36,6 +38,27 @@ sk-len {dk} L (inl (ts, _, _, e)) = rw (e, length-append dk ts) (grind (L))
 sk-len {dk} L (inr (inl (ts, _, _, e))) = rw (e, length-append dk (ts ++ ts)) (grind (L))
 sk-len {dk} L (inr (inr (_, e))) = rw (e, length-append dk (dk ++ dk)) (grind (L))
 
+-- A key that pair_key gives is the key of the file, and the first certificate is for it.
+pair-fits : (k : List ℕ) (c : List ℕ) (r : List (List ℕ)) (d : List ℕ) → pair_key k (c ∷ r) ≡ Some d
+    → (p256_key k ≡ Some d) × (cert_fits c d ≡ true)
+pair-fits k c r d h = go (p256_key k) refl
+  where
+    go : (o : Option (List ℕ)) → p256_key k ≡ o → (p256_key k ≡ Some d) × (cert_fits c d ≡ true)
+    go None e = absurd (grind only (h, e))
+    go (Some x) e = elim (bool-cases (cert_fits c x)) [
+        inl f ↦
+          let E : x ≡ d = grind only (h, e, f) in
+          (e ∙ ap Some E, subst (λ y. cert_fits c y ≡ true) E f)
+      | inr f ↦ absurd (grind only (h, e, f)) ]
+
+-- The key of an accepted pair is 32 bytes, and the chain's first certificate is for it.
+pair-own : (k : List ℕ) (ch : List (List ℕ)) (dk : List ℕ) → pair_key k ch ≡ Some dk → (length dk ≡ 32) × (owned ch dk ≡ true)
+pair-own k [] dk e = absurd (grind only (e))
+pair-own k (c ∷ r) dk e =
+    let P = pair-fits k c r dk e in
+    let L = key-len k dk P.0 in
+    (L, rw (take-all 32 dk (grind only (L))) P.1)
+
 pub renew-pair-returns {𝓁} : needs.renew-pair-returns-goal {𝓁}
 renew-pair-returns k =
     let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
@@ -47,14 +70,14 @@ renew-pair-returns k =
     let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
     let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
     let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
-    let KK : p256_key k.element-value.value ≡ Some (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) =
-      grind (k.p256_key.ensures.value, k.in-Some-p256_key.is, k.as_slice-3.ensures.value) in
+    let KK : pair_key k.element-value.value k.in-Some-pem_der-2.field-0 ≡ Some (vals (λ x. x.field-0) k.in-Some-pair_key.field-0) =
+      grind (k.pair_key.ensures.value, k.in-Some-pair_key.is, k.as_slice-3.ensures.value, k.as_slice-4.ensures.value) in
     elim k.match-with_tickets.branch [
       inl b ↦ rw (b.value-is) (record { plain = tt; io = inr (inr (_, _, _, _, S1, S2, inr ((rw b.in-None-with_tickets.is at k.with_tickets.ensures).io))) })
     | inr b ↦
         let TK = (rw b.in-Some-with_tickets.is at k.with_tickets.ensures).io in
         rw (b.value-is) (record { plain = tt; io = (boot-of S1 S2 P1 L1 E P2 L2 KK TK,
-          subst (λ n. 32 ≤ n) (length-vals (λ x. x.field-0) b.in-Some-with_tickets.field-0) (sk-len (key-len k.element-value.value (vals (λ x. x.field-0) k.in-Some-p256_key.field-0) KK) TK)) }) ]
+          subst (λ n. 32 ≤ n) (length-vals (λ x. x.field-0) b.in-Some-with_tickets.field-0) (sk-len (pair-own k.element-value.value k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-pair_key.field-0) KK).0 TK)) }) ]
 
 pub main-renew-requires {𝓁} : needs.main-renew-requires-goal {𝓁}
 main-renew-requires k =
@@ -64,7 +87,7 @@ main-renew-requires k =
 pub main-renew-always {𝓁} : needs.main-renew-always-goal {𝓁}
 main-renew-always k =
     let (t, B, SN, EV) = k.loop-i.invariant.0 in
-    let B2 = booked-noted k.greet-met.result.0 SN B (rw (k.as_slice-16.ensures.value) at k.report.ensures.io) in
+    let B2 = booked-noted k.greet-met.result.0 SN B (rw (k.as_slice-17.ensures.value) at k.report.ensures.io) in
     own_steps λ _ e. lg-renew k.greet-met.result.0 B2 (rw (k.as_slice-then-signal-eq1.ensures.value) at e)
 
 -- The pairs in use at any point of the loop's life were read whole and checked, all in one go: at the start, or on a HUP since.
@@ -84,3 +107,48 @@ life-cix {site = site} rec L =
     let (_, _, _, _, _, _, _, C) = life-pairs L in
     let N = cload-len C in
     grind (N.0, N.1, cix0-le site rec)
+
+-- ---- Every certificate in use belongs to the key beside it ----
+
+take-front : (xs ys : List ℕ) (n : ℕ) → length xs ≡ n → take n (xs ++ ys) ≡ xs
+take-front [] ys zero h = refl
+take-front [] ys (suc n) h = absurd (grind only (h))
+take-front (x ∷ xs) ys zero h = absurd (grind only (h))
+take-front (x ∷ xs) ys (suc n) h = ap (λ r. x ∷ r) (take-front xs ys n (grind only (h)))
+
+fit-app : (ch : List (List ℕ)) (dk r : List ℕ) → length dk ≡ 32 → owned ch dk ≡ true → owned ch (dk ++ r) ≡ true
+fit-app [] dk r l h = absurd (grind only (h))
+fit-app (c ∷ x) dk r l h =
+    let A : take 32 (dk ++ r) ≡ dk = take-front dk r 32 l in
+    let B : take 32 dk ≡ dk = take-all 32 dk (grind only (l)) in
+    rw (A) (rw (B) at h)
+
+fit-ticketed : {dk sk : List ℕ} {a now : List Exchange} (ch : List (List ℕ)) → length dk ≡ 32 → owned ch dk ≡ true → Ticketed dk a now sk → owned ch sk ≡ true
+fit-ticketed {dk} ch L F (inl (ts, _, _, e)) = rw (e) (fit-app ch dk ts L F)
+fit-ticketed {dk} ch L F (inr (inl (ts, _, _, e))) = rw (e) (fit-app ch dk (ts ++ ts) L F)
+fit-ticketed {dk} ch L F (inr (inr (_, e))) = rw (e) (fit-app ch dk (dk ++ dk) L F)
+
+fit-snoc : (chs : Chains) (ks : Keys) (c : List (List ℕ)) (k : List ℕ) → all_owned chs ks ≡ true → owned c k ≡ true → all_owned (chs ++ [ c ]) (ks ++ [ k ]) ≡ true
+fit-snoc [] [] c k h f = rw (f) refl
+fit-snoc [] (y ∷ ys) c k h f = absurd (grind only (h))
+fit-snoc (x ∷ xs) [] c k h f = absurd (grind only (h))
+fit-snoc (x ∷ xs) (y ∷ ys) c k h f =
+    let A : owned x y ≡ true = grind only (h) in
+    let B : all_owned xs ys ≡ true = grind only (h) in
+    rw (A, fit-snoc xs ys c k B f) refl
+
+fit-load : {ch0 : List (List ℕ)} {d0 : List ℕ} {a now : List Exchange} {ts : List Ht} {chs : Chains} {ks : Keys}
+    → owned ch0 d0 ≡ true → CLoad ch0 d0 a now ts chs ks → all_owned chs ks ≡ true
+fit-load F cnone = rw (F) refl
+fit-load F (cdflt now ts chs ks x c l) = fit-snoc chs ks _ _ (fit-load F c) F
+fit-load {d0 = d0} F (cfile prev mid now ts chs ks x kb cb k dk ch c l s1 s2 p1 p2 l2 kk) =
+    let O = pair-own k ch dk kk in
+    fit-snoc chs ks _ _ (fit-load F c) (fit-app ch dk (drop 32 d0) O.0 O.1)
+
+-- For every site, at any moment, the first certificate holds the public key of the private key that signs with it.
+pub life-fits : {site : Site} {ep : ℕ} {ch : Chains} {d : Keys} {g : Door} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
+    → Life site ep ch d g t w p now → all_owned ch d ≡ true
+life-fits L =
+    let (ch0, _, _, _, _, _, (_, _, _, _, k, dk, _, _, _, _, _, kk, tk), C) = life-pairs L in
+    let O = pair-own k ch0 dk kk in
+    fit-load (fit-ticketed ch0 O.0 O.1 tk) C

@@ -248,21 +248,48 @@ refused("cert folder with ..", base + "host b.example.org\nroot /srv/b\ncert /sr
 refused("cert folder missing", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/missing\n", 7, "cert: the files cannot be read")
 refused("cert folder empty", base + "host b.example.org\nroot /srv/b\n\ncert /srv/certs/empty\n", 8, "cert: the files cannot be read")
 refused("chain missing", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/keyonly\n", 7, "cert: the files cannot be read")
-refused("chain not PEM", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/nochain\n", 7, "cert: expected one P-256 key and a chain")
-refused("RSA key", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/rsa\n", 7, "cert: expected one P-256 key and a chain")
-refused("two keys", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/twokeys\n", 7, "cert: expected one P-256 key and a chain")
+refused("chain not PEM", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/nochain\n", 7, "cert: expected one P-256 key and a chain for it")
+refused("RSA key", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/rsa\n", 7, "cert: expected one P-256 key and a chain for it")
+refused("two keys", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/twokeys\n", 7, "cert: expected one P-256 key and a chain for it")
+os.makedirs("/srv/certs/mixed", exist_ok=True)  # b's certificate beside a's key
+shutil.copy("/srv/certs/a/privkey.pem", "/srv/certs/mixed/privkey.pem"); shutil.copy("/srv/certs/b/fullchain.pem", "/srv/certs/mixed/fullchain.pem")
+refused("a certificate for another key", base + "host b.example.org\nroot /srv/b\ncert /srv/certs/mixed\n", 7, "cert: expected one P-256 key and a chain for it")
 refused("first site's pair bad, second good", "root /srv/site\nhost b.example.org\nroot /srv/b\ncert /srv/certs/rsa\nhost a.example.com\nroot /srv/a\ncert /srv/certs/a\n",
-        4, "cert: expected one P-256 key and a chain")
+        4, "cert: expected one P-256 key and a chain for it")
 os.remove("/config/rattle.conf")
 
 # The default pair (PORT80-PLAN.md O9): one line that says what is expected, and nothing of the key.
 make_pair("/srv/certs/p384", "localhost", ["localhost"], kind="p384")
-WANT = b"/certs: expected one P-256 key in privkey.pem and a chain in fullchain.pem (certbot: --elliptic-curve secp256r1)\n"
+WANT = b"/certs: expected one P-256 key in privkey.pem and a chain for it in fullchain.pem (certbot: --elliptic-curve secp256r1)\n"
 good = {n: open("/certs/" + n, "rb").read() for n in ("privkey.pem", "fullchain.pem")}
 for name, src, n, code in [("P-384 key", "p384", "privkey.pem", 25), ("RSA key", "rsa", "privkey.pem", 25), ("two keys", "twokeys", "privkey.pem", 24),
-                           ("key not PEM", None, "privkey.pem", 24), ("chain not PEM", None, "fullchain.pem", 24)]:
+                           ("key not PEM", None, "privkey.pem", 24), ("chain not PEM", None, "fullchain.pem", 24), ("a certificate for another key", "b", "fullchain.pem", 25),
+                           ("an RSA certificate", "rsa", "fullchain.pem", 25)]:
     write("/certs/" + n, open("/srv/certs/%s/%s" % (src, n), "rb").read() if src else b"-----BEGIN nothing\n")
     p = subprocess.run([BIN], capture_output=True, timeout=20)
     check("refused default pair: " + name, p.returncode == code and p.stderr == WANT and p.stdout == b"", (p.returncode, p.stderr))
     write("/certs/" + n, good[n])
+
+# The key's own certificate is taken whatever its shape: the lengths in it take one, two or three bytes, and version 1 has no version field.
+def sh(cmd): subprocess.run(cmd, shell=True, check=True, capture_output=True, cwd="/certs")
+def starts(name):
+    with open("/certs/fullchain.pem") as f: want = ssl.PEM_cert_to_DER_cert(re.search("-----BEGIN.*?END CERTIFICATE-----", f.read(), re.S)[0])
+    p = subprocess.Popen([BIN], stderr=subprocess.PIPE); got = None
+    for _ in range(100):
+        try: got = ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(("127.0.0.1", 8443))); break
+        except OSError: time.sleep(.05)
+    p.kill(); err = p.communicate()[1]
+    check("taken: " + name, got == want, err)
+WHO = "/O=" + "o" * 60 + "/OU=" + "u" * 60 + "/L=" + "l" * 100
+sh("openssl req -x509 -new -key privkey.pem -days 2 -subj '%s/CN=localhost' -out fullchain.pem" % WHO); starts("names of more than 128 bytes")
+sh("openssl req -x509 -new -key privkey.pem -days 2 -subj '%s/O=%s/CN=localhost' -out fullchain.pem" % (WHO, "/O=".join(["x" * 60] * 4))); starts("names of more than 256 bytes")
+sh("openssl req -new -key privkey.pem -subj /CN=localhost -out r.csr; openssl x509 -req -in r.csr -signkey privkey.pem -days 2 -out fullchain.pem"); starts("version 1, or no extensions")
+sh("openssl req -x509 -new -key privkey.pem -days 2 -set_serial 1 -subj / -out fullchain.pem"); starts("no name, serial number 1")
+sh("openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -days 2 -subj /CN=ca -out ca.pem; openssl x509 -req -in r.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -out leaf.pem; "
+   "cat leaf.pem ca.pem > fullchain.pem"); starts("signed by an RSA authority, two certificates")
+sh("cat ca.pem leaf.pem > fullchain.pem"); p = subprocess.run([BIN], capture_output=True, timeout=20)
+check("refused default pair: the authority's certificate first", p.returncode == 25 and p.stderr == WANT, (p.returncode, p.stderr))
+sh("cat leaf.pem | sed 5s/./A/ > fullchain.pem"); p = subprocess.Popen([BIN], stderr=subprocess.PIPE); time.sleep(.3); p.kill(); p.communicate()  # a damaged file: any answer but a crash
+check("a damaged certificate does not make it fall over", p.returncode in (-9, 23, 24, 25), p.returncode)
+for n in good: write("/certs/" + n, good[n])
 sys.exit(fail)

@@ -1,0 +1,52 @@
+-- A certificate and its private key (RFC 5280 4.1, RFC 5480 2, SEC 1 2.3.3).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, drop, eqb, leb, ltb, length, take, true, false, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from native.List use get_or
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from Rattle.tls.specs.Ecdsa use GX256, GY256, smul_from, ec_x, ec_y, int2oct
+from Rattle.tls.specs.Keyfiles use p256_key
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same xs ys = list_eq (λ x y. is_eq (nat_cmp x y)) xs ys
+
+-- A DER item (X.690 8.1): the bytes of its tag and length, and its length; long forms of 1 and 2 bytes.
+abbrev pub der_head : List ℕ → ℕ
+der_head l = cond (eqb (get_or l 1 0) 129) 3 (cond (eqb (get_or l 1 0) 130) 4 2)
+
+abbrev pub der_len : List ℕ → ℕ
+der_len l = cond (ltb (get_or l 1 0) 128) (get_or l 1 0) (cond (eqb (get_or l 1 0) 129) (get_or l 2 0)
+    (cond (eqb (get_or l 1 0) 130) (get_or l 2 0 * 256 + get_or l 3 0) 0))
+
+-- What an item holds, with what follows it; and what follows it.
+abbrev pub inside : List ℕ → List ℕ
+inside l = drop (der_head l) l
+
+abbrev pub past : List ℕ → List ℕ
+past l = drop (der_len l) (inside l)
+
+abbrev pub unversioned : List ℕ → List ℕ
+unversioned t = cond (eqb (get_or t 0 0) 160) (past t) t
+
+-- TBSCertificate: version [0] if given, serialNumber, signature, issuer, validity, subject, then subjectPublicKeyInfo.
+abbrev pub cert_spki : List ℕ → List ℕ
+cert_spki c = past (past (past (past (past (unversioned (inside (inside c)))))))
+
+-- SubjectPublicKeyInfo for prime256v1 (RFC 5480 2.1.1.1), a BIT STRING of 66 bytes, uncompressed point (4).
+abbrev pub SPKI : List ℕ
+SPKI = 48 ∷ 89 ∷ 48 ∷ 19 ∷ 6 ∷ 7 ∷ 42 ∷ 134 ∷ 72 ∷ 206 ∷ 61 ∷ 2 ∷ 1 ∷ 6 ∷ 8 ∷ 42 ∷ 134 ∷ 72 ∷ 206 ∷ 61 ∷ 3 ∷ 1 ∷ 7 ∷ 3 ∷ 66 ∷ 0 ∷ 4 ∷ []
+
+-- The public key of d: x and y of d G, 32 bytes each.
+abbrev pub p256_pub : List ℕ → List ℕ
+p256_pub d = int2oct (ec_x (smul_from 256 d (GX256, GY256, 1) (0, 1, 0))) ++ int2oct (ec_y (smul_from 256 d (GX256, GY256, 1) (0, 1, 0)))
+
+abbrev pub cert_fits : List ℕ → List ℕ → Bool
+cert_fits c d = leb 91 (length (cert_spki c)) && same (take 27 (cert_spki c)) SPKI && same (take 64 (drop 27 (cert_spki c))) (p256_pub d)
+
+abbrev pub fitting : List ℕ → Option (List ℕ) → Option (List ℕ)
+fitting c None = None
+fitting c (Some d) = cond (cert_fits c d) (Some d) None
+
+-- The private key of a key file, if the first certificate of the chain is for it.
+abbrev pub pair_key : List ℕ → List (List ℕ) → Option (List ℕ)
+pair_key der [] = None
+pair_key der (c ∷ r) = fitting c (p256_key der)

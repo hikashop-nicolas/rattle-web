@@ -1,11 +1,11 @@
 -- Starting up: the keys, the configured sites and their folders, the listening socket.
 -- They are read, not proved: compare them with STATIC-PLAN.md D2 and HOSTS-PLAN.md H9, H10.
-from RattleGenerated.Prelude use List, ℕ, pos, eqb
+from RattleGenerated.Prelude use List, ℕ, pos, eqb, take
 from Rattle.http.specs.Php use pconf, p_msg
 from Rattle.http.specs.Loops use rcheck
 from Rattle.http.specs.Site use conf, Cf, conf_msg, Loc, Lc, psplit, Ht, Hs, conf_good, cert_file, cert_ok
 from Prim.Native.Nat use ◌%◌
-from Rattle.tls.specs use pem_der, p256_key
+from Rattle.tls.specs use pem_der, pair_key, cert_fits
 from Rattle.std.specs.System.Linux use Appends, request as syscall
 from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, count_of
 from RattleGenerated.Prelude use ◌≢◌
@@ -69,12 +69,12 @@ Ticketed dk a now sk =
 abbrev pub Loaded : List Exchange → Type 0
 Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t1 kb × Slurped chain_path t1 now cb
 
--- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915), then the ticket secret.
+-- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915) and the first certificate is for it, then the ticket secret.
 -- d: the P-256 key, then the current and the previous ticket secrets (32 bytes each).
 abbrev pub Pair : List (List ℕ) → List ℕ → List Exchange → List Exchange → Type 0
 Pair chain d a now =
   (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path a t1 kb × Slurped chain_path t1 t2 cb
-  × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (p256_key k ≡ Some dk)
+  × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (pair_key k chain ≡ Some dk)
   × Ticketed dk t2 now d
 
 -- At the start: the first calls of the program.
@@ -203,7 +203,7 @@ all_certs (x ∷ xs) = cert_ok x.4 && all_certs xs
 -- The pairs of the host sites ts, read in file order after the site, from chain0 and d0, the default
 -- site's: entry 0 is the default site's, entry i + 1 host site i's. A host site without a cert line
 -- takes the default pair; one with FOLDER reads FOLDER/privkey.pem then FOLDER/fullchain.pem, which
--- decode as one P-256 key and a chain, as for /certs. Its secrets are its key, then d0's ticket secrets.
+-- decode as one P-256 key and its chain, as for /certs. Its secrets are its key, then d0's ticket secrets.
 pub data CLoad (chain0 : List (List ℕ)) (d0 : List ℕ) (a : List Exchange) : List Exchange → List Ht → Chains → Keys → Type 0 where
   cnone : CLoad chain0 d0 a a [] [ chain0 ] [ d0 ]
   cdflt : (now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) → CLoad chain0 d0 a now ts chs ks
@@ -211,7 +211,7 @@ pub data CLoad (chain0 : List (List ℕ)) (d0 : List ℕ) (a : List Exchange) : 
   cfile : (prev mid now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) (kb cb k dk : List ℕ) (ch : List (List ℕ))
     → CLoad chain0 d0 a prev ts chs ks → 0 < length x.4
     → Slurped (cert_file x.4 true) prev mid kb → Slurped (cert_file x.4 false) mid now cb
-    → pem_der kb ≡ Some (k ∷ []) → pem_der cb ≡ Some ch → 0 < length ch → p256_key k ≡ Some dk
+    → pem_der kb ≡ Some (k ∷ []) → pem_der cb ≡ Some ch → 0 < length ch → pair_key k ch ≡ Some dk
     → CLoad chain0 d0 a now (ts ++ [ x ]) (chs ++ [ ch ]) (ks ++ [ dk ++ drop 32 d0 ])
 
 -- Partway: the next site's key file being read, or its chain file.
@@ -222,7 +222,7 @@ CLoading chain0 d0 ts a now = (done rest : List Ht) × (x : Ht) × (chs : Chains
       ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now))
 
 -- Refused (H10): msg names the line of the cert line whose files cannot be read (23), or do not hold one
--- P-256 key and a chain (24).
+-- P-256 key and its chain (24).
 abbrev pub CFailed : List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → List ℕ → Type 0
 CFailed chain0 d0 ts a now msg = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
     × CLoad chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
@@ -231,6 +231,17 @@ CFailed chain0 d0 ts a now msg = (done rest : List Ht) × (x : Ht) × (chs : Cha
           ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now)))
       ⊎ ((msg ≡ conf_msg 24 x.5) × (mid : List Exchange) × (kb cb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb
           × Slurped (cert_file x.4 false) mid now cb))
+
+-- Entry by entry, the first certificate of a chain holds the public key of the private key beside it.
+abbrev pub owned : List (List ℕ) → List ℕ → Bool
+owned [] d = false
+owned (c ∷ r) d = cert_fits c (take 32 d)
+
+abbrev pub all_owned : Chains → Keys → Bool
+all_owned [] [] = true
+all_owned [] (k ∷ ks) = false
+all_owned (c ∷ cs) [] = false
+all_owned (c ∷ cs) (k ∷ ks) = owned c k && all_owned cs ks
 
 -- The default pair and the ticket secret, then the site.
 abbrev pub Booted : List (List ℕ) → List ℕ → Site → List Exchange → Type 0
@@ -243,7 +254,7 @@ Boot chain d site now = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (t4 : L
 
 -- ---- New certificates without a restart (RUNNING-PLAN.md D6): on HUP, every pair and the ticket key are read as at the start ----
 
--- Partway through /certs, or with files that are not one P-256 key, a chain and a ticket key.
+-- Partway through /certs, or with files that are not one P-256 key, its chain and a ticket key.
 abbrev pub Pairing : List Exchange → List Exchange → Type 0
 Pairing a now = Slurping key_path a now
   ⊎ ((t1 : List Exchange) × (kb : List ℕ) × Slurped key_path a t1 kb × Slurping chain_path t1 now)
@@ -253,7 +264,7 @@ abbrev pub renewed_msg : List ℕ
 renewed_msg = bytes "tlsweb: new certificates\n"
 
 abbrev pub pair_kept : List ℕ
-pair_kept = bytes "/certs: expected one P-256 key in privkey.pem, its chain in fullchain.pem, and a ticketkey of 32 or 64 bytes or none\ntlsweb: the old certificates stay\n"
+pair_kept = bytes "/certs: expected one P-256 key in privkey.pem, a chain for it in fullchain.pem, and a ticketkey of 32 or 64 bytes or none\ntlsweb: the old certificates stay\n"
 
 abbrev pub kept_msg : List ℕ
 kept_msg = bytes "tlsweb: the old certificates stay\n"

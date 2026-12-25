@@ -120,6 +120,8 @@ SITE, DEFAULT = b"rattle.conf:5: cert", b"/certs: expected"
 bad("a site's certificate is gone", lambda: os.remove("/srv/certs/a/fullchain.pem"), SITE)
 bad("a site's key is half written", lambda: write("/srv/certs/a/privkey.pem", open("/srv/certs/a/privkey.pem", "rb").read()[:90]), SITE)
 bad("a site has an RSA key", lambda: pair("/srv/certs/a", "a.example.com", "rsa"), SITE)
+bad("a site has a certificate for another key", lambda: shutil.copy("/srv/certs/b/fullchain.pem", "/srv/certs/a/fullchain.pem"), SITE)
+bad("the default key is new and its certificate is not", lambda: shutil.copy("/srv/certs/b/privkey.pem", "/certs/privkey.pem"), DEFAULT)
 bad("the default certificate is empty", lambda: write("/certs/fullchain.pem", b""), DEFAULT)
 bad("the default key is gone", lambda: os.remove("/certs/privkey.pem"), DEFAULT)
 fresh = bad("a ticket key of 5 bytes", lambda: write("/certs/ticketkey", b"short"), DEFAULT)
@@ -146,16 +148,18 @@ check("HUP and USR1 together: both are done", said[n:].count(NEW) == 1 and said[
 
 # ---- a thousand times ----
 def held(): return len(os.listdir("/proc/%d/fd" % srv.pid)), int(re.search(r"VmRSS:\s+(\d+)", open("/proc/%d/status" % srv.pid).read())[1])
+one.close()  # idle, it would reach its time limit on a slow machine
 for _ in range(20): hup()
-time.sleep(.3); f0, m0 = held(); n = said.count(NEW)
+time.sleep(.3); f0, m0 = held(); n = said.count(NEW); t0 = time.monotonic()
 end = time.monotonic() + 60
 while said.count(NEW) < n + 1000 and time.monotonic() < end: srv.send_signal(signal.SIGHUP); time.sleep(.002)
-time.sleep(.5); f1, m1 = held()
+took = time.monotonic() - t0; time.sleep(.5); f1, m1 = held()
+print("     %.1f ms for one change of 3 pairs" % took)
 check("a thousand changes: no file left open, no memory kept", said.count(NEW) >= n + 1000 and f1 == f0 and m1 - m0 < 512, (said.count(NEW) - n, f0, f1, m0, m1))
 check("and the pairs are still the right ones", certs() == OLD)
 
 # ---- while stopping ----
-get(one, host="a.example.com"); one.sendall(b"GET / HTTP/1.1\r\n"); time.sleep(.2); srv.send_signal(signal.SIGTERM); time.sleep(.3); w = hup()
+one = tls("a.example.com"); get(one, host="a.example.com"); one.sendall(b"GET / HTTP/1.1\r\n"); time.sleep(.2); srv.send_signal(signal.SIGTERM); time.sleep(.3); w = hup()
 check("HUP while stopping: still in progress", w == NEW and srv.poll() is None, w)
 one.sendall(b"Host: a.example.com\r\n\r\n"); b = one.recv(65536); check("and the last request is answered", b.startswith(b"HTTP/1.1 200"), b[:80])
 rc = srv.wait(40); reader.join(5); check("then the end, status 0", rc == 0, rc)

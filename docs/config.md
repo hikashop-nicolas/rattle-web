@@ -90,8 +90,10 @@ docker kill -s HUP NAME
 
 If all is good, it writes `tlsweb: new certificates` to its log and gives them to the connections that come next; open connections, downloads included, go on with what
 they began with. If anything is wrong, nothing changes: one line says what, as at a start (`rattle.conf:5: cert: ...` for the site whose `cert` is on line 5, `/certs: ...` for the default
-pair or the ticket key), and the next one says `tlsweb: the old certificates stay`. Send it to every copy. HUP does not read `rattle.conf` again: a new site needs a restart. One thing
-is not checked, now or at a start: that a certificate belongs to the key beside it. So put both files in place first, then send the signal, as the example does.
+pair or the ticket key), and the next one says `tlsweb: the old certificates stay`. Send it to every copy. HUP does not read `rattle.conf` again: a new site needs a restart.
+
+Now and at a start, the first certificate in `fullchain.pem` must be for the key beside it, as nginx asks too: a signal that comes when only one of the two files is new
+changes nothing. Dates and names are not checked. A change takes about 1 to 2 ms for each pair, during which that copy answers nobody.
 
 **Stopping.** `docker stop`, systemd and Ctrl-C (the signals TERM and INT) end both programs cleanly, with exit code 0. tlsweb takes no new connection from then on
 (another copy on the same port, if there is one, gets them), closes connections that wait for nothing, and lets requests in progress finish for up to 30 seconds. What is left
@@ -373,7 +375,7 @@ certbot certonly --webroot -w /srv/acme --cert-name example.com -d example.com -
 ```
 
 `--elliptic-curve secp256r1` matters: tlsweb reads P-256 keys only, and certbot 5.12 makes P-384 ones unless told. With another kind in `/certs`, tlsweb stops at start and
-says `/certs: expected one P-256 key in privkey.pem and a chain in fullchain.pem (certbot: --elliptic-curve secp256r1)`. certbot remembers all of this for `certbot renew`,
+says `/certs: expected one P-256 key in privkey.pem and a chain for it in fullchain.pem (certbot: --elliptic-curve secp256r1)`. certbot remembers all of this for `certbot renew`,
 which its package runs on a timer; `certbot renew --dry-run` tries it. To add a site later, run certbot for its name first (challenges are answered for any name), then
 add its `host` block and restart both programs. Wildcard certificates need another kind of challenge, DNS-01.
 
@@ -454,7 +456,7 @@ the line of its `cert` line and exit code 28:
 
 ```
 rattle.conf:8: cert: the files cannot be read
-rattle.conf:8: cert: expected one P-256 key and a chain
+rattle.conf:8: cert: expected one P-256 key and a chain for it
 ```
 
 A host site's own errors name the line of its `host` line; `rattle.conf:0: root is missing` is a file

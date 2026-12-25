@@ -1,0 +1,92 @@
+// A certificate and its private key (RFC 5280 4.1, RFC 5480 2, SEC 1 2.3.3).
+// Guarantees: pair_key gives a key only if the chain's first certificate holds that key's public key, uncompressed.
+// Leaves out: names, dates and signatures of certificates, and whether the chain leads anywhere. Proofs: proofs/Pairs.antt.
+use crate::secret::{Secret8};
+use crate::ecdsa::{p256_pub};
+use crate::schedule::{declassify_all, pub_at};
+use crate::keyfiles::{p256_key};
+
+// SubjectPublicKeyInfo of an uncompressed P-256 key, up to its 64 bytes: id-ecPublicKey, prime256v1, a BIT STRING that starts with 4.
+const SPKI: [u8; 27] = [48, 89, 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7, 3, 66, 0, 4];
+
+// l without its first n bytes; empty when it is shorter.
+#[total]
+fn from(l: &[u8], n: usize) -> &[u8]
+    ensures { result.now ≡ drop n l.now }
+{
+    if n <= l.len() { l.split_at(n).1 } else { l.split_at(l.len()).1 }
+}
+
+// The bytes of the tag and length of a DER item.
+#[total]
+fn der_head(l: &[u8]) -> usize
+    ensures { result ≡ specs.der_head l.now }
+{
+    let b = pub_at(l, 1);
+    if b == 129 { 3 } else if b == 130 { 4 } else { 2 }
+}
+
+// The length that a DER item gives for its content: up to 65535, and 0 for the longer forms.
+#[total]
+fn der_len(l: &[u8]) -> usize
+    ensures { result ≡ specs.der_len l.now }
+{
+    let b = pub_at(l, 1);
+    if b < 128 { return b as usize; }
+    if b == 129 { return pub_at(l, 2) as usize; }
+    if b == 130 { return (pub_at(l, 2) as usize) * 256 + (pub_at(l, 3) as usize); }
+    0
+}
+
+// What follows a DER item.
+#[total]
+fn past(l: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.past l.now }
+{
+    from(from(l, der_head(l)), der_len(l))
+}
+
+// The public key of a certificate and what follows it: after the version (if given), serial number, algorithm, issuer, dates and subject.
+#[total]
+fn cert_spki(c: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.cert_spki c.now }
+{
+    let b = from(c, der_head(c));
+    let t = from(b, der_head(b));
+    let s = if pub_at(t, 0) == 160 { past(t) } else { t };
+    past(past(past(past(past(s)))))
+}
+
+// Whether the certificate c is for the private key d. The key that belongs to d is public.
+#[total]
+fn cert_fits(c: &[u8], d: &[Secret8]) -> bool
+    ensures { result ≡ specs.cert_fits c.now (specs.vals (λ x. x.field-0) d.now) }
+{
+    let k = cert_spki(c);
+    if k.len() < 91 {
+        return false;
+    }
+    let (a, b) = k.split_at(27);
+    let (q, _) = b.split_at(64);
+    if a != &SPKI {
+        return false;
+    }
+    let want = declassify_all(p256_pub(d).as_slice());
+    q == want.as_slice()
+}
+
+// The P-256 private key of a key file, if the first certificate of the chain is for it.
+#[total]
+pub fn pair_key(der: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Secret8>>
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.pair_key der.now chain.now }
+{
+    let Some((c, _)) = chain.split_first() else { return None; };
+    let d = match p256_key(der) {
+        None => return None,
+        Some(d) => d,
+    };
+    if !cert_fits(c.as_slice(), d.as_slice()) {
+        return None;
+    }
+    Some(d)
+}

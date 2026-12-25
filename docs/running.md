@@ -273,7 +273,7 @@ tickets end with the certificate's key.
 | 5, 6, 7, 10 | Linux refused an event queue or the signals | Look at the limits of the container or unit (open files) |
 | 20 | `/certs/privkey.pem` cannot be read | Is it there, and may user 65532 read it? |
 | 21 | `/certs/fullchain.pem` cannot be read | The same |
-| 22 to 25 | The default pair is not one P-256 key and a chain; a line says so | Ask certbot for `--elliptic-curve secp256r1` |
+| 22 to 25 | The default pair is not one P-256 key and a chain for it; a line says so | Ask certbot for `--elliptic-curve secp256r1`; take both files from the same renewal, the site's own certificate first |
 | 26 | `/certs/ticketkey` is not 32 or 64 bytes, or cannot be read | Make it again, or take it away |
 | 27 | A mistake in `rattle.conf`, with its line | Correct that line |
 | 28 | A site's own certificate, with the line of its `cert` | Look in that folder |

@@ -26,4 +26,4 @@ None at the moment.
 | [COMPRESSION-PLAN.md](done/COMPRESSION-PLAN.md) | gzip for files and PHP pages | |
 | [STRUCTURE-PLAN.md](done/STRUCTURE-PLAN.md) | files of at most 1,000 lines, and the generated proof inventory | |
 | [IPV6-PLAN.md](done/IPV6-PLAN.md) | IPv6 and IPv4 on one port, in rules, in the connection limit and for PHP | listening on one chosen address |
-| [RUNNING-PLAN.md](done/RUNNING-PLAN.md) | a clean stop, counters, new certificates without a restart, a guide and the first download | checking that a certificate belongs to its key; a log of every request |
+| [RUNNING-PLAN.md](done/RUNNING-PLAN.md) | a clean stop, counters, new certificates without a restart, a guide and the first download | a log of every request |

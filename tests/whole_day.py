@@ -47,7 +47,12 @@ C.setup(); open("/srv/site/big.bin", "wb").write(BIG); C.conf(C.HEAD + "connecti
 class Copy:
     def __init__(self):
         self.p = subprocess.Popen([BIN], stderr=subprocess.PIPE); self.out = b""; self.r = threading.Thread(target=self.read); self.r.start()
-        inode = lambda: {os.readlink("/proc/%d/fd/%s" % (self.p.pid, f)) for f in os.listdir("/proc/%d/fd" % self.p.pid)}
+        def inode():
+            links = set()
+            for f in os.listdir("/proc/%d/fd" % self.p.pid):
+                try: links.add(os.readlink("/proc/%d/fd/%s" % (self.p.pid, f)))
+                except FileNotFoundError: pass  # closed since it was listed
+            return links
         while len([x for x in inode() if "signalfd" in x or "eventpoll" in x]) < 2: assert self.p.poll() is None, self.out; time.sleep(.02)
     def read(self):
         while d := os.read(self.p.stderr.fileno(), 65536): self.out += d
