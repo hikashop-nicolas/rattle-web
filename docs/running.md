@@ -38,7 +38,7 @@ sudo install -d -o 1001 -g 65532 -m 2750 /srv/rattle/sites/blog
 sudo install -d -o 1001 -g 1001 -m 0711 /srv/rattle/run/blog
 ```
 
-The 2 of `2750` makes new files belong to the folder's group, so tlsweb can read what PHP creates, and nobody else can. tlsweb never writes anywhere: give it everything read-only.
+The 2 of `2750` makes new files belong to the folder's group, so tlsweb can read what PHP creates, and nobody else can. tlsweb writes nowhere but into its [log of requests](#requests), if you want one: give it everything else read-only.
 
 **One PHP per site.** Each site has its own PHP-FPM, under its own user, which sees only that site's folder. Somebody who breaks into the blog through a bad plugin is then still outside the
 shop. A PHP that serves two sites under one user gives that away, whatever the web server does.
@@ -260,7 +260,7 @@ tickets end with the certificate's key.
 
 ## What it says
 
-`docker compose logs tlsweb-1`, or `journalctl -u tlsweb@1`. There is no log of requests. There are:
+`docker compose logs tlsweb-1`, or `journalctl -u tlsweb@1`. The [log of requests](#requests) is a file of its own. There are:
 
 - the reason when it does not start, below;
 - a line about certificates after a HUP;
@@ -286,6 +286,85 @@ tickets end with the certificate's key.
 | 421 | The name has no `host` line, or not the certificate's site |
 | 403 | A `deny` or `allow` line, or a file that user 65532 may not read |
 | "File not found." | The site's folder has another path in PHP than in tlsweb |
+
+## <a id="requests"></a>The log of requests
+
+It is off until `rattle.conf` has a `log` line, because it holds the addresses of your visitors. [config.md](config.md#log) explains the settings and what a line says. A folder for it, beside the sites and
+never inside one:
+
+```bash
+sudo install -d -o 65532 -g 65532 -m 0750 /srv/rattle/logs
+```
+
+With Docker, add `- /srv/rattle/logs:/logs` to the `volumes` under `x-tlsweb`; with systemd, `BindPaths=/srv/rattle/logs:/logs` to the unit. This is the only place where tlsweb may write. Then, above the first `host` line of `rattle.conf`:
+
+```
+log /logs/access.log
+```
+
+Restart one copy after the other. All of them write to the same file, a whole line at a time.
+
+**How long to keep it.** Two weeks is what nginx keeps on Debian, and enough to look into a problem. Addresses are personal data in many countries, in the whole European Union for example: keep them
+no longer than you need, and name the log in the privacy notice of your site. `log_query off` leaves out what follows a `?` in an address, such as the key in a link that resets a password.
+
+**A new file every day,** with `logrotate`. `/etc/logrotate.d/rattle`:
+
+```
+/srv/rattle/logs/*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    nocreate
+    sharedscripts
+    postrotate
+        docker kill -s HUP rattle-tlsweb-1-1 rattle-tlsweb-2-1 >/dev/null
+    endscript
+}
+```
+
+With systemd the line in the middle is `systemctl reload 'tlsweb@*'`. The signal makes every copy open its file again; until then they write to the renamed one, so no line is lost, and `delaycompress` leaves
+it alone for a day. The signal also reads the certificates again, which does no harm.
+
+**Keep out who guesses passwords,** with `fail2ban`. WordPress answers a wrong password with status 200 and a right one with 302; Joomla answers both the same, so there every attempt counts.
+`/etc/fail2ban/filter.d/rattle-login.conf`:
+
+```ini
+[Definition]
+failregex = ^<ADDR> - - \[[^\]]*\] "POST /(?:[^ "?]*/)?wp-login\.php HTTP/[0-9.]+" 200 [0-9]+ "
+            ^<ADDR> - - \[[^\]]*\] "POST /(?:[^ "?]*/)?xmlrpc\.php HTTP/[0-9.]+" [0-9]+ [0-9]+ "
+            ^<ADDR> - - \[[^\]]*\] "POST /(?:[^ "?]*/)?administrator/index\.php HTTP/[0-9.]+" [0-9]+ [0-9]+ "
+datepattern = ^[^\[]*\[({DATE})
+```
+
+`/etc/fail2ban/jail.d/rattle.conf`:
+
+```ini
+[rattle-login]
+enabled = true
+backend = auto
+filter = rattle-login
+logpath = /srv/rattle/logs/*.log
+maxretry = 10
+findtime = 10m
+bantime = 1h
+action = iptables[type=allports, name=rattle, chain=DOCKER-USER]
+```
+
+Take the last line away with systemd: the chain `DOCKER-USER` is for what goes to containers. Leave the `xmlrpc` line out of the filter if you use the WordPress app or Jetpack. A visitor cannot get somebody else banned:
+the address comes from the connection, and what a visitor sends cannot end a line or a field. Several people behind one address count as one.
+
+**Statistics,** with [GoAccess](https://goaccess.io), into a page to open in a browser. Do not put it into a site's folder:
+
+```bash
+sudo goaccess /srv/rattle/logs/access.log -o report.html --date-format=%d/%b/%Y --time-format=%H:%M:%S --log-format='%h - - [%d:%t %^] "%r" %s %b "%R" "%u" "%v" %T'
+```
+
+It counts the time of a reply that was `cut` as 0. The files that `logrotate` compressed go in with `zcat -f /srv/rattle/logs/access.log* | goaccess - ...`.
+
+If `log lines lost` in the [counters](config.md#counters) grows, the disk is full, or what reads a `log stdout` is too slow.
 
 ## <a id="not-covered"></a>What the proofs do not cover
 

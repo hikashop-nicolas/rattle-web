@@ -3,7 +3,7 @@
 Today tlsweb only adds up: so many requests, so many PHP failures. When a page fails, nobody can see which one, when, or who asked. This plan adds a log, one line for each request, as nginx writes.
 D5 of RUNNING-PLAN.md left it for a plan of its own, because it holds visitors' addresses, grows fast and touches every reply.
 
-Status: D1 to D10 accepted on 25 December 2026, as recommended (D4: a file of one's choice). Phases 1 to 4 are built, phase 5 is open.
+Status: D1 to D10 accepted on 25 December 2026, as recommended (D4: a file of one's choice). All five phases are built.
 
 ## How it would work
 
@@ -23,7 +23,7 @@ A file that cannot be opened stops the start, with a line that says which.
 **Keeping it small.** The server never cuts or removes a log. `logrotate`, which most Linux systems have, renames the file every day or week and sends HUP; the server then opens the path again. nginx does this on USR1, which here writes
 the counters. If the new file cannot be opened, the old one stays in use and a line says so. The guide gets a ready `logrotate` file.
 
-**Without holding visitors up.** The lines of one round of the event loop are gathered and written together, at most 4,096 bytes at a time. Before each write the server asks Linux (`poll`, without waiting)
+**Without holding visitors up.** The lines are gathered and written together, at most 4,096 bytes at a time: when that many wait, otherwise after a second or so, and at once on a signal and at a stop. Before each write the server asks Linux (`poll`, without waiting)
 whether there is room. If whoever reads the log is too slow, or the disk is full, lines are lost, and the counters' line says how many. Today a reader that stops can block the server through the counters' line; they go the same way
 afterwards, so that known limit goes too.
 
@@ -70,16 +70,18 @@ Tested, not proved: that every reply has exactly one line, with the status that 
    A frame counts when its first byte goes into a record, so for a connection that is lost a line may have up to 32 KiB more than what left. A request that the client gives up before a reply has the status 499. One that the server resets has 400 (malformed), 408 (its content did not come in 30 seconds) or 500; also 500 for an upload to PHP that stops for 10 seconds, although the client is to blame, since the server resets it with INTERNAL_ERROR.
    Streams refused because 100 are open have no line: the client sends them again. Nor has a request whose fields are over 8,192 bytes as they are sent: the connection ends before it is read.
    First measurement (D10), the same file over HTTP/2: without a `log` line nothing changes; with one, 97.8 microseconds became 107.5 (medians of 8 rounds of each), 10% more. It is made cheaper in phase 5 with the rest, and is not offered before it keeps the limit.
-5. **Tests, cost and the guide**: a reader that stops, hostile requests, a day with changes and stops; fail2ban and GoAccess on a real log; the cost (D10); how long to keep it.
-
-After phase 4 it is not offered yet: first it has to keep the limit of D10.
+5. **Tests, cost and the guide**: a reader that stops, hostile requests, a day with changes and stops; fail2ban and GoAccess on a real log; the cost (D10); how long to keep it. **Built:** `tests/log_day.py` (two copies on one file, renamed and restarted under load, and requests that try to forge a line: one correct line for each whole reply),
+   `rigs/log/check.sh` (logrotate, fail2ban and GoAccess on a real log, with the very files of the guide) and the guide itself, `docs/running.md`. Two weeks is the advice for how long to keep it.
+   The cost: numbers, dates and copies were made cheaper, and the head of a request is searched once instead of twice. That left HTTP/1.1 between 5 and 7%, most of it the write for each line. So lines now wait for each other:
+   they are written once a piece of 4,096 bytes is full, otherwise after a second or so, and at once on a signal and at a stop. This changes what was first planned, a write in every round; nginx does the same if asked to (`buffer`, `flush`).
+   Last measurement on the test server, medians of 10 rounds of each: over HTTP/1.1 156.8 microseconds without a `log` line and 155.2 with one, no difference that can be measured; over HTTP/2 92.1 and 94.7, 2.8% more. The limit of 5% is kept.
 
 ## Known limits
 
 - A disk that is slow for a moment can hold the server up for that moment, as with nginx: Linux has no "is there room" for files. The question before a write helps for the standard output only.
 - A log inside a site's folder could be downloaded by visitors. The start refuses a path that begins with a site's `root`; a link that leads there is not seen.
 - Requests on one connection are written in the order they end, and the lines of several copies in the order they are written, so times can be slightly out of order.
-- A crash or a cut of power loses the lines of the last round.
+- A crash, a kill or a cut of power loses the lines that still wait, those of the last second or so.
 - Time is what the server sees: until the last byte was given to Linux, not until it reached the visitor.
 
 ## Not in this plan

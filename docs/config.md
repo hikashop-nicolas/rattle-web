@@ -127,7 +127,7 @@ tlsweb: open 41, at PHP 6, waiting for PHP 0 | since start: accepted 90211, over
 The numbers are of one process, so each copy writes its own. With `counters off` nothing comes by itself, and USR1 still answers. If nobody reads stderr and its pipe is full, a line is lost
 and the server goes on: before each line it asks Linux whether there is room. Refusals, with exit code 27: `counters: off, or 1 to 86400 seconds`, `given twice` and `before the first host line`.
 
-<a id="log"></a>**A log of requests** is being built ([LOG-PLAN.md](../plans/LOG-PLAN.md)). Requests over HTTP/1.1 and HTTP/2 are written. **What it costs in processor time is not brought down yet.**
+<a id="log"></a>**A log of requests**, as nginx writes one. [How to set it up](running.md#requests), with a new file every day, who guesses passwords kept out, and statistics.
 
 | Name | Value | Default |
 |---|---|---|
@@ -138,6 +138,8 @@ Several sites, and several copies of tlsweb, may share a file. The server makes 
 so that `logrotate` can rename the files; if one cannot be opened, the old one stays in use and a line on stderr says so. The files lie outside every folder that a site serves, so that no visitor
 can download them; a symbolic link that leads into one is not noticed. Refusals, with exit code 27: `log: off, stdout, or the file as an absolute path of plain names`, `log: the file is in a folder that a
 site serves`, `log: the file cannot be opened`, `log_query: on or off`, and for both `given twice in a site`.
+
+Lines are written together, once 4,096 bytes wait or after a second or so, so a line can take up to two seconds to appear; the signal USR1 writes them at once. A server that is killed loses those that wait.
 
 One line for each reply, when it is over, in the "combined" form of nginx and Apache with two more fields: the site as the visitor asked for it, and the seconds from the request to the end of the reply.
 
