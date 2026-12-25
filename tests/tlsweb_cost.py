@@ -11,7 +11,10 @@ fails = 0
 
 
 def cpu():
-    """CPU time of the server so far, in ms."""
+    """CPU time of the server so far, in ms: once it sleeps, for Linux adds up the time of a turn at its end."""
+    for _ in range(1000):
+        if open("/proc/%d/stat" % srv.pid).read().rsplit(")", 1)[1].split()[0] == "S": break
+        time.sleep(.001)
     return int(open("/proc/%d/schedstat" % srv.pid).read().split()[0]) / 1e6
 
 
