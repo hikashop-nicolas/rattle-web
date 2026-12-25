@@ -58,6 +58,12 @@ def all_of(t):
         while d := t.recv(65536): b += d
     except OSError: pass
     return b
+def page(t):
+    """One reply of a connection that stays open."""
+    b = b""
+    while b"\r\n\r\n" not in b or len(b.split(b"\r\n\r\n", 1)[1]) < int(re.search(rb"\r\nContent-Length: (\d+)", b)[1]):
+        d = t.recv(65536); assert d, b; b += d
+    return b
 def one(path, host="localhost", method="GET", extra="", body=b"", raw=None):
     """One request on its own connection: (status, the bytes behind the head as they came)."""
     with tls(host) as t:
@@ -97,7 +103,7 @@ same("a big file, all its bytes", one("/big.bin"), 200)
 
 # ---- several on a connection ----
 with tls() as t:
-    for i in range(5): t.sendall(head("/a.txt?n=%d" % i)); time.sleep(.05); t.recv(65536)
+    for i in range(5): t.sendall(head("/a.txt?n=%d" % i)); page(t)
     a = s.new(5); check("five, one after the other, while it stays open", [x.req for x in a] == [b"GET /a.txt?n=%d HTTP/1.1" % i for i in range(5)] and all((x.st, x.n) == (200, 10) for x in a), a)
     t.sendall(b"".join(head("/a.txt?p=%d" % i, close=i == 29) for i in range(30))); all_of(t)
 a = s.new(30); check("thirty at once, each with its line, in order", [x.req for x in a] == [b"GET /a.txt?p=%d HTTP/1.1" % i for i in range(30)], a)
@@ -108,7 +114,7 @@ one("/", extra='User-Agent: a"b\\c\x01\x7f\r\nReferer: ' + "r" * 3000 + "\r\n");
 check("a quote, a backslash and control characters are written as numbers, or the request is refused", l.st == 400 or l.agent == rb"a\x22b\x5Cc\x01\x7F", l)
 l = (one("/" + "x" * 5000), s.new())[1][0]; check("a long address is cut", l.req.endswith(b"...") or b"... HTTP" in l.req, l); check("a line is 4,096 bytes at most", max(map(len, open("/logs/all.log", "rb").read().split(b"\n"))) < 4096)
 g = one("", raw=b"what is this\r\n\r\n"); l = s.new()[0]; check("a request that is none: 400, with its first line and no more", (g[0], l.st, l.req, l.ref, l.agent, l.site) == (400, 400, b"what is this", b"-", b"-", b"-"), (g, l))
-g = one("", raw=b"\x00\x01\n\r\n\r\n"); a = s.new(1); check("nor does one of raw bytes break a line", len(a) == 1 and a[0].req.startswith(rb"\x00\x01"), a)
+g = one("", raw=b"\x00\x01\n\r\n\r\n"); a = s.new(1); check("nor does one of raw bytes break a line", len(a) == 1 and a[0].st == 400 and a[0].req.startswith(rb"\x00"), a)
 
 # ---- PHP ----
 l = same("a page of PHP", one("/index.php?slow"), 200); check("its second is there", 1 <= l.s < 2.5, l); same("a 404 that PHP wrote", one("/index.php?404"), 404); same("PHP dies before its reply", one("/index.php?gone"), 502)
@@ -130,7 +136,7 @@ N, errs = 12, []
 def many(i):
     try:
         with tls(who="127.0.0.%d" % (10 + i)) as t:
-            for j in range(50): t.sendall(head("/a.txt?%d.%d" % (i, j))); t.recv(65536)
+            for j in range(50): t.sendall(head("/a.txt?%d.%d" % (i, j))); page(t)
     except Exception as e: errs.append(e)
 q = [threading.Thread(target=many, args=(i,)) for i in range(N)]; [x.start() for x in q]; time.sleep(.1); os.rename("/logs/all.log", "/logs/all.1"); s.p.send_signal(signal.SIGHUP); [x.join() for x in q]; time.sleep(.4)
 a = [x for p in ("/logs/all.1", "/logs/all.log") for x in lines(p)][s.seen["/logs/all.log"]:]; w = {(b"127.0.0.%d" % (10 + i), b"GET /a.txt?%d.%d HTTP/1.1" % (i, j)) for i in range(N) for j in range(50)}
@@ -145,11 +151,20 @@ s = Server("log /logs/all.log\nhost a.example.com\nroot /srv/a\nlog /logs/a.log\
 one("/a.txt?x=1"); one("/a.txt?key=2", "a.example.com", extra="Referer: https://a.example.com/reset?key=3\r\n"); one("/a.txt?key=4", "b.example.com"); a, b = s.new(), s.new(p="/logs/a.log")
 check("each site in its own file, one in none", [x.site for x in a] == [b"localhost"] and [x.site for x in b] == [b"a.example.com"], (a, b))
 check("log_query off: neither of the two addresses has it", b[0].req == b"GET /a.txt HTTP/1.1" and b[0].ref == b"https://a.example.com/reset" and a[0].req == b"GET /a.txt?x=1 HTTP/1.1", (a, b)); check("status 0", s.stop() == 0)
-r, w = os.pipe(); s = Server("log stdout\n", stdout=w); os.close(w); one("/a.txt"); time.sleep(.2); b = os.read(r, 65536); check("on the standard output", L(b[:-1]).st == 200 and b.endswith(b"\n"), b)
+r, w = os.pipe(); s = Server("log stdout\n", stdout=w, stderr=subprocess.PIPE); os.close(w); one("/a.txt"); time.sleep(.2); b = os.read(r, 65536); check("on the standard output", L(b[:-1]).st == 200 and b.endswith(b"\n"), b)
 def flood(n):
     with tls() as t:
-        for _ in range(n): t.sendall(head("/a.txt?" + "x" * 1500)); t.recv(65536)
-flood(200); check("nobody reads it: the pages still come", one("/a.txt")[0] == 200); b = os.read(r, 1 << 20); check("what fitted is whole lines, and the rest is lost", b.endswith(b"\n") and 10 < len([L(x) for x in b.split(b"\n")[:-1]]) < 200, b[-300:])
-check("a stop does not wait for a reader", s.stop() == 0); os.close(r)
+        for _ in range(n): t.sendall(head("/a.txt?" + "x" * 1500)); page(t)
+flood(200); check("nobody reads it: the pages still come", one("/a.txt")[0] == 200); os.set_blocking(r, False); b, n = b"", 201
+for _ in range(60):
+    try: b += os.read(r, 1 << 20)
+    except BlockingIOError: pass
+    time.sleep(.05); one("/a.txt"); n += 1
+time.sleep(.3)
+try: b += os.read(r, 1 << 20)
+except BlockingIOError: pass
+s.p.send_signal(signal.SIGUSR1); lost = int(re.search(rb"log lines lost (\d+)\n", s.p.stderr.readline())[1]); got = len([L(x) for x in b.split(b"\n")[:-1]])
+check("then it is read: whole lines, and those that are missing were counted", b.endswith(b"\n") and got > 20 and lost > 100 and got + lost == n, (got, lost, n))
+flood(200); check("a stop does not wait for a reader", s.stop() == 0); os.close(r)
 s = Server(""); one("/a.txt"); check("no log line: no line", s.stop() == 0 and not os.path.exists("/logs/off")); os.remove("/config/rattle.conf")
 sys.stdout.flush(); os._exit(int(fail))
