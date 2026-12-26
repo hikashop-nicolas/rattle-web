@@ -1,0 +1,123 @@
+// An HTTP/1 answer to a request that asks for no chunks (HTTP/1.0): its status code, its header lines and its body.
+// Guarantees: a field that stands twice gives nothing. That the answer is whole is for the connection to say. Proofs: proofs/Answer.antt.
+use crate::json::{at, ltrim};
+
+ghost { from native.List use get_or };
+
+#[total]
+fn head_len(l: &[u8]) -> Option<usize>
+    ensures { (result ≡ specs.head_len l.now 0) × (elim result [ None ↦ ⊤ | Some i ↦ i + 4 ≤ length l.now ]) }
+{
+    let mut i: usize = 0;
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if c == 13 && at(t, 0) == 10 && at(t, 1) == 13 && at(t, 2) == 10 { return Some(i); }
+        i += 1;
+        rest = t;
+    }
+    None
+}
+
+#[total]
+fn num(c: u8) -> bool
+    ensures { result ≡ specs.num c }
+{
+    c >= 48 && c <= 57
+}
+
+#[total]
+fn status(l: &[u8]) -> usize
+    ensures { result ≡ specs.status l.now }
+{
+    if l.len() < 7 { return 0; }
+    let (a, _) = l.split_at(7);
+    if a != b"HTTP/1." || at(l, 8) != 32 || !num(at(l, 9)) || !num(at(l, 10)) || !num(at(l, 11)) { return 0; }
+    ((at(l, 9) - 48) as usize) * 100 + ((at(l, 10) - 48) as usize) * 10 + ((at(l, 11) - 48) as usize)
+}
+
+// The status code, the head and the body.
+#[total]
+pub fn reply(l: &[u8]) -> Option<(usize, &[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.reply l.now ≡ None
+          | Some p ↦ specs.reply l.now ≡ Some (p.0, p.1.now, p.2.now) ]
+    }
+{
+    let Some(i) = head_len(l) else { return None; };
+    let c = status(l);
+    if c == 0 { return None; }
+    Some((c, l.split_at(i).0, l.split_at(i + 4).1))
+}
+
+#[total]
+fn lines(l: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.lines l.now [] [] }
+{
+    let mut cur: Vec<u8> = Vec::new();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if c == 10 {
+            out.push(cur);
+            cur = Vec::new();
+        } else if c != 13 {
+            cur.push(c);
+        }
+        rest = t;
+    }
+    out.push(cur);
+    out
+}
+
+#[total]
+fn starts(n: &[u8], l: &[u8]) -> bool
+    ensures { (result ≡ specs.starts n.now l.now) × (result ≡ true → length n.now ≤ length l.now) }
+{
+    let mut a = n;
+    let mut b = l;
+    while let Some((&x, s)) = a.split_first() {
+        let Some((&y, t)) = b.split_first() else { return false; };
+        if x != (if y >= 65 && y <= 90 { y + 32 } else { y }) { return false; }
+        a = s;
+        b = t;
+    }
+    true
+}
+
+// The one value of the field n, whose name is given in small letters.
+#[total]
+pub fn field(head: &[u8], n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.field head.now n.now }
+{
+    let ls = lines(head);
+    let mut got: Option<Vec<u8>> = None;
+    let mut rest = ls.as_slice();
+    while let Some((l, t)) = rest.split_first() {
+        if starts(n, l.as_slice()) && at(l.as_slice(), n.len()) == 58 {
+            if got.is_some() { return None; }
+            let (_, v) = l.as_slice().split_at(n.len() + 1);
+            let mut o: Vec<u8> = Vec::new();
+            o.extend_from_copies(ltrim(v));
+            got = Some(o);
+        }
+        rest = t;
+    }
+    got
+}
+
+// A number of at most six digits; 0 for anything else, such as a date.
+#[total]
+pub fn number(l: &[u8]) -> usize
+    ensures { result ≡ specs.number l.now }
+{
+    if l.len() > 6 { return 0; }
+    let mut a: usize = 0;
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if !num(c) { return 0; }
+        a = a * 10 + ((c - 48) as usize);
+        rest = t;
+    }
+    a
+}

@@ -1,0 +1,103 @@
+-- The order of an ACME conversation (RFC 8555 7.1): what to ask next after each answer, and how long to wait after a failure.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, not, length, take, drop, true, false, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌∷◌
+from package.text.TextBytes use bytes
+from Rattle.acme.specs.Json use same, find, find_text, elements, text
+from Rattle.acme.specs.Words use all_ok, digit64, url_ok
+
+-- The steps: 0 directory, 1 first nonce, 2 account, 3 order, 4 the authorization of name i, 5 its challenge, 6 the authorization again,
+-- 7 the certificate request, 8 the order again, 9 the certificate; 10 done, 11 given up.
+-- An answer is 0 refused, 1 right or valid, 2 not yet, 3 a stale nonce. A state is a step, a name and the requests left, for n names.
+abbrev pub State : Type 0
+State = ℕ × ℕ × ℕ
+
+abbrev pub next_name : ℕ → ℕ → ℕ → State
+next_name i n left = cond (leb n (i + 1)) (7, i + 1, left) (4, i + 1, left)
+
+abbrev pub moved : ℕ → ℕ → ℕ → ℕ → ℕ → State
+moved s i n left a =
+    cond (eqb a 0 || (leb 3 a && ltb s 2)) (11, i, left)
+    (cond (leb 3 a) (s, i, left)
+    (cond (ltb s 4) (s + 1, i, left)
+    (cond (eqb s 5) (6, i, left)
+    (cond (eqb s 4 || eqb s 6) (cond (eqb a 1) (next_name i n left) (cond (eqb s 4) (5, i, left) (6, i, left)))
+    (cond (ltb s 9) (cond (eqb a 1) (9, i, left) (8, i, left))
+    (cond (eqb a 1) (10, i, left) (11, i, left)))))))
+
+abbrev pub step : ℕ → State → ℕ → State
+step n q a = cond (leb 10 q.0) q (cond (eqb q.2 0) (11, q.1, 0) (moved q.0 q.1 n (q.2 - 1) a))
+
+-- The requests of one attempt for n names, at most.
+abbrev pub budget : ℕ → ℕ
+budget n = 40 + 12 * n
+
+-- What the authority calls a stale nonce (RFC 8555 6.5), and the states of authorizations and orders (7.1.6).
+abbrev pub BAD_NONCE : List ℕ
+BAD_NONCE = bytes "urn:ietf:params:acme:error:badNonce"
+
+abbrev pub is_text : Option (List ℕ) → List ℕ → Bool
+is_text o w = elim o [ None ↦ false | Some t ↦ same t w ]
+
+abbrev pub state_of : List ℕ → List ℕ → List ℕ → List ℕ → ℕ
+state_of body v w1 w2 = cond (is_text (find_text body (bytes "status")) v) 1
+    (cond (is_text (find_text body (bytes "status")) w1 || is_text (find_text body (bytes "status")) w2) 2 0)
+
+-- The answer to step s: its status code and its body.
+abbrev pub heard : ℕ → ℕ → List ℕ → ℕ
+heard s code body =
+    cond (eqb code 400) (cond (is_text (find_text body (bytes "type")) BAD_NONCE) 3 0)
+    (cond (not (eqb code 200 || (eqb code 201 && (eqb s 2 || eqb s 3)) || (eqb code 204 && eqb s 1))) 0
+    (cond (eqb s 4 || eqb s 6) (state_of body (bytes "valid") (bytes "pending") (bytes "processing"))
+    (cond (eqb s 7 || eqb s 8) (state_of body (bytes "valid") (bytes "processing") (bytes "ready")) 1)))
+
+-- An address is at the authority that was asked first when it begins with base, its scheme and host up to the slash.
+abbrev pub at_base : List ℕ → List ℕ → Bool
+at_base base u = url_ok u && leb (length base) (length u) && same (take (length base) u) base
+
+-- A token (RFC 8555 8.3) becomes the name of a file: letters, digits, - and _ only.
+abbrev pub token_ok : List ℕ → Bool
+token_ok t = leb 22 (length t) && leb (length t) 200 && all_ok digit64 t
+
+-- The token and the address of the first http-01 challenge.
+abbrev pub this_one : List ℕ → List ℕ → Option (List ℕ × List ℕ)
+this_one base c = elim (find_text c (bytes "token")) [
+    None ↦ None
+  | Some t ↦ elim (find_text c (bytes "url")) [
+        None ↦ None
+      | Some u ↦ cond (token_ok t && at_base base u) (Some (t, u)) None ] ]
+
+unfoldable pub first_http : List ℕ → List (List ℕ) → Option (List ℕ × List ℕ)
+first_http base [] = None
+first_http base (c ∷ r) = cond (is_text (find_text c (bytes "type")) (bytes "http-01")) (this_one base c) (first_http base r)
+
+abbrev pub http01 : List ℕ → List ℕ → Option (List ℕ × List ℕ)
+http01 base body = elim (find body (bytes "challenges")) [
+    None ↦ None
+  | Some l ↦ elim (elements l) [ None ↦ None | Some cs ↦ first_http base cs ] ]
+
+-- Every element as an address at base.
+unfoldable pub urls_from : List ℕ → List (List ℕ) → List (List ℕ) → Option (List (List ℕ))
+urls_from base [] out = Some out
+urls_from base (e ∷ r) out = elim (text e) [ None ↦ None | Some u ↦ cond (at_base base u) (urls_from base r (out ++ (u ∷ []))) None ]
+
+-- The addresses of an order's authorizations: one for each of its n names.
+abbrev pub authorizations : List ℕ → ℕ → List ℕ → Option (List (List ℕ))
+authorizations base n body = elim (find body (bytes "authorizations")) [
+    None ↦ None
+  | Some l ↦ elim (elements l) [ None ↦ None | Some es ↦ cond (eqb (length es) n) (urls_from base es []) None ] ]
+
+-- The address that an answer gives under a name.
+abbrev pub address : List ℕ → List ℕ → List ℕ → Option (List ℕ)
+address base body name = elim (find_text body name) [ None ↦ None | Some u ↦ cond (at_base base u) (Some u) None ]
+
+-- Seconds between two looks at something that is not ready: what the authority asks for, from 2 to 60.
+abbrev pub pause : ℕ → ℕ
+pause r = cond (ltb r 2) 2 (cond (ltb 60 r) 60 r)
+
+-- Seconds until the next attempt after so many failures in a row: an hour, then twice as long each time, a day at most.
+unfoldable pub doubled : ℕ → ℕ → ℕ
+doubled zero w = w
+doubled (suc f) w = doubled f (cond (leb 43200 w) 86400 (w * 2))
+
+abbrev pub retry_after : ℕ → ℕ
+retry_after fails = doubled (cond (ltb fails 1) 0 (cond (ltb 8 fails) 8 (fails - 1))) 3600

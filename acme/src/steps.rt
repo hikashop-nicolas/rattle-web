@@ -1,0 +1,157 @@
+// The order of an ACME conversation (RFC 8555 7.1): what to ask next after each answer, and how long to wait after a failure.
+// Guarantees: an attempt ends within its budget of requests, whatever is answered; a certificate is asked for only once every name was found valid;
+// every address stays at the authority that was asked first. Proofs: proofs/Steps.antt.
+use crate::json::{elements, find, find_text, text};
+use crate::words::{digits, url_ok};
+
+// Where a conversation is: the step (specs/Steps.antt lists them), the name, and the requests left.
+#[total]
+pub fn step(n: usize, s: usize, i: usize, left: usize, a: usize) -> (usize, usize, usize)
+    requires { i < 1000000 }
+    ensures { result ≡ specs.step n (s, i, left) a }
+{
+    if s >= 10 { return (s, i, left); }
+    if left == 0 { return (11, i, 0); }
+    let left = left - 1;
+    if a == 0 || (a >= 3 && s < 2) { return (11, i, left); }
+    if a >= 3 { return (s, i, left); }
+    if s < 4 { return (s + 1, i, left); }
+    if s == 5 { return (6, i, left); }
+    if s == 4 || s == 6 {
+        if a == 1 { return (if i + 1 >= n { 7 } else { 4 }, i + 1, left); }
+        return (if s == 4 { 5 } else { 6 }, i, left);
+    }
+    if s < 9 { return (if a == 1 { 9 } else { 8 }, i, left); }
+    (if a == 1 { 10 } else { 11 }, i, left)
+}
+
+// The requests of one attempt for n names, at most.
+#[total]
+pub fn budget(n: usize) -> usize
+    requires { n < 1000000 }
+    ensures { result ≡ specs.budget n }
+{
+    40 + 12 * n
+}
+
+#[total]
+fn is_text(o: Option<Vec<u8>>, w: &[u8]) -> bool
+    ensures { result ≡ specs.is_text o w.now }
+{
+    match o { None => false, Some(t) => t.as_slice() == w }
+}
+
+#[total]
+fn state_of(body: &[u8], v: &[u8], w1: &[u8], w2: &[u8]) -> usize
+    ensures { result ≡ specs.state_of body.now v.now w1.now w2.now }
+{
+    if is_text(find_text(body, b"status"), v) { return 1; }
+    if is_text(find_text(body, b"status"), w1) || is_text(find_text(body, b"status"), w2) { 2 } else { 0 }
+}
+
+// What the answer to step s means: 0 refused, 1 right or valid, 2 not yet, 3 a stale nonce.
+#[total]
+pub fn heard(s: usize, code: usize, body: &[u8]) -> usize
+    ensures { result ≡ specs.heard s code body.now }
+{
+    if code == 400 {
+        return if is_text(find_text(body, b"type"), b"urn:ietf:params:acme:error:badNonce") { 3 } else { 0 };
+    }
+    if !(code == 200 || (code == 201 && (s == 2 || s == 3)) || (code == 204 && s == 1)) { return 0; }
+    if s == 4 || s == 6 { return state_of(body, b"valid", b"pending", b"processing"); }
+    if s == 7 || s == 8 { return state_of(body, b"valid", b"processing", b"ready"); }
+    1
+}
+
+// Whether u is an address at the authority base, its scheme and host up to the slash.
+#[total]
+pub fn at_base(base: &[u8], u: &[u8]) -> bool
+    ensures { result ≡ specs.at_base base.now u.now }
+{
+    if !url_ok(u) || u.len() < base.len() { return false; }
+    let (a, _) = u.split_at(base.len());
+    a == base
+}
+
+#[total]
+pub fn token_ok(t: &[u8]) -> bool
+    ensures { result ≡ specs.token_ok t.now }
+{
+    t.len() >= 22 && t.len() <= 200 && digits(t)
+}
+
+#[total]
+fn this_one(base: &[u8], c: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.this_one base.now c.now }
+{
+    let Some(t) = find_text(c, b"token") else { return None; };
+    let Some(u) = find_text(c, b"url") else { return None; };
+    if !(token_ok(t.as_slice()) && at_base(base, u.as_slice())) { return None; }
+    Some((t, u))
+}
+
+// The token and the address of the first http-01 challenge of an authorization.
+#[total]
+pub fn http01(base: &[u8], body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.http01 base.now body.now }
+{
+    let Some(l) = find(body, b"challenges") else { return None; };
+    let Some(cs) = elements(l.as_slice()) else { return None; };
+    let mut rest = cs.as_slice();
+    while let Some((c, t)) = rest.split_first() {
+        if is_text(find_text(c.as_slice(), b"type"), b"http-01") { return this_one(base, c.as_slice()); }
+        rest = t;
+    }
+    None
+}
+
+// The addresses of an order's authorizations: one for each of its n names.
+#[total]
+pub fn authorizations(base: &[u8], n: usize, body: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.authorizations base.now n body.now }
+{
+    let Some(l) = find(body, b"authorizations") else { return None; };
+    let Some(es) = elements(l.as_slice()) else { return None; };
+    if es.len() != n { return None; }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut rest = es.as_slice();
+    while let Some((e, t)) = rest.split_first() {
+        let Some(u) = text(e.as_slice()) else { return None; };
+        if !at_base(base, u.as_slice()) { return None; }
+        out.push(u);
+        rest = t;
+    }
+    Some(out)
+}
+
+// The address that an answer gives under a name.
+#[total]
+pub fn address(base: &[u8], body: &[u8], name: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.address base.now body.now name.now }
+{
+    let Some(u) = find_text(body, name) else { return None; };
+    if !at_base(base, u.as_slice()) { return None; }
+    Some(u)
+}
+
+// Seconds between two looks at something that is not ready.
+#[total]
+pub fn pause(r: usize) -> usize
+    ensures { result ≡ specs.pause r }
+{
+    if r < 2 { 2 } else if r > 60 { 60 } else { r }
+}
+
+// Seconds until the next attempt, after so many failures in a row.
+#[total]
+pub fn retry_after(fails: usize) -> usize
+    ensures { result ≡ specs.retry_after fails }
+{
+    let mut f: usize = if fails < 1 { 0 } else if fails > 8 { 8 } else { fails - 1 };
+    let mut w: usize = 3600;
+    while f > 0 {
+        f -= 1;
+        w = if w >= 43200 { 86400 } else { w * 2 };
+    }
+    w
+}

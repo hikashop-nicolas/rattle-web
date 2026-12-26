@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. Phases 1 to 3 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, and the client's side of TLS 1.3.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. Phases 1 to 4 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, and ACME itself, tried against Pebble.
 
 ## How it would work
 
@@ -93,8 +93,10 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    In four steps, each with its proofs before the next:
    - **Keys** (tls): signing a message with P-256, and the certificate request for a site's names. The keys stay secret values up to the signature, which is what proof 1 rests on. OpenSSL reads the requests and checks them. Built: `tls/src/sign.rt`.
    - **Words** (a new library, `acme`): base64 for addresses, the signed envelope of a request (RFC 7515), and a JSON reader that finds one named value. It refuses a name that stands twice, and a text with an escape where an address or a token is expected. The token must be made of the letters that RFC 8555 allows, since it becomes the name of a file. Built: `acme/`, but for the check of the token, which belongs to the steps.
-   - **Steps** (`acme`): what to send next, as a function of what was answered, with no network in it: directory, account, order, challenge, request, certificate. The number of requests in one attempt is limited, a "busy" answer waits, and the time of the next attempt follows C9 (proof 5).
-   - **The conversation** (a test program): name lookup, the connection of phase 3, and Pebble with a P-384 certificate of our own making. Every address that the authority names must be at the host that we asked first, so no answer can send us elsewhere.
+   - **Steps** (`acme`): what to send next, as a function of what was answered, with no network in it: directory, account, order, challenge, request, certificate. The number of requests in one attempt is limited, a "busy" answer waits, and the time of the next attempt follows C9 (proof 5). Built: `acme/src/steps.rt`, with the check of the token.
+   - **The conversation** (a test program): name lookup, the connection of phase 3, and Pebble with a P-384 certificate of our own making. Every address that the authority names must be at the host that we asked first, so no answer can send us elsewhere. Built: `tlsprobe/src/talk.rt` and `tests/acme_pebble.py`.
+   Proof 1 is so far a matter of types: the library that writes the requests is never given a key, and a key is a secret value whose only ways out are its public key and its signatures. That the program of phase 5 puts a key into its own file and nowhere else is for that phase.
+   Requests go out as HTTP/1.0, one to a connection. So a body has no chunks, and ends where the server signs that it ends.
 5. **The program and tlsweb's side**: the lines of `rattle.conf`, writing files, looking once a minute, starting without a certificate; proofs 3, 4 and 6.
 6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
 

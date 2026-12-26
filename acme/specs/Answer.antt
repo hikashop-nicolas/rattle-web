@@ -1,0 +1,54 @@
+-- An HTTP/1 answer to a request that asks for no chunks (HTTP/1.0): its status code, its header lines and its body (RFC 9112 4 and 6.3).
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, not, length, take, drop, true, false, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌
+from native.List use get_or
+from package.text.TextBytes use bytes
+from Rattle.acme.specs.Json use same, ltrim
+
+-- Where the empty line stands that ends the head.
+unfoldable pub head_len : List ℕ → ℕ → Option ℕ
+head_len [] i = None
+head_len (c ∷ r) i = cond (eqb c 13 && eqb (get_or r 0 0) 10 && eqb (get_or r 1 0) 13 && eqb (get_or r 2 0) 10) (Some i) (head_len r (i + 1))
+
+abbrev pub num : ℕ → Bool
+num c = leb 48 c && leb c 57
+
+abbrev pub status : List ℕ → ℕ
+status l = cond (same (take 7 l) (bytes "HTTP/1.") && eqb (get_or l 8 0) 32 && num (get_or l 9 0) && num (get_or l 10 0) && num (get_or l 11 0))
+    ((get_or l 9 0 - 48) * 100 + (get_or l 10 0 - 48) * 10 + (get_or l 11 0 - 48)) 0
+
+-- The code, the head and the body.
+abbrev pub reply : List ℕ → Option (ℕ × List ℕ × List ℕ)
+reply l = elim (head_len l 0) [ None ↦ None | Some i ↦ cond (eqb (status l) 0) None (Some (status l, take i l, drop (i + 4) l)) ]
+
+unfoldable pub lines : List ℕ → List ℕ → List (List ℕ) → List (List ℕ)
+lines [] cur out = out ++ (cur ∷ [])
+lines (c ∷ r) cur out = cond (eqb c 10) (lines r [] (out ++ (cur ∷ []))) (lines r (cond (eqb c 13) cur (cur ++ (c ∷ []))) out)
+
+abbrev pub low : ℕ → ℕ
+low c = cond (leb 65 c && leb c 90) (c + 32) c
+
+-- Whether l starts with n, in capitals or not, and n is in small letters.
+unfoldable pub starts : List ℕ → List ℕ → Bool
+starts [] l = true
+starts (x ∷ n) [] = false
+starts (x ∷ n) (y ∷ l) = eqb x (low y) && starts n l
+
+abbrev pub is_field : List ℕ → List ℕ → Bool
+is_field n l = starts n l && eqb (get_or l (length n) 0) 58
+
+-- The one value of the field n; none if it stands twice.
+unfoldable pub pick_field : List (List ℕ) → List ℕ → Option (List ℕ) → Option (List ℕ)
+pick_field [] n got = got
+pick_field (l ∷ r) n got = cond (is_field n l)
+    (elim got [ None ↦ pick_field r n (Some (ltrim (drop (length n + 1) l))) | Some g ↦ None ]) (pick_field r n got)
+
+abbrev pub field : List ℕ → List ℕ → Option (List ℕ)
+field head n = pick_field (lines head [] []) n None
+
+-- A number of at most six digits; 0 for anything else, such as a date.
+unfoldable pub number_from : List ℕ → ℕ → ℕ
+number_from [] a = a
+number_from (c ∷ r) a = cond (num c) (number_from r (a * 10 + (c - 48))) 0
+
+abbrev pub number : List ℕ → ℕ
+number l = cond (leb (length l) 6) (number_from l 0) 0

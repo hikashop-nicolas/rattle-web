@@ -1,0 +1,120 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+-- The order of the conversation (src/steps.rt).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use true, false, Some, None, Option, Bool, List, ℕ, [], ◌∷◌, ◌≡◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌++◌, ◌&&◌, ◌||◌, refl, cond, leb, ltb, eqb, not, length, take
+from package.text.TextBytes use bytes
+from Rattle.acme.specs use State, step, moved, next_name, budget, first_http, urls_from, doubled, is_text, this_one, find_text, text, at_base, retry_after, all_ok, digit64, token_ok, http01, address, authorizations, same, find, elements
+from Rattle.acme.crate.needs use steps-retry_after-loop-f-preserved-goal
+
+-- The steps of what the code computes in loops.
+pub http-nil : (b : List ℕ) → first_http b [] ≡ None
+unfolding Rattle.acme.specs.first_http
+http-nil b = refl
+
+pub http-cons : (b c : List ℕ) (r : List (List ℕ)) → first_http b (c ∷ r) ≡ cond (is_text (find_text c (bytes "type")) (bytes "http-01")) (this_one b c) (first_http b r)
+unfolding Rattle.acme.specs.first_http
+http-cons b c r = refl
+
+pub urls-nil : (b : List ℕ) (o : List (List ℕ)) → urls_from b [] o ≡ Some o
+unfolding Rattle.acme.specs.urls_from
+urls-nil b o = refl
+
+pub urls-cons : (b e : List ℕ) (r o : List (List ℕ)) → urls_from b (e ∷ r) o ≡ elim (text e) [ None ↦ None | Some u ↦ cond (at_base b u) (urls_from b r (o ++ (u ∷ []))) None ]
+unfolding Rattle.acme.specs.urls_from
+urls-cons b e r o = refl
+
+pub doubled-0 : (w : ℕ) → doubled 0 w ≡ w
+unfolding Rattle.acme.specs.doubled
+doubled-0 w = refl
+
+pub doubled-s : (f w : ℕ) → doubled (suc f) w ≡ doubled f (cond (leb 43200 w) 86400 (w * 2))
+unfolding Rattle.acme.specs.doubled
+doubled-s f w = refl
+
+pub steps-retry_after-loop-f-preserved {𝓁} : steps-retry_after-loop-f-preserved-goal {𝓁}
+steps-retry_after-loop-f-preserved k = grind (doubled-s k.f.result k.loop-f.w)
+
+-- A whole conversation: the answers one after the other.
+unfoldable pub run : ℕ → List ℕ → State → State
+run n [] q = q
+run n (a ∷ r) q = run n r (step n q a)
+
+-- What is over stays over.
+over-stays : (n : ℕ) (l : List ℕ) (q : State) → leb 10 q.0 ≡ true → run n l q ≡ q
+unfolding run
+over-stays n [] q h = refl
+over-stays n (a ∷ r) q h = grind (over-stays n r q h)
+
+-- A step ends the conversation or uses one of its requests.
+one-less : (n : ℕ) (q : State) (a : ℕ) → (leb 10 (step n q a).0 || ltb (step n q a).2 q.2) ≡ true
+one-less n q a = grind
+
+-- Whatever the authority answers, the conversation is over once its requests are used up: a certificate, or given up.
+pub it-ends : (n : ℕ) (l : List ℕ) (q : State) → q.2 < length l → leb 10 (run n l q).0 ≡ true
+unfolding run
+it-ends n [] q h = absurd (grind)
+it-ends n (a ∷ r) q h = grind (one-less n q a, over-stays n r (step n q a), it-ends n r (step n q a))
+
+-- From the certificate request on, every one of the n names has been counted.
+abbrev pub all_counted : ℕ → State → Bool
+all_counted n q = ltb q.0 7 || leb 11 q.0 || leb n q.1
+
+counted-step : (n : ℕ) (q : State) (a : ℕ) → all_counted n q ≡ true → all_counted n (step n q a) ≡ true
+counted-step n q a h = grind
+
+pub names-first : (n : ℕ) (l : List ℕ) (q : State) → all_counted n q ≡ true → all_counted n (run n l q) ≡ true
+unfolding run
+names-first n [] q h = h
+names-first n (a ∷ r) q h = names-first n r (step n q a) (counted-step n q a h)
+
+-- And a name is counted only when the authority said that it is valid.
+pub counted-valid : (n : ℕ) (q : State) (a : ℕ) → ((eqb (step n q a).1 q.1) || (eqb a 1 && (eqb q.0 4 || eqb q.0 6) && eqb (step n q a).1 (q.1 + 1))) ≡ true
+counted-valid n q a = grind
+
+-- After a failure: an hour at least, a day at most.
+doubled-in : (f w : ℕ) → 3600 ≤ w → w ≤ 86400 → (3600 ≤ doubled f w) × (doubled f w ≤ 86400)
+unfolding Rattle.acme.specs.doubled
+doubled-in zero w a b = (a, b)
+doubled-in (suc f) w a b = doubled-in f (cond (leb 43200 w) 86400 (w * 2)) (grind) (grind)
+
+pub waits : (f : ℕ) → (3600 ≤ retry_after f) × (retry_after f ≤ 86400)
+waits f = doubled-in _ 3600 (grind) (grind)
+
+-- The name of the challenge's file is made of letters, digits, - and _ alone, and its address is at the authority.
+one-safe : (b c : List ℕ) (p : List ℕ × List ℕ) → this_one b c ≡ Some p → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+one-safe b c p h = go (find_text c (bytes "token")) (find_text c (bytes "url")) refl refl
+  where
+    go : (x y : Option (List ℕ)) → find_text c (bytes "token") ≡ x → find_text c (bytes "url") ≡ y → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+    go None y e f = absurd (grind only (h, e))
+    go (Some t) None e f = absurd (grind only (h, e, f))
+    go (Some t) (Some u) e f = both (token_ok t && at_base b u) refl
+      where
+        both : (z : Bool) → (token_ok t && at_base b u) ≡ z → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+        both false g = absurd (grind only (h, e, f, g))
+        both true g = grind only (h, e, f, g)
+
+first-http-safe : (b : List ℕ) (cs : List (List ℕ)) (p : List ℕ × List ℕ) → first_http b cs ≡ Some p → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+unfolding Rattle.acme.specs.first_http
+first-http-safe b [] p h = absurd (grind only (h))
+first-http-safe b (c ∷ r) p h = go (is_text (find_text c (bytes "type")) (bytes "http-01")) refl (first-http-safe b r p)
+  where
+    go : (y : Bool) → is_text (find_text c (bytes "type")) (bytes "http-01") ≡ y → (first_http b r ≡ Some p → (all_ok digit64 p.0 && at_base b p.1) ≡ true)
+        → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+    go true e i = one-safe b c p (grind only (h, e))
+    go false e i = i (grind only (h, e))
+
+pub challenge-safe : (b body : List ℕ) (p : List ℕ × List ℕ) → http01 b body ≡ Some p → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+challenge-safe b body p h = go (find body (bytes "challenges")) refl
+  where
+    go : (o : Option (List ℕ)) → find body (bytes "challenges") ≡ o → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+    go None e = absurd (grind only (h, e))
+    go (Some l) e = list (elements l) refl
+      where
+        list : (o : Option (List (List ℕ))) → elements l ≡ o → (all_ok digit64 p.0 && at_base b p.1) ≡ true
+        list None f = absurd (grind only (h, e, f))
+        list (Some cs) f = first-http-safe b cs p (grind only (h, e, f))
+
+pub address-safe : (b body name u : List ℕ) → address b body name ≡ Some u → at_base b u ≡ true
+address-safe b body name u h = grind (h)

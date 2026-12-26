@@ -1,0 +1,218 @@
+//! A whole conversation with an authority: the steps of acme/src/steps.rt, each over a connection of its own (link.rt).
+use std::fs;
+use std::net::IpAddr;
+use std::net::dns::Resolver;
+use std::thread;
+use std::time::Duration;
+use acme::answer::{field, number, reply};
+use acme::steps::{address, at_base, authorizations, budget, heard, http01, pause, step};
+use acme::words::{b64u, envelope, finalize, head_kid, head_new, jwk, new_order, signed};
+use tls::{csr, public_xy, secret_bytes, sha256, sign_message};
+use tls::secret::Secret8;
+use crate::{copy, link, part, put};
+
+type Stop = &'static [u8];
+
+#[derive(Drop)]
+struct Place<'a> {
+    addr: &'a [u8],
+    now: u64,
+    roots: &'a [(Vec<u8>, Vec<u8>)],
+    // The scheme and the host with its port, up to the slash; and the host alone.
+    base: Vec<u8>,
+    host: Vec<u8>,
+}
+
+fn join(l: &[&[u8]]) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::new();
+    for p in l.iter() { o.extend_from_slice(p); }
+    o
+}
+
+fn decimal(n: usize) -> Vec<u8> {
+    let mut o: Vec<u8> = Vec::new();
+    let (mut n, mut p) = (n, 10_000_000usize);
+    while p > 0 {
+        if n / p > 0 || o.len() > 0 || p == 1 { o.push(((n / p % 10) as u8).wrapping_add(48)); }
+        n %= p;
+        p /= 10;
+    }
+    o
+}
+
+// One request and all of its answer. HTTP/1.0, so that the body goes up to the close_notify that the server signs.
+#[unconfined]
+fn ask(p: &Place, method: &[u8], url: &[u8], body: &[u8]) -> Result<Vec<u8>, Stop> {
+    if !at_base(p.base.as_slice(), url) || p.base.len() < 9 { return Err(b"address"); }
+    let mut path = copy(b"/");
+    for &c in url.iter().skip(p.base.len()) { path.push(c); }
+    let mut hostport: Vec<u8> = Vec::new();
+    for &c in p.base.iter().skip(8) { if c != b'/' { hostport.push(c); } }
+    let mut m = join(&[method, b" ", path.as_slice(), b" HTTP/1.0\r\nHost: ", hostport.as_slice(), b"\r\nUser-Agent: rattle-web\r\n"]);
+    if method == b"POST" {
+        m = join(&[m.as_slice(), b"Content-Type: application/jose+json\r\nContent-Length: ", decimal(body.len()).as_slice(), b"\r\n"]);
+    }
+    let m = join(&[m.as_slice(), b"\r\n", body]);
+    let mut l = link::open(p.addr, p.host.as_slice(), p.now, p.roots)?;
+    let r = whole(&mut l, m.as_slice());
+    link::close(l);
+    r
+}
+
+#[unconfined]
+fn whole(l: &mut link::Link, m: &[u8]) -> Result<Vec<u8>, Stop> {
+    link::send(l, m)?;
+    let mut all: Vec<u8> = Vec::new();
+    while let Some(c) = link::receive(l)? {
+        if all.len() > 1_048_576 { return Err(b"length"); }
+        all.extend_from_slice(c.as_slice());
+    }
+    Ok(all)
+}
+
+// The host of https://HOST[:PORT]/... and all of it up to its slash.
+fn place_of(dir: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut base = copy(b"https://");
+    let mut host: Vec<u8> = Vec::new();
+    let mut port = false;
+    for &c in dir.strip_prefix(b"https://")? {
+        base.push(c);
+        if c == b'/' { return Some((base, host)); }
+        if c == b':' { port = true; }
+        if !port { host.push(c); }
+    }
+    None
+}
+
+#[derive(Drop)]
+struct Known {
+    nonce: Vec<u8>,
+    new_nonce: Vec<u8>,
+    new_account: Vec<u8>,
+    new_order: Vec<u8>,
+    account: Vec<u8>,
+    order: Vec<u8>,
+    names: Vec<Vec<u8>>,
+    finalize: Vec<u8>,
+    challenge: Vec<u8>,
+    certificate: Vec<u8>,
+}
+
+// What the answer to step s says that later steps need; None when it is missing.
+#[unconfined]
+fn learn(p: &Place, k: &mut Known, s: usize, a: usize, n: usize, head: &[u8], body: &[u8], print: &[u8], folder: &[u8]) -> Option<()> {
+    let b = p.base.as_slice();
+    if s == 0 {
+        k.new_nonce = address(b, body, b"newNonce")?;
+        k.new_account = address(b, body, b"newAccount")?;
+        k.new_order = address(b, body, b"newOrder")?;
+    } else if s == 2 || s == 3 {
+        let u = field(head, b"location")?;
+        if !at_base(b, u.as_slice()) { return None; }
+        if s == 2 { k.account = u; return Some(()); }
+        k.order = u;
+        k.names = authorizations(b, n, body)?;
+        k.finalize = address(b, body, b"finalize")?;
+    } else if s == 4 && a == 2 {
+        let (t, u) = http01(b, body)?;
+        k.challenge = u;
+        let f = join(&[folder, b"/.well-known/acme-challenge/", t.as_slice()]);
+        fs::write(std::str::from_utf8(f.as_slice()).ok()?, join(&[t.as_slice(), b".", print]).as_slice()).ok()?;
+    } else if (s == 7 || s == 8) && a == 1 {
+        k.certificate = address(b, body, b"certificate")?;
+    }
+    Some(())
+}
+
+// The requests that were made and the chain, or the step that failed and why.
+#[unconfined]
+fn run(p: &Place, dir: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
+    let e: Vec<u8> = Vec::new();
+    let mut k = Known { nonce: e.clone(), new_nonce: e.clone(), new_account: e.clone(), new_order: e.clone(), account: e.clone(), order: e.clone(),
+        names: Vec::new(), finalize: e.clone(), challenge: e.clone(), certificate: e.clone() };
+    let Some(xy) = public_xy(account) else { return Err((0, copy(b"key"))); };
+    if xy.len() != 64 || names.len() > 100 { return Err((0, copy(b"key"))); }
+    let key = jwk(xy.as_slice());
+    let mut h: Vec<u8> = Vec::new();
+    let kb = secret_bytes(key.as_slice());
+    if kb.len() > 4096 { return Err((0, copy(b"key"))); }
+    for c in sha256(kb.as_slice()).iter() { h.push(c.declassify()); }
+    let print = b64u(h.as_slice());
+    let Some(order) = new_order(names) else { return Err((0, copy(b"names"))); };
+    let Some(request) = csr(site, names) else { return Err((0, copy(b"names"))); };
+    let n = names.len();
+    let (mut s, mut i, mut left) = (0usize, 0usize, budget(n));
+    let mut made = 0usize;
+    while left > 0 && s < 10 && i < 1000 && made < 100_000 {
+        let url: Vec<u8> = if s == 0 { copy(dir) } else if s == 1 { k.new_nonce.clone() } else if s == 2 { k.new_account.clone() } else if s == 3 { k.new_order.clone() }
+            else if s == 4 || s == 6 { copy(part(k.names.as_slice(), i)) } else if s == 5 { k.challenge.clone() } else if s == 7 { k.finalize.clone() }
+            else if s == 8 { k.order.clone() } else { k.certificate.clone() };
+        let method: &[u8] = if s == 0 { b"GET" } else if s == 1 { b"HEAD" } else { b"POST" };
+        let mut body: Vec<u8> = Vec::new();
+        if s >= 2 {
+            let load: Vec<u8> = if s == 2 { copy(b"{\"termsOfServiceAgreed\":true}") } else if s == 3 { order.clone() } else if s == 5 { copy(b"{}") }
+                else if s == 7 { finalize(request.as_slice()) } else { Vec::new() };
+            let head = if s == 2 { head_new(xy.as_slice(), k.nonce.as_slice(), url.as_slice()) } else { head_kid(k.account.as_slice(), k.nonce.as_slice(), url.as_slice()) };
+            let Some(head) = head else { return Err((s, copy(b"nonce"))); };
+            let Some(g) = sign_message(account, signed(head.as_slice(), load.as_slice()).as_slice()) else { return Err((s, copy(b"key"))); };
+            body = envelope(head.as_slice(), load.as_slice(), g.as_slice());
+        }
+        made += 1;
+        let r = match ask(p, method, url.as_slice(), body.as_slice()) { Ok(r) => r, Err(w) => return Err((s, copy(w))) };
+        let Some((code, head, text)) = reply(r.as_slice()) else { return Err((s, copy(b"answer"))); };
+        let a = heard(s, code, text);
+        if s >= 1 { k.nonce = match field(head, b"replay-nonce") { Some(v) => v, None => Vec::new() }; }
+        if a == 0 { return Err((s, copy(text))); }
+        if a < 3 && learn(p, &mut k, s, a, n, head, text, print.as_slice(), folder).is_none() { return Err((s, copy(b"missing"))); }
+        if a == 2 && (s == 6 || s == 7 || s == 8) {
+            let w = match field(head, b"retry-after") { Some(v) => number(v.as_slice()), None => 0 };
+            thread::sleep(Duration::from_secs(pause(w) as u64));
+        }
+        if s == 9 && a == 1 { return Ok((made, copy(text))); }
+        (s, i, left) = step(n, s, i, left, a);
+    }
+    Err((s, copy(b"requests")))
+}
+
+// The host's first IPv4 address, or else its first IPv6 one, from the name servers of /etc/resolv.conf, as a sockaddr for the port of base.
+#[unconfined]
+fn look_up(host: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    let mut port = 0usize;
+    let mut on = false;
+    for &c in base.iter().skip(8) {
+        if c == b':' { on = true; } else if on && c != b'/' { port = (port % 6554) * 10 + (c.wrapping_sub(48) % 10) as usize; }
+    }
+    if !on { port = 443; }
+    let found = Resolver::of_system().ok()?.look_up(std::str::from_utf8(host).ok()?).ok()?;
+    let mut six: Option<Vec<u8>> = None;
+    for a in found.iter() {
+        let p = [(port / 256 % 256) as u8, (port % 256) as u8];
+        match a {
+            IpAddr::V4(v) => return Some(join(&[&[2, 0], &p, &v.octets(), &[0; 8]])),
+            IpAddr::V6(v) => if six.is_none() { six = Some(join(&[&[10, 0], &p, &[0; 4], &v.octets(), &[0; 4]])); },
+        }
+    }
+    six
+}
+
+#[unconfined]
+pub fn certify(w: &[Vec<u8>], out: &mut Vec<u8>) {
+    let mut now: u64 = 0;
+    for &b in part(w, 2) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
+    let roots = [(copy(part(w, 3)), copy(part(w, 4)))];
+    let Some((base, host)) = place_of(part(w, 5)) else { out.extend_from_slice(b"no 0 "); put(out, b"directory"); return; };
+    let addr = if part(w, 1).len() > 0 { Some(copy(part(w, 1))) } else { look_up(host.as_slice(), base.as_slice()) };
+    let Some(addr) = addr else { out.extend_from_slice(b"no 0 "); put(out, b"lookup"); return; };
+    let p = Place { addr: addr.as_slice(), now, roots: &roots, base, host };
+    let (account, site) = (secret_bytes(part(w, 6)), secret_bytes(part(w, 7)));
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for n in w.iter().skip(9) { names.push(n.clone()); }
+    let (word, n, text): (&[u8], usize, Vec<u8>) = match run(&p, part(w, 5), account.as_slice(), site.as_slice(), part(w, 8), names.as_slice()) {
+        Ok((n, c)) => (b"ok ", n, c),
+        Err((s, e)) => (b"no ", s, e),
+    };
+    out.extend_from_slice(word);
+    out.extend_from_slice(decimal(n).as_slice());
+    out.push(b' ');
+    put(out, text.as_slice());
+}
