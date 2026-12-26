@@ -1,0 +1,74 @@
+// A certificate that an authority made for a site of ours (RFC 5280 4.1).
+// Guarantees: issued gives its dates only if it is for the key and for every name asked. Proofs: proofs/Issued.antt.
+// Leaves out: who signed it, since it comes from the authority itself over a connection that proved its name (client.rt).
+use crate::certs::{moment, for_name};
+use crate::der::{item, whole, after};
+use crate::pairs::{SPKI};
+
+const V3: [u8; 5] = [160, 3, 2, 1, 2];
+
+// Validity, the key's 64 bytes and the extensions of a certificate for a P-256 key.
+#[total]
+fn own_fields(c: &[u8]) -> Option<(&[u8], &[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.own_fields c.now ≡ None
+          | Some p ↦ specs.own_fields c.now ≡ Some (p.0.now, p.1.now, p.2.now) ]
+    }
+{
+    let Some(o) = whole(48, c) else { return None; };
+    let Some((t, _)) = item(48, o) else { return None; };
+    let Some(b) = after(&V3, t) else { return None; };
+    let Some((_, b)) = item(2, b) else { return None; };
+    let Some((_, b)) = item(48, b) else { return None; };
+    let Some((_, b)) = item(48, b) else { return None; };
+    let Some((dates, b)) = item(48, b) else { return None; };
+    let Some((_, b)) = item(48, b) else { return None; };
+    let Some(b) = after(&SPKI, b) else { return None; };
+    if b.len() < 64 {
+        return None;
+    }
+    let (key, b) = b.split_at(64);
+    let Some(e) = whole(163, b) else { return None; };
+    let Some(x) = whole(48, e) else { return None; };
+    Some((dates, key, x))
+}
+
+// Both ends of a validity, as YYYYMMDDhhmmss in UTC.
+#[total]
+fn period(d: &[u8]) -> Option<(u64, u64)>
+    ensures { result ≡ specs.period d.now }
+{
+    let Some((a, r)) = moment(d) else { return None; };
+    let Some((b, z)) = moment(r) else { return None; };
+    if z.len() != 0 {
+        return None;
+    }
+    Some((a, b))
+}
+
+#[total]
+fn for_all(x: &[u8], names: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.for_all x.now names.now }
+{
+    let mut rest = names;
+    while let Some((n, tail)) = rest.split_first() {
+        if !for_name(x, n.as_slice()) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+// The first and the last moment of the certificate c, if it is for the public key q and for each of the names.
+#[total]
+pub fn issued(c: &[u8], q: &[u8], names: &[Vec<u8>]) -> Option<(u64, u64)>
+    ensures { result ≡ specs.issued c.now q.now names.now }
+{
+    let Some((dates, key, x)) = own_fields(c) else { return None; };
+    if key != q || !for_all(x, names) {
+        return None;
+    }
+    period(dates)
+}
