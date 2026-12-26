@@ -5,25 +5,7 @@
 // Leaves to its caller: using them for the connections that come next. Proofs: proofs/Renew.antt.
 use tls::secret::Secret8;
 use crate::logs::say;
-use crate::startup::{c_string, first, load_certs, pair, slurp};
-
-// Whether the certificate in a file is another one than held; not if there is none to read.
-#[never_panics]
-fn differs(f: &[u8], held: &[Vec<u8>]) -> bool
-    requires { specs.is_string f.now ≡ true }
-    always io { specs.Own (specs.Slurping f.now io.old) io.log }
-    ensures io { specs.Slurping f.now io.old io.new }
-{
-    let mut gone = false;
-    let b = match slurp(f, &mut gone) {
-        None => return false,
-        Some(b) => b,
-    };
-    match tls::pem_der(b.as_slice()) {
-        None => false,
-        Some(c) => c.len() > 0 && !same(c.as_slice(), held),
-    }
-}
+use crate::startup::{auto_files, first, load_certs, pair};
 
 #[total]
 fn same(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
@@ -38,16 +20,17 @@ fn same(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
     s.len() == 0
 }
 
-// Whether the site x has cert auto and a new certificate in its file; held: its chain in use.
+// Whether the site x has cert auto, and a certificate with its key in its files that is another one than held, its chain in use.
 #[never_panics]
 fn peek(x: &http::site::Ht, base: &[u8], held: &[Vec<u8>]) -> bool
     always io { specs.Own (specs.Peek base.now x.now io.old) io.log }
     ensures io { specs.Peek base.now x.now io.old io.new }
 {
     if !http::acmeconf::is_auto(x.4.as_slice()) { return false; }
-    let f = http::acmeconf::a_file(base, first(x.0.as_slice()), false);
-    if !c_string(f.as_slice()) { return false; }
-    differs(f.as_slice(), held)
+    match auto_files(base, first(x.0.as_slice())) {
+        None => false,
+        Some(p) => !same(p.0.as_slice(), held),
+    }
 }
 
 // Whether there is a reason to read the pairs again: asked, or a new certificate. old: the pairs' chains, the default one first.
