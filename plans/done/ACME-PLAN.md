@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, decided on 26 December 2026: as Caddy does. Phases 1 to 5 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, ACME itself, and the program `certs` with tlsweb's side, tried together against Pebble. Of phase 6 only the real certificate from Let's Encrypt's test service is left.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, decided on 26 December 2026: as Caddy does. Finished on 26 December 2026. Built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, ACME itself, and the program `certs` with tlsweb's side, tried together against Pebble. A real certificate from Let's Encrypt's test service came at the first try.
 
 ## How it would work
 
@@ -106,7 +106,7 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    Not proved: that `certs` writes only where proof 3 says, and in the right order. Its parts are proved and the whole is tested (`tests/certs_pebble.py`), since it is a program with a clock, a network and files, and none of it runs inside the server.
    Tried: 26 checks with Pebble and certificates that live a minute: the first certificates, renewals, a restart, files that do not belong together, and tlsweb beside it from before the first certificate.
 6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
-   Built so far:
+   Built:
    - **An authority that lies** (`tests/certs_lies.py`): 38 lies all along the conversation, and 7 wrong certificates. Each attempt ends in time, no challenge file stays, and the certificates that were there stay.
      It brought up one weakness: an authority that sends a byte now and then could hold `certs` up for ever. An attempt now has a limit of 5 minutes, and 30 seconds more for each name.
    - **A year of renewals** (the same test, which now goes through 190 days), with a clock that jumps: a certificate every two months, five days without an authority, and files that are deleted. No moment without a good certificate, but for the deleted files.
@@ -114,6 +114,10 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    - **Advice on when to renew** (C8, RFC 9773): asked twice a day. It can only bring a renewal forward, never put it off, and never to less than two days (or a third of the time) after the last one: proved, `advice-waits`.
      So an authority that always says "now" does not lead a site into its limits. The order names the certificate it replaces, except after a failure. Tried with nine kinds of advice, good and bad.
    - **The guide** (`docs/running.md`, `docs/config.md`), with its Docker and systemd files, both started as written.
+   - **A real certificate** from Let's Encrypt's test service, on 26 December 2026, on a public server: there 16 seconds after `certs` started, at the first try, for one name, valid for 64 days.
+     tlsweb took it within a minute. A restart kept the account and the certificate. The service advised a renewal with 21 days left, and `certs` chose a moment in the time it named.
+     Another server had port 80 there, and passed `/.well-known/acme-challenge/` on to `port80`. The real service was not asked: it has the same protocol, addresses of its own and stricter limits.
+     It brought up one flaw: as the first process of a container `certs` did not hear that it should stop, so Docker killed it after a while. Now it ends at once, whatever it is doing.
 
 Each phase is merged on its own. Nothing is offered in the guide before phase 6.
 

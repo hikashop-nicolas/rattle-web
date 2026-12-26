@@ -2599,7 +2599,7 @@ Its comment in the source: RFC 6979 A.2.5: P-256, SHA-256, message "sample".
 
 **Claimed.** Our definitions of SHA-384 and of the check of a P-384 signature give the published results: the example of RFC 6979 is accepted, and refused when one bit of the hash differs. The code's contracts say that it computes these definitions for every input. The inverse in the check is the power that Fermat's theorem asks for.
 
-**Not claimed.** That such signatures cannot be forged, nor yet that the server uses them: they are for automatic certificates (ACME-PLAN.md).
+**Not claimed.** That such signatures cannot be forged, nor anything about the server: only the program certs uses them (ACME-PLAN.md).
 
 **Assumes** [A1](#what-is-assumed), [A2](#what-is-assumed), [A3](#what-is-assumed), [A5](#what-is-assumed).
 
@@ -2708,7 +2708,7 @@ Its comment in the source: What power computes, for every exponent below 2^n; so
 
 **Claimed.** If our check of a chain of certificates gives a key, then that key stands in a certificate that is valid at the time asked, names that server in full, and leads up to an authority that we named: each certificate is signed by the next, which is valid itself, may sign others and has room for those below it. Every piece that is read has only one way to be written, so nobody else can read another content in it. The chain that Let's Encrypt's service sent on 25 December 2026 is accepted, and refused for another name.
 
-**Not claimed.** Whether a certificate was revoked, the end dates of the authorities that we name, or that they deserve the trust. The server does not use this yet: it is for automatic certificates (ACME-PLAN.md).
+**Not claimed.** Whether a certificate was revoked, the end dates of the authorities that we name, or that they deserve the trust. Only the program certs uses this, not the server (ACME-PLAN.md).
 
 **Assumes** [A1](#what-is-assumed), [A2](#what-is-assumed), [A3](#what-is-assumed), [A5](#what-is-assumed).
 
@@ -2808,7 +2808,7 @@ pub letsencrypt-other-name : server_key (LEAF ∷ YE2 ∷ []) (97 ∷ 99 ∷ 109
 
 **Claimed.** If our client gives the keys of a connection, then the server signed all that both sides had sent, with the key of a certificate that is valid at that time, names the server asked for and leads up to an authority that we named; and the server's Finished covers the whole. Our definition gives the secrets published in RFC 8448, accepts a whole handshake made by another program, and gives no keys when another key signed it.
 
-**Not claimed.** That the connecting program around it (reading, writing, the numbers of the records) has a proof: it is only tested. Nor that such signatures and hashes cannot be forged. The server does not use this yet: it is for automatic certificates (ACME-PLAN.md).
+**Not claimed.** That the connecting program around it (reading, writing, the numbers of the records) has a proof: it is only tested. Nor that such signatures and hashes cannot be forged. Only the program certs uses this, not the server (ACME-PLAN.md).
 
 **Assumes** [A1](#what-is-assumed), [A2](#what-is-assumed), [A3](#what-is-assumed), [A5](#what-is-assumed).
 
@@ -2937,7 +2937,7 @@ Its comment in the source: The same flight, signed by another key and with the F
 
 **Claimed.** In the words that we send, a reader decodes exactly the bytes that we wrote, and nothing that came from outside can end the text it stands in. In an answer, a value is used only if its name stands exactly once in the object, and a text only if it is of plain characters.
 
-**Not claimed.** That an answer is right JSON in all its parts: a wrong number elsewhere in it goes unseen. The library never has a private key, but that is how it is written, not a theorem. The server does not use this yet: it is for automatic certificates (ACME-PLAN.md).
+**Not claimed.** That an answer is right JSON in all its parts: a wrong number elsewhere in it goes unseen. The library never has a private key, but that is how it is written, not a theorem. Only the program certs uses this, not the server (ACME-PLAN.md).
 
 **Assumes** [A1](#what-is-assumed), [A2](#what-is-assumed), [A3](#what-is-assumed).
 

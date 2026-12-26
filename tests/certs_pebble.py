@@ -28,7 +28,7 @@ def host(probe, certs, port80, tlsweb, image):
     here = os.path.dirname(os.path.abspath(__file__))
     tag = f"rwcerts-{os.getpid()}"
     vols = {v: f"{tag}-{v}" for v in ("srv", "config", "certs")}
-    peb, web, prog, srv, eye = names = [f"{tag}-{c}" for c in ("pebble", "port80", "certs", "tlsweb", "eye")]
+    peb, web, prog, srv, eye, busy = names = [f"{tag}-{c}" for c in ("pebble", "port80", "certs", "tlsweb", "eye", "busy")]
     mount = lambda v, at, ro=False: ["-v", f"{vols[v]}:{at}" + (":ro" if ro else "")]
     py = lambda *a, extra=(): docker("run", "--rm", "--network", "none", "-v", f"{here}:/t:ro", *extra, image, "python3", "-B", "/t/certs_pebble.py", *a)
     everything = [*mount("srv", "/srv"), *mount("config", "/config"), *mount("certs", "/certs")]
@@ -68,6 +68,11 @@ def host(probe, certs, port80, tlsweb, image):
         said = {}
         def released():
             for what, conf, _, _ in cases: said[what] = real(conf)
+            # Name servers that never answer, so that it is in the middle of an attempt when it is asked to stop.
+            docker("run", "-d", "--name", busy, "--dns", "192.0.2.1", *locked, "--tmpfs", "/srv/acme:mode=1777", "--tmpfs", "/certs:mode=1777", "-v", f"{certs}:/certs-program:ro",
+                   "-e", "CONF=" + TOP + SITES, "--tmpfs", "/config:mode=1777", image, "bash", "-c", 'printf "%s" "$CONF" > /config/rattle.conf; exec /certs-program')
+            time.sleep(2); before = docker("logs", busy).stdout; t = time.time(); docker("stop", "-t", "10", busy)
+            said[busy] = (before, time.time() - t, docker("inspect", "-f", "{{.State.ExitCode}}", busy).stdout.strip())
         side = threading.Thread(target=released); side.start()
         check("the server starts without a certificate, and answers for the site that has one", early.get("by.example.org", ["", ""])[1] == "by.example.org\n", early)
         check("a name whose certificate is not there yet gets no answer", early["example.com"] is None and early["shop.example.net"] is None, early)
@@ -99,7 +104,8 @@ def host(probe, certs, port80, tlsweb, image):
         check("each site answers under each of its names", all(got[n] and got[n][1] == n.removeprefix("www.") + "\n" for n in NAMES), got)
         check("a name of no site gets no answer, nor does a client that names none", got["unknown.example.org"] is None and got[""] is None, got)
         # Files that do not belong together, as a copy by hand could leave them.
-        docker("stop", "-t", "0", prog)
+        t = time.time(); docker("stop", "-t", "10", prog); t = time.time() - t
+        check("asked to stop, it ends at once with status 0", t < 5 and docker("inspect", "-f", "{{.State.ExitCode}}", prog).stdout.strip() == "0", t)
         hup = lambda: (docker("kill", "-s", "HUP", srv), time.sleep(2))
         hup(); held = served()
         docker("exec", eye, "sh", "-c", f"cp {BASE}/example.com/example.com.crt /tmp/c && cat {BASE}/shop.example.net/shop.example.net.crt > {BASE}/example.com/example.com.crt")
@@ -110,6 +116,7 @@ def host(probe, certs, port80, tlsweb, image):
         hup(); kept = served()
         check("a key that is gone: the old pair stays", kept == held and docker("logs", srv).stdout.endswith("the old certificates stay\n"), (held, kept))
         side.join()
+        check("also in the middle of an attempt", said[busy][0] == "" and said[busy][1] < 5 and said[busy][2] == "0", said[busy])
         for what, _, line, code in cases: check(f"{what}: exit {code}", line in said[what] and f"exit {code}" in said[what], said[what])
         if KEEP: open(KEEP, "w").write(log() + "\n==\n" + docker("logs", srv).stdout + "\n==\n" + docker("logs", peb).stdout)
         print("result:", "FAIL" if A.fail else "PASS")

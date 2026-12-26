@@ -3,6 +3,7 @@
 //! After a failure: an hour later, then twice as long each time, a day at most (acme/src/steps.rt).
 use std::io;
 use std::os::linux;
+use std::signal::{Signal, Signals};
 use std::thread;
 use std::time::Duration;
 use acme::steps::{due, early, retry_after};
@@ -297,9 +298,18 @@ pub fn round(st: &mut State, ahead: u64) {
     st.jobs = jobs;
 }
 
-// The program. It ends only when it cannot start.
+// TERM and INT end the program at once, whatever it does: a file is there whole or not at all (C12). As a container's first process it would
+// not hear them otherwise.
+#[unconfined]
+fn end_when_asked() {
+    let Ok(s) = Signals::new(&[Signal::Terminate, Signal::Interrupt]) else { return; };
+    thread::spawn_endless(move || { if s.wait().is_ok() { linux::exit_group(0) } });
+}
+
+// The program. It ends when it cannot start, or is asked to.
 #[unconfined]
 pub fn certs(set: &Setting) -> u8 {
+    end_when_asked();
     let mut st = match start(set) { Ok(s) => s, Err(e) => return e };
     loop {
         round(&mut st, 0);
