@@ -4,7 +4,7 @@
 // Leaves to its caller: records, their numbers, and that the random bytes are fresh. Proofs: proofs/Client.antt.
 use crate::certs::{sig96};
 use crate::chain::{server_key};
-use crate::conn::{Keys, open_k, public_key};
+use crate::conn::{open_k, public_key, traffic};
 use crate::curve::{x25519};
 use crate::der::{after};
 use crate::gcm::{diff_sum};
@@ -345,7 +345,7 @@ fn flight_good(s: &[Secret8], h: &[u8], f: &[u8], name: &[u8], now: u64, roots: 
 
 // s with the byte of our suite in front.
 #[total]
-fn suite1(s: &[Secret8]) -> Vec<Secret8>
+pub fn suite1(s: &[Secret8]) -> Vec<Secret8>
     ensures { specs.vals (λ x. x.field-0) result ≡ 1 ∷ specs.vals (λ x. x.field-0) s.now }
 {
     let mut t: Vec<Secret8> = Vec::new();
@@ -384,13 +384,16 @@ pub fn client_finish(k: &[Secret8], h: &[u8], f: &[u8], name: &[u8], now: u64, r
     Some(cl_done(c, m, cat(h, f).as_slice()))
 }
 
-// One record of the server: its content type, and its content, which is made public.
+// One record of the server under its traffic secret ts, with the suite byte in front: its content type, and its content, made public.
 #[total]
-pub fn open_any(k: &Keys, seq: u64, hdr: &[u8], body: &[u8]) -> Option<(u8, Vec<u8>)>
-    requires keys { specs.KeysOk (specs.vals (λ x. x.field-0) k.now.0) (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
-    ensures { result ≡ specs.typed (specs.rec_open_l (specs.vals (λ x. x.field-0) k.now.0) k.now.1 seq hdr.now body.now) }
+pub fn open_any(ts: &[Secret8], seq: u64, hdr: &[u8], body: &[u8]) -> Option<(u8, Vec<u8>)>
+    ensures { result ≡ cond (eqb (length ts.now) 33) (specs.typed (specs.rec_in_t (specs.vals (λ x. x.field-0) ts.now) seq hdr.now body.now)) None }
 {
-    let Some(i) = open_k(k, seq, hdr, classify_all(body).as_slice()) else { return None; };
+    if ts.len() != 33 {
+        return None;
+    }
+    let k = traffic(ts);
+    let Some(i) = open_k(&k, seq, hdr, classify_all(body).as_slice()) else { return None; };
     if i.len() > 16640 {
         return None;
     }

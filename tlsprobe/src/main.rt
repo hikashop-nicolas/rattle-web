@@ -1,7 +1,11 @@
 //! tlsprobe: a question a line on standard input, one line of answer (tests/p384_openssl.py). Words are in hexadecimal.
 //! sha384 MESSAGE: its hash. ecdsa384 KEY HASH SIGNATURE: 1 when the signature is good, else 0.
 //! chain NAME NOW ROOT KEY CERT...: the key of the server's certificate, or none (tests/chain_openssl.py). NOW is a number, YYYYMMDDhhmmss.
+//! fetch ADDRESS NAME NOW ROOT KEY REQUEST: sends the request to the server at that sockaddr: "ok" and all that it answered up to its close_notify,
+//! "cut" and what came before another end, or "no" and the step that failed (tests/client_openssl.py).
 #![targets("x86_64-linux")]
+
+mod link;
 
 use std::io::{self, Read, Write};
 use tls::{ecdsa384, server_key, sha384};
@@ -55,6 +59,31 @@ fn chain(w: &[Vec<u8>], out: &mut Vec<u8>) {
 }
 
 #[unconfined]
+fn fetch(w: &[Vec<u8>], out: &mut Vec<u8>) {
+    let mut now: u64 = 0;
+    for &b in part(w, 3) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
+    let roots = [(copy(part(w, 4)), copy(part(w, 5)))];
+    let mut l = match link::open(part(w, 1), part(w, 2), now, &roots) {
+        Ok(l) => l,
+        Err(e) => { out.extend_from_slice(b"no "); out.extend_from_slice(e); return; }
+    };
+    let mut all: Vec<u8> = Vec::new();
+    let mut end: &[u8] = b"cut ";
+    if link::send(&mut l, part(w, 6)).is_ok() {
+        while all.len() < 16_777_216 {
+            match link::receive(&mut l) {
+                Ok(Some(p)) => all.extend_from_slice(p.as_slice()),
+                Ok(None) => { end = b"ok "; break; }
+                Err(_) => break,
+            }
+        }
+    }
+    link::close(l);
+    out.extend_from_slice(end);
+    put(out, all.as_slice());
+}
+
+#[unconfined]
 fn main() {
     let mut all: Vec<u8> = Vec::new();
     io::stdin().read_to_end(&mut all).unwrap();
@@ -71,6 +100,8 @@ fn main() {
             put(&mut out, sha384(m).as_slice());
         } else if part(w, 0) == b"chain" {
             chain(w, &mut out);
+        } else if part(w, 0) == b"fetch" {
+            fetch(w, &mut out);
         } else {
             out.push(if ecdsa384(part(w, 1), part(w, 2), part(w, 3)) { b'1' } else { b'0' });
         }

@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. Phases 1 and 2 are built: SHA-384, the check of a P-384 signature, and the check of another server's certificates up to a root.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. Phases 1 to 3 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, and the client's side of TLS 1.3.
 
 ## How it would work
 
@@ -83,7 +83,12 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    Proved: a key comes out only for a chain that is valid at that time, names the server and leads by signatures to a root (`server-key-sound`), and every item is the one encoding of its content (`item-exact`).
    Tried against OpenSSL with 6,000 certificates damaged before they were signed: it accepts nothing that OpenSSL refuses, but for damage in what nobody reads (the server's subject, serial numbers, unknown identifiers) and in the server's key, which the signature check of the handshake refuses.
    Left out: revocation (Let's Encrypt has no OCSP any more, and its service's certificates live 90 days), and the end dates of the two roots.
-3. **The client's side of TLS 1.3** (tls): the handshake seen from the other end, tried against OpenSSL, nginx and tlsweb itself.
+3. **The client's side of TLS 1.3** (tls): the handshake seen from the other end, tried against OpenSSL and nginx.
+   Built as `tls/src/client.rt`. It offers one suite (AES-128-GCM), one group (X25519) and one signature algorithm (P-384 with SHA-384), so that a server's hello can only differ in its random bytes, its key and the order of two extensions.
+   Proved: keys come out only once the server signed the whole exchange with the key of a certificate for the name asked, up to a root (`client-finish-sound`).
+   Tried: OpenSSL, nginx, a server of our own that lies in 51 ways (`tests/client_openssl.py`), and on 26 December 2026 Let's Encrypt's own service, whose public directory it read, up to ISRG Root X2.
+   It does not speak with tlsweb, whose own signatures are P-256: Let's Encrypt's service is what it is for.
+   Left out: resumption, a change of keys during a connection, HelloRetryRequest and certificates for the client. Each is refused.
 4. **ACME itself**: a small JSON reader, the signed requests, the certificate request, name lookup, and proofs 1, 2 and 5. Tried against Pebble.
 5. **The program and tlsweb's side**: the lines of `rattle.conf`, writing files, looking once a minute, starting without a certificate; proofs 3, 4 and 6.
 6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
