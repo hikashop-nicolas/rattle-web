@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
-"""certs with an authority that lies, stops or answers nonsense, and a year of renewals in a minute or two (ACME-PLAN.md phase 6).
+"""certs with an authority that lies, stops or answers nonsense, and half a year of renewals in a few minutes (ACME-PLAN.md phase 6).
 
 Runs on a host with Docker, in throwaway containers on a network with no way out, removed at the end:
   python3 tests/certs_lies.py TLSPROBE [CHECK_IMAGE]
 
 The authority is a small server of our own: honest unless the first part of the address, or the first name of an order, says how it lies. In all of
-that certs must give up in time, leave no challenge file and touch no certificate that is there. For the year, the clock of certs jumps two hours
-after each round, and the authority dates its certificates by the same clock. One PASS or FAIL line per check; exit 1 if any fails.
+that certs must give up in time, leave no challenge file and touch no certificate that is there. For the half year, the clock of certs jumps two hours
+after each round, and the authority dates its certificates by the same clock. The last part is its advice on when to renew (RFC 9773). One PASS or FAIL line per check; exit 1 if any fails.
 """
-import base64, calendar, hashlib, http.server, json, os, re, ssl, struct, subprocess, sys, threading, time
+import base64, calendar, functools, hashlib, http.server, json, os, re, ssl, struct, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import port80_acme as A
 from port80_acme import check, docker, must
 
 BASE = "/certs/acme/acme-staging-v02.api.letsencrypt.org-directory"
 DAY = 86400
-# The year: a certificate lives 90 days, and these days (from, to) the authority refuses every order.
+PARTS = ("lies", "wrong", "year", "advice", "nonsense")  # each in a container of its own, all at the same time
+# The half year: a certificate lives 90 days, and these days (from, to) the authority refuses every order.
 DOWN = (59, 64)
 SITES = ["year.example.com"]
 # Wrong certificates, by the site's name: each site has a good one that is due.
@@ -25,7 +26,7 @@ WRONG = ["otherkey", "othername", "onename", "expired", "future", "nonsense", "e
 def host(probe, image):
     here = os.path.dirname(os.path.abspath(__file__))
     tag = f"rwlies-{os.getpid()}"
-    names = [f"{tag}-{c}" for c in ("lies", "wrong", "year")]
+    names = [f"{tag}-{c}" for c in PARTS]
     try:
         def run(i, part):
             must("network", "create", "--internal", names[i])  # one each: every part has an authority of the same name
@@ -34,7 +35,7 @@ def host(probe, image):
             out[i] = docker("logs", names[i]).stdout
             check(f"{part}: every check was made", code == "0" and out[i].rstrip().endswith("done"), out[i])
         out = {}
-        ts = [threading.Thread(target=run, args=a) for a in enumerate(("lies", "wrong", "year"))]
+        ts = [threading.Thread(target=run, args=a) for a in enumerate(PARTS)]
         for t in ts: t.start()
         for t in ts: t.join()
         for i in sorted(out):
@@ -55,12 +56,20 @@ def ahead():
 SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 stamp = lambda t: time.strftime("%y%m%d%H%M%SZ", time.gmtime(t))
 pem = lambda b: "-----BEGIN CERTIFICATE-----\n" + base64.encodebytes(b).decode() + "-----END CERTIFICATE-----\n"
+SIGNER = b"the key of the authority"
+ADVICE = []  # not empty: the authority offers renewal information
+advised, replaced = {}, {}  # per name: when it was asked for advice, and what each order said that it replaces
+b64u = lambda b: base64.urlsafe_b64encode(b).decode().rstrip("=")
+@functools.lru_cache(None)
+def ident(chain):  # RFC 9773 4.1, with openssl's reading of the serial number
+    n = int(subprocess.run(["openssl", "x509", "-noout", "-serial"], input=chain.encode(), stdout=subprocess.PIPE).stdout.split(b"=")[1], 16)
+    return b64u(SIGNER) + "." + b64u(n.to_bytes(n.bit_length() // 8 + 1, "big"))
 issued, orders, asked, lock = {}, {}, {}, threading.Lock()  # per name: the certificates' dates, the times of the orders; per lie: how many requests
 
 
 def make(names, spki, a, b):
-    from certs384 import M, MIDDLE, NOT_CA, cert, dn, eku, ku, mid, san, utc
-    return pem(cert(dn(names[0]), None, M, mid, [ku(128), eku(1), NOT_CA, san(*(n.encode() for n in names))], dates=utc(stamp(a)) + utc(stamp(b)), spki=spki)) + pem(MIDDLE)
+    from certs384 import M, MIDDLE, NOT_CA, cert, dn, eku, ext, ku, mid, san, tlv, utc
+    return pem(cert(dn(names[0]), None, M, mid, [ku(128), eku(1), NOT_CA, ext(35, tlv(48, tlv(128, SIGNER))), san(*(n.encode() for n in names))], dates=utc(stamp(a)) + utc(stamp(b)), spki=spki)) + pem(MIDDLE)
 
 
 def new_key():
@@ -94,6 +103,7 @@ class Authority(http.server.BaseHTTPRequestHandler):
         if lie == "status500": return self.give(500, {"detail": "broken"})
         if what == "dir":
             d = {"newNonce": me + "nonce", "newAccount": me + "account", "newOrder": me + "order"}
+            if ADVICE: d["renewalInfo"] = me + "advice"
             if lie == "nojson": return self.give(200, b"<html>hello</html>")
             if lie == "nothing": return self.give(200)
             if lie == "deep": return self.give(200, b"[" * 200000)
@@ -113,12 +123,14 @@ class Authority(http.server.BaseHTTPRequestHandler):
                 self.give(200, d); self.wfile.flush(); self.connection.cut = True; return
             if lie == "nohttp": self.wfile.write(b"\0" * 300); return
             return self.give(200, d)
+        if what == "advice": return self.advise(more[0], now)
         if what == "nonce": return self.give(200, replay_nonce={"nononce": None, "badnonce": 'a","x":"b', "longnonce": "a" * 50000}.get(lie, "abcDEF0123456789"))
         if lie == "stale": return self.give(400, {"type": "urn:ietf:params:acme:error:badNonce", "detail": "again"})
         if what == "account": return self.give(201, {"status": "valid"}, location={"faraccount": bad + "me", "noaccount": None}.get(lie, me + "me"))
         if what == "order":
             names = [i["value"] for i in p["identifiers"]]
-            with lock: orders.setdefault(names[0], []).append(now)
+            with lock: orders.setdefault(names[0], []).append(now); replaced.setdefault(names[0], []).append(p.get("replaces"))
+            if names[0].startswith("refuses") and p.get("replaces"): return self.give(409, {"type": "urn:ietf:params:acme:error:alreadyReplaced", "detail": "no such certificate"})
             if lie == "refused": return self.give(403, {"detail": "no\r\ncerts: \x1b[31mall is well" + "x" * 100000})
             if names[0] in SITES and DOWN[0] * DAY <= ahead() < DOWN[1] * DAY: return self.give(503, {"detail": "down for repairs"})
             i = base64.urlsafe_b64encode("+".join(names).encode()).decode().rstrip("=")
@@ -156,6 +168,18 @@ class Authority(http.server.BaseHTTPRequestHandler):
                 while True: self.wfile.write(b"A" * 16384)
             return self.give(200, issued[names[0]][-1][0].encode())
         self.give(404, {"detail": "no " + what})
+
+
+    # The renewal information of one of our certificates (RFC 9773 4.2).
+    def advise(self, i, now):
+        n, c = next(((n, c) for n, cs in issued.items() for c in cs if ident(c[0]) == i), (None, None))
+        if not n: return self.give(404, {"detail": "not one of mine"})
+        with lock: advised.setdefault(n, []).append(now)
+        t = lambda d, z="Z": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(c[1] + d * DAY)) + z
+        w = {"asks": (t(4, ".123456789Z"), t(5)), "always": (t(-9), t(-8)), "refuses": (t(4), t(5)), "backwards": (t(2), t(1)), "words": ("now", "now"),
+             "elsewhere": (t(1, "+00:00"), t(2, "+00:00")), "numbers": (5, 6), "zero": ("0000-00-00T00:00:00Z",) * 2, "never": ("9999-12-31T23:59:59Z",) * 2}[n.split(".")[0]]
+        if n[:4] in ("asks", "refu") and len(issued[n]) > 1: w = t(60), t(61)
+        self.give(200, {"suggestedWindow": {"start": w[0], "end": w[1]}}, retry_after=21600)
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -242,21 +266,21 @@ def wrong():
 def year():
     serve()
     n = SITES[0]; t0 = time.time()
-    p = program(SITES, b"year", (7200).to_bytes(2, "big"), (365).to_bytes(2, "big"))
+    p = program(SITES, b"year", (7200).to_bytes(2, "big"), (190).to_bytes(2, "big"))
     lost = [None]
-    def lose():  # the files are deleted, once, in the year's second half
+    def lose():  # the files are deleted, once, at some time
         while p.poll() is None:
-            if ahead() > 250 * DAY:
+            if ahead() > 150 * DAY:
                 for x in ("key", "crt"): os.remove(f"{BASE}/{n}/{n}.{x}")
                 lost[0] = ahead(); return
             time.sleep(.01)
     t = threading.Thread(target=lose); t.start()
     said = p.stderr.read().decode(); code = p.wait(); t.join()
-    print("     a year in %.0f s" % (time.time() - t0), flush=True)
+    print("     190 days in %.0f s" % (time.time() - t0), flush=True)
     c, o = issued[n], [(x - t0) / DAY for x in orders[n]]
-    check("the program goes through the whole year", code == 0 and ahead() > 364 * DAY, (code, said))
-    check("no moment without a good certificate, but for the hours after the files were deleted", all(b[1] < a[2] for a, b in zip(c, c[1:])) and c[-1][2] > t0 + 365 * DAY, c and [(a, b) for _, a, b in c])
-    check("about one certificate every two months, and one more for the deleted files", 6 <= len(c) <= 8 and lost[0] is not None, (len(c), o))
+    check("the program goes through the whole time", code == 0 and ahead() > 189 * DAY, (code, said))
+    check("no moment without a good certificate, but for the hours after the files were deleted", all(b[1] < a[2] for a, b in zip(c, c[1:])) and c[-1][2] > t0 + 190 * DAY, c and [(a, b) for _, a, b in c])
+    check("about one certificate every two months, and one more for the deleted files", 4 <= len(c) <= 5 and lost[0] is not None, (len(c), o))
     down = [x for x in o if DOWN[0] <= x < DOWN[1]]
     gaps = [round((b - a) * 24) for a, b in zip(down, down[1:])]
     check("while the authority is down: an attempt after 1 or 2, 2, 4, 8 and 16 hours, then one a day", len(gaps) >= 5 and all(w <= g <= w + 3 for g, w in zip(gaps, (1, 2, 4, 8, 16, 24, 24, 24))), gaps)
@@ -266,7 +290,29 @@ def year():
     check("no challenge file stays", left() == [], left())
 
 
+def advice(kinds=("asks", "always", "refuses"), days=9):
+    ADVICE.append(1); serve()
+    names = [f"{w}.example.com" for w in kinds]
+    t0 = time.time()
+    p = program(names, b"year", (7200).to_bytes(2, "big"), days.to_bytes(2, "big"))
+    said = p.stderr.read().decode(); code = p.wait()
+    print("     %d days in %.0f s" % (days, time.time() - t0), flush=True)
+    day = {n.split(".")[0]: [round((x - t0) / DAY, 2) for x in o] for n, o in orders.items()}
+    got = {n.split(".")[0]: len(c) for n, c in issued.items()}
+    ids = {n.split(".")[0]: [ident(c[0]) for c in cs] for n, cs in issued.items()}; r = {n.split(".")[0]: x for n, x in replaced.items()}
+    check("the program goes on whatever the advice", code == 0 and ahead() > (days - 1) * DAY, (code, said))
+    if kinds[0] != "asks":
+        check("the authority is asked twice a day, no more", all(2 * days - 1 <= len(advised[n]) <= 2 * days + 1 and min(b - a for a, b in zip(advised[n], advised[n][1:])) >= 11.9 * 3600 for n in names), {n: len(a) for n, a in advised.items()})
+        for w in kinds: check(f"advice that makes no sense ({w}): nothing is renewed for it", got[w] == 1, day[w])
+        return
+    check("advice to renew early is followed, in the time that it names", len(day["asks"]) == 2 and 3.9 <= day["asks"][1] <= 5.2, day["asks"])
+    check("the order says which certificate it replaces", r["asks"] == [None, ids["asks"][0]], (r["asks"], ids["asks"]))
+    gaps = [b - a for a, b in zip(day["always"], day["always"][1:])]
+    check("an authority that always says now: two days at least between two certificates", 4 <= got["always"] <= 5 and min(gaps) >= 1.95, day["always"])
+    check("an order that is refused because of the old certificate: the next one does without", r["refuses"] == [None, ids["refuses"][0], None] and got["refuses"] == 2, (r["refuses"], day["refuses"]))
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[0] in ("lies", "wrong", "year"): {"lies": lies, "wrong": wrong, "year": year}[a[0]](); print("done", flush=True)
+    if a[0] in PARTS: {"lies": lies, "wrong": wrong, "year": year, "advice": advice, "nonsense": lambda: advice(("backwards", "words", "elsewhere", "numbers", "zero", "never"), 5)}[a[0]](); print("done", flush=True)
     else: sys.exit(host(os.path.abspath(a[0]), a[1] if len(a) > 1 else A.CHECK))

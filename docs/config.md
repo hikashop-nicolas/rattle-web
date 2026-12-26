@@ -381,7 +381,8 @@ Each at most once, before the first `host` line:
 
 - **One certificate for each `host` line,** for all of its names. Every one of them must lead to this server, and port 80 must be open: Let's Encrypt looks for a file at each name.
   A name with `*` cannot have one this way.
-- **When.** At once for a site without one, and when a third of its time is left. `certs` looks once a minute. After a failure it waits an hour, then twice as long each time, a day at
+- **When.** At once for a site without one, and when a third of its time is left. Twice a day `certs` asks Let's Encrypt whether a certificate should be renewed earlier, for example
+  because it will be revoked, and does so, but never within two days of the last one. After a failure it waits an hour, then twice as long each time, a day at
   most, because Let's Encrypt allows 5 failed checks of a name in an hour. A restart tries again at once, so do not restart it in a loop.
 - **Until the first one is there,** visitors of that name get no answer. The other sites work.
 - **Where.** `/certs/acme/AUTHORITY/example.com/example.com.key` and `.crt`, after the first name of the `host` line, and the account's key in `_account`. Only their owner may read

@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 use acme::answer::{field, number, reply};
 use acme::steps::{address, at_base, authorizations, budget, heard, http01, pause, step};
+use acme::json::{find, find_text};
 use acme::words::{b64u, envelope, finalize, head_kid, head_new, jwk, new_order, signed};
 use tls::{csr, public_xy, secret_bytes, sha256, sign_message};
 use tls::secret::Secret8;
@@ -112,17 +113,17 @@ fn learn(p: &Place, k: &mut Known, s: usize, a: usize, n: usize, head: &[u8], bo
 
 // The requests that were made and the chain, or the step that failed and why.
 #[unconfined]
-fn run(p: &Place, dir: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
+fn run(p: &Place, dir: &[u8], old: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
     let e: Vec<u8> = Vec::new();
     let mut k = Known { nonce: e.clone(), new_nonce: e.clone(), new_account: e.clone(), new_order: e.clone(), account: e.clone(), order: e.clone(),
         names: Vec::new(), finalize: e.clone(), challenge: e.clone(), certificate: e.clone(), files: Vec::new() };
-    let r = attempt(p, &mut k, dir, account, site, folder, names);
+    let r = attempt(p, &mut k, dir, old, account, site, folder, names);
     for f in k.files.iter() { keep::remove(f.as_slice()); }
     r
 }
 
 #[unconfined]
-fn attempt(p: &Place, k: &mut Known, dir: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
+fn attempt(p: &Place, k: &mut Known, dir: &[u8], old: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
     let Some(xy) = public_xy(account) else { return Err((0, copy(b"key"))); };
     if xy.len() != 64 || names.len() > 100 { return Err((0, copy(b"key"))); }
     let key = jwk(xy.as_slice());
@@ -131,7 +132,9 @@ fn attempt(p: &Place, k: &mut Known, dir: &[u8], account: &[Secret8], site: &[Se
     if kb.len() > 4096 { return Err((0, copy(b"key"))); }
     for c in sha256(kb.as_slice()).iter() { h.push(c.declassify()); }
     let print = b64u(h.as_slice());
-    let Some(order) = new_order(names) else { return Err((0, copy(b"names"))); };
+    let Some(mut order) = new_order(names) else { return Err((0, copy(b"names"))); };
+    // Which certificate this one replaces (RFC 9773 5): Let's Encrypt does not count such an order.
+    if old.len() > 0 { order.pop(); order.extend_from_slice(join(&[b",\"replaces\":\"", old, b"\"}"]).as_slice()); }
     let Some(request) = csr(site, names) else { return Err((0, copy(b"names"))); };
     let n = names.len();
     let (mut s, mut i, mut left) = (0usize, 0usize, budget(n));
@@ -189,8 +192,8 @@ fn look_up(host: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     six
 }
 
-// Where to ask: the authority's directory and its address (empty: looked up), the time as YYYYMMDDhhmmss, the seconds for a whole attempt, and
-// the roots it must lead to.
+// Where to ask: the authority's directory and its address (empty: looked up), the time as YYYYMMDDhhmmss, the seconds for a whole attempt,
+// the roots it must lead to, and the identifier of the certificate that is to be replaced (empty: none).
 #[derive(Drop)]
 pub struct Service<'a> {
     pub dir: &'a [u8],
@@ -198,14 +201,36 @@ pub struct Service<'a> {
     pub now: u64,
     pub limit: u64,
     pub roots: &'a [(Vec<u8>, Vec<u8>)],
+    pub old: &'a [u8],
 }
 
 // A certificate for the names: the requests that were made and the chain as PEM, or the step that failed and why.
 #[unconfined]
 pub fn obtain(v: &Service, account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
     let Some((base, host)) = place_of(v.dir) else { return Err((0, copy(b"directory"))); };
-    let addr = if v.addr.len() > 0 { Some(copy(v.addr)) } else { look_up(host.as_slice(), base.as_slice()) };
-    let Some(addr) = addr else { return Err((0, copy(b"lookup"))); };
+    let Some(addr) = addr_of(v, host.as_slice(), base.as_slice()) else { return Err((0, copy(b"lookup"))); };
     let p = Place { addr: addr.as_slice(), now: v.now, until: link::ticks().saturating_add(v.limit), roots: v.roots, base, host };
-    run(&p, v.dir, account, site, folder, names)
+    run(&p, v.dir, v.old, account, site, folder, names)
+}
+
+#[unconfined]
+fn addr_of(v: &Service, host: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    if v.addr.len() > 0 { Some(copy(v.addr)) } else { look_up(host, base) }
+}
+
+// When the authority wants the certificate v.old to be renewed (RFC 9773 4.2): the two ends of a time, as it writes them.
+#[unconfined]
+pub fn advice(v: &Service) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (base, host) = place_of(v.dir)?;
+    let addr = addr_of(v, host.as_slice(), base.as_slice())?;
+    let p = Place { addr: addr.as_slice(), now: v.now, until: link::ticks().saturating_add(v.limit), roots: v.roots, base, host };
+    let r = ask(&p, b"GET", v.dir, b"").ok()?;
+    let (code, _, text) = reply(r.as_slice())?;
+    if code != 200 { return None; }
+    let u = address(p.base.as_slice(), text, b"renewalInfo")?;
+    let r = ask(&p, b"GET", join(&[u.as_slice(), b"/", v.old]).as_slice(), b"").ok()?;
+    let (code, _, text) = reply(r.as_slice())?;
+    if code != 200 { return None; }
+    let w = find(text, b"suggestedWindow")?;
+    Some((find_text(w.as_slice(), b"start")?, find_text(w.as_slice(), b"end")?))
 }

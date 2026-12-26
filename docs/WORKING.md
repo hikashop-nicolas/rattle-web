@@ -65,7 +65,7 @@ from a `git archive` snapshot, never from the working tree. Under the build queu
 - runs `tests/port80.py` on that `port80`, and `tests/port80_acme.py`: certbot and lego (pinned by digest) get certificates
   from Pebble, a test certificate authority, in a network with no way out, and tlsweb serves them;
 - runs `certs` against Pebble with tlsweb beside it (`tests/certs_pebble.py`), and against an authority of our own that lies, stops or answers nonsense,
-  through a year of renewals too (`tests/certs_lies.py`);
+  through half a year of renewals too (`tests/certs_lies.py`);
 - writes `out/release/<rev>/evidence.txt` only if every suite passed and every field is there: git
   revision, toolchain revision, compiler and image ids, both SHA-256s, each suite's result and counts,
   and the negative controls: the summary given with `--controls`, or the newest `logs/controls-*/summary.txt`. It must be

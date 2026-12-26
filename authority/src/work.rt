@@ -1,13 +1,14 @@
 //! When to ask for which certificate (ACME-PLAN.md C8, C9): at once for a site without one, and when a third of its time is left.
+//! Earlier when the authority advises it, which it is asked twice a day (RFC 9773).
 //! After a failure: an hour later, then twice as long each time, a day at most (acme/src/steps.rt).
 use std::io;
 use std::os::linux;
 use std::thread;
 use std::time::Duration;
-use acme::steps::{due, retry_after};
+use acme::steps::{due, early, retry_after};
 use acme::words::b64u;
 use http::acmeconf::{a_base, a_check, a_file, a_msg, aconf, is_auto};
-use tls::{issued, key_der, key_ok, p256_key, pem_der, public_xy, secret_bytes};
+use tls::{id_parts, issued, key_der, key_ok, p256_key, pem_der, public_xy, secret_bytes};
 use tls::secret::Secret8;
 use crate::{copy, decimal, join, keep, talk};
 
@@ -29,6 +30,12 @@ struct Job {
     until: u64,
     fails: usize,
     next: u64,
+    // The authority's advice: the certificate's name there (empty without an answer), when to renew (0: not said), and when to ask again.
+    id: Vec<u8>,
+    at: u64,
+    ask: u64,
+    // Which part of the advised time is taken, of 65536: another one for each site and each start.
+    lot: u64,
 }
 
 #[unconfined]
@@ -102,6 +109,29 @@ fn key_of(text: &[u8]) -> Option<Vec<Secret8>> {
     p256_key(l.first()?.as_slice())
 }
 
+// The time in 2027-01-31T10:20:30Z (RFC 3339, UTC), with or without parts of a second; 0 for anything else.
+fn moment(l: &[u8]) -> u64 {
+    if l.len() < 20 || l.len() > 40 || l.last().copied() != Some(b'Z') { return 0; }
+    let mut v = 0u64;
+    let mut i = 0usize;
+    for &c in l.iter().take(20) {
+        let sign: u8 = if i == 4 || i == 7 { b'-' } else if i == 10 { b'T' } else if i == 13 || i == 16 { b':' } else { 0 };
+        if i == 19 { if c != b'.' && c != b'Z' { return 0; } }
+        else if sign != 0 { if c != sign { return 0; } }
+        else if c < 48 || c > 57 { return 0; }
+        else { v = v.wrapping_mul(10).wrapping_add(c.wrapping_sub(48) as u64); }
+        i = i.wrapping_add(1);
+    }
+    seconds(v)
+}
+
+// What the authority calls the first certificate of a chain (RFC 9773 4.1).
+fn id_of(chain: &[u8]) -> Option<Vec<u8>> {
+    let l = pem_der(chain)?;
+    let (key, serial) = id_parts(l.first()?.as_slice())?;
+    Some(join(&[b64u(key).as_slice(), b".", b64u(serial).as_slice()]))
+}
+
 // The dates of a chain, if its first certificate is for the key and the names.
 fn dates(key: &[Secret8], chain: &[u8], names: &[Vec<u8>]) -> Option<(u64, u64)> {
     let q = public_xy(key)?;
@@ -134,6 +164,29 @@ fn look(j: &mut Job) {
     }
 }
 
+// Asks when this certificate should be renewed. No answer, or one that makes no sense, changes nothing: then a third of its time counts.
+#[unconfined]
+fn advise(j: &mut Job, st: &State, now: u64) {
+    j.ask = now.saturating_add(43200);
+    j.id = Vec::new();
+    j.at = 0;
+    let Some(c) = keep::load(j.chain.as_slice()) else { return; };
+    let Some(id) = id_of(c.as_slice()) else { return; };
+    let v = talk::Service { dir: st.dir.as_slice(), addr: b"", now: civil(now), limit: 30, roots: st.roots.as_slice(), old: id.as_slice() };
+    let Some((a, b)) = talk::advice(&v) else { return; };
+    let (a, b) = (moment(a.as_slice()), moment(b.as_slice()));
+    if a == 0 || b < a { return; }
+    j.at = a.saturating_add(((b - a) / 65536).saturating_mul(j.lot));
+    j.id = id;
+}
+
+#[unconfined]
+fn lot() -> u64 {
+    let mut b = [0u8; 2];
+    let _ = linux::getrandom(&mut b, 0);
+    (b[0] as u64) * 256 + b[1] as u64
+}
+
 #[unconfined]
 fn get(j: &Job, ahead: u64, v: &talk::Service, web: &[u8], account: &[Secret8]) -> Result<u64, (usize, Vec<u8>)> {
     let Some(d) = new_key() else { return Err((0, copy(b"no random bytes"))); };
@@ -160,12 +213,20 @@ fn tend(j: &mut Job, st: &State, ahead: u64) {
     if now < j.next { return; }
     // What is there now: files that were deleted or no longer belong together are replaced.
     look(j);
-    if !due(now, j.from, j.until) { return; }
+    if !due(now, j.from, j.until) {
+        if now >= j.ask { advise(j, st, now); }
+        if !early(now, j.from, j.until, j.at) { return; }
+    }
     let first = j.names.first().map(|n| copy(n.as_slice())).unwrap_or_default();
-    let v = talk::Service { dir: st.dir.as_slice(), addr: b"", now: civil(now), limit: (j.names.len() as u64).saturating_mul(30).saturating_add(300), roots: st.roots.as_slice() };
+    let v = talk::Service { dir: st.dir.as_slice(), addr: b"", now: civil(now), limit: (j.names.len() as u64).saturating_mul(30).saturating_add(300), roots: st.roots.as_slice(),
+        // Not after a failure: that name may be what the authority did not like.
+        old: if j.fails == 0 { j.id.as_slice() } else { b"" } };
     match get(j, ahead, &v, st.web.as_slice(), st.account.as_slice()) {
         Ok(b) => {
             j.fails = 0;
+            j.id = Vec::new();
+            j.at = 0;
+            j.ask = 0;
             look(j);
             // Not again at once, whatever becomes of the files: an authority gives a few certificates a week for the same names (C9).
             let life = if j.from < j.until { j.until - j.from } else { 0 };
@@ -219,7 +280,7 @@ pub fn start(set: &Setting) -> Result<State, u8> {
         let Some(n) = h.0.first() else { continue; };
         if !keep::folder(join(&[base.as_slice(), b"/", n.as_slice()]).as_slice(), 0o700) { say(&[b"no folder for ", n.as_slice(), b" in ", base.as_slice()]); return Err(29); }
         let file = |key: bool| { let mut p = a_file(base.as_slice(), n.as_slice(), key); p.pop(); p };
-        let mut j = Job { names: h.0.clone(), key: file(true), chain: file(false), from: 0, until: 0, fails: 0, next: 0 };
+        let mut j = Job { names: h.0.clone(), key: file(true), chain: file(false), from: 0, until: 0, fails: 0, next: 0, id: Vec::new(), at: 0, ask: 0, lot: lot() };
         look(&mut j);
         jobs.push(j);
     }

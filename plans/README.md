@@ -7,7 +7,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 | Plan | What it would bring | Waits for |
 |---|---|---|
-| [ACME-PLAN.md](ACME-PLAN.md) | certificates that the project gets and renews itself | nothing: phase 1 of 6 is being built |
+| [ACME-PLAN.md](ACME-PLAN.md) | certificates that the project gets and renews itself | a real certificate from the test service; all else is built |
 
 ## Done
 
