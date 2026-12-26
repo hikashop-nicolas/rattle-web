@@ -123,7 +123,7 @@ bad("a site has an RSA key", lambda: pair("/srv/certs/a", "a.example.com", "rsa"
 bad("a site has a certificate for another key", lambda: shutil.copy("/srv/certs/b/fullchain.pem", "/srv/certs/a/fullchain.pem"), SITE)
 bad("the default key is new and its certificate is not", lambda: shutil.copy("/srv/certs/b/privkey.pem", "/certs/privkey.pem"), DEFAULT)
 bad("the default certificate is empty", lambda: write("/certs/fullchain.pem", b""), DEFAULT)
-bad("the default key is gone", lambda: os.remove("/certs/privkey.pem"), DEFAULT)
+bad("the default key is gone", lambda: os.remove("/certs/privkey.pem"), b"a site would lose its certificate")
 fresh = bad("a ticket key of 5 bytes", lambda: write("/certs/ticketkey", b"short"), DEFAULT)
 r = two.ask("/", host="localhost"); check("the HTTP/2 connection goes on through all that", r.code == 200, r.code); two.t.close()
 OLD["b.example.org"] = fresh; w = hup(); check("put right: the new pairs are used", w == NEW and certs() == OLD, w)

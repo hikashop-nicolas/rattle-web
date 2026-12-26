@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The program certs with Pebble, Let's Encrypt's test server (ACME-PLAN.md phase 5): first certificates, a renewal, a restart, and what it refuses.
+Beside it runs tlsweb with the same rattle.conf, from before the first certificate: it must take each new one without a restart.
 
-  python3 tests/certs_pebble.py TLSPROBE CERTS PORT80 [CHECK_IMAGE]
+  python3 tests/certs_pebble.py TLSPROBE CERTS PORT80 TLSWEB [CHECK_IMAGE]
 
 The program is asked for through tlsprobe, which gives it Pebble's address and root; CERTS is the one that is released, which knows only Let's
 Encrypt. Runs on a host with Docker, in throwaway containers on a network with no way out, so no real authority can be reached. The network,
@@ -17,17 +18,17 @@ KEEP = os.environ.get("KEEP_LOG")  # a file for the program's whole output
 
 NAMES = ["example.com", "www.example.com", "shop.example.net"]
 TOP = "server_port 8443\nhttp_port 80\nacme letsencrypt-staging\nacme_terms accepted\nacme_webroot /srv/acme\nroot /srv/www\n"
-SITES = ("host example.com www.example.com\nroot /srv/www\ncert auto\nhost shop.example.net\nroot /srv/www\ncert auto\n"
-         "host elsewhere.example.org\nroot /srv/www\ncert auto\nhost by.example.org\nroot /srv/www\ncert /certs/by\n")
+SITES = ("host example.com www.example.com\nroot /srv/www/example\ncert auto\nhost shop.example.net\nroot /srv/www/shop\ncert auto\n"
+         "host elsewhere.example.org\nroot /srv/www\ncert auto\nhost by.example.org\nroot /srv/www/by\ncert /certs/by\n")
 LIFE = 60  # seconds that a certificate lives: renewed when 20 are left
 BASE = "/certs/acme/acme-staging-v02.api.letsencrypt.org-directory"
 
 
-def host(probe, certs, port80, image):
+def host(probe, certs, port80, tlsweb, image):
     here = os.path.dirname(os.path.abspath(__file__))
     tag = f"rwcerts-{os.getpid()}"
     vols = {v: f"{tag}-{v}" for v in ("srv", "config", "certs")}
-    peb, web, prog = names = [f"{tag}-{c}" for c in ("pebble", "port80", "certs")]
+    peb, web, prog, srv, eye = names = [f"{tag}-{c}" for c in ("pebble", "port80", "certs", "tlsweb", "eye")]
     mount = lambda v, at, ro=False: ["-v", f"{vols[v]}:{at}" + (":ro" if ro else "")]
     py = lambda *a, extra=(): docker("run", "--rm", "--network", "none", "-v", f"{here}:/t:ro", *extra, image, "python3", "-B", "/t/certs_pebble.py", *a)
     everything = [*mount("srv", "/srv"), *mount("config", "/config"), *mount("certs", "/certs")]
@@ -44,6 +45,13 @@ def host(probe, certs, port80, image):
              "--sysctl", "net.ipv4.ip_unprivileged_port_start=80", *mount("srv", "/srv", True), *mount("config", "/config", True), "-v", f"{port80}:/port80:ro", image, "/port80")
         time.sleep(1)
         run = ["--network", tag, *locked, *mount("srv", "/srv"), *mount("config", "/config", True), *mount("certs", "/certs"), "-v", f"{probe}:/tlsprobe:ro"]
+        # Before any certificate, and without /certs/privkey.pem.
+        must("run", "-d", "--name", srv, "--network", tag, "--network-alias", "server", *locked, *mount("srv", "/srv", True), *mount("config", "/config", True),
+             *mount("certs", "/certs", True), "-v", f"{tlsweb}:/tlsweb:ro", image, "/tlsweb")
+        must("run", "-d", "--name", eye, "--network", tag, *everything, "-v", f"{here}:/t:ro", image, "sleep", "600")
+        served = lambda: json.loads(docker("exec", eye, "python3", "-B", "/t/certs_pebble.py", "served").stdout or "{}")
+        until(served, lambda s: s.get("by.example.org"), 10)
+        early = served()
         must("run", "-d", "--name", prog, *run, image, "bash", "-c", "exec /tlsprobe < /config/question")
         # The program that is released, at the same time as the rest: it shares nothing with it.
         real = lambda conf: docker("run", "--rm", "--network", tag, *locked, "--tmpfs", "/srv/acme:mode=1777", "--tmpfs", "/certs:mode=1777", "-v", f"{certs}:/certs-program:ro", "-e", "CONF=" + conf,
@@ -61,6 +69,8 @@ def host(probe, certs, port80, image):
         def released():
             for what, conf, _, _ in cases: said[what] = real(conf)
         side = threading.Thread(target=released); side.start()
+        check("the server starts without a certificate, and answers for the site that has one", early.get("by.example.org", ["", ""])[1] == "by.example.org\n", early)
+        check("a name whose certificate is not there yet gets no answer", early["example.com"] is None and early["shop.example.net"] is None, early)
         look = lambda: json.loads(py("look", extra=everything).stdout or "{}")
         log = lambda: docker("logs", prog).stdout
         first = until(lambda: look(), lambda s: s and all(s["sites"][n]["good"] for n in ("example.com", "shop.example.net")) and "elsewhere" in log(), 45)
@@ -80,10 +90,28 @@ def host(probe, certs, port80, image):
         new = until(look, lambda s: all(s["sites"][n]["good"] and s["sites"][n]["crt"] != first["sites"][n]["crt"] for n in ("example.com", "shop.example.net")), LIFE)
         check("both are renewed in time, each with a new key", all(new["sites"][n]["good"] and new["sites"][n]["key"] != first["sites"][n]["key"] for n in ("example.com", "shop.example.net")), (new, log()))
         check("no key is in what the program writes", not any(k and k in log().replace("\n", "") for s in (first, new) for k in s["secrets"]), "")
-        check("a site with a cert folder is left alone", new["by"] == [], new["by"])
+        check("a site with a cert folder is left alone", new["by"] == first["by"] and sorted(first["by"]) == ["fullchain.pem", "privkey.pem"], new["by"])
+        # The server looks once a minute, so what it has now may be the one before.
+        got = until(served, lambda s: docker("logs", srv).stdout.count("tlsweb: new certificates") >= 2
+                    and all(s[n] and s[n][0] != first["sites"][n]["der"] for n in ("example.com", "shop.example.net")), 135)
+        check("the server takes the first certificates and the renewed ones without a restart", docker("logs", srv).stdout.count("tlsweb: new certificates") >= 2
+              and all(got[n] and got[n][0] != first["sites"][n]["der"] for n in ("example.com", "shop.example.net")), (got, docker("logs", srv).stdout))
+        check("each site answers under each of its names", all(got[n] and got[n][1] == n.removeprefix("www.") + "\n" for n in NAMES), got)
+        check("a name of no site gets no answer, nor does a client that names none", got["unknown.example.org"] is None and got[""] is None, got)
+        # Files that do not belong together, as a copy by hand could leave them.
+        docker("stop", "-t", "0", prog)
+        hup = lambda: (docker("kill", "-s", "HUP", srv), time.sleep(2))
+        hup(); held = served()
+        docker("exec", eye, "sh", "-c", f"cp {BASE}/example.com/example.com.crt /tmp/c && cat {BASE}/shop.example.net/shop.example.net.crt > {BASE}/example.com/example.com.crt")
+        hup(); kept = served()
+        check("a certificate that is not for the key: the old one stays, and one line says so", kept == held and kept["example.com"]
+              and docker("logs", srv).stdout.endswith("do not belong together\ntlsweb: the old certificates stay\n"), (held, kept, docker("logs", srv).stdout))
+        docker("exec", eye, "sh", "-c", f"cat /tmp/c > {BASE}/example.com/example.com.crt; rm {BASE}/shop.example.net/shop.example.net.key")
+        hup(); kept = served()
+        check("a key that is gone: the old pair stays", kept == held and docker("logs", srv).stdout.endswith("the old certificates stay\n"), (held, kept))
         side.join()
         for what, _, line, code in cases: check(f"{what}: exit {code}", line in said[what] and f"exit {code}" in said[what], said[what])
-        if KEEP: open(KEEP, "w").write(log() + "\n==\n" + docker("logs", peb).stdout)
+        if KEEP: open(KEEP, "w").write(log() + "\n==\n" + docker("logs", srv).stdout + "\n==\n" + docker("logs", peb).stdout)
         print("result:", "FAIL" if A.fail else "PASS")
     finally:
         for c in names: docker("rm", "-f", c)
@@ -110,7 +138,38 @@ def files():
     json.dump(c, open("/config/pebble.json", "w"))
     with open("/config/question", "w") as f:
         f.write(" ".join(["certs"] + [w.hex() for w in (R[2:], root.point, b"https://pebble:14000/dir", bytes([1]))]) + "\n")
+    for d, t in (("example", "example.com"), ("shop", "shop.example.net"), ("by", "by.example.org")):
+        os.makedirs(f"/srv/www/{d}", exist_ok=True)
+        with open(f"/srv/www/{d}/index.html", "w") as f: f.write(t + "\n")
+    os.makedirs("/certs/by")
+    ssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "/certs/by/privkey.pem")
+    ssl("req", "-x509", "-new", "-key", "/certs/by/privkey.pem", "-days", "2", "-subj", "/CN=by.example.org", "-out", "/certs/by/fullchain.pem")
+    for f in ("privkey.pem", "fullchain.pem"): os.chown("/certs/by/" + f, 65532, 65532)
     for d in ("/certs", "/srv/acme", "/srv/acme/.well-known", "/srv/acme/.well-known/acme-challenge"): os.chown(d, 65532, 65532)
+
+
+def digest(pem):
+    import hashlib, ssl as S
+    end = "-----END CERTIFICATE-----"
+    return hashlib.sha256(S.PEM_cert_to_DER_cert(pem[:pem.index(end) + len(end)])).hexdigest() if end in pem else None
+
+
+def served():
+    """What the server answers for each name: its certificate and the page; None if it gives no answer."""
+    import hashlib, socket, ssl as S
+    o = {}
+    for n in [*NAMES, "by.example.org", "unknown.example.org", ""]:
+        c = S.create_default_context(); c.check_hostname = False; c.verify_mode = S.CERT_NONE
+        o[n] = None
+        try:
+            with c.wrap_socket(socket.create_connection(("server", 8443), timeout=5), server_hostname=n or None) as t:
+                der = t.getpeercert(True)
+                t.sendall(f"GET / HTTP/1.1\r\nHost: {n or 'example.com'}\r\nConnection: close\r\n\r\n".encode())
+                b = b""
+                while d := t.recv(65536): b += d
+            o[n] = [hashlib.sha256(der).hexdigest(), b.partition(b"\r\n\r\n")[2].decode()]
+        except OSError: pass
+    print(json.dumps(o))
 
 
 def look():
@@ -127,7 +186,7 @@ def look():
             t = ssl("x509", "-noout", "-text", "-pubkey", data=c.encode()).stdout.decode()
             pub = ssl("pkey", "-pubout", data=k.encode()).stdout.decode()
             good = "BEGIN PUBLIC" in pub and pub in t and sorted(re.findall(r"DNS:([^,\s]+)", t)) == sorted(want) and c.count("BEGIN CERT") >= 2
-        o["sites"][n] = {"good": good, "key": k[60:120], "crt": c[-200:] + c[100:300]}
+        o["sites"][n] = {"good": good, "key": k[60:120], "crt": c[-200:] + c[100:300], "der": digest(c)}
         o["secrets"].append(k.replace("\n", "")[75:115])
     o["account"] = read(f"{BASE}/_account/_account.key")[60:120]
     o["secrets"].append(read(f"{BASE}/_account/_account.key").replace("\n", "")[75:115])
@@ -139,4 +198,5 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "files": files()
     elif a[0] == "look": look()
-    else: sys.exit(host(*(os.path.abspath(p) for p in a[:3]), a[3] if len(a) > 3 else A.CHECK))
+    elif a[0] == "served": served()
+    else: sys.exit(host(*(os.path.abspath(p) for p in a[:4]), a[4] if len(a) > 4 else A.CHECK))

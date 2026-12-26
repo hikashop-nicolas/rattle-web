@@ -16,8 +16,11 @@ from RattleIntegers.Integer use negsuc
 from std.List use map
 from text.TextBytes use bytes
 from Rattle.tlsweb.specs.Conn use Chains, Keys, Site
-from Rattle.tlsweb.specs.Logs use GOpening, Logged, Says, Unlogged
+from Rattle.tlsweb.specs.Logs use Lo, GOpening, Logged, Says, Unlogged
 from Rattle.http.specs.Logconf use files_of
+from Rattle.http.specs.Acmeconf use aconf, a_base, a_check, a_file, a_msg, is_auto
+from RattleGenerated.Prelude use cond, ltb
+from native.List use get_or
 
 -- ---- Startup: the key and the certificate chain from certbot's files ----
 
@@ -73,11 +76,23 @@ Loaded now = (t1 : List Exchange) × (kb cb : List ℕ) × Slurped key_path [] t
 
 -- The one PEM key and the chain decode, the key is a P-256 key (RFC 7468, 5915) and the first certificate is for it, then the ticket secret.
 -- d: the P-256 key, then the current and the previous ticket secrets (32 bytes each).
-abbrev pub Pair : List (List ℕ) → List ℕ → List Exchange → List Exchange → Type 0
-Pair chain d a now =
+abbrev pub PairFiles : List (List ℕ) → List ℕ → List Exchange → List Exchange → Type 0
+PairFiles chain d a now =
   (t1 t2 : List Exchange) × (kb cb k dk : List ℕ) × Slurped key_path a t1 kb × Slurped chain_path t1 t2 cb
   × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some chain) × (0 < length chain) × (pair_key k chain ≡ Some dk)
   × Ticketed dk t2 now d
+
+-- 32 random bytes of the kernel, all of them.
+abbrev pub Drawn : List ℕ → List Exchange → List Exchange → Type 0
+Drawn r a now = (it : Appends (syscall "getrandom" [ 32,0 ] []) a now) × (it.call.result ≡ pos 32) × (length r ≡ 32)
+  × (take (length (get_or it.call.received 0 [])) r ≡ get_or it.call.received 0 [])
+
+-- Without /certs/privkey.pem (ACME-PLAN.md C13): no default certificate, and random bytes in the place of its key.
+abbrev pub NoPair : List (List ℕ) → List ℕ → List Exchange → List Exchange → Type 0
+NoPair chain d a now = (t1 t2 : List Exchange) × (r : List ℕ) × Absent key_path a t1 × Drawn r t1 t2 × (chain ≡ []) × Ticketed r t2 now d
+
+abbrev pub Pair : List (List ℕ) → List ℕ → List Exchange → List Exchange → Type 0
+Pair chain d a now = PairFiles chain d a now ⊎ NoPair chain d a now
 
 -- At the start: the first calls of the program.
 abbrev pub Certs : List (List ℕ) → List ℕ → List Exchange → Type 0
@@ -154,15 +169,19 @@ HFailed hs a now msg = (done rest : List Hs) × (ts : List Ht) × (prev : List E
 abbrev pub roots_of : Cf → List (List ℕ)
 roots_of c = c.3.0 ∷ map (λ h. h.2.0) c.4
 
+-- The first fault of the lines about certificates that come by themselves, and its line; 0 without one.
+abbrev pub acme_err : List ℕ → ℕ × ℕ
+acme_err b = cond (eqb (aconf b).1 0) (a_check (conf b) (ltb 0 (pconf b).7.3) (aconf b)) ((aconf b).1, (aconf b).2)
+
 -- The site: none without a config file; else the accepted config's default root folder, opened, its
 -- index and its locations' folders, opened, then the host sites, opened.
 abbrev pub Configured : List Exchange → List Exchange → Site → Type 0
 Configured a now site =
-  (Absent conf_path a now × (site ≡ (0, [], [], [], ([], 443, [], 64, true, 300, [], []))))
+  (Absent conf_path a now × (site ≡ (0, [], [], [], ([], 443, [], 64, true, 300, [], [], []))))
   ⊎ ((b : List ℕ) × (mid m2 m3 m4 : List Exchange) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
     × (it : RootOpen (conf b).3.0 mid m2) × (it.call.result ≡ pos site.0) × (3 ≤ site.0) × (site.1 ≡ (conf b).3.2)
     × LOpen m2 m3 (conf b).3.4 site.2 × HOpen m3 m4 (conf b).4 site.3 × (conf_good (conf b) ≡ true)
-    × (eqb (pconf b).1 0 ≡ true) × (site.4 ≡ ((pconf b).3, (pconf b).5, roots_of (conf b), (pconf b).7.6, (pconf b).7.8, (pconf b).7.10, site.4.6, site.4.7))
+    × (eqb (pconf b).1 0 ≡ true) × (site.4 ≡ ((pconf b).3, (pconf b).5, roots_of (conf b), (pconf b).7.6, (pconf b).7.8, (pconf b).7.10, site.4.6, site.4.7, a_base (aconf b))) × (eqb (acme_err b).0 0 ≡ true)
     × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ true) × Logged b m4 now site.4.6 site.4.7)
 
 -- Why the server will not start: rattle.conf:LINE: REASON, or a root folder that does not open.
@@ -184,6 +203,9 @@ Refused a now msg =
     × (eqb (rcheck (conf b) (pconf b)).0 0 ≡ false) × (msg ≡ p_msg (rcheck (conf b) (pconf b)).0 (rcheck (conf b) (pconf b)).1))
   ⊎ ((b : List ℕ) × (mid m2 m3 m4 : List Exchange) × (ls : List Loc) × (ts : List Ht) × Slurped conf_path a mid b × (eqb (conf b).1 0 ≡ true)
     × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HOpen m3 m4 (conf b).4 ts × Unlogged b m4 now msg)
+  ⊎ ((b : List ℕ) × (mid m2 m3 m4 : List Exchange) × (ls : List Loc) × (ts : List Ht) × (lo : Lo) × (gs : List (ℕ × Bool)) × Slurped conf_path a mid b
+    × (eqb (conf b).1 0 ≡ true) × RootOpen (conf b).3.0 mid m2 × LOpen m2 m3 (conf b).3.4 ls × HOpen m3 m4 (conf b).4 ts × Logged b m4 now lo gs
+    × (eqb (acme_err b).0 0 ≡ false) × (msg ≡ a_msg (acme_err b).0 (acme_err b).1))
 
 -- The calls of reading the config: the file, the root folder, the locations' folders, the host sites'
 -- folders, the logs, or the message to stderr before exit code 27.
@@ -206,41 +228,58 @@ abbrev pub all_certs : List Ht → Bool
 all_certs [] = true
 all_certs (x ∷ xs) = cert_ok x.4 && all_certs xs
 
+-- The two files of a site with cert auto (ACME-PLAN.md C11 to C13), in base under its first name n: the pair, if both are there and
+-- the certificate is for the key; else no certificate, and the bytes dh in the place of the key.
+abbrev pub Two : List ℕ → List ℕ → List Exchange → List Exchange → Type 0
+Two base n a now = (now ≡ a) ⊎ Slurping (a_file base n true) a now
+  ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (a_file base n true) a mid kb × ((now ≡ mid) ⊎ Slurping (a_file base n false) mid now))
+
+abbrev pub AutoFiles : List ℕ → List ℕ → List Exchange → List Exchange → List (List ℕ) → List ℕ → Type 0
+AutoFiles base n a now ch dk = (mid : List Exchange) × (kb cb k : List ℕ) × Slurped (a_file base n true) a mid kb × Slurped (a_file base n false) mid now cb
+  × (pem_der kb ≡ Some (k ∷ [])) × (pem_der cb ≡ Some ch) × (0 < length ch) × (pair_key k ch ≡ Some dk)
+
+abbrev pub Auto : List ℕ → List (List ℕ) → List ℕ → List Exchange → List Exchange → List (List ℕ) → List ℕ → Type 0
+Auto base ns dh a now ch dk = AutoFiles base (get_or ns 0 []) a now ch dk ⊎ ((ch ≡ []) × (dk ≡ dh) × Two base (get_or ns 0 []) a now)
+
 -- The pairs of the host sites ts, read in file order after the site, from chain0 and d0, the default
 -- site's: entry 0 is the default site's, entry i + 1 host site i's. A host site without a cert line
 -- takes the default pair; one with FOLDER reads FOLDER/privkey.pem then FOLDER/fullchain.pem, which
 -- decode as one P-256 key and its chain, as for /certs. Its secrets are its key, then d0's ticket secrets.
-pub data CLoad (chain0 : List (List ℕ)) (d0 : List ℕ) (a : List Exchange) : List Exchange → List Ht → Chains → Keys → Type 0 where
-  cnone : CLoad chain0 d0 a a [] [ chain0 ] [ d0 ]
-  cdflt : (now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) → CLoad chain0 d0 a now ts chs ks
-    → length x.4 ≡ 0 → CLoad chain0 d0 a now (ts ++ [ x ]) (chs ++ [ chain0 ]) (ks ++ [ d0 ])
+pub data CLoad (base : List ℕ) (chain0 : List (List ℕ)) (d0 : List ℕ) (a : List Exchange) : List Exchange → List Ht → Chains → Keys → Type 0 where
+  cnone : CLoad base chain0 d0 a a [] [ chain0 ] [ d0 ]
+  cdflt : (now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) → CLoad base chain0 d0 a now ts chs ks
+    → length x.4 ≡ 0 → CLoad base chain0 d0 a now (ts ++ [ x ]) (chs ++ [ chain0 ]) (ks ++ [ d0 ])
   cfile : (prev mid now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) (kb cb k dk : List ℕ) (ch : List (List ℕ))
-    → CLoad chain0 d0 a prev ts chs ks → 0 < length x.4
+    → CLoad base chain0 d0 a prev ts chs ks → 0 < length x.4 → is_auto x.4 ≡ false
     → Slurped (cert_file x.4 true) prev mid kb → Slurped (cert_file x.4 false) mid now cb
     → pem_der kb ≡ Some (k ∷ []) → pem_der cb ≡ Some ch → 0 < length ch → pair_key k ch ≡ Some dk
-    → CLoad chain0 d0 a now (ts ++ [ x ]) (chs ++ [ ch ]) (ks ++ [ dk ++ drop 32 d0 ])
+    → CLoad base chain0 d0 a now (ts ++ [ x ]) (chs ++ [ ch ]) (ks ++ [ dk ++ drop 32 d0 ])
+  cauto : (prev now : List Exchange) (ts : List Ht) (chs : Chains) (ks : Keys) (x : Ht) (ch : List (List ℕ)) (dk : List ℕ)
+    → CLoad base chain0 d0 a prev ts chs ks → is_auto x.4 ≡ true → Auto base x.0 (take 32 d0) prev now ch dk
+    → CLoad base chain0 d0 a now (ts ++ [ x ]) (chs ++ [ ch ]) (ks ++ [ dk ++ drop 32 d0 ])
 
 -- Partway: the next site's key file being read, or its chain file.
-abbrev pub CLoading : List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → Type 0
-CLoading chain0 d0 ts a now = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
-    × CLoad chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
+abbrev pub CLoading : List ℕ → List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → Type 0
+CLoading base chain0 d0 ts a now = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
+    × CLoad base chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
     × (Slurping (cert_file x.4 true) prev now
-      ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now))
+      ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now)
+      ⊎ ((is_auto x.4 ≡ true) × Two base (get_or x.0 0 []) prev now))
 
 -- Refused (H10): msg names the line of the cert line whose files cannot be read (23), or do not hold one
 -- P-256 key and its chain (24).
-abbrev pub CFailed : List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → List ℕ → Type 0
-CFailed chain0 d0 ts a now msg = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
-    × CLoad chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
+abbrev pub CFailed : List ℕ → List (List ℕ) → List ℕ → List Ht → List Exchange → List Exchange → List ℕ → Type 0
+CFailed base chain0 d0 ts a now msg = (done rest : List Ht) × (x : Ht) × (chs : Chains) × (ks : Keys) × (prev : List Exchange)
+    × CLoad base chain0 d0 a prev done chs ks × (ts ≡ done ++ (x ∷ rest)) × (0 < length x.4)
     × (((msg ≡ conf_msg 23 x.5)
         × (Slurping (cert_file x.4 true) prev now
           ⊎ ((mid : List Exchange) × (kb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb × Slurping (cert_file x.4 false) mid now)))
       ⊎ ((msg ≡ conf_msg 24 x.5) × (mid : List Exchange) × (kb cb : List ℕ) × Slurped (cert_file x.4 true) prev mid kb
           × Slurped (cert_file x.4 false) mid now cb))
 
--- Entry by entry, the first certificate of a chain holds the public key of the private key beside it.
+-- Entry by entry, the first certificate of a chain holds the public key of the private key beside it. An empty chain is never sent.
 abbrev pub owned : List (List ℕ) → List ℕ → Bool
-owned [] d = false
+owned [] d = true
 owned (c ∷ r) d = cert_fits c (take 32 d)
 
 abbrev pub all_owned : Chains → Keys → Bool
@@ -256,13 +295,15 @@ Booted chain0 d0 site now = (t3 : List Exchange) × Certs chain0 d0 t3 × Config
 -- Then the host sites' pairs.
 abbrev pub Boot : Chains → Keys → Site → List Exchange → Type 0
 Boot chain d site now = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (t4 : List Exchange) × Booted chain0 d0 site t4
-    × CLoad chain0 d0 t4 now site.3 chain d
+    × CLoad site.4.8 chain0 d0 t4 now site.3 chain d
 
 -- ---- New certificates without a restart (RUNNING-PLAN.md D6): on HUP, every pair and the ticket key are read as at the start ----
 
 -- Partway through /certs, or with files that are not one P-256 key, its chain and a ticket key.
 abbrev pub Pairing : List Exchange → List Exchange → Type 0
 Pairing a now = Slurping key_path a now
+  ⊎ ((t1 t2 : List Exchange) × (r : List ℕ) × Absent key_path a t1 × Drawn r t1 t2 × ((now ≡ t2) ⊎ Slurping tk_path t2 now))
+  ⊎ ((t1 : List Exchange) × Absent key_path a t1 × Appends (syscall "getrandom" [ 32,0 ] []) t1 now)
   ⊎ ((t1 : List Exchange) × (kb : List ℕ) × Slurped key_path a t1 kb × Slurping chain_path t1 now)
   ⊎ ((t1 t2 : List Exchange) × (kb cb : List ℕ) × Slurped key_path a t1 kb × Slurped chain_path t1 t2 cb × ((now ≡ t2) ⊎ Slurping tk_path t2 now))
 
@@ -275,20 +316,42 @@ pair_kept = bytes "/certs: expected one P-256 key in privkey.pem, a chain for it
 abbrev pub kept_msg : List ℕ
 kept_msg = bytes "tlsweb: the old certificates stay\n"
 
--- All good: the new pairs of the default site and of the host sites ts, and the line that says so.
-abbrev pub Renewed : List Ht → List Exchange → List Exchange → Chains → Keys → Type 0
-Renewed ts a now chain d = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (t m : List Exchange) × Pair chain0 d0 a t × CLoad chain0 d0 t m ts chain d
-  × Says 2 renewed_msg m now
+abbrev pub lost_msg : List ℕ
+lost_msg = bytes "tlsweb: a site would lose its certificate, or its two files do not belong together\ntlsweb: the old certificates stay\n"
 
--- Anything wrong: one line says what, and that is all.
-abbrev pub Kept : List Ht → List Exchange → List Exchange → Type 0
-Kept ts a now = ((m : List Exchange) × Pairing a m × Says 2 pair_kept m now)
-  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (t m : List Exchange) × (msg : List ℕ) × Pair chain0 d0 a t × CFailed chain0 d0 ts t m msg
+-- A site had a certificate and would have none.
+unfoldable pub lost : Chains → Chains → Bool
+lost [] ns = false
+lost (c ∷ cs) [] = false
+lost (c ∷ cs) (n ∷ ns) = (ltb 0 (length c) && eqb (length n) 0) || lost cs ns
+
+-- The certificate file of a site with cert auto read, or no call.
+abbrev pub Peek : List ℕ → Ht → List Exchange → List Exchange → Type 0
+Peek base x a now = (now ≡ a) ⊎ ((is_auto x.4 ≡ true) × Slurping (a_file base (get_or x.0 0 []) false) a now)
+
+-- Once a minute, the certificates of the sites with cert auto are read, to see whether one is new (ACME-PLAN.md C13); nothing else.
+pub data Looked (ts : List Ht) (base : List ℕ) (a : List Exchange) : List Exchange → Type 0 where
+  unseen : Looked ts base a a
+  saw : (prev now : List Exchange) (done rest : List Ht) (x : Ht) → Looked ts base a prev → ts ≡ done ++ (x ∷ rest)
+    → Peek base x prev now → Looked ts base a now
+
+-- All good: the new pairs of the default site and of the host sites ts, and the line that says so. No site of old loses its certificate.
+abbrev pub Renewed : List Ht → List ℕ → Chains → List Exchange → List Exchange → Chains → Keys → Type 0
+Renewed ts base old a now chain d = (chain0 : List (List ℕ)) × (d0 : List ℕ) × (l t m : List Exchange) × Looked ts base a l × Pair chain0 d0 l t
+  × CLoad base chain0 d0 t m ts chain d × (lost old chain ≡ false) × Says 2 renewed_msg m now
+
+-- Nothing new, or anything wrong: then one line says what, and that is all.
+abbrev pub Kept : List Ht → List ℕ → List Exchange → List Exchange → Type 0
+Kept ts base a now = Looked ts base a now
+  ⊎ ((l m : List Exchange) × Looked ts base a l × Pairing l m × Says 2 pair_kept m now)
+  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (l t m : List Exchange) × (msg : List ℕ) × Looked ts base a l × Pair chain0 d0 l t × CFailed base chain0 d0 ts t m msg
     × Says 2 (msg ++ kept_msg) m now)
+  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (l t m : List Exchange) × (chain : Chains) × (d : Keys) × Looked ts base a l × Pair chain0 d0 l t
+    × CLoad base chain0 d0 t m ts chain d × Says 2 lost_msg m now)
 
 -- At any call on the way.
-abbrev pub Renewing : List Ht → List Exchange → List Exchange → Type 0
-Renewing ts a now = Pairing a now
-  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (t : List Exchange) × Pair chain0 d0 a t × CLoading chain0 d0 ts t now)
-  ⊎ Kept ts a now
-  ⊎ ((chain : Chains) × (d : Keys) × Renewed ts a now chain d)
+abbrev pub Renewing : List Ht → List ℕ → Chains → List Exchange → List Exchange → Type 0
+Renewing ts base old a now = ((l : List Exchange) × Looked ts base a l × Pairing l now)
+  ⊎ ((chain0 : List (List ℕ)) × (d0 : List ℕ) × (l t : List Exchange) × Looked ts base a l × Pair chain0 d0 l t × CLoading base chain0 d0 ts t now)
+  ⊎ Kept ts base a now
+  ⊎ ((chain : Chains) × (d : Keys) × Renewed ts base old a now chain d)

@@ -72,6 +72,133 @@ pub fn with_tickets(dk: Vec<Secret8>) -> Option<Vec<Secret8>>
     }
 }
 
+// The default site's pair and the ticket secrets; an empty chain if there is no key file (ACME-PLAN.md C13). Err: the program's exit code.
+#[never_panics]
+pub fn pair() -> Result<(Vec<Vec<u8>>, Vec<Secret8>), u8>
+    always io { specs.Own (specs.Pairing io.old) io.log }
+    ensures io {
+        elim result [ Ok p ↦ specs.Pair p.0 (specs.vals (λ x. x.field-0) p.1) io.old io.new × (32 ≤ length p.1) | Err _ ↦ specs.Pairing io.old io.new ]
+    }
+{
+    let mut gone = false;
+    let key_pem = match slurp(b"/certs/privkey.pem\0", &mut gone) {
+        None => {
+            if !gone { return Err(20); }
+            let mut r = [0u8; 32];
+            if linux::getrandom(&mut r, 0) != 32 { return Err(26); }
+            return match with_tickets(tls::secret_bytes(r.as_slice())) {
+                None => Err(26),
+                Some(d) => Ok((Vec::new(), d)),
+            };
+        }
+        Some(b) => b,
+    };
+    let chain_pem = match slurp(b"/certs/fullchain.pem\0", &mut gone) {
+        None => return Err(21),
+        Some(b) => b,
+    };
+    let keys = match tls::pem_der(key_pem.as_slice()) {
+        None => return Err(22),
+        Some(k) => k,
+    };
+    let chain = match tls::pem_der(chain_pem.as_slice()) {
+        None => return Err(23),
+        Some(c) => c,
+    };
+    if keys.len() != 1 || chain.len() == 0 {
+        return Err(24);
+    }
+    let dk = match tls::pair_key(keys[0].as_slice(), chain.as_slice()) {
+        None => return Err(25),
+        Some(d) => d,
+    };
+    match with_tickets(dk) {
+        None => Err(26),
+        Some(d) => Ok((chain, d)),
+    }
+}
+
+// Whether a path is one that a system call takes: it ends at its first zero byte, and is not too long.
+#[total]
+pub fn c_string(p: &[u8]) -> bool
+    ensures { result ≡ specs.is_string p.now }
+{
+    if p.len() > 4096 { return false; }
+    let mut rest = p;
+    while let Some((&c, t)) = rest.split_first() {
+        if c == 0 { return t.len() == 0; }
+        rest = t;
+    }
+    false
+}
+
+// A site's first name.
+#[total]
+pub fn first(ns: &[Vec<u8>]) -> &[u8]
+    ensures { result.now ≡ specs.get_or ns.now 0 [] }
+{
+    match ns.split_first() {
+        None => &[],
+        Some((n, _)) => n.as_slice(),
+    }
+}
+
+#[total]
+pub fn any_auto(ts: &[http::site::Ht]) -> bool {
+    let mut rest = ts;
+    while let Some((x, t)) = rest.split_first() {
+        if http::acmeconf::is_auto(x.4.as_slice()) { return true; }
+        rest = t;
+    }
+    false
+}
+
+// The pair of a site with cert auto, or none (ACME-PLAN.md C7, C12): its files are not there yet, or do not belong together at this moment.
+#[never_panics]
+fn auto_files(base: &[u8], n: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Secret8>)>
+    always io { specs.Own (specs.Two base.now n.now io.old) io.log }
+    ensures io { elim result [ Some p ↦ specs.AutoFiles base.now n.now io.old io.new p.0 (specs.vals (λ y. y.field-0) p.1) | None ↦ specs.Two base.now n.now io.old io.new ] }
+{
+    let kf = http::acmeconf::a_file(base, n, true);
+    let cf = http::acmeconf::a_file(base, n, false);
+    if !c_string(kf.as_slice()) || !c_string(cf.as_slice()) { return None; }
+    let mut gone = false;
+    let kb = match slurp(kf.as_slice(), &mut gone) {
+        None => return None,
+        Some(b) => b,
+    };
+    let cb = match slurp(cf.as_slice(), &mut gone) {
+        None => return None,
+        Some(b) => b,
+    };
+    let keys = match tls::pem_der(kb.as_slice()) {
+        None => return None,
+        Some(k) => k,
+    };
+    let c = match tls::pem_der(cb.as_slice()) {
+        None => return None,
+        Some(c) => c,
+    };
+    if keys.len() != 1 || c.len() == 0 { return None; }
+    let dk = match tls::pair_key(keys[0].as_slice(), c.as_slice()) {
+        None => return None,
+        Some(d) => d,
+    };
+    Some((c, dk))
+}
+
+// The same, with an empty chain for none, and dh where the key would be.
+#[never_panics]
+fn auto_pair(base: &[u8], ns: &[Vec<u8>], dh: &[Secret8]) -> (Vec<Vec<u8>>, Vec<Secret8>)
+    always io { specs.Own (specs.Two base.now (specs.get_or ns.now 0 []) io.old) io.log }
+    ensures io { specs.Auto base.now ns.now (specs.vals (λ y. y.field-0) dh.now) io.old io.new result.0 (specs.vals (λ y. y.field-0) result.1) }
+{
+    match auto_files(base, first(ns)) {
+        None => (Vec::new(), tls::join_secrets(dh, &[])),
+        Some(p) => p,
+    }
+}
+
 // The locations' folders, opened in file order with the root's call (MAPPINGS-PLAN.md M4). None: the
 // folder of the location on line bad does not open.
 #[never_panics]
@@ -155,12 +282,12 @@ fn open_hosts(hs: &[http::site::Hs], msg: &mut Vec<u8>) -> Option<Vec<http::site
 // The host sites' pairs (HOSTS-PLAN.md H10), after the default one: chain0 and d0. None: a pair cannot be
 // read or does not decode (msg says which line).
 #[never_panics]
-pub fn load_certs(ts: &[http::site::Ht], chain0: &[Vec<u8>], d0: &[Secret8], msg: &mut Vec<u8>) -> Option<(Vec<Vec<Vec<u8>>>, Vec<Vec<Secret8>>)>
+pub fn load_certs(ts: &[http::site::Ht], base: &[u8], chain0: &[Vec<u8>], d0: &[Secret8], msg: &mut Vec<u8>) -> Option<(Vec<Vec<Vec<u8>>>, Vec<Vec<Secret8>>)>
     requires { (32 ≤ length (specs.vals (λ y. y.field-0) d0.now)) × (specs.all_certs ts.now ≡ true) }
-    always io { specs.Own (specs.CLoading chain0.now (specs.vals (λ y. y.field-0) d0.now) ts.now io.old) io.log }
+    always io { specs.Own (specs.CLoading base.now chain0.now (specs.vals (λ y. y.field-0) d0.now) ts.now io.old) io.log }
     ensures io {
-        elim result [ Some p ↦ specs.CLoad chain0.now (specs.vals (λ y. y.field-0) d0.now) io.old io.new ts.now p.0 (specs.map (specs.vals (λ y. y.field-0)) p.1)
-          | None ↦ specs.CFailed chain0.now (specs.vals (λ y. y.field-0) d0.now) ts.now io.old io.new msg.new ]
+        elim result [ Some p ↦ specs.CLoad base.now chain0.now (specs.vals (λ y. y.field-0) d0.now) io.old io.new ts.now p.0 (specs.map (specs.vals (λ y. y.field-0)) p.1)
+          | None ↦ specs.CFailed base.now chain0.now (specs.vals (λ y. y.field-0) d0.now) ts.now io.old io.new msg.new ]
     }
 {
     let (dh, tk) = d0.split_at(32);
@@ -177,6 +304,10 @@ pub fn load_certs(ts: &[http::site::Ht], chain0: &[Vec<u8>], d0: &[Secret8], msg
             http::site::push_all(&mut cd, chain0);
             chs.push(cd);
             ks.push(tls::join_secrets(dh, tk));
+        } else if http::acmeconf::is_auto(x.4.as_slice()) {
+            let p = auto_pair(base, x.0.as_slice(), dh);
+            chs.push(p.0);
+            ks.push(tls::join_secrets(p.1.as_slice(), tk));
         } else {
             let mut gone = false;
             let kb = match slurp(http::site::cert_file(x.4.as_slice(), true).as_slice(), &mut gone) {
@@ -241,6 +372,29 @@ fn roots_of(c: &http::site::Cf) -> Vec<Vec<u8>>
     out
 }
 
+// The first fault of those lines, and its line.
+#[total]
+fn fault(s: &http::acmeconf::Ap, c: &http::site::Cf, web: usize) -> (u8, usize)
+    ensures { result ≡ specs.cond (specs.eqb s.now.1 0) (specs.a_check c.now (specs.ltb 0 web) s.now) (s.now.1, s.now.2) }
+{
+    if s.1 != 0 { (s.1, s.2) } else { http::acmeconf::a_check(c, 0 < web, s) }
+}
+
+// The folder of the certificates that come by themselves, or what is wrong with their lines (ACME-PLAN.md C11); web: the length of acme_webroot.
+#[total]
+fn acme_base(b: &[u8], c: &http::site::Cf, web: usize) -> Result<Vec<u8>, Vec<u8>>
+    requires { (c.now ≡ specs.conf b.now) × (web ≡ (specs.pconf b.now).7.3) }
+    ensures {
+        elim result [ Ok v ↦ (v ≡ specs.a_base (specs.aconf b.now)) × (specs.eqb (specs.acme_err b.now).0 0 ≡ true)
+          | Err m ↦ (m ≡ specs.a_msg (specs.acme_err b.now).0 (specs.acme_err b.now).1) × (specs.eqb (specs.acme_err b.now).0 0 ≡ false) ]
+    }
+{
+    let s = http::acmeconf::aconf(b);
+    let e = fault(&s, c, web);
+    if e.0 != 0 { return Err(http::acmeconf::a_msg(e.0, e.1)); }
+    Ok(http::acmeconf::a_base(&s))
+}
+
 // The site from /config/rattle.conf (STATIC-PLAN.md D2): none without the file, else its default root
 // folder, opened, index, and locations, then its host sites. None: the file cannot be read, or is refused
 // (the reason goes to stderr).
@@ -253,7 +407,7 @@ pub fn configure() -> Option<Site>
     let b = match slurp(b"/config/rattle.conf\0", &mut gone) {
         None => {
             if gone {
-                return Some((0, Vec::new(), Vec::new(), Vec::new(), (Vec::new(), 443, Vec::new(), 64, true, 300, Vec::new(), Vec::new())));
+                return Some((0, Vec::new(), Vec::new(), Vec::new(), (Vec::new(), 443, Vec::new(), 64, true, 300, Vec::new(), Vec::new(), Vec::new())));
             }
             return None;
         }
@@ -307,7 +461,14 @@ pub fn configure() -> Option<Site>
         }
         Some(g) => g,
     };
-    Some((raw as u32, copy(c.3.2.as_slice()), locs, hosts, (q.3, q.5, roots_of(&c), q.7.6, q.7.8, q.7.10, logs.0, logs.1)))
+    let base = match acme_base(b.as_slice(), &c, q.7.3) {
+        Err(m) => {
+            let _ = io::write(2, m.as_slice());
+            return None;
+        }
+        Ok(v) => v,
+    };
+    Some((raw as u32, copy(c.3.2.as_slice()), locs, hosts, (q.3, q.5, roots_of(&c), q.7.6, q.7.8, q.7.10, logs.0, logs.1, base)))
 }
 
 // Why the server does not start: a constant, so nothing of the key can be in it.

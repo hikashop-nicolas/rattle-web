@@ -6,7 +6,7 @@ use std::io;
 use std::os::linux;
 use tls::secret::Secret8;
 use files::{probe, piece};
-use startup::{slurp, with_tickets, load_certs, configure, bad_pair};
+use startup::{any_auto, bad_pair, configure, load_certs, pair};
 use handshake::{conn_names, hello_step, fin_step};
 use http1::{parked, req_step, sink_step, share, respond, for_php, answer};
 use http2::{after, has_record, h2_step, h2_turn, h2_start, h2_wake, h2_end};
@@ -62,11 +62,16 @@ mod records;
 // root folder as a path (PHP-PLAN.md D1, D11, D30), connections_per_address (ACCESS-PLAN.md C1), and whether to
 // listen on IPv6 (IPV6-PLAN.md D3), the seconds between two lines of counters (RUNNING-PLAN.md D4),
 // the logs as opened at the start, and which one each site uses (LOG-PLAN.md D2).
-type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool, usize, Vec<logs::Lo>, Vec<(usize, bool)>));
+type Site = (u32, Vec<u8>, Vec<(Vec<Vec<u8>>, u32)>, Vec<http::site::Ht>, (Vec<http::php::Pb>, usize, Vec<Vec<u8>>, usize, bool, usize, Vec<logs::Lo>, Vec<(usize, bool)>, Vec<u8>));
 
 // The test sink (BODIES-PLAN.md D16): what its handlers take a second per connection, what it holds at once.
 const SINK_RATE: u64 = 1048576;
 const SINK_HELD: usize = 49152;
+
+#[total]
+fn later_look(now: u64) -> u64 {
+    now.saturating_add(60)
+}
 
 #[total]
 fn at(v: &[u8], i: usize) -> u8
@@ -766,55 +771,24 @@ fn millis(t: &[u8; 16]) -> u64
 fn main() -> u8
     always io { specs.Own specs.Legal io.log }
 {
-    let mut gone = false;
-    let key_pem = match slurp(b"/certs/privkey.pem\0", &mut gone) {
-        None => return 20,
-        Some(b) => b,
-    };
-    let chain_pem = match slurp(b"/certs/fullchain.pem\0", &mut gone) {
-        None => return 21,
-        Some(b) => b,
-    };
-    let keys = match tls::pem_der(key_pem.as_slice()) {
-        None => {
-            bad_pair();
-            return 22;
-        }
-        Some(k) => k,
-    };
-    let chain = match tls::pem_der(chain_pem.as_slice()) {
-        None => {
-            bad_pair();
-            return 23;
-        }
-        Some(c) => c,
-    };
-    if keys.len() != 1 || chain.len() == 0 {
-        bad_pair();
-        return 24;
-    }
-    let dk = match tls::pair_key(keys[0].as_slice(), chain.as_slice()) {
-        None => {
-            bad_pair();
-            return 25;
-        }
-        Some(d) => d,
-    };
     // The P-256 key, then the ticket secrets (session tickets stay valid when the certificate key changes).
-    let d = match with_tickets(dk) {
-        None => return 26,
-        Some(s) => s,
+    let (chain, d) = match pair() {
+        Err(e) => {
+            if e >= 22 && e <= 25 { bad_pair(); }
+            return e;
+        }
+        Ok(p) => p,
     };
     let site = match configure() {
         None => return 27,
         Some(w) => w,
     };
+    // No default certificate, and no site whose certificate comes by itself (ACME-PLAN.md C13).
+    let auto = any_auto(site.3.as_slice());
+    if chain.len() == 0 && !auto { return 20; }
     // A pair for each host site with a cert line (HOSTS-PLAN.md H10).
-    if d.len() < 32 {
-        return 26;
-    }
     let mut msg: Vec<u8> = Vec::new();
-    let (mut chains, mut keys) = match load_certs(site.3.as_slice(), chain.as_slice(), d.as_slice(), &mut msg) {
+    let (mut chains, mut keys) = match load_certs(site.3.as_slice(), site.4.8.as_slice(), chain.as_slice(), d.as_slice(), &mut msg) {
         None => {
             let _ = io::write(2, msg.as_slice());
             return 28;
@@ -857,6 +831,8 @@ fn main() -> u8
     let mut due: u64 = 0;
     let mut outs = logs::outs(&site.4.6);
     let mut lost: u64 = 0;
+    // When the certificates that come by themselves are looked at again.
+    let mut look: u64 = 0;
     loop {
         // A request read behind one just answered does not wait for the next event (REDIRECTS-PLAN.md O12).
         let rest = nap(&conns);
@@ -919,9 +895,12 @@ fn main() -> u8
             stop::done(conns.as_slice());
             return 0;
         }
-        // HUP: the connections that come next get the new pairs, or the old ones still.
-        if signal == 1 {
-            if let Some(p) = renew::renew(site.3.as_slice()) {
+        // HUP, or once a minute with cert auto: the connections that come next get the new pairs, or the old ones still.
+        let turn = auto && look <= now;
+        if turn { look = later_look(now); }
+        let again = signal == 1 || turn;
+        if again {
+            if let Some(p) = renew::renew(site.3.as_slice(), site.4.8.as_slice(), chains.as_slice(), signal == 1) {
                 chains = p.0;
                 keys = p.1;
             }

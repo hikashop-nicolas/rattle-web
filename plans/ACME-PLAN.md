@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, decided on 26 December 2026: as Caddy does. Phases 1 to 4 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, and ACME itself, tried against Pebble.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, decided on 26 December 2026: as Caddy does. Phases 1 to 5 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, ACME itself, and the program `certs` with tlsweb's side, tried together against Pebble.
 
 ## How it would work
 
@@ -101,6 +101,11 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    Proof 1 is so far a matter of types: the library that writes the requests is never given a key, and a key is a secret value whose only ways out are its public key and its signatures. That the program of phase 5 puts a key into its own file and nowhere else is for that phase.
    Requests go out as HTTP/1.0, one to a connection. So a body has no chunks, and ends where the server signs that it ends.
 5. **The program and tlsweb's side**: the lines of `rattle.conf`, writing files, looking once a minute, starting without a certificate; proofs 3, 4 and 6.
+   Built: the library `authority/` (the conversation, the files, the program's loop), the program `certs/`, `tls/src/issued.rt` (is this certificate for this key and these names), `http/src/acmeconf.rt` (the lines), and `tlsweb/src/renew.rt`.
+   Proved: a certificate is accepted only for the key and the names that were asked for (`issued-sound`); a key file reads back as its key (`key-back`); no site serves the folder of the keys (`keys-apart`); tlsweb uses a pair only if its certificate is for its key (`life-fits`), a renewal never takes a certificate away (`renewed-keeps`), and a name without a certificate gets no answer (`replied`, `specs/Requests.antt`).
+   Not proved: that `certs` writes only where proof 3 says, and in the right order. Its parts are proved and the whole is tested (`tests/certs_pebble.py`), since it is a program with a clock, a network and files, and none of it runs inside the server.
+   Tried: 26 checks with Pebble and certificates that live a minute: the first certificates, renewals, a restart, files that do not belong together, and tlsweb beside it from before the first certificate.
+   Left for phase 6: `certs` looks at its files when it starts, so files deleted while it runs are noticed at its next restart. A site that never had a certificate and has two files that do not belong together gets a line "new certificates" every minute, without having one.
 6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
 
 Each phase is merged on its own. Nothing is offered in the guide before phase 6.

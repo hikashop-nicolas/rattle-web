@@ -8,7 +8,11 @@ mod Renew ⦃this_target : ThisTarget⦄ where
 -- Assumes: nothing.
 use Rattle.tlsweb.crate.needs as needs
 from RattleGenerated.Prelude use List, [], ◌∷◌, ◌++◌, ℕ, ◌≡◌, ◌≤◌, ◌+◌, refl, inl, inr, Option, Some, None, length, true, false
-from RattleGenerated.Prelude use ◌&&◌, eqb, leb
+from RattleGenerated.Prelude use ◌&&◌, ◌||◌, eqb, leb, ltb, ℤ, pos
+from std.List use append_assoc
+from native.List use length-replicate, get_or
+from Rattle.std.specs.System.Linux use Appends, Gave, request as syscall
+from Rattle.tlsweb.specs use Drawn, Auto, Renewed, lost, unseen, saw, cauto, is_auto, a_file
 from Prim.Native.Nat use suc, zero
 from native.List use take, drop, get_elem?, length-append, length-take, length-drop
 from Rattle.tls.specs use dsum, PK8, k_ok
@@ -60,68 +64,203 @@ pair-own k (c ∷ r) dk e =
     let L = key-len k dk P.0 in
     (L, rw (take-all 32 dk (grind only (L))) P.1)
 
-pub renew-pair-returns {𝓁} : needs.renew-pair-returns-goal {𝓁}
-renew-pair-returns k =
-    let S1 = (rw k.in-Some.is at k.slurp.ensures).io in
-    let S2 = (rw k.in-Some-slurp.is at k.slurp-2.ensures).io in
-    let P1 : pem_der k.in-Some.field-0 ≡ Some k.in-Some-pem_der.field-0 =
-      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice.ensures.value) in
-    let P2 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
-      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-2.ensures.value) in
+drawn-of : {a b : List Exchange} {old new : List ℕ} {res : ℤ} → (it : Appends (syscall "getrandom" [ length old,0 ] []) a b) → Gave it.call [ (old, new) ] res
+    → length old ≡ 32 → res ≡ pos 32 → Drawn new a b
+drawn-of it gave L R = (record { call = it.call; is_call = (it.is_call.0 ∙ ap (λ m. syscall "getrandom" [ m,0 ] []) L, it.is_call.1); is_next = it.is_next },
+    sym gave.0 ∙ R, gave.1.0.0 ∙ L, gave.1.0.1)
+
+pub startup-pair-with_tickets-always {𝓁} : needs.startup-pair-with_tickets-always-goal {𝓁}
+startup-pair-with_tickets-always k =
+    let AB = (rw k.in-None.is at k.slurp.ensures).io.0 (grind (k.if-not-gone.is)) in
+    let DR = drawn-of k.getrandom.ensures.io.0 k.getrandom.ensures.io.1 (length-replicate 32 0) (grind (k.if-getrandom-ne32.is)) in
+    own_steps λ _ e. inr (inl (_, _, _, AB, DR, inr e))
+
+pub startup-pair-returns-in-None {𝓁} : needs.startup-pair-returns-in-None-goal {𝓁}
+startup-pair-returns-in-None k =
+    let AB = (rw k.in-None.is at k.slurp.ensures).io.0 (grind (k.if-not-gone.is)) in
+    let DR = drawn-of k.getrandom.ensures.io.0 k.getrandom.ensures.io.1 (length-replicate 32 0) (grind (k.if-getrandom-ne32.is)) in
+    let V : vals (λ x. x.field-0) k.secret_bytes.result ≡ k.borrow-getrandom.new = grind (k.secret_bytes.ensures.value, k.as_slice.ensures.value) in
+    elim k.match-with_tickets.branch [
+      inl b ↦ rw (b.value-is) (record { plain = tt; io = inr (inl (_, _, _, AB, DR, inr ((rw b.in-None-with_tickets.is at k.with_tickets.ensures).io))) })
+    | inr b ↦
+        let TK = rw (V) at (rw b.in-Some.is at k.with_tickets.ensures).io in
+        rw (b.value-is) (record { plain = tt; io = (inr (_, _, _, AB, DR, b.new.ensures.value, TK),
+          subst (λ n. 32 ≤ n) (length-vals (λ x. x.field-0) b.in-Some.field-0) (sk-len DR.2 TK)) }) ]
+
+pub startup-pair-returns {𝓁} : needs.startup-pair-returns-goal {𝓁}
+startup-pair-returns k =
+    let S1 = (rw k.in-Some-slurp.is at k.slurp.ensures).io in
+    let S2 = (rw k.in-Some-slurp-2.is at k.slurp-2.ensures).io in
+    let P1 : pem_der k.in-Some-slurp.field-0 ≡ Some k.in-Some-pem_der.field-0 =
+      grind (k.pem_der.ensures.value, k.in-Some-pem_der.is, k.as_slice-2.ensures.value) in
+    let P2 : pem_der k.in-Some-slurp-2.field-0 ≡ Some k.in-Some-pem_der-2.field-0 =
+      grind (k.pem_der-2.ensures.value, k.in-Some-pem_der-2.is, k.as_slice-3.ensures.value) in
     let L1 : length k.in-Some-pem_der.field-0 ≡ 1 = grind (k.len.ensures.value, k.if-len-ne1.is) in
     let E : get_elem? k.in-Some-pem_der.field-0 0 ≡ Some k.element-value.value = grind (k.element-value.is, k.deref.ensures.value) in
     let L2 : ¬ (length k.in-Some-pem_der-2.field-0 ≡ 0) = λ h. k.if-len-eq0.is (grind (h, k.len-else-len-ne1.ensures.value)) in
     let KK : pair_key k.element-value.value k.in-Some-pem_der-2.field-0 ≡ Some (vals (λ x. x.field-0) k.in-Some-pair_key.field-0) =
-      grind (k.pair_key.ensures.value, k.in-Some-pair_key.is, k.as_slice-3.ensures.value, k.as_slice-4.ensures.value) in
-    elim k.match-with_tickets.branch [
-      inl b ↦ rw (b.value-is) (record { plain = tt; io = inr (inr (_, _, _, _, S1, S2, inr ((rw b.in-None-with_tickets.is at k.with_tickets.ensures).io))) })
+      grind (k.pair_key.ensures.value, k.in-Some-pair_key.is, k.as_slice-4.ensures.value, k.as_slice-5.ensures.value) in
+    elim k.match-with_tickets-2.branch [
+      inl b ↦ rw (b.value-is) (record { plain = tt; io = inr (inr (inr (inr (_, _, _, _, S1, S2, inr ((rw b.in-None-with_tickets-2.is at k.with_tickets-2.ensures).io))))) })
     | inr b ↦
-        let TK = (rw b.in-Some-with_tickets.is at k.with_tickets.ensures).io in
-        rw (b.value-is) (record { plain = tt; io = (boot-of S1 S2 P1 L1 E P2 L2 KK TK,
+        let TK = (rw b.in-Some-with_tickets.is at k.with_tickets-2.ensures).io in
+        rw (b.value-is) (record { plain = tt; io = (inl (boot-of S1 S2 P1 L1 E P2 L2 KK TK),
           subst (λ n. 32 ≤ n) (length-vals (λ x. x.field-0) b.in-Some-with_tickets.field-0) (sk-len (pair-own k.element-value.value k.in-Some-pem_der-2.field-0 (vals (λ x. x.field-0) k.in-Some-pair_key.field-0) KK).0 TK)) }) ]
+
+-- The new code of a renewal: what was looked at first, then the pairs, then one line.
+pub renew-renew-pair-always {𝓁} : needs.renew-renew-pair-always-goal {𝓁}
+renew-renew-pair-always k = own_steps λ _ e. inl (_, k.news.ensures.io, e)
+
+pub renew-renew-say-always {𝓁} : needs.renew-renew-say-always-goal {𝓁}
+renew-renew-say-always k = own_steps λ _ e. inr (inr (inl (inr (inl (_, _, k.news.ensures.io, (rw k.in-Err.is at k.pair.ensures).io, inr e)))))
+
+pub renew-renew-returns-in-Err {𝓁} : needs.renew-renew-returns-in-Err-goal {𝓁}
+renew-renew-returns-in-Err k = record { plain = tt; io = inr (inl (_, _, k.news.ensures.io, (rw k.in-Err.is at k.pair.ensures).io, k.say.ensures.io)) }
+
+pub renew-renew-load_certs-always {𝓁} : needs.renew-renew-load_certs-always-goal {𝓁}
+renew-renew-load_certs-always k =
+    let P = (rw k.in-Ok.is at k.pair.ensures).io in
+    own_steps λ _ e. inr (inl (_, _, _, _, k.news.ensures.io, P.0, rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at e))
 
 -- The line about the certificates: only after a yes to the question whether there is room for it (LOG-PLAN.md D5).
 pub renew-renew-say-in-None-always {𝓁} : needs.renew-renew-say-in-None-always-goal {𝓁}
 renew-renew-say-in-None-always k =
-    let P = (rw k.in-Some.is at k.pair.ensures).io in
-    let LF = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw k.in-None-load_certs.is at k.load_certs.ensures).io in
+    let P = (rw k.in-Ok.is at k.pair.ensures).io in
+    let LF = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw k.in-None.is at k.load_certs.ensures).io in
     let M : k.as_slice-in-None.result.now ≡ k.borrow-load_certs.new ++ kept_msg = k.as_slice-in-None.ensures.value ∙ k.extend_from_copies.ensures.value in
-    own_steps λ _ e. inr (inr (inl (inr (_, _, _, _, _, P.0, LF, inr (rw (M) at e)))))
+    own_steps λ _ e. inr (inr (inl (inr (inr (inl (_, _, _, _, _, _, k.news.ensures.io, P.0, LF, inr (rw (M) at e)))))))
+
+pub renew-renew-say-then-loses-always {𝓁} : needs.renew-renew-say-then-loses-always-goal {𝓁}
+renew-renew-say-then-loses-always k =
+    let P = (rw k.in-Ok.is at k.pair.ensures).io in
+    let LO = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.load_certs.ensures).io in
+    own_steps λ _ e. inr (inr (inl (inr (inr (inr (_, _, _, _, _, _, _, k.news.ensures.io, P.0, LO, inr e))))))
+
+pub renew-renew-returns-then-loses {𝓁} : needs.renew-renew-returns-then-loses-goal {𝓁}
+renew-renew-returns-then-loses k =
+    let P = (rw k.in-Ok.is at k.pair.ensures).io in
+    let LO = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.load_certs.ensures).io in
+    record { plain = tt; io = inr (inr (inr (_, _, _, _, _, _, _, k.news.ensures.io, P.0, LO, k.say-then-loses.ensures.io))) }
+
+pub renew-renew-say-in-Some-always {𝓁} : needs.renew-renew-say-in-Some-always-goal {𝓁}
+renew-renew-say-in-Some-always k =
+    let P = (rw k.in-Ok.is at k.pair.ensures).io in
+    let LO = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw k.in-Some.is at k.load_certs.ensures).io in
+    let NL : lost k.args.old.now k.in-Some.field-0.0 ≡ false = grind (k.loses.ensures.value, k.if-loses.is, k.as_slice-in-Some.ensures.value) in
+    own_steps λ _ e. inr (inr (inr (_, _, (_, _, _, _, _, k.news.ensures.io, P.0, LO, NL, inr e))))
 
 pub renew-renew-returns {𝓁} : needs.renew-renew-returns-goal {𝓁}
 renew-renew-returns k =
-    let P = (rw k.in-Some.is at k.pair.ensures).io in
+    let P = (rw k.in-Ok.is at k.pair.ensures).io in
     elim k.match-load_certs.branch [
       inl a ↦
-        let LF = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw a.in-None-load_certs.is at k.load_certs.ensures).io in
+        let LF = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw a.in-None.is at k.load_certs.ensures).io in
         let M : a.as_slice-in-None.result.now ≡ k.borrow-load_certs.new ++ kept_msg = a.as_slice-in-None.ensures.value ∙ a.extend_from_copies.ensures.value in
-        rw (a.value-is, a.io-is) (record { plain = tt; io = inr (_, _, _, _, _, P.0, LF, rw (M) at a.say-in-None.ensures.io) })
+        rw (a.value-is, a.io-is) (record { plain = tt; io = inr (inr (inl (_, _, _, _, _, _, k.news.ensures.io, P.0, LF, rw (M) at a.say-in-None.ensures.io))) })
     | inr a ↦
-        let LO = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw a.in-Some-load_certs.is at k.load_certs.ensures).io in
-        rw (a.value-is, a.io-is) (record { plain = tt; io = (_, _, _, _, P.0, LO, a.say-in-Some.ensures.io) })
+        let LO = rw (k.as_slice.ensures.value, k.as_slice-2.ensures.value) at (rw a.in-Some.is at k.load_certs.ensures).io in
+        let NL : lost k.args.old.now a.in-Some.field-0.0 ≡ false = grind (a.loses.ensures.value, a.if-loses.is, a.as_slice-in-Some.ensures.value) in
+        rw (a.value-is, a.io-is) (record { plain = tt; io = (_, _, _, _, _, k.news.ensures.io, P.0, LO, NL, a.say-in-Some.ensures.io) })
     ]
+
+-- ---- What is looked at once a minute ----
+
+pub renew-peek-differs-always {𝓁} : needs.renew-peek-differs-always-goal {𝓁}
+renew-peek-differs-always k =
+    let A : is_auto k.args.x.now.4 ≡ true = grind (k.is_auto.ensures.value, k.as_slice.ensures.value, k.if-not-is_auto.is) in
+    let Q : k.as_slice-4.result.now ≡ a_file k.args.base.now (get_or k.args.x.now.0 0 []) false =
+      grind (k.as_slice-4.ensures.value, k.a_file-f.ensures.value, k.first.ensures.value, k.as_slice-2.ensures.value) in
+    own_steps λ _ e. inr (A, rw (Q) at e)
+
+pub renew-peek-returns {𝓁} : needs.renew-peek-returns-goal {𝓁}
+renew-peek-returns k =
+    let A : is_auto k.args.x.now.4 ≡ true = grind (k.is_auto.ensures.value, k.as_slice.ensures.value, k.if-not-is_auto.is) in
+    let Q : k.as_slice-4.result.now ≡ a_file k.args.base.now (get_or k.args.x.now.0 0 []) false =
+      grind (k.as_slice-4.ensures.value, k.a_file-f.ensures.value, k.first.ensures.value, k.as_slice-2.ensures.value) in
+    record { plain = tt; io = inr (A, rw (Q) at k.differs.ensures.io) }
+
+pub renew-news-loop-rest-init {𝓁} : needs.renew-news-loop-rest-init-goal {𝓁}
+renew-news-loop-rest-init k = ([], refl, unseen)
+
+pub renew-news-peek-always {𝓁} : needs.renew-news-peek-always-goal {𝓁}
+renew-news-peek-always k =
+    let inv = k.loop-rest.invariant in
+    let R : k.loop-rest.rest.now ≡ k.in-Some-split_first.field-0.0.now ∷ k.in-Some-split_first.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some-split_first.is) in
+    own_steps λ _ e. saw _ _ inv.0 _ _ inv.2 (inv.1 ∙ ap (λ r. inv.0 ++ r) R) e
+
+pub renew-news-returns-then-peek {𝓁} : needs.renew-news-returns-then-peek-goal {𝓁}
+renew-news-returns-then-peek k =
+    let inv = k.loop-rest.invariant in
+    let R : k.loop-rest.rest.now ≡ k.in-Some-split_first.field-0.0.now ∷ k.in-Some-split_first.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some-split_first.is) in
+    record { plain = tt; io = saw _ _ inv.0 _ _ inv.2 (inv.1 ∙ ap (λ r. inv.0 ++ r) R) k.peek.ensures.io }
+
+pub renew-news-returns-then-asked {𝓁} : needs.renew-news-returns-then-asked-goal {𝓁}
+renew-news-returns-then-asked k = record { plain = tt; io = unseen }
+
+pub renew-news-returns-else-split_first {𝓁} : needs.renew-news-returns-else-split_first-goal {𝓁}
+renew-news-returns-else-split_first k = record { plain = tt; io = unseen }
+
+pub renew-news-loop-rest-preserved {𝓁} : needs.renew-news-loop-rest-preserved-goal {𝓁}
+renew-news-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let X = k.in-Some-split_first.field-0.0.now in
+    let T = k.in-Some-split_first.field-0.1.now in
+    let R : k.loop-rest.rest.now ≡ X ∷ T = grind (k.split_first.ensures.value, k.in-Some-split_first.is) in
+    let E = inv.1 ∙ ap (λ r. inv.0 ++ r) R in
+    (inv.0 ++ [ X ], E ∙ sym (append_assoc inv.0 [ X ] T), saw _ _ inv.0 _ _ inv.2 E k.peek.ensures.io)
+
+lost-nil : (ns : Chains) → lost [] ns ≡ false
+unfolding Rattle.tlsweb.specs.lost
+lost-nil ns = refl
+
+lost-end : (cs : Chains) → lost cs [] ≡ false
+unfolding Rattle.tlsweb.specs.lost
+lost-end [] = refl
+lost-end (c ∷ cs) = refl
+
+lost-step : (c n : List (List ℕ)) (cs ns : Chains) → lost (c ∷ cs) (n ∷ ns) ≡ ((ltb 0 (length c) && eqb (length n) 0) || lost cs ns)
+unfolding Rattle.tlsweb.specs.lost
+lost-step c n cs ns = refl
+
+nil-chains : (xs : Chains) → length xs ≡ 0 → xs ≡ []
+nil-chains [] h = refl
+nil-chains (x ∷ r) h = absurd (grind (h))
+
+pub renew-loses-returns-else-split_first {𝓁} : needs.renew-loses-returns-else-split_first-goal {𝓁}
+renew-loses-returns-else-split_first k = grind (k.loop-o.invariant, k.split_first-d.ensures.value, k.in-None-split_first.is, nil-chains k.loop-o.n.now, lost-end k.loop-o.o.now)
+
+pub renew-loses-returns-then-gone {𝓁} : needs.renew-loses-returns-then-gone-goal {𝓁}
+renew-loses-returns-then-gone k = grind (k.loop-o.invariant, k.split_first.ensures.value, k.in-Some.is, k.split_first-d.ensures.value, k.in-Some-split_first.is, lost-step,
+    k.gone.ensures.value, k.if-gone.is, k.as_slice.ensures.value, k.as_slice-in-Some.ensures.value)
+
+pub renew-loses-loop-o-preserved {𝓁} : needs.renew-loses-loop-o-preserved-goal {𝓁}
+renew-loses-loop-o-preserved k = grind (k.loop-o.invariant, k.split_first.ensures.value, k.in-Some.is, k.split_first-d.ensures.value, k.in-Some-split_first.is, lost-step,
+    k.gone.ensures.value, k.if-gone.is, k.as_slice.ensures.value, k.as_slice-in-Some.ensures.value)
+
+pub renew-loses-returns {𝓁} : needs.renew-loses-returns-goal {𝓁}
+renew-loses-returns k = grind (k.loop-o.invariant, k.split_first.ensures.value, k.in-None.is, nil-chains k.loop-o.o.now, lost-nil k.loop-o.n.now)
 
 pub main-renew-requires {𝓁} : needs.main-renew-requires-goal {𝓁}
 main-renew-requires k =
     let (t, B, SN, EV) = k.loop-i.invariant.0 in
-    record { plain = rw (k.as_slice-then-signal-eq1.ensures.value) (life-certs k.greet-met.result.0 B); io = tt }
+    record { plain = rw (k.as_slice-then-again.ensures.value) (life-certs k.greet-met.result.0 B); io = tt }
 
 pub main-renew-always {𝓁} : needs.main-renew-always-goal {𝓁}
 main-renew-always k =
     let (t, B, SN, EV) = k.loop-i.invariant.0 in
     let D = k.greet-met.result.0 in
     let B1 = alike-booked _ _ k.gather.ensures.plain.value (booked-tended D (booked-tended D B k.gather.ensures.io) k.tend.ensures.io) in
-    let B2 = booked-noted D SN B1 (rw (k.as_slice-17.ensures.value) at k.report.ensures.io) in
-    own_steps λ _ e. lg-renew k.greet-met.result.0 B2 (rw (k.as_slice-then-signal-eq1.ensures.value) at e)
+    let B2 = booked-noted D SN B1 (rw (k.as_slice-15.ensures.value) at k.report.ensures.io) in
+    own_steps λ _ e. lg-renew k.greet-met.result.0 B2 (rw (k.as_slice-then-again.ensures.value, k.as_slice-then-again-2.ensures.value, k.as_slice-then-again-3.ensures.value) at e)
 
 -- The pairs in use at any point of the loop's life were read whole and checked, all in one go: at the start, or on a HUP since.
 pub life-pairs : {site : Site} {ep : ℕ} {ch : Chains} {d : Keys} {g : Door} {fs : Lo} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
     → Life site ep ch d g fs t w p now
-    → (chain0 : List (List ℕ)) × (d0 : List ℕ) × (a b c e : List Exchange) × Pair chain0 d0 a b × CLoad chain0 d0 c e site.3 ch d
+    → (chain0 : List (List ℕ)) × (d0 : List ℕ) × (a b c e : List Exchange) × Pair chain0 d0 a b × CLoad site.4.8 chain0 d0 c e site.3 ch d
 life-pairs (begins (_, (_, _, (_, (_, (ch0, d0, _, (_, C, _), L), _), _, _, _, _), _, _), _)) = (ch0, d0, _, _, _, _, C, L)
 life-pairs (runs L _) = life-pairs L
 life-pairs (shuts L _) = life-pairs L
-life-pairs (renews _ (ch0, d0, _, _, P, C, _)) = (ch0, d0, _, _, _, _, P, C)
+life-pairs (renews _ (ch0, d0, _, _, _, _, P, C, _, _)) = (ch0, d0, _, _, _, _, P, C)
 life-pairs (remains L _) = life-pairs L
 life-pairs (tended L _) = life-pairs L
 
@@ -142,7 +281,7 @@ take-front (x ∷ xs) ys zero h = absurd (grind only (h))
 take-front (x ∷ xs) ys (suc n) h = ap (λ r. x ∷ r) (take-front xs ys n (grind only (h)))
 
 fit-app : (ch : List (List ℕ)) (dk r : List ℕ) → length dk ≡ 32 → owned ch dk ≡ true → owned ch (dk ++ r) ≡ true
-fit-app [] dk r l h = absurd (grind only (h))
+fit-app [] dk r l h = refl
 fit-app (c ∷ x) dk r l h =
     let A : take 32 (dk ++ r) ≡ dk = take-front dk r 32 l in
     let B : take 32 dk ≡ dk = take-all 32 dk (grind only (l)) in
@@ -162,18 +301,29 @@ fit-snoc (x ∷ xs) (y ∷ ys) c k h f =
     let B : all_owned xs ys ≡ true = grind only (h) in
     rw (A, fit-snoc xs ys c k B f) refl
 
-fit-load : {ch0 : List (List ℕ)} {d0 : List ℕ} {a now : List Exchange} {ts : List Ht} {chs : Chains} {ks : Keys}
-    → owned ch0 d0 ≡ true → CLoad ch0 d0 a now ts chs ks → all_owned chs ks ≡ true
+auto-own : {base dh dk : List ℕ} {ns : List (List ℕ)} {a now : List Exchange} (ch : List (List ℕ)) (r : List ℕ) → Auto base ns dh a now ch dk → owned ch (dk ++ r) ≡ true
+auto-own ch r (inl (_, _, _, k, _, _, _, _, _, kk)) = let O = pair-own k ch _ kk in fit-app ch _ r O.0 O.1
+auto-own ch r (inr (e, _, _)) = rw (e) refl
+
+fit-load : {base : List ℕ} {ch0 : List (List ℕ)} {d0 : List ℕ} {a now : List Exchange} {ts : List Ht} {chs : Chains} {ks : Keys}
+    → owned ch0 d0 ≡ true → CLoad base ch0 d0 a now ts chs ks → all_owned chs ks ≡ true
 fit-load F cnone = rw (F) refl
 fit-load F (cdflt now ts chs ks x c l) = fit-snoc chs ks _ _ (fit-load F c) F
-fit-load {d0 = d0} F (cfile prev mid now ts chs ks x kb cb k dk ch c l s1 s2 p1 p2 l2 kk) =
+fit-load {d0 = d0} F (cfile prev mid now ts chs ks x kb cb k dk ch c l au s1 s2 p1 p2 l2 kk) =
     let O = pair-own k ch dk kk in
     fit-snoc chs ks _ _ (fit-load F c) (fit-app ch dk (drop 32 d0) O.0 O.1)
+fit-load {d0 = d0} F (cauto prev now ts chs ks x ch dk c au g) = fit-snoc chs ks _ _ (fit-load F c) (auto-own {ns = x.0} ch (drop 32 d0) g)
 
--- For every site, at any moment, the first certificate holds the public key of the private key that signs with it.
+pair-owns : {ch0 : List (List ℕ)} {d0 : List ℕ} {a b : List Exchange} → Pair ch0 d0 a b → owned ch0 d0 ≡ true
+pair-owns {ch0} (inl (_, _, _, _, k, dk, _, _, _, _, _, kk, tk)) = let O = pair-own k ch0 dk kk in fit-ticketed ch0 O.0 O.1 tk
+pair-owns (inr (_, _, _, _, _, e, _)) = rw (e) refl
+
+-- For every site, at any moment, the first certificate holds the public key of the private key that signs with it. A site without a
+-- certificate has an empty chain, for which no handshake is answered (replied, specs/Requests.antt).
 pub life-fits : {site : Site} {ep : ℕ} {ch : Chains} {d : Keys} {g : Door} {fs : Lo} {t : Arrivals} {w : List Live} {p : List (List ℕ)} {now : List Exchange}
     → Life site ep ch d g fs t w p now → all_owned ch d ≡ true
-life-fits L =
-    let (ch0, _, _, _, _, _, (_, _, _, _, k, dk, _, _, _, _, _, kk, tk), C) = life-pairs L in
-    let O = pair-own k ch0 dk kk in
-    fit-load (fit-ticketed ch0 O.0 O.1 tk) C
+life-fits L = let (_, _, _, _, _, _, P, C) = life-pairs L in fit-load (pair-owns P) C
+
+-- A renewal never takes a site's certificate away: lost is false of every one that the server used.
+pub renewed-keeps : {ts : List Ht} {base : List ℕ} {old ch : Chains} {d : Keys} {a now : List Exchange} → Renewed ts base old a now ch d → lost old ch ≡ false
+renewed-keeps (_, _, _, _, _, _, _, _, n, _) = n

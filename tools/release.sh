@@ -243,7 +243,7 @@ host_suite port80_acme port80 "$dir/port80" "$dir/tlsweb" "$image"
 # Our own client gets certificates from the same test authority (ACME-PLAN.md phase 4).
 host_suite acme_pebble tlsprobe "$work/tlsprobe" "$dir/port80" "$image"
 # The program certs: first certificates, a renewal, a restart, and what it refuses (phase 5).
-host_suite certs_pebble certs "$work/tlsprobe" "$dir/certs" "$dir/port80" "$image"
+host_suite certs_pebble certs "$work/tlsprobe" "$dir/certs" "$dir/port80" "$dir/tlsweb" "$image"
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.
