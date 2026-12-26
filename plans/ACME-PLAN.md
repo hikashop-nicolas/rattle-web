@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. Phases 1 to 4 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, and ACME itself, tried against Pebble.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, are open. Phases 1 to 4 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, and ACME itself, tried against Pebble.
 
 ## How it would work
 
@@ -22,7 +22,7 @@ A third small program, `certs`, runs beside `tlsweb` and `port80` and reads the 
 1. makes a new key and asks Let's Encrypt for a certificate for the site's names;
 2. writes the answer to the challenge into the `acme_webroot` folder, where `port80` already serves it;
 3. waits until Let's Encrypt has read it, sends the request and fetches the certificate;
-4. checks it, and puts the key and the certificate in the site's folder, both at once.
+4. checks it, and puts the key and the certificate in place, both at once (C11, C12).
 
 tlsweb sees the new pair within a minute and uses it for new connections. Nothing restarts. certbot and lego keep working as today, for sites with a `cert` folder.
 
@@ -74,6 +74,9 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
 | C8 | When to renew? | a fixed time / ask the authority | **Ask twice a day (ARI)**, and if there is no answer, when a third of the time is left. A new key each time |
 | C9 | After a failure? | - | **Wait an hour, then twice as long each time, one day at most.** Each failure writes a line that says what the authority answered; a certificate with less than a week left writes one every day |
 | C10 | Which roots does the program trust? | the system's list / its own | **Two of its own: `ISRG Root X2` (until 2035) and `Root YE`.** A few lines instead of 150 authorities, none of which should speak for Let's Encrypt. If Let's Encrypt changes roots, renewing stops until an update, with a month's warning on stderr, and certbot can take over |
+| C11 | Where do the certificates that `certs` gets live? | in each site's own folder / in one folder for all | **One folder, `/certs/acme`**, with the account's key and a file for each site. `certs` may write there and nowhere else but the challenge folder; tlsweb only reads it. Another place with a line `acme_folder PATH` |
+| C12 | How does tlsweb never see a new key with an old certificate? | two files, checked against each other / one file with both | **One file with both**, written under another name and then renamed, which is a single step for the system. tlsweb still checks that the key and the certificate belong together |
+| C13 | Must there still be a certificate in `/certs` for the default site, which answers unknown names? | yes, as today / no | **No, if a site has `cert auto`.** Without one, connections for unknown names are refused at the handshake, as nginx does with `ssl_reject_handshake on`. Otherwise somebody who only uses `cert auto` would first have to make a certificate that nobody looks at. With files in `/certs`, nothing changes |
 
 ## Phases
 
