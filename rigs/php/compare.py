@@ -414,6 +414,12 @@ def etag_shape(v):
     return re.sub(r"[0-9a-fA-F]+", lambda m: f"<{len(m.group(0))} hex>", v)
 
 
+def until_quiet(now):
+    """Seconds to wait, so that no nonce of WordPress (it lasts for 12 hours of UTC) changes between two replies: a run takes 2 minutes."""
+    left = 43200 - int(now) % 43200
+    return left + 2 if left < 300 else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("front_a")
@@ -459,6 +465,10 @@ def main():
         lab = f"{fronts[i][0]}@{p}"
         labels.append(lab + "#2" if lab in labels else lab)
     safe = [re.sub(r"[^\w.@#-]", "_", x) for x in labels]
+    wait = until_quiet(time.time())
+    if wait:
+        print(f"waiting {wait} s: WordPress changes its nonces at noon and midnight UTC", file=sys.stderr, flush=True)
+        time.sleep(wait)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     tag = "-vs-".join(re.sub(r"[^\w.@-]", "_", f) for f in (args.front_a, args.front_b))
     tag += ("" if args.proto == "h1" else f"-{args.proto}") + ("" if args.set == "all" else f"-{args.set}") + ("-gzip" if args.gzip else "")
