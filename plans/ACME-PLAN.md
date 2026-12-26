@@ -90,6 +90,11 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    It does not speak with tlsweb, whose own signatures are P-256: Let's Encrypt's service is what it is for.
    Left out: resumption, a change of keys during a connection, HelloRetryRequest and certificates for the client. Each is refused.
 4. **ACME itself**: a small JSON reader, the signed requests, the certificate request, name lookup, and proofs 1, 2 and 5. Tried against Pebble.
+   In four steps, each with its proofs before the next:
+   - **Keys** (tls): signing a message with P-256, and the certificate request for a site's names. The keys stay secret values up to the signature, which is what proof 1 rests on. OpenSSL reads the requests and checks them.
+   - **Words** (a new library, `acme`): base64 for addresses, the signed envelope of a request (RFC 7515), and a JSON reader that finds one named value. It refuses a name that stands twice, and a text with an escape where an address or a token is expected. The token must be made of the letters that RFC 8555 allows, since it becomes the name of a file.
+   - **Steps** (`acme`): what to send next, as a function of what was answered, with no network in it: directory, account, order, challenge, request, certificate. The number of requests in one attempt is limited, a "busy" answer waits, and the time of the next attempt follows C9 (proof 5).
+   - **The conversation** (a test program): name lookup, the connection of phase 3, and Pebble with a P-384 certificate of our own making. Every address that the authority names must be at the host that we asked first, so no answer can send us elsewhere.
 5. **The program and tlsweb's side**: the lines of `rattle.conf`, writing files, looking once a minute, starting without a certificate; proofs 3, 4 and 6.
 6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
 
