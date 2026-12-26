@@ -78,7 +78,8 @@ def host(port80, tlsweb, image):
         check("lego gets a certificate, at the same time", out["lego"].returncode == 0, out["lego"].stdout)
         log = docker("logs", names[0]).stdout
         check("Pebble asked over HTTP and was answered", "/.well-known/acme-challenge/" in log, log)
-        r = certbot("-d", "example.com", "--cert-name", "elsewhere", w="/srv/www")
+        # With an account of its own: Pebble gives 1 certificate in 100 on an earlier check of the same account, even with PEBBLE_AUTHZREUSE=0.
+        r = certbot("-d", "example.com", "--cert-name", "elsewhere", "--config-dir", "/tmp/other", w="/srv/www")
         check("a challenge outside acme_webroot is not served: certbot fails", r.returncode != 0 and "returned 404" in r.stdout, r.stdout)
         r = py("wipe", extra=["--network", "none", *mount("srv", "/srv")])
         r = certbot("-d", "www.example.com", "-d", "example.com", "--force-renewal")
