@@ -1,0 +1,403 @@
+// The client's side of the handshake (RFC 8446 2, 4, 7), for the service of a certificate authority.
+// It offers one suite (AES-128-GCM), one group (X25519) and one signature algorithm (P-384 with SHA-384), and no resumption.
+// Guarantees: client_finish gives keys only once the server proved that it has the key of a certificate for the name asked, up to a root.
+// Leaves to its caller: records, their numbers, and that the random bytes are fresh. Proofs: proofs/Client.antt.
+use crate::certs::{sig96};
+use crate::chain::{server_key};
+use crate::conn::{Keys, open_k, public_key};
+use crate::curve::{x25519};
+use crate::der::{after};
+use crate::gcm::{diff_sum};
+use crate::messages::{be16_at, hs_msg};
+use crate::p384::{ecdsa384};
+use crate::pairs::{from};
+use crate::schedule::{L_C_HS, L_S_HS, L_C_AP, L_S_AP, classify_all, declassify_all, derive_secret, early_secret, handshake_secret,
+    inner_split, master_secret, pub_at, verify_data, zeros32};
+use crate::secret::{Secret8};
+use crate::server::{L_CV, cat, fin_from, hash_pub, pre_hash, seal_hs};
+use crate::sha::{append};
+use crate::sha384::{sha384};
+ghost { from native.List use take };
+
+const CL_EXTS: [u8; 33] = [0, 10, 0, 4, 0, 2, 0, 29, 0, 13, 0, 4, 0, 2, 5, 3, 0, 43, 0, 3, 2, 3, 4, 0, 51, 0, 38, 0, 36, 0, 29, 0, 32];
+const SH_HEAD: [u8; 6] = [2, 0, 0, 86, 3, 3];
+const SH_MID: [u8; 6] = [0, 19, 1, 0, 0, 46];
+const SH_VER: [u8; 6] = [0, 43, 0, 2, 3, 4];
+const SH_KEY: [u8; 8] = [0, 51, 0, 36, 0, 29, 0, 32];
+
+// n on two bytes.
+#[total]
+fn be2(n: usize) -> Vec<u8>
+    requires { n < 65536 }
+    ensures { result ≡ specs.be2 n }
+{
+    let mut o: Vec<u8> = Vec::new();
+    o.push((n / 256) as u8);
+    o.push((n % 256) as u8);
+    o
+}
+
+// server_name (RFC 6066 3).
+#[total]
+fn cl_name(n: &[u8]) -> Vec<u8>
+    requires { length n.now < 256 }
+    ensures { (result ≡ specs.cl_name n.now) × (length result ≡ length n.now + 9) }
+{
+    let mut b = be2(n.len() + 3);
+    b.push(0);
+    b.extend_from_copies(be2(n.len()).as_slice());
+    b.extend_from_copies(n);
+    let mut o: Vec<u8> = Vec::new();
+    o.push(0);
+    o.push(0);
+    o.extend_from_copies(be2(b.len()).as_slice());
+    o.extend_from_copies(b.as_slice());
+    o
+}
+
+// The ClientHello for the server name, from the 32 random bytes rnd and our public key pk.
+#[total]
+fn hello_of(rnd: &[u8], name: &[u8], pk: &[u8]) -> Vec<u8>
+    requires { (length rnd.now ≡ 32) × (length name.now < 256) × (length pk.now ≡ 32) }
+    ensures { result ≡ specs.client_hello rnd.now name.now pk.now }
+{
+    let mut e = cl_name(name);
+    e.extend_from_copies(&CL_EXTS);
+    e.extend_from_copies(pk);
+    let mut b: Vec<u8> = Vec::new();
+    b.push(3);
+    b.push(3);
+    b.extend_from_copies(rnd);
+    b.extend_from_copies(&[0, 0, 2, 19, 1, 1, 0]);
+    b.extend_from_copies(be2(e.len()).as_slice());
+    b.extend_from_copies(e.as_slice());
+    hs_msg(1, b.as_slice())
+}
+
+// The ClientHello for the server name: rnd are 32 public random bytes, sk our X25519 key.
+#[total]
+pub fn client_hello(rnd: &[u8], name: &[u8], sk: &[Secret8]) -> Option<Vec<u8>>
+    ensures {
+        result ≡ cond (eqb (length rnd.now) 32 && leb (length name.now) 255 && eqb (length sk.now) 32)
+            (Some (specs.client_hello rnd.now name.now (specs.x_pub (specs.vals (λ x. x.field-0) sk.now)))) None
+    }
+{
+    if rnd.len() != 32 || name.len() > 255 || sk.len() != 32 {
+        return None;
+    }
+    Some(hello_of(rnd, name, public_key(sk).as_slice()))
+}
+
+// The server's key among the extensions of its hello.
+#[total]
+fn sh_exts(r: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ specs.sh_exts r.now ≡ None
+          | Some p ↦ specs.sh_exts r.now ≡ Some p.now ]
+    }
+{
+    if let Some(k) = after(&SH_VER, r) {
+        return after(&SH_KEY, k);
+    }
+    let Some(k) = after(&SH_KEY, r) else { return None; };
+    if from(k, 32) != &SH_VER || k.len() < 32 {
+        return None;
+    }
+    Some(k.split_at(32).0)
+}
+
+// The server's X25519 key, from a ServerHello that takes our offer. A HelloRetryRequest is refused: it has no key.
+#[total]
+fn sh_share(m: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ specs.sh_share m.now ≡ None
+          | Some p ↦ specs.sh_share m.now ≡ Some p.now ]
+    }
+{
+    if m.len() != 90 {
+        return None;
+    }
+    let Some(r) = after(&SH_HEAD, m) else { return None; };
+    let Some(e) = after(&SH_MID, from(r, 32)) else { return None; };
+    sh_exts(e)
+}
+
+// The handshake traffic secrets (client, server) and the master secret, one after the other, from our key sk and the two hellos.
+#[total]
+pub fn client_keys(sk: &[Secret8], ch: &[u8], sh: &[u8]) -> Option<(Vec<Secret8>, Vec<Secret8>, Vec<Secret8>)>
+    requires { length ch.now < 2 ^ 24 }
+    ensures { specs.opt3_all (λ x. x.field-0) result ≡ specs.client_keys (specs.vals (λ x. x.field-0) sk.now) ch.now sh.now }
+{
+    let Some(u) = sh_share(sh) else { return None; };
+    let z = x25519(sk, classify_all(u).as_slice());
+    if diff_sum(z.as_slice(), zeros32().as_slice()).declassify() == 0 {
+        return None;
+    }
+    let hs = handshake_secret(early_secret(zeros32().as_slice()).as_slice(), z.as_slice());
+    let h = hash_pub(cat(ch, sh).as_slice());
+    Some((derive_secret(hs.as_slice(), &L_C_HS, h.as_slice()), derive_secret(hs.as_slice(), &L_S_HS, h.as_slice()), master_secret(hs.as_slice())))
+}
+
+// Three big-endian bytes of m at i.
+#[total]
+fn be24_at(m: &[u8], i: usize) -> usize
+    requires { i < 16 }
+    ensures { result ≡ specs.b3 m.now i }
+{
+    (pub_at(m, i) as usize) * 65536 + be16_at(m, i + 1)
+}
+
+// The body of the message of type t at the start of l, and what follows it.
+#[total]
+fn msg(t: u8, l: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+            None ↦ specs.msg t l.now ≡ None
+          | Some p ↦ specs.msg t l.now ≡ Some (p.0.now, p.1.now) ]
+    }
+{
+    let n = be24_at(l, 1);
+    let b = from(l, 4);
+    if l.len() < 4 || pub_at(l, 0) != t || b.len() < n {
+        return None;
+    }
+    Some(b.split_at(n))
+}
+
+#[total]
+fn next_msg(l: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ specs.next_msg l.now ≡ None
+          | Some p ↦ specs.next_msg l.now ≡ Some p.now ]
+    }
+{
+    let Some((_, r)) = msg(pub_at(l, 0), l) else { return None; };
+    Some(r)
+}
+
+// Whether the four messages of the server's flight are there: before that, more records have to be read.
+#[total]
+pub fn flight_whole(l: &[u8]) -> bool
+    ensures { result ≡ specs.flight_whole l.now }
+{
+    let Some(a) = next_msg(l) else { return false; };
+    let Some(b) = next_msg(a) else { return false; };
+    let Some(c) = next_msg(b) else { return false; };
+    let Some(_) = next_msg(c) else { return false; };
+    true
+}
+
+// What follows the extension at the start of l, if it is server_name or supported_groups.
+#[total]
+fn ee_one(l: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ specs.ee_one l.now ≡ None
+          | Some p ↦ specs.ee_one l.now ≡ Some p.now ]
+    }
+{
+    let t = be16_at(l, 0);
+    let n = be16_at(l, 2);
+    let b = from(l, 4);
+    if l.len() < 4 || (t != 0 && t != 10) || b.len() < n {
+        return None;
+    }
+    Some(from(b, n))
+}
+
+// EncryptedExtensions: nothing that we did not ask for.
+#[total]
+fn ee_ok(b: &[u8]) -> bool
+    ensures { result ≡ specs.ee_ok b.now }
+{
+    let l = from(b, 2);
+    if b.len() < 2 || be16_at(b, 0) != l.len() {
+        return false;
+    }
+    if l.len() == 0 {
+        return true;
+    }
+    let Some(r) = ee_one(l) else { return false; };
+    if r.len() == 0 {
+        return true;
+    }
+    let Some(s) = ee_one(r) else { return false; };
+    s.len() == 0
+}
+
+// The certificates of a list of entries.
+#[total]
+fn entries(l: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.entries 10 l.now [] }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut rest = l;
+    let mut f: usize = 10;
+    while f > 0 {
+        f -= 1;
+        if rest.len() == 0 {
+            return Some(out);
+        }
+        let n = be24_at(rest, 0);
+        let b = from(rest, 3);
+        if rest.len() < 3 || b.len() < n {
+            return None;
+        }
+        let (c, r) = b.split_at(n);
+        let Some(r) = after(&[0, 0], r) else { return None; };
+        out.push(cat(c, &[]));
+        rest = r;
+    }
+    if rest.len() == 0 { Some(out) } else { None }
+}
+
+// Certificate: the chain that the server sent.
+#[total]
+fn certs_of(b: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.certs_of b.now }
+{
+    let l = from(b, 4);
+    if b.len() < 4 || pub_at(b, 0) != 0 || be24_at(b, 1) != l.len() {
+        return None;
+    }
+    entries(l)
+}
+
+// CertificateVerify: its signature.
+#[total]
+fn cv_sig(b: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.cv_sig b.now }
+{
+    let Some(s) = after(&[5, 3], b) else { return None; };
+    let g = from(s, 2);
+    if s.len() < 2 || be16_at(s, 0) != g.len() {
+        return None;
+    }
+    sig96(g)
+}
+
+// Whether the key q signed the transcript t in the CertificateVerify b.
+#[total]
+fn cv_good(q: &[u8], t: &[u8], b: &[u8]) -> bool
+    requires { length t.now < 2 ^ 32 }
+    ensures { result ≡ specs.cv_good q.now t.now b.now }
+{
+    let Some(g) = cv_sig(b) else { return false; };
+    let mut c: Vec<u8> = Vec::new();
+    c.extend_from_copies(&[32; 64]);
+    c.extend_from_copies(&L_CV);
+    c.push(0);
+    c.extend_from_copies(declassify_all(hash_pub(t).as_slice()).as_slice());
+    ecdsa384(q, sha384(c.as_slice()).as_slice(), g.as_slice())
+}
+
+// Whether b is the Finished of the server's traffic secret s for the transcript t.
+#[total]
+fn fin_good(s: &[Secret8], t: &[u8], b: &[u8]) -> bool
+    requires { (length s.now ≡ 32) × (length t.now < 2 ^ 32) }
+    ensures { result ≡ specs.fin_good (specs.vals (λ x. x.field-0) s.now) t.now b.now }
+{
+    if b.len() != 32 {
+        return false;
+    }
+    let want = verify_data(s, hash_pub(t).as_slice());
+    diff_sum(classify_all(b).as_slice(), want.as_slice()).declassify() == 0
+}
+
+// The hellos h, then the flight f up to its rest r.
+#[total]
+fn upto(h: &[u8], f: &[u8], r: &[u8]) -> Vec<u8>
+    requires { length r.now ≤ length f.now }
+    ensures { result ≡ specs.upto h.now f.now r.now }
+{
+    cat(h, f.split_at(f.len() - r.len()).0)
+}
+
+// CertificateVerify and Finished: the rest r of the flight f, which the owner of the key q sent.
+#[total]
+fn fl_proof(s: &[Secret8], h: &[u8], f: &[u8], q: &[u8], r: &[u8]) -> bool
+    requires { (length s.now ≡ 32) × (length h.now ≤ 65535) × (length f.now ≤ 262144) × (length r.now ≤ length f.now) }
+    ensures { result ≡ specs.fl_proof (specs.vals (λ x. x.field-0) s.now) h.now f.now q.now r.now }
+{
+    let Some((v, a)) = msg(15, r) else { return false; };
+    let Some((w, z)) = msg(20, a) else { return false; };
+    z.len() == 0 && cv_good(q, upto(h, f, r).as_slice(), v) && fin_good(s, upto(h, f, a).as_slice(), w)
+}
+
+// Whether the flight f, after the hellos h, comes from the server name.
+#[total]
+fn flight_good(s: &[Secret8], h: &[u8], f: &[u8], name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> bool
+    requires { (length s.now ≡ 32) × (length h.now ≤ 65535) × (length f.now ≤ 262144) }
+    ensures { result ≡ specs.flight_good (specs.vals (λ x. x.field-0) s.now) h.now f.now name.now now roots.now }
+{
+    let Some((e, a)) = msg(8, f) else { return false; };
+    let Some((c, r)) = msg(11, a) else { return false; };
+    if !ee_ok(e) {
+        return false;
+    }
+    let Some(l) = certs_of(c) else { return false; };
+    let Some(q) = server_key(l.as_slice(), name, now, roots) else { return false; };
+    fl_proof(s, h, f, q.as_slice(), r)
+}
+
+// s with the byte of our suite in front.
+#[total]
+fn suite1(s: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ 1 ∷ specs.vals (λ x. x.field-0) s.now }
+{
+    let mut t: Vec<Secret8> = Vec::new();
+    t.push(Secret8::classify(1));
+    append(t, s)
+}
+
+// Our Finished record, and the application traffic secrets (client, server) as conn.rs takes them; t is the transcript.
+#[total]
+fn cl_done(c: &[Secret8], m: &[Secret8], t: &[u8]) -> (Vec<u8>, Vec<Secret8>, Vec<Secret8>)
+    requires { (length c.now ≡ 32) × (length m.now ≡ 32) × (length t.now < 2 ^ 31) }
+    ensures {
+        (result.0, specs.vals (λ x. x.field-0) result.1, specs.vals (λ x. x.field-0) result.2)
+            ≡ specs.cl_done (specs.vals (λ x. x.field-0) c.now) (specs.vals (λ x. x.field-0) m.now) t.now
+    }
+{
+    let p = pre_hash(t);
+    let f = fin_from(c, &p, t);
+    (seal_hs(1, c, f.as_slice()), suite1(derive_secret(m, &L_C_AP, p.2.as_slice()).as_slice()), suite1(derive_secret(m, &L_S_AP, p.2.as_slice()).as_slice()))
+}
+
+// The end of the handshake, if the flight f comes from the server name at the time now, by one of roots. k: the three secrets of
+// client_keys, one after the other; h: the two hellos. Gives our Finished record and the application traffic secrets (client, server).
+#[total]
+pub fn client_finish(k: &[Secret8], h: &[u8], f: &[u8], name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Option<(Vec<u8>, Vec<Secret8>, Vec<Secret8>)>
+    ensures { specs.opt3_two (λ x. x.field-0) result ≡ specs.client_finish (specs.vals (λ x. x.field-0) k.now) h.now f.now name.now now roots.now }
+{
+    if k.len() != 96 || h.len() > 65535 || f.len() > 262144 {
+        return None;
+    }
+    let (c, r) = k.split_at(32);
+    let (s, m) = r.split_at(32);
+    if !flight_good(s, h, f, name, now, roots) {
+        return None;
+    }
+    Some(cl_done(c, m, cat(h, f).as_slice()))
+}
+
+// One record of the server: its content type, and its content, which is made public.
+#[total]
+pub fn open_any(k: &Keys, seq: u64, hdr: &[u8], body: &[u8]) -> Option<(u8, Vec<u8>)>
+    requires keys { specs.KeysOk (specs.vals (λ x. x.field-0) k.now.0) (specs.map (specs.s4 (λ x. x.field-0)) k.now.2) k.now.3.field-0 }
+    ensures { result ≡ specs.typed (specs.rec_open_l (specs.vals (λ x. x.field-0) k.now.0) k.now.1 seq hdr.now body.now) }
+{
+    let Some(i) = open_k(k, seq, hdr, classify_all(body).as_slice()) else { return None; };
+    if i.len() > 16640 {
+        return None;
+    }
+    let (n, ty) = inner_split(i.as_slice());
+    if n == 0 {
+        return None;
+    }
+    let (c, _) = i.split_at((n - 1) as usize);
+    Some((ty, declassify_all(c)))
+}
