@@ -1,0 +1,134 @@
+-- The acme, acme_terms and acme_folder lines, and cert auto (ACME-PLAN.md C2, C4, C5, C11), read by a pass of their own once the
+-- site parser accepted the file: from which authority the certificates come, and where they are kept.
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
+from native.List use get_or
+from text.TextBytes use bytes
+from Rattle.http.specs use eq_bytes
+from Rattle.http.specs.Site use Cf, Hs, Lc, decs, name_ok, path_ok, words
+from Rattle.http.specs.Logconf use starts
+from Rattle.std.specs.System.Linux use ends_at_first_zero
+
+-- (lines read, error, line of the error, a host line came, the line of the first cert auto,
+--  (authority: 0 none, 1 Let's Encrypt, 2 its test service; its line), the line of acme_terms, (acme_folder or [], its line))
+abbrev pub Ap : Type 0
+Ap = ℕ × ℕ × ℕ × Bool × ℕ × (ℕ × ℕ) × ℕ × (List ℕ × ℕ)
+
+abbrev pub ap0 : Ap
+ap0 = (0, 0, 0, false, 0, (0, 0), 0, ([], 0))
+
+abbrev pub a_fail : Ap → ℕ → Ap
+a_fail s e = (s.0, e, s.0, s.3, s.4, s.5, s.6, s.7)
+
+-- The checks that the three lines share: e a bad value, e + 1 twice (l the line it was on), e + 2 after a host line.
+abbrev pub a_err : Ap → List (List ℕ) → ℕ → ℕ → Bool → ℕ
+a_err s w e l ok = cond (not (eqb (length w) 2)) e (cond (ltb 0 l) (e + 1) (cond s.3 (e + 2) (cond ok 0 e)))
+
+abbrev pub auth_of : List ℕ → ℕ
+auth_of v = cond (eq_bytes v (bytes "letsencrypt")) 1 (cond (eq_bytes v (bytes "letsencrypt-staging")) 2 0)
+
+abbrev pub a_auth : Ap → List (List ℕ) → Ap
+a_auth s w = cond (eqb (a_err s w 116 s.5.1 (ltb 0 (auth_of (get_or w 1 [])))) 0)
+    (s.0, s.1, s.2, s.3, s.4, (auth_of (get_or w 1 []), s.0), s.6, s.7)
+    (a_fail s (a_err s w 116 s.5.1 (ltb 0 (auth_of (get_or w 1 [])))))
+
+abbrev pub a_terms : Ap → List (List ℕ) → Ap
+a_terms s w = cond (eqb (a_err s w 119 s.6 (eq_bytes (get_or w 1 []) (bytes "accepted"))) 0)
+    (s.0, s.1, s.2, s.3, s.4, s.5, s.0, s.7)
+    (a_fail s (a_err s w 119 s.6 (eq_bytes (get_or w 1 []) (bytes "accepted"))))
+
+abbrev pub a_folder : Ap → List (List ℕ) → Ap
+a_folder s w = cond (eqb (a_err s w 122 s.7.1 (path_ok (get_or w 1 []))) 0)
+    (s.0, s.1, s.2, s.3, s.4, s.5, s.6, (get_or w 1 [], s.0))
+    (a_fail s (a_err s w 122 s.7.1 (path_ok (get_or w 1 []))))
+
+abbrev pub is_auto : List ℕ → Bool
+is_auto v = eq_bytes v (bytes "auto")
+
+abbrev pub a_cert : Ap → List (List ℕ) → Ap
+a_cert s w = (s.0, s.1, s.2, s.3, cond (is_auto (get_or w 1 []) && eqb s.4 0) s.0 s.4, s.5, s.6, s.7)
+
+abbrev pub a_dir : Ap → List (List ℕ) → Ap
+a_dir s w = cond (eq_bytes (get_or w 0 []) (bytes "acme")) (a_auth s w)
+    (cond (eq_bytes (get_or w 0 []) (bytes "acme_terms")) (a_terms s w)
+      (cond (eq_bytes (get_or w 0 []) (bytes "acme_folder")) (a_folder s w)
+        (cond (eq_bytes (get_or w 0 []) (bytes "cert")) (a_cert s w)
+          (cond (eq_bytes (get_or w 0 []) (bytes "host")) (s.0, s.1, s.2, true, s.4, s.5, s.6, s.7) s))))
+
+abbrev pub a_line : Ap → List ℕ → Ap
+a_line s l = cond (not (eqb s.1 0)) s (a_dir (cond (ltb s.0 1000000) (s.0 + 1) s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7) (words l))
+
+abbrev pub a_scan : List ℕ → List ℕ → Ap → Ap
+a_scan [] cur s = a_line s cur
+a_scan (c ∷ r) cur s = cond (eqb c 10) (a_scan r [] (a_line s cur)) (a_scan r (cur ++ [ c ]) s)
+
+abbrev pub aconf : List ℕ → Ap
+aconf b = a_scan b [] ap0
+
+-- ---- Where the certificates are kept, as Caddy names it (C11) ----
+
+abbrev pub a_top : Ap → List ℕ
+a_top s = cond (eqb (length s.7.0) 0) (bytes "/certs/acme") s.7.0
+
+-- The folder of the authority's certificates.
+abbrev pub a_base : Ap → List ℕ
+a_base s = a_top s ++ cond (eqb s.5.0 2) (bytes "/acme-staging-v02.api.letsencrypt.org-directory") (bytes "/acme-v02.api.letsencrypt.org-directory")
+
+-- What the names of files need of BASE: no byte 0, and room for the rest in the 4096 bytes that a path may have.
+abbrev pub base_ok : List ℕ → Bool
+base_ok p = ends_at_first_zero (p ++ [ 0 ]) && leb (length p) 2048
+
+-- BASE/NAME/NAME.key (key) or BASE/NAME/NAME.crt as a C string.
+abbrev pub a_file : List ℕ → List ℕ → Bool → List ℕ
+a_file base n key = base ++ (47 ∷ (n ++ (47 ∷ (n ++ (cond key (bytes ".key") (bytes ".crt") ++ [ 0 ])))))
+
+-- ---- No visitor may download a key: no site serves a folder that holds the certificates or stands among them ----
+
+abbrev pub touch : List ℕ → List ℕ → Bool
+touch p d = ltb 0 (length d) && (starts (p ++ [ 47 ]) (d ++ [ 47 ]) || starts (d ++ [ 47 ]) (p ++ [ 47 ]))
+
+abbrev pub t_locs : List ℕ → List Lc → Bool
+t_locs p [] = false
+t_locs p (l ∷ ls) = touch p l.1 || t_locs p ls
+
+abbrev pub t_hosts : List ℕ → List Hs → Bool
+t_hosts p [] = false
+t_hosts p (h ∷ hs) = touch p h.2.0 || t_locs p h.2.4 || t_hosts p hs
+
+abbrev pub touched : Cf → List ℕ → Bool
+touched c p = touch p c.3.0 || t_locs p c.3.4 || t_hosts p c.4
+
+abbrev pub dns_names : List (List ℕ) → Bool
+dns_names [] = true
+dns_names (n ∷ ns) = name_ok n && dns_names ns
+
+-- The first cert auto of a site with a name such as *.example.com, for which this way gives no certificate (C3): (true, its line).
+abbrev pub a_wild : List Hs → Bool × ℕ
+a_wild [] = (false, 0)
+a_wild (h ∷ hs) = cond (is_auto h.3 && not (dns_names h.0)) (true, h.4) (a_wild hs)
+
+-- What cert auto needs, once every line was read; web: there is an acme_webroot. (error, its line)
+abbrev pub a_check : Cf → Bool → Ap → ℕ × ℕ
+a_check c web s = cond (eqb s.4 0) (0, 0) (cond (eqb s.5.0 0) (125, s.4) (cond (eqb s.6 0) (126, s.5.1) (cond (not web) (127, s.5.1)
+    (cond (touched c (a_top s)) (128, cond (eqb s.7.1 0) s.4 s.7.1)
+    (cond (a_wild c.4).0 (129, (a_wild c.4).1) (0, 0))))))
+
+-- ---- Messages ----
+
+abbrev pub a_reason : ℕ → List ℕ
+a_reason e = cond (eqb e 116) (bytes "acme: letsencrypt or letsencrypt-staging")
+    (cond (eqb e 117) (bytes "acme: given twice")
+    (cond (eqb e 118) (bytes "acme: before the first host line")
+    (cond (eqb e 119) (bytes "acme_terms: accepted, once you have read the authority's terms")
+    (cond (eqb e 120) (bytes "acme_terms: given twice")
+    (cond (eqb e 121) (bytes "acme_terms: before the first host line")
+    (cond (eqb e 122) (bytes "acme_folder: the folder is an absolute path of plain names")
+    (cond (eqb e 123) (bytes "acme_folder: given twice")
+    (cond (eqb e 124) (bytes "acme_folder: before the first host line")
+    (cond (eqb e 125) (bytes "cert auto: needs a line acme letsencrypt before the first host line")
+    (cond (eqb e 126) (bytes "acme: needs a line acme_terms accepted")
+    (cond (eqb e 127) (bytes "acme: needs an acme_webroot, where the authority's checks are answered")
+    (cond (eqb e 128) (bytes "cert auto: a site serves the folder of the keys, or one that holds it")
+      (bytes "cert auto: not for a name with *, which needs a cert folder")))))))))))))
+
+abbrev pub a_msg : ℕ → ℕ → List ℕ
+a_msg e line = bytes "rattle.conf:" ++ (decs line ++ (bytes ": " ++ (a_reason e ++ [ 10 ])))

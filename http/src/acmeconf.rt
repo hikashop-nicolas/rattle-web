@@ -1,0 +1,298 @@
+// The configuration's acme, acme_terms and acme_folder lines, and cert auto (ACME-PLAN.md C2, C4, C5, C11).
+// Guarantees: specs/Acmeconf.antt; proofs/Acmeconf.antt. Leaves to its caller: the files.
+use crate::put;
+use crate::phpconf::bytes;
+use crate::site::{Cf, Hs, decs, name_ok, path_ok, words};
+use crate::logconf::starts;
+ghost { use Rattle.http.specs.Acmeconf as A };
+ghost { use Rattle.http.specs.Site as S };
+ghost { from native.List use get_or };
+ghost { from Rattle.std.specs.System.Linux use is_string };
+
+// What was read so far (specs A.Ap).
+pub type Ap = (usize, u8, usize, bool, usize, (u8, usize), usize, (Vec<u8>, usize));
+
+#[total]
+fn word(w: &[Vec<u8>], i: usize) -> &[u8]
+    ensures { result.now ≡ get_or w.now i [] }
+{
+    if i < w.len() { w[i].as_slice() } else { b"" }
+}
+
+#[total]
+fn a_fail(s: &mut Ap, e: u8)
+    ensures { s.new ≡ A.a_fail s.old e }
+{
+    s.1 = e;
+    s.2 = s.0;
+}
+
+#[total]
+fn a_err(s: &Ap, w: &[Vec<u8>], e: u8, l: usize, ok: bool) -> u8
+    requires { e ≤ 200 }
+    ensures { result ≡ A.a_err s.now w.now e l ok }
+{
+    if w.len() != 2 { e } else if l > 0 { e + 1 } else if s.3 { e + 2 } else if ok { 0 } else { e }
+}
+
+#[total]
+fn auth_of(v: &[u8]) -> u8
+    ensures { result ≡ A.auth_of v.now }
+{
+    if v == b"letsencrypt" { 1 } else if v == b"letsencrypt-staging" { 2 } else { 0 }
+}
+
+#[total]
+fn a_auth(s: &mut Ap, w: &[Vec<u8>])
+    ensures { s.new ≡ A.a_auth s.old w.now }
+{
+    let v = auth_of(word(w, 1));
+    let e = a_err(s, w, 116, s.5.1, v > 0);
+    if e != 0 { return a_fail(s, e); }
+    s.5.0 = v;
+    s.5.1 = s.0;
+}
+
+#[total]
+fn a_terms(s: &mut Ap, w: &[Vec<u8>])
+    ensures { s.new ≡ A.a_terms s.old w.now }
+{
+    let e = a_err(s, w, 119, s.6, word(w, 1) == b"accepted");
+    if e != 0 { return a_fail(s, e); }
+    s.6 = s.0;
+}
+
+#[total]
+fn a_folder(s: &mut Ap, w: &[Vec<u8>])
+    ensures { s.new ≡ A.a_folder s.old w.now }
+{
+    let e = a_err(s, w, 122, s.7.1, path_ok(word(w, 1)));
+    if e != 0 { return a_fail(s, e); }
+    s.7.0 = bytes(word(w, 1));
+    s.7.1 = s.0;
+}
+
+// The cert line of a site whose certificate comes by itself.
+#[total]
+pub fn is_auto(v: &[u8]) -> bool
+    ensures { result ≡ A.is_auto v.now }
+{
+    v == b"auto"
+}
+
+#[total]
+fn a_dir(s: &mut Ap, w: &[Vec<u8>])
+    ensures { s.new ≡ A.a_dir s.old w.now }
+{
+    let d = word(w, 0);
+    if d == b"acme" { return a_auth(s, w); }
+    if d == b"acme_terms" { return a_terms(s, w); }
+    if d == b"acme_folder" { return a_folder(s, w); }
+    if d == b"cert" {
+        s.4 = if is_auto(word(w, 1)) && s.4 == 0 { s.0 } else { s.4 };
+        return;
+    }
+    if d == b"host" { s.3 = true; }
+}
+
+#[total]
+fn a_line(s: &mut Ap, l: &[u8])
+    ensures { s.new ≡ A.a_line s.old l.now }
+{
+    if s.1 != 0 { return; }
+    s.0 = if s.0 < 1000000 { s.0 + 1 } else { s.0 };
+    let w = words(l);
+    a_dir(s, w.as_slice());
+}
+
+#[total]
+fn aconf_all(b: &[u8]) -> Ap
+    ensures { result ≡ A.aconf b.now }
+{
+    let mut s: Ap = (0, 0, 0, false, 0, (0, 0), 0, (Vec::new(), 0));
+    let mut cur: Vec<u8> = Vec::new();
+    let mut rest = b;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == 10 {
+            a_line(&mut s, cur.as_slice());
+            cur = Vec::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    a_line(&mut s, cur.as_slice());
+    s
+}
+
+// The lines, read once the site parser accepted the file; error 0: accepted.
+#[total]
+pub fn aconf(b: &[u8]) -> Ap
+    ensures value { result ≡ A.aconf b.now }
+    ensures base { A.base_ok (A.a_base result) ≡ true }
+{
+    aconf_all(b)
+}
+
+// ---- Where the certificates are kept ----
+
+#[total]
+fn a_top(s: &Ap) -> Vec<u8>
+    ensures { result ≡ A.a_top s.now }
+{
+    if s.7.0.len() == 0 { bytes(b"/certs/acme") } else { bytes(s.7.0.as_slice()) }
+}
+
+// The folder of the authority's certificates.
+#[total]
+pub fn a_base(s: &Ap) -> Vec<u8>
+    ensures { result ≡ A.a_base s.now }
+{
+    let mut v = a_top(s);
+    if s.5.0 == 2 { put(&mut v, b"/acme-staging-v02.api.letsencrypt.org-directory"); } else { put(&mut v, b"/acme-v02.api.letsencrypt.org-directory"); }
+    v
+}
+
+#[total]
+fn a_join(base: &[u8], n: &[u8], key: bool) -> Vec<u8>
+    ensures { result ≡ A.a_file base.now n.now key }
+{
+    let mut v = bytes(base);
+    v.push(b'/');
+    put(&mut v, n);
+    v.push(b'/');
+    put(&mut v, n);
+    if key { put(&mut v, b".key"); } else { put(&mut v, b".crt"); }
+    v.push(0);
+    v
+}
+
+// BASE/NAME/NAME.key (key) or BASE/NAME/NAME.crt as a C string, for openat.
+#[total]
+pub fn a_file(base: &[u8], n: &[u8], key: bool) -> Vec<u8>
+    ensures value { result ≡ A.a_file base.now n.now key }
+    ensures string { (A.base_ok base.now ≡ true) → (S.name_ok n.now ≡ true) → (is_string result ≡ true) }
+{
+    a_join(base, n, key)
+}
+
+// ---- No visitor may download a key ----
+
+#[total]
+fn touch(p: &[u8], d: &[u8]) -> bool
+    ensures { result ≡ A.touch p.now d.now }
+{
+    if d.len() == 0 { return false; }
+    let mut a = bytes(p);
+    a.push(b'/');
+    let mut b = bytes(d);
+    b.push(b'/');
+    starts(a.as_slice(), b.as_slice()) || starts(b.as_slice(), a.as_slice())
+}
+
+#[total]
+fn t_locs(p: &[u8], ls: &[(Vec<u8>, Vec<u8>, usize)]) -> bool
+    ensures { result ≡ A.t_locs p.now ls.now }
+{
+    let mut rest = ls;
+    while let Some((l, tail)) = rest.split_first() {
+        if touch(p, l.1.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn t_hosts(p: &[u8], hs: &[Hs]) -> bool
+    ensures { result ≡ A.t_hosts p.now hs.now }
+{
+    let mut rest = hs;
+    while let Some((h, tail)) = rest.split_first() {
+        if touch(p, h.2.0.as_slice()) || t_locs(p, h.2.4.as_slice()) { return true; }
+        rest = tail;
+    }
+    false
+}
+
+#[total]
+fn touched(c: &Cf, p: &[u8]) -> bool
+    ensures { result ≡ A.touched c.now p.now }
+{
+    touch(p, c.3.0.as_slice()) || t_locs(p, c.3.4.as_slice()) || t_hosts(p, c.4.as_slice())
+}
+
+#[total]
+fn dns_names(ns: &[Vec<u8>]) -> bool
+    ensures { result ≡ A.dns_names ns.now }
+{
+    let mut rest = ns;
+    while let Some((n, tail)) = rest.split_first() {
+        if !name_ok(n.as_slice()) { return false; }
+        rest = tail;
+    }
+    true
+}
+
+// The first cert auto of a site with a name such as *.example.com, and its line.
+#[total]
+fn a_wild(hs: &[Hs]) -> (bool, usize)
+    ensures { result ≡ A.a_wild hs.now }
+{
+    let mut rest = hs;
+    while let Some((h, tail)) = rest.split_first() {
+        if is_auto(h.3.as_slice()) && !dns_names(h.0.as_slice()) { return (true, h.4); }
+        rest = tail;
+    }
+    (false, 0)
+}
+
+// What cert auto needs, once every line was read; web: there is an acme_webroot. (error, its line)
+#[total]
+pub fn a_check(c: &Cf, web: bool, s: &Ap) -> (u8, usize)
+    ensures { result ≡ A.a_check c.now web s.now }
+{
+    if s.4 == 0 { return (0, 0); }
+    if s.5.0 == 0 { return (125, s.4); }
+    if s.6 == 0 { return (126, s.5.1); }
+    if !web { return (127, s.5.1); }
+    if touched(c, a_top(s).as_slice()) { return (128, if s.7.1 == 0 { s.4 } else { s.7.1 }); }
+    let w = a_wild(c.4.as_slice());
+    if w.0 { return (129, w.1); }
+    (0, 0)
+}
+
+// ---- Messages ----
+
+#[total]
+fn a_reason(e: u8) -> &'static [u8]
+    ensures { result.now ≡ A.a_reason e }
+{
+    if e == 116 { b"acme: letsencrypt or letsencrypt-staging" }
+    else if e == 117 { b"acme: given twice" }
+    else if e == 118 { b"acme: before the first host line" }
+    else if e == 119 { b"acme_terms: accepted, once you have read the authority's terms" }
+    else if e == 120 { b"acme_terms: given twice" }
+    else if e == 121 { b"acme_terms: before the first host line" }
+    else if e == 122 { b"acme_folder: the folder is an absolute path of plain names" }
+    else if e == 123 { b"acme_folder: given twice" }
+    else if e == 124 { b"acme_folder: before the first host line" }
+    else if e == 125 { b"cert auto: needs a line acme letsencrypt before the first host line" }
+    else if e == 126 { b"acme: needs a line acme_terms accepted" }
+    else if e == 127 { b"acme: needs an acme_webroot, where the authority's checks are answered" }
+    else if e == 128 { b"cert auto: a site serves the folder of the keys, or one that holds it" }
+    else { b"cert auto: not for a name with *, which needs a cert folder" }
+}
+
+// rattle.conf:LINE: REASON and a newline.
+#[total]
+pub fn a_msg(e: u8, line: usize) -> Vec<u8>
+    ensures { result ≡ A.a_msg e line }
+{
+    let mut m: Vec<u8> = Vec::new();
+    put(&mut m, b"rattle.conf:");
+    put(&mut m, decs(line as u64).as_slice());
+    put(&mut m, b": ");
+    put(&mut m, a_reason(e));
+    m.push(10);
+    m
+}

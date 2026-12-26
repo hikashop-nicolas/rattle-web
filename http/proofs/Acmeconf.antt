@@ -1,0 +1,141 @@
+-- The acme lines of the configuration (ACME-PLAN.md C11): the folder of the keys is a safe path, and no site serves a file in it.
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, refl
+from native.List use get_or, length-append
+from std.Path use sym, ap, ◌∙◌
+from std.List use append_assoc
+from text.TextBytes use bytes
+from Rattle.http.specs use eq_bytes
+from Rattle.http.specs.Site use Cf, Hs, Lc, ldh, lscan, name_ok, path_ok, words
+from Rattle.std.specs.System.Linux use is_string, ends_at_first_zero
+from Rattle.http.crate.proofs.Site use psegs-nz, efz-split
+from Rattle.http.specs.Logconf use starts, inside, in_locs, in_hosts, served
+from Rattle.http.specs.Acmeconf use Ap, ap0, a_auth, a_terms, a_folder, a_cert, a_dir, a_line, a_scan, aconf, a_top, touch, t_locs, t_hosts, touched, a_check, a_file, a_base, base_ok
+
+-- ---- The folder is a safe path (acme-folder) ----
+
+abbrev f_ok : Ap → Bool
+f_ok s = eqb (length s.7.0) 0 || path_ok s.7.0
+
+apick : (z : Bool) {x y : Ap} → f_ok x ≡ true → f_ok y ≡ true → f_ok (cond z x y) ≡ true
+apick true a b = a
+apick false a b = b
+
+a_auth-ok : (s : Ap) (w : List (List ℕ)) → f_ok s ≡ true → f_ok (a_auth s w) ≡ true
+a_auth-ok s w g = grind (g)
+
+a_terms-ok : (s : Ap) (w : List (List ℕ)) → f_ok s ≡ true → f_ok (a_terms s w) ≡ true
+a_terms-ok s w g = grind (g)
+
+a_folder-ok : (s : Ap) (w : List (List ℕ)) → f_ok s ≡ true → f_ok (a_folder s w) ≡ true
+a_folder-ok s w g = grind (g)
+
+a_dir-ok : (s : Ap) (w : List (List ℕ)) → f_ok s ≡ true → f_ok (a_dir s w) ≡ true
+a_dir-ok s w g =
+    let d = get_or w 0 [] in
+    apick (eq_bytes d (bytes "acme")) (a_auth-ok s w g) (apick (eq_bytes d (bytes "acme_terms")) (a_terms-ok s w g)
+      (apick (eq_bytes d (bytes "acme_folder")) (a_folder-ok s w g) (apick (eq_bytes d (bytes "cert")) g (apick (eq_bytes d (bytes "host")) g g))))
+
+a_line-ok : (s : Ap) (l : List ℕ) → f_ok s ≡ true → f_ok (a_line s l) ≡ true
+a_line-ok s l g = apick (not (eqb s.1 0)) g (a_dir-ok _ (words l) g)
+
+a_scan-ok : (b cur : List ℕ) (s : Ap) → f_ok s ≡ true → f_ok (a_scan b cur s) ≡ true
+a_scan-ok [] cur s g = a_line-ok s cur g
+a_scan-ok (c ∷ r) cur s g = apick (eqb c 10) (a_scan-ok r [] (a_line s cur) (a_line-ok s cur g)) (a_scan-ok r (cur ++ [ c ]) s g)
+
+pub acme-folder : (b : List ℕ) → path_ok (a_top (aconf b)) ≡ true
+acme-folder b = go (length (aconf b).7.0) refl
+  where
+    go : (n : ℕ) → length (aconf b).7.0 ≡ n → path_ok (a_top (aconf b)) ≡ true
+    go n e = grind (e, a_scan-ok b [] ap0 refl)
+
+-- ---- No site serves a file in it (keys-apart) ----
+
+or-l : (a b : Bool) → (a || b) ≡ false → a ≡ false
+or-l a b e = grind (e)
+
+or-r : (a b : Bool) → (a || b) ≡ false → b ≡ false
+or-r a b e = grind (e)
+
+-- Two starts of one text: one is a start of the other.
+starts-two : (p q d : List ℕ) → starts (p ++ q) d ≡ true → (starts p d || starts d p) ≡ true
+starts-two p q [] e = grind
+starts-two [] q (d ∷ ds) e = grind
+starts-two (c ∷ cs) q (d ∷ ds) e = grind (e, starts-two cs q ds (grind (e)))
+
+outside : (p q d : List ℕ) → touch p d ≡ false → inside (p ++ (47 ∷ q)) d ≡ false
+outside p q d t = go (inside (p ++ (47 ∷ q)) d) refl
+  where
+    go : (z : Bool) → inside (p ++ (47 ∷ q)) d ≡ z → inside (p ++ (47 ∷ q)) d ≡ false
+    go false e = e
+    go true e = absurd (grind (t, e, starts-two (p ++ [ 47 ]) q (d ++ [ 47 ]) (grind (e, append_assoc p [ 47 ] q))))
+
+out-locs : (p q : List ℕ) (ls : List Lc) → t_locs p ls ≡ false → in_locs (p ++ (47 ∷ q)) ls ≡ false
+out-locs p q [] t = refl
+out-locs p q (l ∷ ls) t = grind (outside p q l.1 (grind (t)), out-locs p q ls (grind (t)))
+
+out-hosts : (p q : List ℕ) (hs : List Hs) → t_hosts p hs ≡ false → in_hosts (p ++ (47 ∷ q)) hs ≡ false
+out-hosts p q [] t = refl
+out-hosts p q (h ∷ hs) t = grind (outside p q h.2.0 (grind (t)), out-locs p q h.2.4 (grind (t)), out-hosts p q hs (grind (t)))
+
+-- keys-apart: once a file with a cert auto line is accepted, nothing in the folder of the keys is in a folder that a site serves.
+pub keys-apart : (c : Cf) (web : Bool) (s : Ap) (q : List ℕ) → eqb s.4 0 ≡ false → (a_check c web s).0 ≡ 0 → served c (a_top s ++ (47 ∷ q)) ≡ false
+keys-apart c web s q a e =
+    let T : touched c (a_top s) ≡ false = grind (a, e) in
+    grind (outside (a_top s) q c.3.0 (grind (T)), out-locs (a_top s) q c.3.4 (grind (T)), out-hosts (a_top s) q c.4 (grind (T)))
+
+-- ---- The names of the files are C strings, for openat ----
+
+lscan-nz : (n : List ℕ) (k : ℕ) (d : Bool) → lscan n k d ≡ true → ends_at_first_zero (n ++ [ 0 ]) ≡ true
+lscan-nz [] k d e = refl
+lscan-nz (c ∷ r) k d e = grind (e, lscan-nz r 0 false, lscan-nz r (k + 1) (eqb c 45))
+
+abbrev ext : Bool → List ℕ
+ext key = cond key (bytes ".key") (bytes ".crt") ++ [ 0 ]
+
+ext-nz : (key : Bool) → ends_at_first_zero (ext key) ≡ true
+ext-nz true = refl
+ext-nz false = refl
+
+ext-len : (key : Bool) → length (ext key) ≡ 5
+ext-len true = refl
+ext-len false = refl
+
+file-len : (base n : List ℕ) (key : Bool) → length (a_file base n key) ≡ length base + (1 + (length n + (1 + (length n + 5))))
+file-len base n key =
+    grind (length-append base (47 ∷ (n ++ (47 ∷ (n ++ ext key)))), length-append n (47 ∷ (n ++ ext key)), length-append n (ext key), ext-len key)
+
+file-nz : (base n : List ℕ) (key : Bool) → ends_at_first_zero (base ++ [ 0 ]) ≡ true → ends_at_first_zero (n ++ [ 0 ]) ≡ true
+    → ends_at_first_zero (a_file base n key) ≡ true
+file-nz base n key B N =
+    let M : ends_at_first_zero (n ++ (47 ∷ (n ++ ext key))) ≡ true = efz-split n (47 ∷ (n ++ ext key)) N ∙ grind (efz-split n (ext key) N, ext-nz key) in
+    efz-split base (47 ∷ (n ++ (47 ∷ (n ++ ext key)))) B ∙ grind (M)
+
+pub a_file-string : (base n : List ℕ) (key : Bool) → base_ok base ≡ true → name_ok n ≡ true → is_string (a_file base n key) ≡ true
+a_file-string base n key e f =
+    let Z = file-nz base n key (grind (e)) (lscan-nz n 0 false (grind (f))) in
+    grind only (Z, file-len base n key, e, f)
+
+path-nz : (p : List ℕ) → path_ok p ≡ true → ends_at_first_zero (p ++ [ 0 ]) ≡ true
+path-nz [] e = absurd (grind (e))
+path-nz (c ∷ r) e = grind (e, psegs-nz r [] (grind (e)))
+
+abbrev dir : Bool → List ℕ
+dir z = cond z (bytes "/acme-staging-v02.api.letsencrypt.org-directory") (bytes "/acme-v02.api.letsencrypt.org-directory")
+
+dir-nz : (z : Bool) → ends_at_first_zero (dir z ++ [ 0 ]) ≡ true
+dir-nz true = refl
+dir-nz false = refl
+
+dir-len : (z : Bool) → leb (length (dir z)) 60 ≡ true
+dir-len true = refl
+dir-len false = refl
+
+top-base : (p : List ℕ) (z : Bool) → path_ok p ≡ true → base_ok (p ++ dir z) ≡ true
+top-base p z e =
+    let N : ends_at_first_zero ((p ++ dir z) ++ [ 0 ]) ≡ true =
+      ap ends_at_first_zero (append_assoc p (dir z) [ 0 ]) ∙ efz-split p (dir z ++ [ 0 ]) (path-nz p e) ∙ dir-nz z in
+    grind only (N, length-append p (dir z), dir-len z, e)
+
+pub aconf-base : (b : List ℕ) → base_ok (a_base (aconf b)) ≡ true
+aconf-base b = top-base (a_top (aconf b)) (eqb (aconf b).5.0 2) (acme-folder b)

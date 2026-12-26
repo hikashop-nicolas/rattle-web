@@ -465,7 +465,7 @@ rattle.conf:7: host: name given twice
 rattle.conf:9: host: the site has no root, nor a redirect for /*
 rattle.conf:12: host: the site's root cannot be opened
 rattle.conf:3: cert: only in a host site; the default site's is /certs
-rattle.conf:6: cert: the folder is an absolute path of plain names
+rattle.conf:6: cert: auto, or the folder as an absolute path of plain names
 rattle.conf:14: redirect: expected an address, a code and a new address
 rattle.conf:14: redirect: the address is an absolute path without a query, /* only at its end
 rattle.conf:14: redirect: the code is 301, 302, 303, 307 or 308
