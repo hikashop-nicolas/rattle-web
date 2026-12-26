@@ -61,7 +61,7 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
 | **IPv6** | One port for IPv4 and IPv6 visitors, on by default; access rules and PHP see both kinds of address |
 | **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certificate checks are answered |
-| **Certificates** | A third small program gets them by itself and renews them, as Caddy does (tried so far with Pebble, Let's Encrypt's test server); the server picks them up without a restart. certbot and lego work too |
+| **Certificates** | A third small program gets them by itself and renews them, as Caddy does (tried with Let's Encrypt's public test service, not yet with the real one); the server picks them up without a restart. certbot and lego work too |
 | **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
 
 One [configuration file](docs/config.md) describes it all, and a [guide](docs/running.md) says how to install, update and watch it, with Docker or systemd. The programs are [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64. A PHP site next to a plain one:
