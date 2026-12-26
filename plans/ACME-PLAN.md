@@ -3,7 +3,7 @@
 Today certbot or lego obtains the certificates, a script copies them, and a signal tells tlsweb to read them. This plan makes it two lines in `rattle.conf`: the project gets and renews its certificates itself, as Caddy does.
 HOSTS-PLAN.md and RUNNING-PLAN.md left it for later. The protocol is ACME (RFC 8555).
 
-Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, are open. Phases 1 to 4 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, and ACME itself, tried against Pebble.
+Status: C1 to C10 accepted on 25 December 2026, as recommended. C11 to C13, which phase 5 brought up, decided on 26 December 2026: as Caddy does. Phases 1 to 4 are built: SHA-384, the check of a P-384 signature, the check of another server's certificates up to a root, the client's side of TLS 1.3, and ACME itself, tried against Pebble.
 
 ## How it would work
 
@@ -74,9 +74,9 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
 | C8 | When to renew? | a fixed time / ask the authority | **Ask twice a day (ARI)**, and if there is no answer, when a third of the time is left. A new key each time |
 | C9 | After a failure? | - | **Wait an hour, then twice as long each time, one day at most.** Each failure writes a line that says what the authority answered; a certificate with less than a week left writes one every day |
 | C10 | Which roots does the program trust? | the system's list / its own | **Two of its own: `ISRG Root X2` (until 2035) and `Root YE`.** A few lines instead of 150 authorities, none of which should speak for Let's Encrypt. If Let's Encrypt changes roots, renewing stops until an update, with a month's warning on stderr, and certbot can take over |
-| C11 | Where do the certificates that `certs` gets live? | in each site's own folder / in one folder for all | **One folder, `/certs/acme`**, with the account's key and a file for each site. `certs` may write there and nowhere else but the challenge folder; tlsweb only reads it. Another place with a line `acme_folder PATH` |
-| C12 | How does tlsweb never see a new key with an old certificate? | two files, checked against each other / one file with both | **One file with both**, written under another name and then renamed, which is a single step for the system. tlsweb still checks that the key and the certificate belong together |
-| C13 | Must there still be a certificate in `/certs` for the default site, which answers unknown names? | yes, as today / no | **No, if a site has `cert auto`.** Without one, connections for unknown names are refused at the handshake, as nginx does with `ssl_reject_handshake on`. Otherwise somebody who only uses `cert auto` would first have to make a certificate that nobody looks at. With files in `/certs`, nothing changes |
+| C11 | Where do the certificates that `certs` gets live? | in each site's own folder / in one folder for all | **One folder, `/certs/acme`, laid out as Caddy's**: a folder for each authority, and in it one for each site, named after its first name, as in `/certs/acme/AUTHORITY/example.com/example.com.key` and `.crt`. So a certificate of the test service is never taken for a real one. `certs` may write there and in the challenge folder, nowhere else; tlsweb only reads it. Another place with a line `acme_folder PATH` |
+| C12 | How does tlsweb never use a new key with an old certificate? | two files, checked against each other / one file with both | **Two files, as Caddy.** Each is written under another name and then renamed: the key first, then the certificate. If the second fails, the old key is put back. Caddy's server has its pair in memory; ours is another program, so it can look in between. It then finds that the two do not belong together, keeps the pair it has, and looks again a minute later. If `certs` stops in between, it finds the same at its next start and asks for a new certificate |
+| C13 | Must there still be a certificate in `/certs` for the default site, which answers unknown names? | yes, as today / no | **No, if a site has `cert auto`, as Caddy.** Without one, connections for unknown names, or with no name, are refused at the handshake. With files in `/certs`, nothing changes |
 
 ## Phases
 
