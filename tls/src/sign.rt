@@ -1,0 +1,101 @@
+// Signed messages and certificate requests with a P-256 key (RFC 7518 3.4, RFC 2986 4).
+// Guarantees: of a key, only its public key and its signatures come out. Proofs: proofs/Sign.antt.
+use crate::secret::{Secret8};
+use crate::conn::{key_ok};
+use crate::ecdsa::{ecdsa_sign, p256_pub};
+use crate::messages::{der_sig};
+use crate::pairs::{SPKI};
+use crate::schedule::{classify_all, declassify_all};
+use crate::server::{cat};
+use crate::sha::{sha256};
+
+const EXT_REQ: [u8; 11] = [6, 9, 42, 134, 72, 134, 247, 13, 1, 9, 14];
+const ALT_NAME: [u8; 5] = [6, 3, 85, 29, 17];
+const SHA256_ECDSA: [u8; 12] = [48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2];
+
+// The DER item of tag t that holds b.
+#[total]
+fn enc(t: u8, b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.enc t b.now }
+{
+    let n = b.len();
+    let mut o: Vec<u8> = Vec::new();
+    o.push(t);
+    if n < 128 {
+        o.push(n as u8);
+    } else if n < 256 {
+        o.push(129);
+        o.push(n as u8);
+    } else {
+        o.push(130);
+        o.push((n / 256 % 256) as u8);
+        o.push((n % 256) as u8);
+    }
+    o.extend_from_copies(b);
+    o
+}
+
+// ES256: r and s of the message m under the key d, 64 bytes.
+#[total]
+pub fn sign_message(d: &[Secret8], m: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        (result ≡ specs.sign_message (specs.vals (λ x. x.field-0) d.now) m.now)
+            × (elim result [ None ↦ ⊤ | Some rs ↦ length rs ≡ 64 ])
+    }
+{
+    if !key_ok(d) {
+        return None;
+    }
+    if m.len() > 1048576 {
+        return None;
+    }
+    match ecdsa_sign(d, sha256(classify_all(m).as_slice()).as_slice()) {
+        None => None,
+        Some(rs) => Some(declassify_all(rs.as_slice())),
+    }
+}
+
+// Each name as a dNSName.
+#[total]
+fn dns_names(names: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ specs.dns_names names.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = names;
+    while let Some((n, tail)) = rest.split_first() {
+        out.extend_from_copies(enc(130, n.as_slice()).as_slice());
+        rest = tail;
+    }
+    out
+}
+
+// The attribute that asks for the names that l holds.
+#[total]
+fn ask_names(l: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.ask_names l.now }
+{
+    let s = enc(4, enc(48, l).as_slice());
+    let e = enc(48, enc(48, cat(&ALT_NAME, s.as_slice()).as_slice()).as_slice());
+    let v = enc(49, e.as_slice());
+    enc(160, enc(48, cat(&EXT_REQ, v.as_slice()).as_slice()).as_slice())
+}
+
+// The request for a certificate of the key d for the names.
+#[total]
+pub fn csr(d: &[Secret8], names: &[Vec<u8>]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.csr (specs.vals (λ x. x.field-0) d.now) names.now }
+{
+    let l = dns_names(names);
+    if l.len() > 60000 {
+        return None;
+    }
+    let mut b = cat(&[2, 1, 0, 48, 0], &SPKI);
+    b.extend_from_copies(declassify_all(p256_pub(d).as_slice()).as_slice());
+    b.extend_from_copies(ask_names(l.as_slice()).as_slice());
+    let info = enc(48, b.as_slice());
+    let Some(rs) = sign_message(d, info.as_slice()) else { return None; };
+    let g = enc(3, cat(&[0], der_sig(rs.as_slice()).as_slice()).as_slice());
+    let mut o = cat(info.as_slice(), &SHA256_ECDSA);
+    o.extend_from_copies(g.as_slice());
+    Some(enc(48, o.as_slice()))
+}
