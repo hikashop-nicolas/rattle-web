@@ -8,6 +8,8 @@ use tls::{app_seal, alert_seal, client_finish, client_hello, client_keys, flight
 #[derive(Drop)]
 pub struct Link {
     fd: u32,
+    // The last second of ticks for it.
+    until: u64,
     // Read from the socket and not yet used.
     held: Vec<u8>,
     // The traffic secrets of the two directions, each after its suite byte, and the numbers of their next records.
@@ -23,11 +25,19 @@ const MOST: u64 = 1_000_000;
 // What a step ends with when it cannot go on, in words.
 type Stop = &'static [u8];
 
-// At least n more bytes in held.
+// Seconds of a clock that nobody sets.
 #[unconfined]
-fn fill(fd: u32, held: &mut Vec<u8>, n: usize) -> bool {
+pub fn ticks() -> u64 {
+    let mut b = [0u8; 16];
+    if linux::clock_gettime(1, &mut b) == 0 { http::secs_of(&b) } else { 0 }
+}
+
+// At least n bytes in held. Not after the second until: a server that sends a byte now and then does not hold us up.
+#[unconfined]
+fn fill(fd: u32, until: u64, held: &mut Vec<u8>, n: usize) -> bool {
     let mut buf = [0u8; 16384];
     while held.len() < n {
+        if ticks() > until { return false; }
         match io::read(fd, &mut buf) {
             Err(_) => return false,
             Ok(m) => {
@@ -51,14 +61,14 @@ fn at(l: &[u8], i: usize) -> u8 {
 
 // The next record: its header and its body. Records that only change_cipher_spec sends are dropped (RFC 8446 5).
 #[unconfined]
-fn record(fd: u32, held: &mut Vec<u8>, early: bool) -> Result<(Vec<u8>, Vec<u8>), Stop> {
+fn record(fd: u32, until: u64, held: &mut Vec<u8>, early: bool) -> Result<(Vec<u8>, Vec<u8>), Stop> {
     let mut dropped = 0u8;
     loop {
-        if !fill(fd, held, 5) { return Err(b"end"); }
+        if !fill(fd, until, held, 5) { return Err(b"end"); }
         let h = part(held.as_slice(), 0, 5);
         let n = (at(h.as_slice(), 3) as usize) * 256 + (at(h.as_slice(), 4) as usize);
         if n > 16640 { return Err(b"record"); }
-        if !fill(fd, held, n + 5) { return Err(b"end"); }
+        if !fill(fd, until, held, n + 5) { return Err(b"end"); }
         let b = part(held.as_slice(), 5, n);
         let rest = part(held.as_slice(), n + 5, held.len());
         *held = rest;
@@ -83,18 +93,18 @@ fn connect(addr: &[u8]) -> Option<u32> {
     Some(fd)
 }
 
-// Connects to addr, a sockaddr, and shakes hands with the server name, which an authority of roots must vouch for at the time now.
+// Connects to addr, a sockaddr, and shakes hands with the server name, which an authority of roots must vouch for at the time now. until: the last second of ticks for all of it.
 #[unconfined]
-pub fn open(addr: &[u8], name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result<Link, Stop> {
+pub fn open(addr: &[u8], name: &[u8], now: u64, until: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result<Link, Stop> {
     let Some(fd) = connect(addr) else { return Err(b"connect"); };
-    match shake(fd, name, now, roots) {
+    match shake(fd, name, now, until, roots) {
         Ok(l) => Ok(l),
         Err(e) => { unsafe { linux::close(fd) }; Err(e) }
     }
 }
 
 #[unconfined]
-fn shake(fd: u32, name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result<Link, Stop> {
+fn shake(fd: u32, name: &[u8], now: u64, until: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result<Link, Stop> {
     let mut rr = [0u8; 64];
     if linux::getrandom(&mut rr, 0) != 64 { return Err(b"random"); }
     let (rnd, skb) = rr.split_at(32);
@@ -103,7 +113,7 @@ fn shake(fd: u32, name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result
     if ch.len() > 16384 { return Err(b"name"); }
     if io::write_all(fd, plain_record(22, ch.as_slice()).as_slice()).is_err() { return Err(b"write"); }
     let mut held: Vec<u8> = Vec::new();
-    let (h, sh) = record(fd, &mut held, false)?;
+    let (h, sh) = record(fd, until, &mut held, false)?;
     if at(h.as_slice(), 0) != 22 { return Err(if at(h.as_slice(), 0) == 21 { b"alert" } else { b"hello" }); }
     let Some((c, s, m)) = client_keys(sk.as_slice(), ch.as_slice(), sh.as_slice()) else { return Err(b"hello"); };
     let ts = suite1(s.as_slice());
@@ -111,7 +121,7 @@ fn shake(fd: u32, name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result
     let mut seq: u64 = 0;
     while !flight_whole(f.as_slice()) {
         if f.len() > 262144 || seq > 262144 { return Err(b"flight"); }
-        let (h, b) = record(fd, &mut held, true)?;
+        let (h, b) = record(fd, until, &mut held, true)?;
         let Some((ty, p)) = open_any(ts.as_slice(), seq, h.as_slice(), b.as_slice()) else { return Err(b"flight"); };
         if ty != 22 || p.len() == 0 { return Err(if ty == 21 { b"alert" } else { b"flight" }); }
         f.extend_from_copies(p.as_slice());
@@ -122,7 +132,7 @@ fn shake(fd: u32, name: &[u8], now: u64, roots: &[(Vec<u8>, Vec<u8>)]) -> Result
     hh.extend_from_copies(sh.as_slice());
     let Some((fin, ours, theirs)) = client_finish(k.as_slice(), hh.as_slice(), f.as_slice(), name, now, roots) else { return Err(b"proof"); };
     if io::write_all(fd, fin.as_slice()).is_err() { return Err(b"write"); }
-    Ok(Link { fd, held, ours, theirs, sent: 0, seen: 0 })
+    Ok(Link { fd, until, held, ours, theirs, sent: 0, seen: 0 })
 }
 
 // Sends m, in records of at most 16 KB.
@@ -146,7 +156,7 @@ pub fn receive(l: &mut Link) -> Result<Option<Vec<u8>>, Stop> {
     let mut others = 0u8;
     loop {
         if l.seen >= MOST || others > 32 { return Err(b"message"); }
-        let (h, b) = record(l.fd, &mut l.held, false)?;
+        let (h, b) = record(l.fd, l.until, &mut l.held, false)?;
         let Some((ty, p)) = open_any(l.theirs.as_slice(), l.seen, h.as_slice(), b.as_slice()) else { return Err(b"record"); };
         l.seen += 1;
         if ty == 23 && p.len() > 0 { return Ok(Some(p)); }

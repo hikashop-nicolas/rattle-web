@@ -8,6 +8,7 @@
 //! certify [ADDRESS] NOW ROOT KEY DIRECTORY ACCOUNT SITE FOLDER NAME...: a certificate for the names from the authority at DIRECTORY, whose keys are
 //! ACCOUNT and SITE and whose challenges go into FOLDER: "ok", the requests made and the chain, or "no", the step and why (tests/acme_pebble.py).
 //! certs ROOT KEY DIRECTORY SECONDS: the program certs, with that authority, looking every so many seconds (tests/certs_pebble.py).
+//! limited: as certify, with 15 seconds for all of it. year ROOT KEY DIRECTORY SECONDS DAYS: certs with a clock that jumps (tests/certs_lies.py).
 #![targets("x86_64-linux")]
 
 mod words;
@@ -58,9 +59,9 @@ fn number(l: &[u8]) -> u64 {
 }
 
 #[unconfined]
-fn certify(w: &[Vec<u8>], out: &mut Vec<u8>) {
+fn certify(w: &[Vec<u8>], limit: u64, out: &mut Vec<u8>) {
     let roots = [(copy(part(w, 3)), copy(part(w, 4)))];
-    let v = talk::Service { dir: part(w, 5), addr: part(w, 1), now: number(part(w, 2)), roots: &roots };
+    let v = talk::Service { dir: part(w, 5), addr: part(w, 1), now: number(part(w, 2)), limit, roots: &roots };
     let mut names: Vec<Vec<u8>> = Vec::new();
     for n in w.iter().skip(9) { names.push(n.clone()); }
     let (word, n, text): (&[u8], usize, Vec<u8>) = match talk::obtain(&v, secret_bytes(part(w, 6)).as_slice(), secret_bytes(part(w, 7)).as_slice(), part(w, 8), names.as_slice()) {
@@ -81,6 +82,20 @@ fn keep(w: &[Vec<u8>]) {
     std::process::exit(code as i32);
 }
 
+// The same, but it does not wait: after each round the clock goes SECONDS on, DAYS in all. The file /srv/acme/ahead says how far it is.
+#[unconfined]
+fn year(w: &[Vec<u8>]) {
+    let roots = [(copy(part(w, 1)), copy(part(w, 2)))];
+    let mut st = match work::start(&work::Setting { dirs: [part(w, 3), part(w, 3)], roots: &roots, every: 0 }) { Ok(s) => s, Err(e) => std::process::exit(e as i32) };
+    let mut ahead = 0u64;
+    while ahead < number(part(w, 5)).saturating_mul(86400) {
+        authority::keep::save(b"/srv/acme/ahead", decimal(ahead).as_slice());
+        work::round(&mut st, ahead);
+        ahead = ahead.saturating_add(number(part(w, 4)));
+    }
+    std::process::exit(0);
+}
+
 fn chain(w: &[Vec<u8>], out: &mut Vec<u8>) {
     let mut now: u64 = 0;
     for &b in part(w, 2) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
@@ -99,7 +114,7 @@ fn fetch(w: &[Vec<u8>], out: &mut Vec<u8>) {
     let mut now: u64 = 0;
     for &b in part(w, 3) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
     let roots = [(copy(part(w, 4)), copy(part(w, 5)))];
-    let mut l = match link::open(part(w, 1), part(w, 2), now, &roots) {
+    let mut l = match link::open(part(w, 1), part(w, 2), now, u64::MAX, &roots) {
         Ok(l) => l,
         Err(e) => { out.extend_from_slice(b"no "); out.extend_from_slice(e); return; }
     };
@@ -139,7 +154,11 @@ fn main() {
         } else if part(w, 0) == b"fetch" {
             fetch(w, &mut out);
         } else if part(w, 0) == b"certify" {
-            certify(w, &mut out);
+            certify(w, 3600, &mut out);
+        } else if part(w, 0) == b"limited" {
+            certify(w, 15, &mut out);
+        } else if part(w, 0) == b"year" {
+            year(w);
         } else if part(w, 0) == b"certs" {
             keep(w);
         } else if part(w, 0) == b"acme" {

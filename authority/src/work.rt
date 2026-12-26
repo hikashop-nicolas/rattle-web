@@ -37,9 +37,9 @@ fn say(l: &[&[u8]]) {
 }
 
 #[unconfined]
-fn clock() -> u64 {
+fn clock(ahead: u64) -> u64 {
     let mut b = [0u8; 16];
-    if linux::clock_gettime(0, &mut b) == 0 { http::secs_of(&b) } else { 0 }
+    if linux::clock_gettime(0, &mut b) == 0 { http::secs_of(&b).saturating_add(ahead) } else { 0 }
 }
 
 // A time as YYYYMMDDhhmmss in UTC, which certificates have, and back.
@@ -135,13 +135,13 @@ fn look(j: &mut Job) {
 }
 
 #[unconfined]
-fn get(j: &Job, v: &talk::Service, web: &[u8], account: &[Secret8]) -> Result<u64, (usize, Vec<u8>)> {
+fn get(j: &Job, ahead: u64, v: &talk::Service, web: &[u8], account: &[Secret8]) -> Result<u64, (usize, Vec<u8>)> {
     let Some(d) = new_key() else { return Err((0, copy(b"no random bytes"))); };
     let Some(der) = key_der(d.as_slice()) else { return Err((0, copy(b"no key"))); };
     let (_, chain) = talk::obtain(v, account, d.as_slice(), web, j.names.as_slice())?;
     let Some((a, b)) = dates(d.as_slice(), chain.as_slice(), j.names.as_slice()) else { return Err((9, copy(b"the certificate is not for this key and these names"))); };
     // The clock again: the certificate was made after v.now.
-    let now = civil(clock());
+    let now = civil(clock(ahead));
     if now < a || b < now { return Err((9, copy(b"the certificate is not valid now"))); }
     if !keep::pair(j.key.as_slice(), pem(b"PRIVATE KEY", der.as_slice()).as_slice(), j.chain.as_slice(), chain.as_slice()) {
         return Err((9, copy(b"its files cannot be written")));
@@ -155,61 +155,93 @@ fn step_name(s: usize) -> &'static [u8] {
 }
 
 #[unconfined]
-fn tend(j: &mut Job, set: &Setting, dir: &[u8], web: &[u8], account: &[Secret8]) {
-    let now = clock();
-    if now < j.next || !due(now, j.from, j.until) { return; }
+fn tend(j: &mut Job, st: &State, ahead: u64) {
+    let now = clock(ahead);
+    if now < j.next { return; }
+    // What is there now: files that were deleted or no longer belong together are replaced.
+    look(j);
+    if !due(now, j.from, j.until) { return; }
     let first = j.names.first().map(|n| copy(n.as_slice())).unwrap_or_default();
-    let v = talk::Service { dir, addr: b"", now: civil(now), roots: set.roots };
-    match get(j, &v, web, account) {
+    let v = talk::Service { dir: st.dir.as_slice(), addr: b"", now: civil(now), limit: (j.names.len() as u64).saturating_mul(30).saturating_add(300), roots: st.roots.as_slice() };
+    match get(j, ahead, &v, st.web.as_slice(), st.account.as_slice()) {
         Ok(b) => {
             j.fails = 0;
             look(j);
+            // Not again at once, whatever becomes of the files: an authority gives a few certificates a week for the same names (C9).
+            let life = if j.from < j.until { j.until - j.from } else { 0 };
+            j.next = clock(ahead).saturating_add(if life < 10_800 { life / 3 } else { 3600 });
             say(&[first.as_slice(), b": a new certificate, until ", decimal(b).as_slice(), b" UTC"]);
         }
         Err((s, why)) => {
             if j.fails < 1000 { j.fails += 1; }
             let wait = retry_after(j.fails) as u64;
-            j.next = clock().saturating_add(wait);
+            j.next = clock(ahead).saturating_add(wait);
             say(&[first.as_slice(), b": no certificate, at ", step_name(s), b": ", tame(why.as_slice()).as_slice(), b"; next try in ", decimal(wait / 60).as_slice(), b" minutes"]);
         }
     }
 }
 
-// The program: 27 when it does not understand rattle.conf, 29 when it cannot write its folder, 0 when no site has cert auto. Otherwise it stays.
+// All that a round needs.
+#[derive(Drop)]
+pub struct State {
+    jobs: Vec<Job>,
+    dir: Vec<u8>,
+    web: Vec<u8>,
+    account: Vec<Secret8>,
+    roots: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+// Err: 27 when it does not understand rattle.conf, 29 when it cannot write its folder, 0 when no site has cert auto.
 #[unconfined]
-pub fn certs(set: &Setting) -> u8 {
-    let Some(b) = keep::load(b"/config/rattle.conf") else { say(&[b"/config/rattle.conf cannot be read"]); return 27; };
+pub fn start(set: &Setting) -> Result<State, u8> {
+    let Some(b) = keep::load(b"/config/rattle.conf") else { say(&[b"/config/rattle.conf cannot be read"]); return Err(27); };
     let c = http::site::conf(b.as_slice());
-    if c.1 != 0 { let _ = io::write_all(2, http::site::conf_msg(c.1, c.2).as_slice()); return 27; }
+    if c.1 != 0 { let _ = io::write_all(2, http::site::conf_msg(c.1, c.2).as_slice()); return Err(27); }
     let q = http::php::pconf(b.as_slice());
-    if q.1 != 0 { let _ = io::write_all(2, http::php::p_msg(q.1, q.2).as_slice()); return 27; }
+    if q.1 != 0 { let _ = io::write_all(2, http::php::p_msg(q.1, q.2).as_slice()); return Err(27); }
     let s = aconf(b.as_slice());
     let bad = if s.1 != 0 { (s.1, s.2) } else { a_check(&c, q.7.3 > 0, &s) };
-    if bad.0 != 0 { let _ = io::write_all(2, a_msg(bad.0, bad.1).as_slice()); return 27; }
-    if s.4 == 0 { say(&[b"no site has cert auto, so there is nothing to do"]); return 0; }
+    if bad.0 != 0 { let _ = io::write_all(2, a_msg(bad.0, bad.1).as_slice()); return Err(27); }
+    if s.4 == 0 { say(&[b"no site has cert auto, so there is nothing to do"]); return Err(0); }
     let base = a_base(&s);
     let top = if s.7.0.len() > 0 { copy(s.7.0.as_slice()) } else { copy(b"/certs/acme") };
-    if !keep::folder(top.as_slice(), 0o700) || !keep::folder(base.as_slice(), 0o700) { say(&[top.as_slice(), b" cannot be made, or is not a folder"]); return 29; }
+    if !keep::folder(top.as_slice(), 0o700) || !keep::folder(base.as_slice(), 0o700) { say(&[top.as_slice(), b" cannot be made, or is not a folder"]); return Err(29); }
     let web = copy(q.7.2.as_slice());
     let known = join(&[web.as_slice(), b"/.well-known"]);
     if !keep::folder(known.as_slice(), 0o755) || !keep::folder(join(&[known.as_slice(), b"/acme-challenge"]).as_slice(), 0o755) {
         say(&[web.as_slice(), b" (acme_webroot): the folder for the checks cannot be made"]);
-        return 29;
+        return Err(29);
     }
-    let Some(me) = account(base.as_slice()) else { say(&[b"the account's key cannot be read or made in ", base.as_slice()]); return 29; };
+    let Some(me) = account(base.as_slice()) else { say(&[b"the account's key cannot be read or made in ", base.as_slice()]); return Err(29); };
     let mut jobs: Vec<Job> = Vec::new();
     for h in c.4.iter() {
         if !is_auto(h.3.as_slice()) { continue; }
         let Some(n) = h.0.first() else { continue; };
-        if !keep::folder(join(&[base.as_slice(), b"/", n.as_slice()]).as_slice(), 0o700) { say(&[b"no folder for ", n.as_slice(), b" in ", base.as_slice()]); return 29; }
+        if !keep::folder(join(&[base.as_slice(), b"/", n.as_slice()]).as_slice(), 0o700) { say(&[b"no folder for ", n.as_slice(), b" in ", base.as_slice()]); return Err(29); }
         let file = |key: bool| { let mut p = a_file(base.as_slice(), n.as_slice(), key); p.pop(); p };
         let mut j = Job { names: h.0.clone(), key: file(true), chain: file(false), from: 0, until: 0, fails: 0, next: 0 };
         look(&mut j);
         jobs.push(j);
     }
-    let dir = if s.5.0 == 2 { set.dirs[1] } else { set.dirs[0] };
+    let mut roots: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for r in set.roots.iter() { roots.push(r.clone()); }
+    Ok(State { jobs, dir: copy(if s.5.0 == 2 { set.dirs[1] } else { set.dirs[0] }), web, account: me, roots })
+}
+
+// One look at every site. ahead: seconds to add to the clock, 0 but in a test.
+#[unconfined]
+pub fn round(st: &mut State, ahead: u64) {
+    let mut jobs = std::mem::take(&mut st.jobs);
+    for j in jobs.iter_mut() { tend(j, st, ahead); }
+    st.jobs = jobs;
+}
+
+// The program. It ends only when it cannot start.
+#[unconfined]
+pub fn certs(set: &Setting) -> u8 {
+    let mut st = match start(set) { Ok(s) => s, Err(e) => return e };
     loop {
-        for j in jobs.iter_mut() { tend(j, set, dir, web.as_slice(), me.as_slice()); }
+        round(&mut st, 0);
         thread::sleep(Duration::from_secs(set.every));
     }
 }

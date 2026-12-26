@@ -244,6 +244,8 @@ host_suite port80_acme port80 "$dir/port80" "$dir/tlsweb" "$image"
 host_suite acme_pebble tlsprobe "$work/tlsprobe" "$dir/port80" "$image"
 # The program certs: first certificates, a renewal, a restart, and what it refuses (phase 5).
 host_suite certs_pebble certs "$work/tlsprobe" "$dir/certs" "$dir/port80" "$dir/tlsweb" "$image"
+# The same program with an authority that lies, stops or answers nonsense, and a year of renewals (phase 6).
+host_suite certs_lies tlsprobe "$work/tlsprobe" "$image"
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.

@@ -16,6 +16,7 @@ type Stop = &'static [u8];
 struct Place<'a> {
     addr: &'a [u8],
     now: u64,
+    until: u64,
     roots: &'a [(Vec<u8>, Vec<u8>)],
     // The scheme and the host with its port, up to the slash; and the host alone.
     base: Vec<u8>,
@@ -35,7 +36,7 @@ fn ask(p: &Place, method: &[u8], url: &[u8], body: &[u8]) -> Result<Vec<u8>, Sto
         m = join(&[m.as_slice(), b"Content-Type: application/jose+json\r\nContent-Length: ", decimal(body.len() as u64).as_slice(), b"\r\n"]);
     }
     let m = join(&[m.as_slice(), b"\r\n", body]);
-    let mut l = link::open(p.addr, p.host.as_slice(), p.now, p.roots)?;
+    let mut l = link::open(p.addr, p.host.as_slice(), p.now, p.until, p.roots)?;
     let r = whole(&mut l, m.as_slice());
     link::close(l);
     r
@@ -149,6 +150,7 @@ fn attempt(p: &Place, k: &mut Known, dir: &[u8], account: &[Secret8], site: &[Se
             let Some(g) = sign_message(account, signed(head.as_slice(), load.as_slice()).as_slice()) else { return Err((s, copy(b"key"))); };
             body = envelope(head.as_slice(), load.as_slice(), g.as_slice());
         }
+        if link::ticks() > p.until { return Err((s, copy(b"no end in time"))); }
         made += 1;
         let r = match ask(p, method, url.as_slice(), body.as_slice()) { Ok(r) => r, Err(w) => return Err((s, copy(w))) };
         let Some((code, head, text)) = reply(r.as_slice()) else { return Err((s, copy(b"answer"))); };
@@ -187,12 +189,14 @@ fn look_up(host: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     six
 }
 
-// Where to ask: the authority's directory and its address (empty: looked up), the time as YYYYMMDDhhmmss, and the roots it must lead to.
+// Where to ask: the authority's directory and its address (empty: looked up), the time as YYYYMMDDhhmmss, the seconds for a whole attempt, and
+// the roots it must lead to.
 #[derive(Drop)]
 pub struct Service<'a> {
     pub dir: &'a [u8],
     pub addr: &'a [u8],
     pub now: u64,
+    pub limit: u64,
     pub roots: &'a [(Vec<u8>, Vec<u8>)],
 }
 
@@ -202,6 +206,6 @@ pub fn obtain(v: &Service, account: &[Secret8], site: &[Secret8], folder: &[u8],
     let Some((base, host)) = place_of(v.dir) else { return Err((0, copy(b"directory"))); };
     let addr = if v.addr.len() > 0 { Some(copy(v.addr)) } else { look_up(host.as_slice(), base.as_slice()) };
     let Some(addr) = addr else { return Err((0, copy(b"lookup"))); };
-    let p = Place { addr: addr.as_slice(), now: v.now, roots: v.roots, base, host };
+    let p = Place { addr: addr.as_slice(), now: v.now, until: link::ticks().saturating_add(v.limit), roots: v.roots, base, host };
     run(&p, v.dir, account, site, folder, names)
 }
