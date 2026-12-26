@@ -264,15 +264,23 @@ The code today:
 ```text
 rattle-web/
 ├── http/          HTTP/1.1 library: reader, parser, framing, replies (src/, specs/, proofs/)
-├── src/           the plain HTTP web server (Milestone 1, loopback)
+├── web/           the plain HTTP demo server (Milestone 1, loopback)
 ├── tls/           TLS 1.3: ChaCha20-Poly1305, AES-GCM, X25519, P-256, P-384 (checks only), SHA-256, SHA-384, certificate chains, handshake (and the client's side of it), records, resumption, ALPN
-├── tlsweb/        the live HTTPS server: event loop, connections, timeouts
+├── tlsweb/        the HTTPS server: event loop, connections, timeouts, files, PHP, logs
+├── port80/        the plain HTTP program: redirects and certificate challenges
+├── certs/         the program that gets and renews certificates
+├── authority/     its connection to the certificate authority, and its work in order
+├── acme/          what is said to the authority, and heard (ACME)
 ├── h2/            HTTP/2: frames, connection engine, HPACK, served by tlsweb
+├── fcgi/          FastCGI, for PHP through PHP-FPM
+├── gzip/          compression
 ├── garden/        echo server for the HTTP Garden differential tests (never deployed)
 ├── conformance/   requirements matrix and external suite results
 ├── tests/         end-to-end socket tests
-├── HTTP-PLAN.md, HTTP2-PLAN.md   plans and the progress log
-└── WORKING.md     build, checks and parallel work
+├── rigs/          WordPress and Joomla behind the server and behind nginx, compared
+├── plans/         plans, and the progress log in done/HTTP-PLAN.md
+├── docs/          the guide, the configuration, the list of proofs, how to work on it
+└── tools/         build, checks and release
 ```
 
 The structure proposed for the full project:

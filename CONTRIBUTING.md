@@ -1,6 +1,6 @@
 # Contributing to Rattle Web
 
-Start with the [local demo](README.md#try-it-locally). A small contribution could connect a matrix row to a clearer proof explanation, add a socket test or reproduce a build on another host.
+Start with the [local demo](README.md#try-the-demo). A small contribution could connect a matrix row to a clearer proof explanation, add a socket test or reproduce a build on another host.
 
 ## Local checks
 

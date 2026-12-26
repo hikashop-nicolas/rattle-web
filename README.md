@@ -3,9 +3,9 @@
 [![Source and runner checks](https://github.com/hikashop-nicolas/rattle-web/actions/workflows/checks.yml/badge.svg)](https://github.com/hikashop-nicolas/rattle-web/actions/workflows/checks.yml)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-126653)](LICENSE)
 
-**A web server with machine-checked proofs, from Linux socket calls to HTTP replies.** Rattle Web implements TLS 1.3, HTTP/1.1 and HTTP/2 in [Rattle](https://github.com/anthropics/rattle), serves folders of files and runs PHP sites through PHP-FPM. The specifications and proofs live alongside the code, written in AnTT.
+**A web server with machine-checked proofs, from Linux socket calls to HTTP replies.** Rattle Web implements TLS 1.3, HTTP/1.1 and HTTP/2 in [Rattle](https://github.com/anthropics/rattle), serves folders of files, runs PHP sites such as WordPress and Joomla through PHP-FPM, and gets its own certificates from Let's Encrypt. The specifications and proofs live alongside the code, written in AnTT.
 
-[Try the demo](#try-the-demo) · [See what works](#what-works-today) · [Read a proof](#read-a-proof) · [Explore the code](#follow-a-request) · [Contribute](CONTRIBUTING.md)
+[Try the demo](#try-the-demo) · [Download](https://github.com/hikashop-nicolas/rattle-web/releases) · [See what works](#what-works-today) · [Speed](#how-fast-it-is) · [Read a proof](#read-a-proof) · [Explore the code](#follow-a-request) · [Contribute](CONTRIBUTING.md)
 
 > [!WARNING]
 > **Research preview.** Run locally with disposable data. The [Rattle authors](https://github.com/anthropics/rattle#readme) advise against production use.
@@ -46,7 +46,7 @@ Add `-i` to the second command to see `206 Partial Content` and `Content-Range: 
 <details>
 <summary><strong>Build and test the HTTPS server</strong></summary>
 
-After bootstrap, run `tools/release.sh` from a clean Git checkout. It builds the three servers, compares their bytes with the verified outputs and runs the socket suites. Inspect `out/release/<commit>/evidence.txt` for the results.
+After bootstrap, run `tools/release.sh` from a clean Git checkout. It builds the three servers (this demo, `tlsweb` and `port80`) and compares their bytes with the verified outputs. It also builds `certs`, which gets the certificates, and runs the test suites on all four. Inspect `out/release/<commit>/evidence.txt` for the results.
 
 The HTTPS tests use temporary certificates. Use `localhost` or the example hostname `rattle-web.example.com` for local tests. Keep deployment keys out of the checkout. See the [release procedure](docs/WORKING.md#releasing-tlsweb).
 
@@ -54,32 +54,60 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 
 ## What works today
 
+Three programs, [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64: `tlsweb` is the HTTPS server, `port80` answers plain HTTP, and `certs` gets certificates.
+
 | | |
 | --- | --- |
 | **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
 | **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
+| **Rules** | [Redirects](docs/config.md#redirects), [who may come in](docs/config.md#who-may-come-in) by address, [extra header fields](docs/config.md#extra-fields-on-replies), a limit on connections per address |
+| **Compression** | [gzip](docs/config.md#compression) for files and PHP's pages, off unless you ask for it |
 | **IPv6** | One port for IPv4 and IPv6 visitors, on by default; access rules and PHP see both kinds of address |
-| **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certificate checks are answered |
-| **Certificates** | A third small program gets them by itself and renews them, as Caddy does (tried with Let's Encrypt's public test service, not yet with the real one); the server picks them up without a restart. certbot and lego work too |
+| **Plain HTTP** | `port80`: every `http://` address leads to `https://`, and certificate checks are answered |
+| **Certificates** | `certs` gets them from Let's Encrypt by itself and renews them (tried with its public test service, not yet with the real one); the server picks them up without a restart. certbot and lego work too |
 | **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
+| **Day to day** | A [log of requests](docs/running.md#requests) for each site, counters, and a clean stop that lets replies finish |
 
-One [configuration file](docs/config.md) describes it all, and a [guide](docs/running.md) says how to install, update and watch it, with Docker or systemd. The programs are [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64. A PHP site next to a plain one:
+One [configuration file](docs/config.md) describes it all, and a [guide](docs/running.md) says how to install, update and watch it, with Docker or systemd. A PHP site next to a plain one:
 
 ```text
 root /srv/site
+acme letsencrypt-staging
+acme_terms accepted
+acme_webroot /srv/acme
 
 host blog.example.com
 root /srv/blog
-cert /certs/blog
+cert auto
 php /run/fpm/php-fpm.sock
 front / /index.php
 static /uploads
 ```
 
-PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 190 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
+WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md), which every release must pass: 194 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** `.htaccess` files and reverse proxying.
+**Not supported today:** `.htaccess` files, reverse proxying, TLS 1.2, HTTP/3, certificates with keys other than P-256, and automatic certificates for names with `*`.
+
+## How fast it is
+
+Version 0.3.0 beside three well-known servers, 26 December 2026. Each had one processor core, and the same files, PHP, certificate and cipher, over HTTP/2. More is better, but for memory.
+
+| | Rattle Web | nginx | Caddy | Apache |
+| --- | ---: | ---: | ---: | ---: |
+| WordPress home page, pages a second | 27.6 | 27.4 | 27.2 | 27.6 |
+| One-line PHP script, requests a second | 9,500 | 9,500 | 2,600 | 4,900 |
+| 1 KB file, requests a second | 14,100 | 27,000 | 4,400 | 10,800 |
+| 59 KB file, requests a second | 560 | 5,800 | 2,900 | 5,600 |
+| 10 MB file, MB a second | 34 | 560 | 370 | 650 |
+| New HTTPS connections a second | 730 | 1,100 | 1,000 | 810 |
+| Memory of its own after the test, MB | 5 | 3 | 35 | 52 |
+
+- **PHP sites:** WordPress is as fast behind any of the four, because PHP does nearly all the work. With a tiny script the server itself counts more: there Rattle Web keeps up with nginx.
+- **Small files:** half as many a second as nginx, more than Apache and Caddy.
+- **Larger files:** 5 to 10 times slower than the others at 59 KB, 11 to 19 times at 10 MB. They encrypt with the processor's own AES instructions, and Rattle Web computes AES in ordinary code. For the same reason it spends more processor time on a WordPress page: 8 ms, the others 2 to 3 ms.
+
+These are averages of two short rounds on one virtual server with 4 cores, with each server's usual settings, without compression or a log. Other machines and settings give other numbers. [All the figures and the method](rigs/php/README.md#beside-nginx-caddy-and-apache).
 
 ## Read a proof
 
@@ -102,9 +130,11 @@ Together those bytes must match the replies to a prefix of the requests received
 | Does a compressed PHP page unpack to exactly what PHP wrote? | [The same for PHP](tlsweb/proofs/ZipPhp.antt) |
 | Can a visitor whom the rules refuse get a file, or reach PHP? | [Access proofs](tlsweb/proofs/Access.antt) · [Which rule decides](http/proofs/Access.antt) |
 | Can a plain HTTP request choose where it is redirected? | [Redirect and challenge proofs](http/proofs/Plain.antt) · [What the program opens and sends](port80/proofs/Order.antt) |
+| Can a certificate for another name or key be accepted from Let's Encrypt? | [Certificate proofs](tls/proofs/Issued.antt) |
+| Can a site serve the folder of the automatic certificates' keys? | [Configuration proofs](http/proofs/Acmeconf.antt) |
 | When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
-**[What is proved, and what it rests on](docs/PROOFS.md)** lists the server's major capabilities. For each it gives the claim in plain words, the theorem, the assumptions, and a deliberate bug that the checker catches.
+**[What is proved, and what it rests on](docs/PROOFS.md)** lists 40 major capabilities. For each it gives the claim in plain words, the theorem, the assumptions, and a deliberate bug that the checker catches. The program `certs` is proved in part: what it accepts and when it tries again. The conversation with Let's Encrypt around that is [tested only](docs/running.md#not-covered).
 
 ### Protocol coverage
 
@@ -114,7 +144,7 @@ The [requirements matrix](conformance/requirements.md) tracks **777 requirements
 | ---: | ---: | ---: |
 | 427 | 311 | 39 |
 
-Proofs only help if they notice mistakes. The project keeps [more than 1,700 deliberate bugs](conformance/controls.txt), and checks that each one makes the build fail.
+Proofs only help if they notice mistakes. The project keeps [more than 2,300 deliberate bugs](conformance/controls.txt), and checks that each one makes the build fail.
 
 Every [release build](docs/WORKING.md#releasing-tlsweb) must pass **146 of 146** [h2spec](conformance/h2spec.md) tests for HTTP/2, on top of the project's own socket tests. [HTTP Garden](docs/garden.md) compares how our HTTP/1.1 parser and five other servers read the same requests. [GitHub Actions](docs/ci.md) runs all of these checks.
 
@@ -135,7 +165,9 @@ flowchart TD
 
 The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per process, at most 64 of them from one client address (for IPv6, one /64 network) unless the [config](docs/config.md) says otherwise. When it is full, the connection idle longest makes room. [TLS](tls/) negotiates the protocol. Both the [HTTP/1.1 parser](http/src/lib.rt) and the [HTTP/2 engine](h2/) use the same [HTTP semantics](http/specs/Lib.antt) for conditional requests, ranges and replies. Requests for PHP go to PHP-FPM through the [FastCGI library](fcgi/).
 
-**Next up** · The [PHP plan](plans/done/PHP-PLAN.md) is finished. [Redirects](plans/done/REDIRECTS-PLAN.md) work, and [plain HTTP](plans/done/PORT80-PLAN.md) is answered by a [second program](port80/src/main.rt). [Access rules and extra headers](plans/done/ACCESS-PLAN.md) work, and [compression](plans/done/COMPRESSION-PLAN.md) works for files and for PHP's pages. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+The two other programs stand beside it: [port80](port80/src/main.rt) never opens a key, and [certs](certs/) shares only files with the server.
+
+**Where it stands** · Every [plan](plans/README.md) so far is finished; each says what was decided and what was left out. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 
