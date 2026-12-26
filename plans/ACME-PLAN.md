@@ -105,8 +105,13 @@ Tested, not proved: the whole exchange with Pebble, Let's Encrypt's own test ser
    Proved: a certificate is accepted only for the key and the names that were asked for (`issued-sound`); a key file reads back as its key (`key-back`); no site serves the folder of the keys (`keys-apart`); tlsweb uses a pair only if its certificate is for its key (`life-fits`), a renewal never takes a certificate away (`renewed-keeps`), and a name without a certificate gets no answer (`replied`, `specs/Requests.antt`).
    Not proved: that `certs` writes only where proof 3 says, and in the right order. Its parts are proved and the whole is tested (`tests/certs_pebble.py`), since it is a program with a clock, a network and files, and none of it runs inside the server.
    Tried: 26 checks with Pebble and certificates that live a minute: the first certificates, renewals, a restart, files that do not belong together, and tlsweb beside it from before the first certificate.
-   Left for phase 6: `certs` looks at its files when it starts, so files deleted while it runs are noticed at its next restart. A site that never had a certificate and has two files that do not belong together gets a line "new certificates" every minute, without having one.
 6. **Hostile answers, a year in a minute, the guide**: an authority that lies, stops or answers nonsense; renewals with a clock that runs fast; the Docker and systemd files; a real certificate from the test service.
+   Built so far:
+   - **An authority that lies** (`tests/certs_lies.py`): 38 lies in 38 places of the conversation, and 7 wrong certificates. Each attempt ends in time, no challenge file stays, and the certificates that were there stay.
+     It brought up one weakness: an authority that sends a byte now and then could hold `certs` up for ever. An attempt now has a limit of 5 minutes, and 30 seconds more for each name.
+   - **A year of renewals** (the same test), with a clock that jumps: a certificate every two months, five days without an authority, and files that are deleted. No moment without a good certificate, but for the deleted files.
+   - `certs` looks at its files in every round, so it replaces deleted ones and pairs that do not belong together; after a certificate it waits an hour at least, whatever becomes of the files. tlsweb takes a certificate as new only with its key.
+   - **The guide** (`docs/running.md`, `docs/config.md`), with its Docker and systemd files, both started as written.
 
 Each phase is merged on its own. Nothing is offered in the guide before phase 6.
 

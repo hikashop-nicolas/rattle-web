@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Packs the two programs of a checked release for download (RUNNING-PLAN.md D10): tools/download.sh VERSION REVISION
+# Packs the three programs of a checked release for download (RUNNING-PLAN.md D10): tools/download.sh VERSION REVISION
 # The revision must be ready (tools/ready.sh, docs/WORKING.md). Writes out/download/; publishes nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=${1:?a version, such as 0.1.0}; rev=$(git rev-parse --verify "${2:?a revision}^{commit}")
 from=out/release/$rev; name=rattle-web-$version-linux-x86_64; to=out/download/$name
 tools/ready.sh "$rev"
-for p in tlsweb port80; do
+for p in tlsweb port80 certs; do
     [[ "$(shasum -a 256 "$from/$p" | cut -d' ' -f1)" == "$(sed -n "s/^${p}_sha256: //p" "$from/evidence.txt")" ]] || { echo "download: $p is not the one that was checked" >&2; exit 1; }
 done
 up=$(git rev-parse --git-common-dir)/../upstream
 [[ "$(git -C "$up" rev-parse HEAD)" == "$(sed -n 's/^toolchain_revision: //p' "$from/evidence.txt")" ]] || { echo "download: upstream/ is another revision" >&2; exit 1; }
 rm -rf "$to" "$to.tar.gz"; mkdir -p "$to/licences/gzip" "$to/licences/rattle"
-install -m 755 "$from/tlsweb" "$from/port80" "$to/"
+install -m 755 "$from/tlsweb" "$from/port80" "$from/certs" "$to/"
 cp "$from/evidence.txt" "$from/site.txt" "$to/"
 for f in LICENSE THIRD_PARTY.md docs/running.md docs/config.md; do git show "$rev:$f" > "$to/$(basename "$f")"; done
 cp gzip/licenses/* "$to/licences/gzip/"

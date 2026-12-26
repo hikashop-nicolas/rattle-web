@@ -7,8 +7,8 @@ How to install tlsweb, keep sites apart, update it, renew certificates and read 
 ## What you need
 
 - Linux on x86-64, version 5.6 or later.
-- The two programs, `tlsweb` (HTTPS) and `port80` (plain HTTP, which sends everybody to HTTPS). Each is one file that needs nothing else. [Download them](https://github.com/hikashop-nicolas/rattle-web/releases), or [build them](WORKING.md#releasing-tlsweb).
-- A certificate with a P-256 key for each site, or one for all.
+- The three programs: `tlsweb` (HTTPS), `port80` (plain HTTP, which sends everybody to HTTPS) and `certs` (gets and renews certificates). Each is one file that needs nothing else. [Download them](https://github.com/hikashop-nicolas/rattle-web/releases), or [build them](WORKING.md#releasing-tlsweb).
+- A domain name for each site that leads to this machine. Its certificate [comes by itself](#certificates), or you bring one with a P-256 key.
 - Ports 443 and 80 open in the firewall, for IPv4 and for IPv6.
 
 ## Folders, and who may read them
@@ -18,7 +18,8 @@ The programs always look in `/config` and `/certs`. The example gives them their
 | Folder on the machine | Seen by tlsweb as | Owner | Rights | What is in it |
 |---|---|---|---|---|
 | `/srv/rattle/config` | `/config` | root | 0755 | `rattle.conf` |
-| `/srv/rattle/certs` | `/certs` | 65532 | 0700, files 0400 | `privkey.pem` and `fullchain.pem` of the default site, `ticketkey`, and a folder for each site with a pair of its own |
+| `/srv/rattle/certs` | `/certs` | 65532 | 0700 | What `certs` gets, in `acme`. If you have them: `ticketkey`, `privkey.pem` and `fullchain.pem` of the default site, and a folder for each site with a pair that you bring |
+| `/srv/rattle/acme` | `/srv/acme` | 65532 | 0755 | For seconds at a time, the answers to Let's Encrypt's checks. port80 sends them |
 | `/srv/rattle/sites/blog` | `/srv/blog` | 1001, group 65532 | 2750 | the site's files |
 | `/srv/rattle/run/blog` | `/run/blog` | 1001 | 0711 | the socket of the blog's PHP |
 
@@ -28,6 +29,10 @@ sudo install -d -m 0755 /srv/rattle /srv/rattle/config /srv/rattle/sites /srv/ra
 
 ```bash
 sudo install -d -o 65532 -g 65532 -m 0700 /srv/rattle/certs
+```
+
+```bash
+sudo install -d -o 65532 -g 65532 -m 0755 /srv/rattle/acme
 ```
 
 ```bash
@@ -48,22 +53,29 @@ The example's `/srv/rattle/config/rattle.conf`:
 ```
 root /srv/default
 connections_per_address 64
+acme letsencrypt-staging
+acme_terms accepted
+acme_webroot /srv/acme
 
 host blog.example.com
 root /srv/blog
 php /run/blog/php.sock
 front / /index.php
 static /wp-content/uploads
-cert /certs/blog
+cert auto
 ```
+
+`acme_terms accepted` says that you have read and accept [Let's Encrypt's terms](https://letsencrypt.org/repository/). `letsencrypt-staging` is its test service: start with it, because the real one
+shuts a name out for some time after five failed checks. Once the certificate comes, write `letsencrypt` instead and restart the three programs.
 
 ## With Docker
 
-`Dockerfile`, beside the two programs:
+`Dockerfile`, beside the three programs:
 
 ```dockerfile
 FROM scratch
 COPY tlsweb port80 /
+COPY certs /certs-program
 USER 65532:65532
 ```
 
@@ -120,7 +132,15 @@ services:
     <<: *tlsweb
     command: ["/port80"]
     cpus: 0.25
-    volumes: ["/srv/rattle/config:/config:ro"]
+    volumes: ["/srv/rattle/config:/config:ro", "/srv/rattle/acme:/srv/acme:ro"]
+
+  certs:
+    <<: *tlsweb
+    command: ["/certs-program"]
+    network_mode: bridge
+    restart: on-failure
+    mem_limit: 64m
+    volumes: ["/srv/rattle/config:/config:ro", "/srv/rattle/acme:/srv/acme", "/srv/rattle/certs:/certs"]
 
   php-blog:
     image: wordpress:php8.4-fpm
@@ -206,7 +226,20 @@ tlsweb listens on port 8443. This leads 443 there, for IPv4 and IPv6 (put it in 
 sudo nft 'add table inet rattle; add chain inet rattle in { type nat hook prerouting priority dstnat; }; add rule inet rattle in tcp dport 443 redirect to :8443'
 ```
 
-`port80` gets a unit of the same kind with `ExecStart=/usr/local/bin/port80`, without the certificates and the sites, and one more rule that leads 80 to 8080. For PHP-FPM, use your
+`port80` gets a unit of the same kind with `ExecStart=/usr/local/bin/port80` and `BindReadOnlyPaths=/srv/rattle/config:/config /srv/rattle/acme:/srv/acme`, and one more rule that leads 80 to 8080.
+`certs` gets one with these lines in the place of the same ones there, and without `ExecReload`:
+
+```ini
+Description=certs
+ExecStart=/usr/local/bin/certs
+Restart=on-failure
+RestartSec=60
+MemoryMax=64M
+BindReadOnlyPaths=/srv/rattle/config:/config
+BindPaths=/srv/rattle/acme:/srv/acme /srv/rattle/certs:/certs
+```
+
+ For PHP-FPM, use your
 distribution's package with one pool per site: its own `user` and `group`, `listen.owner = 65532`, `listen.mode = 0600`, and `opcache.validate_permission=1` in `php.ini`, because the
 pools of one PHP-FPM share the memory of compiled scripts. Its sites have the paths of `BindReadOnlyPaths`, so create them in the same place for PHP.
 
@@ -246,7 +279,31 @@ in its place with `mv` (not `cp`, which the running program refuses) and restart
 
 ## Certificates
 
-`/certs/privkey.pem` and `/certs/fullchain.pem` belong to the default site and to every site without a `cert` line. [An example with certbot](config.md#certificates-that-renew-themselves) shows how
+`certs` gets one for every site with `cert auto` and renews it when a third of its time is left. Nothing restarts: tlsweb looks once a minute. [config.md](config.md#certificates-by-themselves) has the rules.
+
+After the first start, `docker compose logs certs` (or `journalctl -u certs`) should say within a minute:
+
+```
+certs: blog.example.com: a new certificate, until 20270326101500 UTC
+```
+
+| It says instead | What to do |
+|---|---|
+| `no certificate, at reaching the authority: lookup` or `connect` | The program cannot get out: look at the name servers and the firewall |
+| `at reaching the authority: proof` | The other end is not Let's Encrypt, the clock of the machine is wrong, or Let's Encrypt has new roots and you need a new version |
+| `at the check of a name: ...` | Let's Encrypt did not find its file. Does every name of the `host` line lead here, over IPv6 too, and is port 80 open? [Try the folder by hand](config.md#plain-http-port80-planmd) |
+| `at the order: ...` | What Let's Encrypt answered follows: too many requests, or a name that it refuses |
+| `at the certificate: its files cannot be written` | May user 65532 write to `/srv/rattle/certs`, and is there room? |
+
+Each such line says when the next try is. The old certificate stays in use meanwhile, and nobody else warns you: Let's Encrypt sends no mail. **To see how long a certificate lasts:**
+
+```bash
+echo | openssl s_client -connect blog.example.com:443 -servername blog.example.com 2>/dev/null | openssl x509 -noout -enddate
+```
+
+Keep `/srv/rattle/certs` in your backups, or not: without it, `certs` makes a new account and gets new certificates.
+
+**Certificates that you bring.** `/certs/privkey.pem` and `/certs/fullchain.pem` belong to the default site and to every site without a `cert` line. [An example with certbot](config.md#certificates-that-renew-themselves) shows how
 they renew themselves. When new files are in place, tell every copy:
 
 ```bash
@@ -263,7 +320,7 @@ tickets end with the certificate's key.
 `docker compose logs tlsweb-1`, or `journalctl -u tlsweb@1`. The [log of requests](#requests) is a file of its own. There are:
 
 - the reason when it does not start, below;
-- a line about certificates after a HUP;
+- a line about certificates after a HUP, and when a new one has come;
 - the [counters](config.md#counters), every 5 minutes and when you ask: `docker compose kill -s USR1 tlsweb-1`. config.md says what each number means and what to do about it.
 
 | Exit code | What happened | What to do |
@@ -271,12 +328,13 @@ tickets end with the certificate's key.
 | 0 | It was asked to stop | |
 | 1, 2, 3, 4, 8, 9 | It could not open port 8443 | Something else has it, or runs under another user: copies share a port only when they have the same user |
 | 5, 6, 7, 10 | Linux refused an event queue or the signals | Look at the limits of the container or unit (open files) |
-| 20 | `/certs/privkey.pem` cannot be read | Is it there, and may user 65532 read it? |
+| 20 | `/certs/privkey.pem` cannot be read, and no site has `cert auto` | Is it there, and may user 65532 read it? |
 | 21 | `/certs/fullchain.pem` cannot be read | The same |
 | 22 to 25 | The default pair is not one P-256 key and a chain for it; a line says so | Ask certbot for `--elliptic-curve secp256r1`; take both files from the same renewal, the site's own certificate first |
 | 26 | `/certs/ticketkey` is not 32 or 64 bytes, or cannot be read | Make it again, or take it away |
 | 27 | A mistake in `rattle.conf`, with its line | Correct that line |
 | 28 | A site's own certificate, with the line of its `cert` | Look in that folder |
+| 29 | `certs` cannot write its folders; a line says which | May user 65532 write there? |
 | 137 | It was killed: over 30 seconds at a stop, or out of memory | Is `stop_grace_period` 35 seconds? |
 
 | A visitor sees | Look at |
@@ -370,6 +428,7 @@ If `log lines lost` in the [counters](config.md#counters) grows, the disk is ful
 
 [PROOFS.md](PROOFS.md) lists what is proved, each time with what is not. For the person who runs it, this matters most:
 
+- **The program `certs`.** The decisions it rests on are proved: whom it trusts, which certificate it accepts, when it tries again. That it follows them, and where it writes, is tested only.
 - **PHP and the application.** A hole in a plugin is a hole. That is why each site has its own user.
 - **Time and memory.** Nothing is proved about how fast it is, or how much memory it takes. The limits of the container or unit are there for that.
 - **Side channels.** That nothing can be learnt from how long a computation takes is not claimed.

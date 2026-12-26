@@ -48,7 +48,7 @@ redirect /* 301 https://a.example.com/*
 | `index` | the file served for a folder | At most once; default `index.html`. One safe segment. |
 | `location` | a URL prefix, then a folder | Any number, in any order. The prefix is an absolute path of safe segments without `%` and without a final `/` (`/` alone is not a prefix: `root` is the catch-all), at most 1024 bytes, given once in its site. The folder is a path as for `root`, and must open when the server starts. |
 | `host` | one or more host names | Starts a site; any number of sites and names. The `root`, `index` and `location` lines after it, up to the next `host` line, are that site's, with the rules above. A name is letters, digits, `-` and `.`: labels of 1 to 63 bytes that neither start nor end with `-`, at most 253 bytes, no final dot, no port. A wildcard is `*.` then such a name, and stands for exactly one label in its place. Names are compared without case, and each is given once in the file (a wildcard too). `localhost` and `rattle-web.example.com` belong to the default site unless a host site is given one: then that site serves it. |
-| `cert` | the host site's certificate folder | In a host site only, at most once. A path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts and [on HUP](#new-certificates): the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
+| `cert` | the host site's certificate folder, or `auto` | In a host site only, at most once. `auto`: the certificate [comes by itself](#certificates-by-themselves). Else a path as for `root`. The server reads `FOLDER/privkey.pem` (one PEM P-256 key) and `FOLDER/fullchain.pem` (the chain, leaf first) when it starts and [on HUP](#new-certificates): the layout certbot (`/etc/letsencrypt/live/NAME/`) and lego write. A host site without `cert` uses the default pair. |
 | `redirect` | an old address, a code, a new address | Any number, in any order, in the default site or a `host` site: see [Redirects](#redirects). |
 | `header` | an optional address, a field's name and its value | Any number, in any order, in the default site or a `host` site: see [Extra fields](#extra-fields-on-replies). |
 | `compress` | `on`, `off`, or a level from 1 to 9 | At most once in the default site and in each `host` site; `off` without it: see [Compression](#compression). |
@@ -79,9 +79,9 @@ The lines before the first `host` line are the default site, which answers `loca
 sites. A file without a `host` line serves exactly as before.
 
 The default site's certificate and key are `/certs/fullchain.pem` and `/certs/privkey.pem`, as without a
-config.
+config. If a site has `cert auto`, they may be missing: a name that has no certificate then gets no answer.
 
-<a id="new-certificates"></a>**New certificates.** Something outside renews them (certbot, lego: [an example](#certificates-that-renew-themselves)). Then the signal HUP makes tlsweb
+<a id="new-certificates"></a>**New certificates.** Those of `cert auto` are noticed within a minute. The others are renewed by something outside (certbot, lego: [an example](#certificates-that-renew-themselves)). Then the signal HUP makes tlsweb
 read every pair and the ticket key again, without a restart:
 
 ```bash
@@ -355,9 +355,48 @@ server {
 }
 ```
 
+## <a id="certificates-by-themselves"></a>Certificates that come by themselves (ACME-PLAN.md)
+
+`certs`, a third small program, gets the certificates of the sites with `cert auto` from [Let's Encrypt](https://letsencrypt.org) and renews them. [running.md](running.md#certificates) shows how to start it.
+
+```
+acme letsencrypt
+acme_terms accepted
+acme_webroot /srv/acme
+root /srv/site
+
+host example.com www.example.com
+root /srv/example
+cert auto
+```
+
+Each at most once, before the first `host` line:
+
+| Name | Value | Default |
+|---|---|---|
+| `acme` | `letsencrypt`, or `letsencrypt-staging`: its test service, whose certificates no browser accepts | none, needed for `cert auto` |
+| `acme_terms` | `accepted`: you have read and accept [Let's Encrypt's terms](https://letsencrypt.org/repository/) | none, needed with `acme` |
+| `acme_webroot` | the folder where Let's Encrypt's checks are answered, [by `port80`](#plain-http-port80-planmd) | none, needed with `acme` |
+| `acme_folder` | the folder for keys and certificates, an absolute path of plain names | `/certs/acme` |
+
+- **One certificate for each `host` line,** for all of its names. Every one of them must lead to this server, and port 80 must be open: Let's Encrypt looks for a file at each name.
+  A name with `*` cannot have one this way.
+- **When.** At once for a site without one, and when a third of its time is left. `certs` looks once a minute. After a failure it waits an hour, then twice as long each time, a day at
+  most, because Let's Encrypt allows 5 failed checks of a name in an hour. A restart tries again at once, so do not restart it in a loop.
+- **Until the first one is there,** visitors of that name get no answer. The other sites work.
+- **Where.** `/certs/acme/AUTHORITY/example.com/example.com.key` and `.crt`, after the first name of the `host` line, and the account's key in `_account`. Only their owner may read
+  them. No site may serve that folder: tlsweb then does not start.
+- **If something is wrong** with a new certificate, the old one stays: one for another key or name, one that is not valid today, half a file.
+
+It keeps only what it needs: the account has no mail address, and Let's Encrypt learns the names, which it publishes with every certificate.
+
+Refusals, with exit code 27, in each of the three programs: `cert auto: needs a line acme letsencrypt before the first host line`, `acme: needs a line acme_terms accepted`,
+`acme: needs an acme_webroot, where the authority's checks are answered`, `cert auto: a site serves the folder of the keys, or one that holds it`,
+`cert auto: not for a name with *, which needs a cert folder`, and for each name what it takes, `given twice` and `before the first host line`.
+
 ### Certificates that renew themselves
 
-An example with certbot; lego is the same with `--http --http.webroot /srv/acme --key-type EC256`. The file:
+With certbot or lego, for a name with `*`, another authority, or if you have them already. An example with certbot; lego is the same with `--http --http.webroot /srv/acme --key-type EC256`. The file:
 
 ```
 root /srv/site

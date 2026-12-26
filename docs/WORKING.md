@@ -51,7 +51,7 @@ and refused (run just them: put them in a file and pass it to `controls.sh`), an
 
 `tools/release.sh` (HEAD, refused if the tree is dirty) or `tools/release.sh REV` builds one committed revision
 from a `git archive` snapshot, never from the working tree. Under the build queue it:
-- builds http, tls, h2, web, tlsweb and port80 in the pinned check image, as `check.sh` does, and checks that
+- builds http, tls, h2, web, tlsweb, port80 and certs in the pinned check image, as `check.sh` does, and checks that
   `tlsweb`, `web` and `port80` are byte-identical to their `.verdict` outputs (same `rattle_binary` rule);
 - exports them through a temp file and a rename to `out/release/<rev>/` after checking the copy's SHA-256;
 - runs `web/smoke.py` and `tests/conformance.py` on that `web`, and every `tests/tlsweb_*.py` of the revision
@@ -64,6 +64,8 @@ from a `git archive` snapshot, never from the working tree. Under the build queu
   `KNOWN LIMIT` line is recorded but is not a failure;
 - runs `tests/port80.py` on that `port80`, and `tests/port80_acme.py`: certbot and lego (pinned by digest) get certificates
   from Pebble, a test certificate authority, in a network with no way out, and tlsweb serves them;
+- runs `certs` against Pebble with tlsweb beside it (`tests/certs_pebble.py`), and against an authority of our own that lies, stops or answers nonsense,
+  through a year of renewals too (`tests/certs_lies.py`);
 - writes `out/release/<rev>/evidence.txt` only if every suite passed and every field is there: git
   revision, toolchain revision, compiler and image ids, both SHA-256s, each suite's result and counts,
   and the negative controls: the summary given with `--controls`, or the newest `logs/controls-*/summary.txt`. It must be
@@ -85,7 +87,7 @@ fresh certificate (add it to `empty_certs` in `release.sh` if it makes its own, 
 it must never be missing). One that needs a server already running goes in `not_alone` and is called
 from a runner script such as `tests/tlsweb_h2_run.sh`, which takes the binary path.
 
-A download for others: `tools/download.sh VERSION REVISION` packs `tlsweb` and `port80` of a revision that is ready, with their evidence, the guide and the licences, in
+A download for others: `tools/download.sh VERSION REVISION` packs `tlsweb`, `port80` and `certs` of a revision that is ready, with their evidence, the guide and the licences, in
 `out/download/`. It publishes nothing.
 
 ## Rotating the ticket key

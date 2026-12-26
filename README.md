@@ -60,10 +60,11 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 | **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
 | **IPv6** | One port for IPv4 and IPv6 visitors, on by default; access rules and PHP see both kinds of address |
-| **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certbot or lego can renew certificates through it |
+| **Plain HTTP** | A separate small program: every `http://` address leads to `https://`, and certificate checks are answered |
+| **Certificates** | A third small program gets them by itself and renews them, as Caddy does (tried so far with Pebble, Let's Encrypt's test server); the server picks them up without a restart. certbot and lego work too |
 | **PHP** | Scripts through PHP-FPM over HTTP/1.1 and HTTP/2: front controllers, uploads, streamed replies, folders where PHP never runs |
 
-One [configuration file](docs/config.md) describes it all, and a [guide](docs/running.md) says how to install, update and watch it, with Docker or systemd. The two programs are [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64. A PHP site next to a plain one:
+One [configuration file](docs/config.md) describes it all, and a [guide](docs/running.md) says how to install, update and watch it, with Docker or systemd. The programs are [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64. A PHP site next to a plain one:
 
 ```text
 root /srv/site
@@ -78,7 +79,7 @@ static /uploads
 
 PHP support is new. It passes [its own tests](tests/h2_php.py) against a real PHP-FPM. WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md): 190 requests per protocol give the same replies as behind nginx, apart from [listed differences](rigs/php/known.py), and a real browser logs in, publishes and uploads.
 
-**Not supported today:** `.htaccess` files, reverse proxying and automatic certificates.
+**Not supported today:** `.htaccess` files and reverse proxying.
 
 ## Read a proof
 
