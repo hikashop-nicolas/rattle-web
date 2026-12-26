@@ -1,0 +1,82 @@
+-- Reading JSON (RFC 8259) as an authority sends it: the parts of an object or a list, and one named value.
+from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, eqb, leb, ltb, not, length, take, drop, true, false, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌∷◌
+from native.List use get_or
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from Rattle.acme.specs.Words use plain, all_ok
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same xs ys = list_eq (λ x y. is_eq (nat_cmp x y)) xs ys
+
+-- Where a pass over the bytes is: 0 outside of a string, 1 in one, 2 after a backslash in one.
+-- The brackets that are open are the binary digits of k after its first: 1 for {, 0 for [. Outside of strings, spaces are dropped.
+abbrev pub blank : ℕ → Bool
+blank c = eqb c 32 || eqb c 9 || eqb c 10 || eqb c 13
+
+abbrev pub opens : ℕ → Bool
+opens c = eqb c 123 || eqb c 91
+
+abbrev pub closes : ℕ → Bool
+closes c = eqb c 125 || eqb c 93
+
+abbrev pub curly : ℕ → ℕ
+curly c = cond (leb 123 c) 1 0
+
+-- The parts between the commas of the outermost level; none for a bracket that does not fit, a control character in a string, or an empty part.
+unfoldable pub scan : List ℕ → ℕ → ℕ → List ℕ → List (List ℕ) → Option (List (List ℕ))
+scan [] m k cur out = cond (eqb m 0 && eqb k 1) (cond (eqb (length cur) 0) (cond (eqb (length out) 0) (Some out) None) (Some (out ++ (cur ∷ [])))) None
+scan (c ∷ r) m k cur out =
+    cond (eqb m 2) (scan r 1 k (cur ++ (c ∷ [])) out)
+    (cond (eqb m 1) (cond (ltb c 32) None (scan r (cond (eqb c 34) 0 (cond (eqb c 92) 2 1)) k (cur ++ (c ∷ [])) out))
+    (cond (blank c) (scan r 0 k cur out)
+    (cond (eqb c 44 && eqb k 1) (cond (eqb (length cur) 0) None (scan r 0 k [] (out ++ (cur ∷ []))))
+    (cond (opens c) (cond (leb 1048576 k) None (scan r 0 (k * 2 + curly c) (cur ++ (c ∷ [])) out))
+    (cond (closes c) (cond (leb k 1 || not (eqb (k % 2) (curly c))) None (scan r 0 (k / 2) (cur ++ (c ∷ [])) out))
+    (scan r (cond (eqb c 34) 1 0) k (cur ++ (c ∷ [])) out))))))
+
+-- l without the spaces at its start.
+unfoldable pub ltrim : List ℕ → List ℕ
+ltrim [] = []
+ltrim (c ∷ r) = cond (blank c) (ltrim r) (c ∷ r)
+
+-- How far the content between the brackets a and b goes: l ends with b, but for spaces. 0 if it does not.
+unfoldable pub last_at : List ℕ → ℕ → ℕ → ℕ → ℕ
+last_at [] b i e = e
+last_at (c ∷ r) b i e = last_at r b (i + 1) (cond (blank c) e (cond (eqb c b) (i + 1) 0))
+
+abbrev pub parts : ℕ → ℕ → List ℕ → Option (List (List ℕ))
+parts a b l = cond (eqb (get_or (ltrim l) 0 0) a && leb 2 (last_at (ltrim l) b 0 0))
+    (scan (take (last_at (ltrim l) b 0 0 - 2) (drop 1 (ltrim l))) 0 1 [] []) None
+
+abbrev pub elements : List ℕ → Option (List (List ℕ))
+elements l = parts 91 93 l
+
+-- The name of a member, up to its quote: only plain characters, so that no name can hide another behind an escape.
+unfoldable pub key_len : List ℕ → ℕ → Option ℕ
+key_len [] i = None
+key_len (c ∷ r) i = cond (eqb c 34) (Some i) (cond (plain c) (key_len r (i + 1)) None)
+
+-- Whether a member has the name n: none when it is not a name, a colon and a value.
+abbrev pub named : List ℕ → List ℕ → Option Bool
+named n p = cond (eqb (get_or p 0 0) 34)
+    (elim (key_len (drop 1 p) 0) [
+        None ↦ None
+      | Some i ↦ cond (eqb (get_or p (i + 2) 0) 58 && ltb (i + 3) (length p)) (Some (same (take i (drop 1 p)) n)) None ])
+    None
+
+-- The one value of the name n among the members.
+unfoldable pub pick : List (List ℕ) → List ℕ → Option (List ℕ) → Option (List ℕ)
+pick [] n got = got
+pick (p ∷ r) n got = elim (named n p) [
+    None ↦ None
+  | Some y ↦ cond y (elim got [ None ↦ pick r n (Some (drop (length n + 3) p)) | Some g ↦ None ]) (pick r n got) ]
+
+abbrev pub find : List ℕ → List ℕ → Option (List ℕ)
+find l n = elim (parts 123 125 l) [ None ↦ None | Some ps ↦ pick ps n None ]
+
+-- The text of a string value of plain characters.
+abbrev pub text : List ℕ → Option (List ℕ)
+text v = cond (leb 2 (length v) && eqb (get_or v 0 0) 34 && eqb (get_or v (length v - 1) 0) 34 && all_ok plain (take (length v - 2) (drop 1 v)))
+    (Some (take (length v - 2) (drop 1 v))) None
+
+abbrev pub find_text : List ℕ → List ℕ → Option (List ℕ)
+find_text l n = elim (find l n) [ None ↦ None | Some v ↦ text v ]

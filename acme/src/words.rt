@@ -1,0 +1,225 @@
+// The signed envelope of an ACME request (RFC 7515 7.2.2, RFC 8555 6.2) and what goes into it.
+// Guarantees: what a reader decodes is what was written, and nothing that comes from outside can end the text it stands in.
+// Proofs: proofs/Words.antt.
+
+#[total]
+fn sym64(n: u8) -> u8
+    ensures { result ≡ specs.sym64 n }
+{
+    if n < 26 { return n + 65; }
+    if n < 52 { return n + 71; }
+    if n < 62 { return n - 4; }
+    if n == 62 { 45 } else { 95 }
+}
+
+// Base64 for addresses (RFC 4648 5), with no padding.
+#[total]
+pub fn b64u(l: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.b64u l.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = l;
+    while let Some((&a, t)) = rest.split_first() {
+        out.push(sym64(a / 4));
+        let Some((&b, u)) = t.split_first() else {
+            out.push(sym64(a % 4 * 16));
+            return out;
+        };
+        out.push(sym64(a % 4 * 16 + b / 16));
+        let Some((&c, v)) = u.split_first() else {
+            out.push(sym64(b % 16 * 4));
+            return out;
+        };
+        out.push(sym64(b % 16 * 4 + c / 64));
+        out.push(sym64(c % 64));
+        rest = v;
+    }
+    out
+}
+
+// Of nonces, of addresses and of names: only characters that cannot end a JSON string.
+#[total]
+fn digits(l: &[u8]) -> bool
+    ensures { result ≡ specs.all_ok specs.digit64 l.now }
+{
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return false; }
+        rest = t;
+    }
+    true
+}
+
+#[total]
+pub fn plains(l: &[u8]) -> bool
+    ensures { result ≡ specs.all_ok specs.plain l.now }
+{
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if !(c >= 33 && c <= 126 && c != 34 && c != 92) { return false; }
+        rest = t;
+    }
+    true
+}
+
+#[total]
+fn letters(l: &[u8]) -> bool
+    ensures { result ≡ specs.all_ok specs.in_name l.now }
+{
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46) { return false; }
+        rest = t;
+    }
+    true
+}
+
+#[total]
+pub fn nonce_ok(l: &[u8]) -> bool
+    ensures { result ≡ specs.nonce_ok l.now }
+{
+    l.len() >= 1 && l.len() <= 1024 && digits(l)
+}
+
+#[total]
+pub fn url_ok(l: &[u8]) -> bool
+    ensures { result ≡ specs.url_ok l.now }
+{
+    l.len() >= 1 && l.len() <= 2048 && plains(l)
+}
+
+#[total]
+pub fn name_ok(l: &[u8]) -> bool
+    ensures { result ≡ specs.name_ok l.now }
+{
+    l.len() >= 1 && l.len() <= 253 && letters(l)
+}
+
+// The account's public key, x and y of 32 bytes each, as RFC 7638 3 hashes it.
+#[total]
+pub fn jwk(q: &[u8]) -> Vec<u8>
+    requires { length q.now ≡ 64 }
+    ensures { result ≡ specs.jwk q.now }
+{
+    let (x, y) = q.split_at(32);
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(b"{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"");
+    o.extend_from_copies(b64u(x).as_slice());
+    o.extend_from_copies(b"\",\"y\":\"");
+    o.extend_from_copies(b64u(y).as_slice());
+    o.extend_from_copies(b"\"}");
+    o
+}
+
+#[total]
+fn head_of(who: &[u8], nonce: &[u8], url: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.head_of who.now nonce.now url.now }
+{
+    if !(nonce_ok(nonce) && url_ok(url)) {
+        return None;
+    }
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(b"{\"alg\":\"ES256\",");
+    o.extend_from_copies(who);
+    o.extend_from_copies(b",\"nonce\":\"");
+    o.extend_from_copies(nonce);
+    o.extend_from_copies(b"\",\"url\":\"");
+    o.extend_from_copies(url);
+    o.extend_from_copies(b"\"}");
+    Some(o)
+}
+
+// The protected header with the key itself, for a new account.
+#[total]
+pub fn head_new(q: &[u8], nonce: &[u8], url: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.head_new q.now nonce.now url.now }
+{
+    if q.len() != 64 {
+        return None;
+    }
+    let mut w: Vec<u8> = Vec::new();
+    w.extend_from_copies(b"\"jwk\":");
+    w.extend_from_copies(jwk(q).as_slice());
+    head_of(w.as_slice(), nonce, url)
+}
+
+// The protected header with the account's address.
+#[total]
+pub fn head_kid(kid: &[u8], nonce: &[u8], url: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.head_kid kid.now nonce.now url.now }
+{
+    if !url_ok(kid) {
+        return None;
+    }
+    let mut w: Vec<u8> = Vec::new();
+    w.extend_from_copies(b"\"kid\":\"");
+    w.extend_from_copies(kid);
+    w.extend_from_copies(b"\"");
+    head_of(w.as_slice(), nonce, url)
+}
+
+// What the signature is over: the header h and the payload p.
+#[total]
+pub fn signed(h: &[u8], p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.signed h.now p.now }
+{
+    let mut o = b64u(h);
+    o.push(46);
+    o.extend_from_copies(b64u(p).as_slice());
+    o
+}
+
+// The whole request, with the signature s.
+#[total]
+pub fn envelope(h: &[u8], p: &[u8], s: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.envelope h.now p.now s.now }
+{
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(b"{\"protected\":\"");
+    o.extend_from_copies(b64u(h).as_slice());
+    o.extend_from_copies(b"\",\"payload\":\"");
+    o.extend_from_copies(b64u(p).as_slice());
+    o.extend_from_copies(b"\",\"signature\":\"");
+    o.extend_from_copies(b64u(s).as_slice());
+    o.extend_from_copies(b"\"}");
+    o
+}
+
+// An order for a certificate with these names.
+#[total]
+pub fn new_order(names: &[Vec<u8>]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.new_order names.now }
+{
+    if names.len() == 0 {
+        return None;
+    }
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(b"{\"identifiers\":[");
+    let mut first = true;
+    let mut rest = names;
+    while let Some((n, t)) = rest.split_first() {
+        if !name_ok(n.as_slice()) {
+            return None;
+        }
+        if !first { o.push(44); }
+        o.extend_from_copies(b"{\"type\":\"dns\",\"value\":\"");
+        o.extend_from_copies(n.as_slice());
+        o.extend_from_copies(b"\"}");
+        first = false;
+        rest = t;
+    }
+    o.extend_from_copies(b"]}");
+    Some(o)
+}
+
+// The certificate request r, for the order's last step.
+#[total]
+pub fn finalize(r: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.finalize r.now }
+{
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(b"{\"csr\":\"");
+    o.extend_from_copies(b64u(r).as_slice());
+    o.extend_from_copies(b"\"}");
+    o
+}

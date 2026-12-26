@@ -1,0 +1,204 @@
+// Reading JSON (RFC 8259) as an authority sends it: the parts of an object or a list, and one named value.
+// Guarantees: one meaning for a name. An object that names it twice, or that has an escape in any name, gives nothing. Proofs: proofs/Json.antt.
+use crate::words::{plains};
+
+ghost { from native.List use get_or };
+
+#[total]
+fn at(l: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or l.now i 0 }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+#[total]
+fn blank(c: u8) -> bool
+    ensures { result ≡ specs.blank c }
+{
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+#[total]
+fn curly(c: u8) -> usize
+    ensures { (result ≡ specs.curly c) × (result ≤ 1) }
+{
+    if c >= 123 { 1 } else { 0 }
+}
+
+// The parts of l between the commas of its outermost level.
+#[total]
+fn scan(l: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.scan l.now 0 1 [] [] }
+{
+    let mut m: usize = 0;
+    let mut k: usize = 1;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        rest = t;
+        if m == 2 {
+            m = 1;
+            cur.push(c);
+        } else if m == 1 {
+            if c < 32 { return None; }
+            m = if c == 34 { 0 } else if c == 92 { 2 } else { 1 };
+            cur.push(c);
+        } else if blank(c) {
+        } else if c == 44 && k == 1 {
+            if cur.len() == 0 { return None; }
+            out.push(cur);
+            cur = Vec::new();
+        } else if c == 123 || c == 91 {
+            if k >= 1048576 { return None; }
+            k = k * 2 + curly(c);
+            cur.push(c);
+        } else if c == 125 || c == 93 {
+            if k <= 1 || k % 2 != curly(c) { return None; }
+            k = k / 2;
+            cur.push(c);
+        } else {
+            m = if c == 34 { 1 } else { 0 };
+            cur.push(c);
+        }
+    }
+    if m != 0 || k != 1 { return None; }
+    if cur.len() == 0 {
+        if out.len() == 0 { return Some(out); }
+        return None;
+    }
+    out.push(cur);
+    Some(out)
+}
+
+#[total]
+fn ltrim(l: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.ltrim l.now }
+{
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if !blank(c) { return rest; }
+        rest = t;
+    }
+    rest
+}
+
+// How far l goes up to its last byte that is not a space, if that is b; else 0.
+#[total]
+fn last_at(l: &[u8], b: u8) -> usize
+    ensures { (result ≡ specs.last_at l.now b 0 0) × (result ≤ length l.now) }
+{
+    let mut i: usize = 0;
+    let mut e: usize = 0;
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        i += 1;
+        if !blank(c) { e = if c == b { i } else { 0 }; }
+        rest = t;
+    }
+    e
+}
+
+// The parts of the object or list l, which starts with a and ends with b.
+#[total]
+fn parts(a: u8, b: u8, l: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.parts a b l.now }
+{
+    let l = ltrim(l);
+    let e = last_at(l, b);
+    if at(l, 0) != a || e < 2 {
+        return None;
+    }
+    let (_, r) = l.split_at(1);
+    let (i, _) = r.split_at(e - 2);
+    scan(i)
+}
+
+// The elements of a list.
+#[total]
+pub fn elements(l: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.elements l.now }
+{
+    parts(91, 93, l)
+}
+
+#[total]
+fn key_len(l: &[u8]) -> Option<usize>
+    ensures { (result ≡ specs.key_len l.now 0) × (elim result [ None ↦ ⊤ | Some i ↦ i < length l.now ]) }
+{
+    let mut i: usize = 0;
+    let mut rest = l;
+    while let Some((&c, t)) = rest.split_first() {
+        if c == 34 { return Some(i); }
+        if !(c >= 33 && c <= 126 && c != 92) { return None; }
+        i += 1;
+        rest = t;
+    }
+    None
+}
+
+// Whether the member p has the name n; None when it is not a name, a colon and a value.
+#[total]
+fn named(n: &[u8], p: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.named n.now p.now }
+{
+    if at(p, 0) != 34 {
+        return None;
+    }
+    let (_, r) = p.split_at(1);
+    let Some(i) = key_len(r) else { return None; };
+    if at(p, i + 2) != 58 || p.len() <= i + 3 {
+        return None;
+    }
+    let (k, _) = r.split_at(i);
+    Some(k == n)
+}
+
+// The one value of the name n in the object l.
+#[total]
+pub fn find(l: &[u8], n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.find l.now n.now }
+{
+    let Some(ps) = parts(123, 125, l) else { return None; };
+    let mut got: Option<Vec<u8>> = None;
+    let mut rest = ps.as_slice();
+    while let Some((p, t)) = rest.split_first() {
+        let Some(y) = named(n, p.as_slice()) else { return None; };
+        if y {
+            if got.is_some() { return None; }
+            let (_, v) = p.as_slice().split_at(n.len() + 3);
+            let mut o: Vec<u8> = Vec::new();
+            o.extend_from_copies(v);
+            got = Some(o);
+        }
+        rest = t;
+    }
+    got
+}
+
+// The text of a string value of plain characters.
+#[total]
+pub fn text(v: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.text v.now }
+{
+    let n = v.len();
+    if n < 2 || at(v, 0) != 34 || at(v, n - 1) != 34 {
+        return None;
+    }
+    let (_, r) = v.split_at(1);
+    let (i, _) = r.split_at(n - 2);
+    if !plains(i) {
+        return None;
+    }
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_copies(i);
+    Some(o)
+}
+
+#[total]
+pub fn find_text(l: &[u8], n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.find_text l.now n.now }
+{
+    let Some(v) = find(l, n) else { return None; };
+    text(v.as_slice())
+}

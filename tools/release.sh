@@ -45,7 +45,7 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip tlsweb_turns"
 # Run by their own steps below, just as necessary.
-others="stop.py counters.py new_certs.py logs.py log_lines.py log_day.py whole_day.py tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py p384_openssl.py chain_openssl.py client_openssl.py csr_openssl.py tls13.py certs384.py p384.py letsencrypt_chain.pem port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="stop.py counters.py new_certs.py logs.py log_lines.py log_day.py whole_day.py tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py p384_openssl.py chain_openssl.py client_openssl.py csr_openssl.py acme_words.py tls13.py certs384.py p384.py letsencrypt_chain.pem port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_ipv6 tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -71,7 +71,7 @@ git archive "$rev" | tar -xf - -C "$work/snap"
 for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
 for t in $others; do [[ -f "$work/snap/tests/$t" ]] || bad "tests/$t missing at $rev"; done
 [[ -f "$work/snap/tests/suite-counts.txt" ]] || bad "tests/suite-counts.txt missing at $rev"
-for d in h2 fcgi fcgiprobe port80 gzip gzprobe tlsprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
+for d in h2 fcgi acme fcgiprobe port80 gzip gzprobe tlsprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
 [[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
 
 # Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
@@ -80,14 +80,14 @@ tc_images "$work/snap"
 tc_volume
 flags=("${tc_flags[@]}")
 # fcgi: the FastCGI library, which tlsweb uses for PHP; fcgiprobe: its test tool, never released.
-# gzip: the compressor (COMPRESSION-PLAN.md), in tlsweb; gzprobe: its test tool, never released. tlsprobe: the same for tls/.
-pkgs=(http tls h2 fcgi fcgiprobe gzip gzprobe tlsprobe tlsweb port80)
+# gzip: the compressor (COMPRESSION-PLAN.md), in tlsweb; gzprobe: its test tool, never released. tlsprobe: the same for tls/ and acme/.
+pkgs=(http tls h2 fcgi acme fcgiprobe gzip gzprobe tlsprobe tlsweb port80)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C web src specs proofs BUILD.bazel smoke.py -C .. tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
-targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //fcgiprobe:fcgiprobe //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //tlsprobe:tlsprobe //port80:port80"
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //acme:acme //fcgiprobe:fcgiprobe //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //tlsprobe:tlsprobe //port80:port80"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
@@ -234,6 +234,8 @@ suite chain_openssl tlsprobe none "$image" "" python3 /t/tests/chain_openssl.py 
 suite client_openssl tlsprobe none "$image" "" python3 /t/tests/client_openssl.py /rel/tlsprobe
 # Signed messages and certificate requests, read by openssl (ACME-PLAN.md phase 4).
 suite csr_openssl tlsprobe none "$image" "" python3 /t/tests/csr_openssl.py /rel/tlsprobe
+# The words of ACME, against Python's JSON and base64.
+suite acme_words tlsprobe none "$image" "" python3 /t/tests/acme_words.py /rel/tlsprobe
 host_suite tlsweb_php tlsweb "$dir/tlsweb" "" "$image"
 host_suite h2_php tlsweb "$dir/tlsweb" "" "$h2image"
 # certbot and lego, webroot mode, against Pebble in a closed network; tlsweb then loads what they got.
