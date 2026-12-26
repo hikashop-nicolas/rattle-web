@@ -71,7 +71,7 @@ git archive "$rev" | tar -xf - -C "$work/snap"
 for t in $required; do [[ -f "$work/snap/tests/$t.py" ]] || bad "tests/$t.py missing at $rev"; done
 for t in $others; do [[ -f "$work/snap/tests/$t" ]] || bad "tests/$t missing at $rev"; done
 [[ -f "$work/snap/tests/suite-counts.txt" ]] || bad "tests/suite-counts.txt missing at $rev"
-for d in h2 fcgi acme fcgiprobe port80 gzip gzprobe tlsprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
+for d in h2 fcgi acme authority certs fcgiprobe port80 gzip gzprobe tlsprobe; do [[ -d "$work/snap/$d" ]] || bad "$d/ missing at $rev"; done
 [[ $fail -eq 0 ]] || { mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
 
 # Build in the pinned check image, as check.sh does, plus //tlsweb:tlsweb.
@@ -81,13 +81,13 @@ tc_volume
 flags=("${tc_flags[@]}")
 # fcgi: the FastCGI library, which tlsweb uses for PHP; fcgiprobe: its test tool, never released.
 # gzip: the compressor (COMPRESSION-PLAN.md), in tlsweb; gzprobe: its test tool, never released. tlsprobe: the same for tls/ and acme/.
-pkgs=(http tls h2 fcgi acme fcgiprobe gzip gzprobe tlsprobe tlsweb port80)
+pkgs=(http tls h2 fcgi acme authority certs fcgiprobe gzip gzprobe tlsprobe tlsweb port80)
 for p in "${pkgs[@]}"; do
     (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - "$p") | docker run "${flags[@]}" -i "$image" bash -ec "rm -rf $p; tar -xf - -C ."
 done
 (cd "$work/snap" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C web src specs proofs BUILD.bazel smoke.py -C .. tests/conformance.py) | \
     docker run "${flags[@]}" -i "$image" bash -ec 'if test -d web; then mv web "previous-$(date +%s%N)"; fi; mkdir web; tar -xf - -C web; install -D /opt/rattle build/rattle'
-targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //acme:acme //fcgiprobe:fcgiprobe //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //tlsprobe:tlsprobe //port80:port80"
+targets="//http:http //tls:tls //web:web //tlsweb:tlsweb //h2:h2 //fcgi:fcgi //acme:acme //authority:authority //certs:certs //fcgiprobe:fcgiprobe //gzip:gzip //gzip/common:common //gzip/bytes:bytes //gzip/blocks:blocks //gzip/deflate:deflate //gzprobe:gzprobe //tlsprobe:tlsprobe //port80:port80"
 docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
@@ -101,7 +101,7 @@ note "check_image: $image $(docker image inspect -f '{{.Id}}' "$image")"
 note "h2tools_image: $h2image $(docker image inspect -f '{{.Id}}' "$h2image")"
 
 # Export through a temp file and an atomic rename; the copy must hash like the build output.
-for b in tlsweb web port80; do
+for b in tlsweb web port80 certs; do
     want="$(docker run "${flags[@]}" "$image" sha256sum "bazel-bin/$b/$b" | cut -d' ' -f1)"
     tmp="$dir/.$b.$$"
     docker run "${flags[@]}" "$image" cat "bazel-bin/$b/$b" > "$tmp"
@@ -242,6 +242,8 @@ host_suite h2_php tlsweb "$dir/tlsweb" "" "$h2image"
 host_suite port80_acme port80 "$dir/port80" "$dir/tlsweb" "$image"
 # Our own client gets certificates from the same test authority (ACME-PLAN.md phase 4).
 host_suite acme_pebble tlsprobe "$work/tlsprobe" "$dir/port80" "$image"
+# The program certs: first certificates, a renewal, a restart, and what it refuses (phase 5).
+host_suite certs_pebble certs "$work/tlsprobe" "$dir/certs" "$dir/port80" "$image"
 note "h2_known_limits: $(grep -c '^KNOWN LIMIT' "$dir/logs/tlsweb_h2.log" || true) (not failures; logs/tlsweb_h2.log)"
 
 # Negative controls: the summary named by --controls, none, or the newest logs/controls-*/summary.txt.

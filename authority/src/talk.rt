@@ -1,5 +1,4 @@
 //! A whole conversation with an authority: the steps of acme/src/steps.rt, each over a connection of its own (link.rt).
-use std::fs;
 use std::net::IpAddr;
 use std::net::dns::Resolver;
 use std::thread;
@@ -9,7 +8,7 @@ use acme::steps::{address, at_base, authorizations, budget, heard, http01, pause
 use acme::words::{b64u, envelope, finalize, head_kid, head_new, jwk, new_order, signed};
 use tls::{csr, public_xy, secret_bytes, sha256, sign_message};
 use tls::secret::Secret8;
-use crate::{copy, link, part, put};
+use crate::{copy, decimal, join, keep, link, part};
 
 type Stop = &'static [u8];
 
@@ -23,23 +22,6 @@ struct Place<'a> {
     host: Vec<u8>,
 }
 
-fn join(l: &[&[u8]]) -> Vec<u8> {
-    let mut o: Vec<u8> = Vec::new();
-    for p in l.iter() { o.extend_from_slice(p); }
-    o
-}
-
-fn decimal(n: usize) -> Vec<u8> {
-    let mut o: Vec<u8> = Vec::new();
-    let (mut n, mut p) = (n, 10_000_000usize);
-    while p > 0 {
-        if n / p > 0 || o.len() > 0 || p == 1 { o.push(((n / p % 10) as u8).wrapping_add(48)); }
-        n %= p;
-        p /= 10;
-    }
-    o
-}
-
 // One request and all of its answer. HTTP/1.0, so that the body goes up to the close_notify that the server signs.
 #[unconfined]
 fn ask(p: &Place, method: &[u8], url: &[u8], body: &[u8]) -> Result<Vec<u8>, Stop> {
@@ -50,7 +32,7 @@ fn ask(p: &Place, method: &[u8], url: &[u8], body: &[u8]) -> Result<Vec<u8>, Sto
     for &c in p.base.iter().skip(8) { if c != b'/' { hostport.push(c); } }
     let mut m = join(&[method, b" ", path.as_slice(), b" HTTP/1.0\r\nHost: ", hostport.as_slice(), b"\r\nUser-Agent: rattle-web\r\n"]);
     if method == b"POST" {
-        m = join(&[m.as_slice(), b"Content-Type: application/jose+json\r\nContent-Length: ", decimal(body.len()).as_slice(), b"\r\n"]);
+        m = join(&[m.as_slice(), b"Content-Type: application/jose+json\r\nContent-Length: ", decimal(body.len() as u64).as_slice(), b"\r\n"]);
     }
     let m = join(&[m.as_slice(), b"\r\n", body]);
     let mut l = link::open(p.addr, p.host.as_slice(), p.now, p.roots)?;
@@ -96,6 +78,8 @@ struct Known {
     finalize: Vec<u8>,
     challenge: Vec<u8>,
     certificate: Vec<u8>,
+    // The files of the challenges, to be taken away at the end.
+    files: Vec<Vec<u8>>,
 }
 
 // What the answer to step s says that later steps need; None when it is missing.
@@ -117,7 +101,8 @@ fn learn(p: &Place, k: &mut Known, s: usize, a: usize, n: usize, head: &[u8], bo
         let (t, u) = http01(b, body)?;
         k.challenge = u;
         let f = join(&[folder, b"/.well-known/acme-challenge/", t.as_slice()]);
-        fs::write(std::str::from_utf8(f.as_slice()).ok()?, join(&[t.as_slice(), b".", print]).as_slice()).ok()?;
+        if !keep::plain_file(f.as_slice(), join(&[t.as_slice(), b".", print]).as_slice()) { return None; }
+        k.files.push(f);
     } else if (s == 7 || s == 8) && a == 1 {
         k.certificate = address(b, body, b"certificate")?;
     }
@@ -129,7 +114,14 @@ fn learn(p: &Place, k: &mut Known, s: usize, a: usize, n: usize, head: &[u8], bo
 fn run(p: &Place, dir: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
     let e: Vec<u8> = Vec::new();
     let mut k = Known { nonce: e.clone(), new_nonce: e.clone(), new_account: e.clone(), new_order: e.clone(), account: e.clone(), order: e.clone(),
-        names: Vec::new(), finalize: e.clone(), challenge: e.clone(), certificate: e.clone() };
+        names: Vec::new(), finalize: e.clone(), challenge: e.clone(), certificate: e.clone(), files: Vec::new() };
+    let r = attempt(p, &mut k, dir, account, site, folder, names);
+    for f in k.files.iter() { keep::remove(f.as_slice()); }
+    r
+}
+
+#[unconfined]
+fn attempt(p: &Place, k: &mut Known, dir: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
     let Some(xy) = public_xy(account) else { return Err((0, copy(b"key"))); };
     if xy.len() != 64 || names.len() > 100 { return Err((0, copy(b"key"))); }
     let key = jwk(xy.as_slice());
@@ -163,7 +155,7 @@ fn run(p: &Place, dir: &[u8], account: &[Secret8], site: &[Secret8], folder: &[u
         let a = heard(s, code, text);
         if s >= 1 { k.nonce = match field(head, b"replay-nonce") { Some(v) => v, None => Vec::new() }; }
         if a == 0 { return Err((s, copy(text))); }
-        if a < 3 && learn(p, &mut k, s, a, n, head, text, print.as_slice(), folder).is_none() { return Err((s, copy(b"missing"))); }
+        if a < 3 && learn(p, k, s, a, n, head, text, print.as_slice(), folder).is_none() { return Err((s, copy(b"missing"))); }
         if a == 2 && (s == 6 || s == 7 || s == 8) {
             let w = match field(head, b"retry-after") { Some(v) => number(v.as_slice()), None => 0 };
             thread::sleep(Duration::from_secs(pause(w) as u64));
@@ -195,24 +187,21 @@ fn look_up(host: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     six
 }
 
+// Where to ask: the authority's directory and its address (empty: looked up), the time as YYYYMMDDhhmmss, and the roots it must lead to.
+#[derive(Drop)]
+pub struct Service<'a> {
+    pub dir: &'a [u8],
+    pub addr: &'a [u8],
+    pub now: u64,
+    pub roots: &'a [(Vec<u8>, Vec<u8>)],
+}
+
+// A certificate for the names: the requests that were made and the chain as PEM, or the step that failed and why.
 #[unconfined]
-pub fn certify(w: &[Vec<u8>], out: &mut Vec<u8>) {
-    let mut now: u64 = 0;
-    for &b in part(w, 2) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
-    let roots = [(copy(part(w, 3)), copy(part(w, 4)))];
-    let Some((base, host)) = place_of(part(w, 5)) else { out.extend_from_slice(b"no 0 "); put(out, b"directory"); return; };
-    let addr = if part(w, 1).len() > 0 { Some(copy(part(w, 1))) } else { look_up(host.as_slice(), base.as_slice()) };
-    let Some(addr) = addr else { out.extend_from_slice(b"no 0 "); put(out, b"lookup"); return; };
-    let p = Place { addr: addr.as_slice(), now, roots: &roots, base, host };
-    let (account, site) = (secret_bytes(part(w, 6)), secret_bytes(part(w, 7)));
-    let mut names: Vec<Vec<u8>> = Vec::new();
-    for n in w.iter().skip(9) { names.push(n.clone()); }
-    let (word, n, text): (&[u8], usize, Vec<u8>) = match run(&p, part(w, 5), account.as_slice(), site.as_slice(), part(w, 8), names.as_slice()) {
-        Ok((n, c)) => (b"ok ", n, c),
-        Err((s, e)) => (b"no ", s, e),
-    };
-    out.extend_from_slice(word);
-    out.extend_from_slice(decimal(n).as_slice());
-    out.push(b' ');
-    put(out, text.as_slice());
+pub fn obtain(v: &Service, account: &[Secret8], site: &[Secret8], folder: &[u8], names: &[Vec<u8>]) -> Result<(usize, Vec<u8>), (usize, Vec<u8>)> {
+    let Some((base, host)) = place_of(v.dir) else { return Err((0, copy(b"directory"))); };
+    let addr = if v.addr.len() > 0 { Some(copy(v.addr)) } else { look_up(host.as_slice(), base.as_slice()) };
+    let Some(addr) = addr else { return Err((0, copy(b"lookup"))); };
+    let p = Place { addr: addr.as_slice(), now: v.now, roots: v.roots, base, host };
+    run(&p, v.dir, account, site, folder, names)
 }

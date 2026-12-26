@@ -7,13 +7,13 @@
 //! acme KIND ...: the words of ACME (tests/acme_words.py, words.rt).
 //! certify [ADDRESS] NOW ROOT KEY DIRECTORY ACCOUNT SITE FOLDER NAME...: a certificate for the names from the authority at DIRECTORY, whose keys are
 //! ACCOUNT and SITE and whose challenges go into FOLDER: "ok", the requests made and the chain, or "no", the step and why (tests/acme_pebble.py).
+//! certs ROOT KEY DIRECTORY SECONDS: the program certs, with that authority, looking every so many seconds (tests/certs_pebble.py).
 #![targets("x86_64-linux")]
 
-mod link;
-mod talk;
 mod words;
 
 use std::io::{self, Read, Write};
+use authority::{decimal, link, talk, work};
 use tls::{csr, ecdsa384, secret_bytes, server_key, sha384, sign_message};
 
 fn digit(c: u8) -> u8 {
@@ -49,6 +49,36 @@ pub fn copy(l: &[u8]) -> Vec<u8> {
     let mut o: Vec<u8> = Vec::new();
     for &b in l { o.push(b); }
     o
+}
+
+fn number(l: &[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for &b in l { n = n.wrapping_mul(256).wrapping_add(b as u64); }
+    n
+}
+
+#[unconfined]
+fn certify(w: &[Vec<u8>], out: &mut Vec<u8>) {
+    let roots = [(copy(part(w, 3)), copy(part(w, 4)))];
+    let v = talk::Service { dir: part(w, 5), addr: part(w, 1), now: number(part(w, 2)), roots: &roots };
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for n in w.iter().skip(9) { names.push(n.clone()); }
+    let (word, n, text): (&[u8], usize, Vec<u8>) = match talk::obtain(&v, secret_bytes(part(w, 6)).as_slice(), secret_bytes(part(w, 7)).as_slice(), part(w, 8), names.as_slice()) {
+        Ok((n, c)) => (b"ok ", n, c),
+        Err((s, e)) => (b"no ", s, e),
+    };
+    out.extend_from_slice(word);
+    out.extend_from_slice(decimal(n as u64).as_slice());
+    out.push(b' ');
+    put(out, text.as_slice());
+}
+
+// The program certs with another authority. Does not end.
+#[unconfined]
+fn keep(w: &[Vec<u8>]) {
+    let roots = [(copy(part(w, 1)), copy(part(w, 2)))];
+    let code = work::certs(&work::Setting { dirs: [part(w, 3), part(w, 3)], roots: &roots, every: number(part(w, 4)) });
+    std::process::exit(code as i32);
 }
 
 fn chain(w: &[Vec<u8>], out: &mut Vec<u8>) {
@@ -109,7 +139,9 @@ fn main() {
         } else if part(w, 0) == b"fetch" {
             fetch(w, &mut out);
         } else if part(w, 0) == b"certify" {
-            talk::certify(w, &mut out);
+            certify(w, &mut out);
+        } else if part(w, 0) == b"certs" {
+            keep(w);
         } else if part(w, 0) == b"acme" {
             words::answer(w, &mut out);
         } else if part(w, 0) == b"sign" || part(w, 0) == b"csr" {
