@@ -289,20 +289,49 @@ fn p_tag(h: P3, s: Secret128) -> Vec<Secret8>
     le16(u.0.wide().add(u.1.wide().shl(44)).wadd(u.2.wide().shl(88)).wadd(s))
 }
 
-// The tag of a message of whole blocks (the AEAD pads its input to 16 bytes).
+// 16 bytes, little-endian.
 #[total]
-fn poly1305(key: &[Secret8], m: &[Secret8]) -> Vec<Secret8>
-    requires { (length m.now % 16 ≡ 0) × (length m.now < 2 ^ 32) }
-    ensures { specs.vals (λ x. x.field-0) result ≡ specs.poly1305 (specs.vals (λ x. x.field-0) key.now) (specs.vals (λ x. x.field-0) m.now) }
+fn whole(b: &[Secret8; 16]) -> Secret128
+    ensures { result.field-0 ≡ specs.le_at (specs.vals (λ x. x.field-0) b.now) 0 16 }
 {
-    let r = p_clamp(key);
-    let mut h: P3 = (Secret64::classify(0), Secret64::classify(0), Secret64::classify(0));
-    let mut i: usize = 0;
-    while i < m.len() {
-        h = p_step(h, p_block(m, i), r);
-        i += 16;
+    let lo = Secret64::from_le(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    let hi = Secret64::from_le(b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    lo.wide().add(hi.wide().shl(64))
+}
+
+// The block of 16 bytes and its 1 byte, on limbs.
+#[total]
+fn p_whole(b: &[Secret8; 16]) -> P3
+    ensures {
+        (specs.pv3 (specs.v3 (λ y. y.field-0) result) ≡ specs.le_at (specs.vals (λ x. x.field-0) b.now) 0 16 + 2 ^ 128)
+            × (result.0.field-0 < 2 ^ 44) × (result.1.field-0 < 2 ^ 44) × (result.2.field-0 < 2 ^ 41)
     }
-    p_tag(h, le_block(key, 16))
+{
+    let t = limbs(whole(b));
+    (t.0, t.1, t.2.add(Secret64::classify(1099511627776)))
+}
+
+// Takes m into h, where it lies; what is missing to a last whole block counts as zeros (the AEAD's padding).
+#[total]
+fn absorb(h0: P3, m: &[Secret8], r: P3) -> P3
+    requires {
+        (h0.0.field-0 < 2 ^ 45) × (h0.1.field-0 < 2 ^ 45) × (h0.2.field-0 < 2 ^ 43)
+            × (r.0.field-0 < 2 ^ 44) × (r.1.field-0 < 2 ^ 44) × (r.2.field-0 < 2 ^ 36)
+    }
+    ensures {
+        (specs.pv3 (specs.v3 (λ y. y.field-0) result) % specs.P1305
+            ≡ specs.poly_from ((length m.now + 15) / 16) (specs.pv3 (specs.v3 (λ y. y.field-0) h0) % specs.P1305) (specs.pv3 (specs.v3 (λ y. y.field-0) r))
+                (specs.vals (λ x. x.field-0) m.now ++ specs.pad16 (length m.now)) 0)
+            × (result.0.field-0 < 2 ^ 45) × (result.1.field-0 < 2 ^ 45) × (result.2.field-0 < 2 ^ 43)
+    }
+{
+    let mut h = h0;
+    let mut rest = m;
+    while let Some((b, tail)) = rest.split_first_chunk::<16>() {
+        h = p_step(h, p_whole(b), r);
+        rest = tail;
+    }
+    if rest.len() > 0 { p_step(h, p_block(rest, 0), r) } else { h }
 }
 
 // ---- AEAD_CHACHA20_POLY1305 (RFC 8439 2.6, 2.8) ----
@@ -324,27 +353,17 @@ fn le8(n: u64) -> Vec<u8>
 }
 
 #[total]
-fn mac_data(a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
-    requires { (length a.now < 2 ^ 28) × (length c.now < 2 ^ 28) }
-    ensures {
-        (specs.vals (λ x. x.field-0) result ≡ specs.mac_data (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now))
-            × (length result % 16 ≡ 0) × (length result < 2 ^ 30)
-    }
-{
-    let mut lens = le8(a.len() as u64);
-    lens.extend_from_copies(le8(c.len() as u64).as_slice());
-    let pa = fill((16 - a.len() % 16) % 16, 0);
-    let pc = fill((16 - c.len() % 16) % 16, 0);
-    append(append(append(append(copy(a), pa.as_slice()), c), pc.as_slice()), classify_all(lens.as_slice()).as_slice())
-}
-
-#[total]
 fn cp_tag(key: &[Secret8], nonce: &[u8], a: &[Secret8], c: &[Secret8]) -> Vec<Secret8>
     requires { (length a.now < 2 ^ 28) × (length c.now < 2 ^ 28) }
     ensures { specs.vals (λ x. x.field-0) result ≡ specs.cp_tag (specs.vals (λ x. x.field-0) key.now) nonce.now (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) c.now) }
 {
     let otk = take_s(cc_stream(key, 0, nonce, 1).as_slice(), 32);
-    poly1305(otk.as_slice(), mac_data(a, c).as_slice())
+    let r = p_clamp(otk.as_slice());
+    let mut lens = le8(a.len() as u64);
+    lens.extend_from_copies(le8(c.len() as u64).as_slice());
+    let z: P3 = (Secret64::classify(0), Secret64::classify(0), Secret64::classify(0));
+    let h = absorb(absorb(absorb(z, a, r), c, r), classify_all(lens.as_slice()).as_slice(), r);
+    p_tag(h, le_block(otk.as_slice(), 16))
 }
 
 // Encrypts p and appends the 16-byte tag over aad and the ciphertext.

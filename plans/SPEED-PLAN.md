@@ -65,6 +65,8 @@ Each ends with the verdicts, new deliberate bugs, and one round on the test serv
    **Built 2026-12-27** (branch perf/chacha8): [tls/src/wide.rt](../tls/src/wide.rt) on `Secret32x8`, a register of eight secret words. A record of 16 KB takes about 40 us on the test server instead of 100, before the tag is touched.
    The specification has one new name, `word_at` (a lane of a register). The text is xored 64 bytes at a time, for AES too, into a new buffer: doing it in place goes with the copies of phase 3.
 3. **Poly1305 on whole words, and fewer copies:** the tag is computed over the record where it lies instead of over a joined copy, and the record is built in one buffer.
+   **Built 2026-12-27** (branch perf/poly), the tag only: `absorb` takes header, text and lengths where they lie, 16 bytes at a time, and the padding is never written. A record of 16 KB: 32 us instead of 40 on the test server.
+   Of these 32, the rounds take about 8, turning registers into bytes 5, the tag 12, and all the copies together about 3 with O3: building the record in one buffer would gain little, so it waits for the profile of phase 4.
 4. **A new profile,** then the largest thing left outside encryption: probably the copies between file, HTTP/2 frame and record.
 5. **AES, 16 blocks at a time** (S4), with several blocks of GHASH per reduction. AES stays slower than ChaCha20 here.
 6. **The table in the README again** (S6).

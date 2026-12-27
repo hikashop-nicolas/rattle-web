@@ -6,16 +6,16 @@ from RattleGenerated.Prelude use cond, eqb, Bool, true, false, leb, ltb, ◌&&�
 from Prim.Native.Nat use suc, zero
 from std.Path use ap, sym, ◌∙◌
 from native.Nat use add-mul-mod_self_right, mul-le-mul_left, mul-le-mul_right, pow-add
-from native.List use take, drop, replicate, length-append, length-replicate, get_or
+from native.List use take, drop, replicate, length-append, length-replicate, length-drop, get_or
 from native.Bits use bit_and-two-pow-sub-one
 from std.List use append_assoc, append-nil
 from Rattle.tls.specs use qround, chacha_block, chacha20, poly1305, poly_key, cp_seal, cp_open, cp_tag, mac_data, vals, xorl, le_bytes, le_at,
-    drounds, diag_round, col_round, St, s4, cc_stream, poly_from, pblk, P1305, pv3, v3, clamp_r, dsum, opt_vals, rec_aad, rec_nonce, rec_seal_c, rec_open_c
+    drounds, diag_round, col_round, St, s4, cc_stream, poly_from, pblk, P1305, pv3, v3, clamp_r, dsum, opt_vals, rec_aad, rec_nonce, rec_seal_c, rec_open_c, pad16
 from Rattle.tls.crate.needs use secret-impl-Secret32-byte-returns-goal, secret-impl-Secret64-3-low44-returns-goal, secret-impl-Secret64-3-low42-returns-goal,
     secret-impl-Secret128-3-low44-returns-goal, secret-impl-Secret128-3-low42-returns-goal, chacha-push_word-returns-goal, chacha-push_row-returns-goal, chacha-cc_block-returns-goal,
     chacha-chacha20-returns-goal, chacha-le_block-returns-goal, chacha-rounds20-loop-i-preserved-goal, chacha-rounds20-returns-goal, chacha-cc_stream-loop-b-preserved-goal, chacha-cc_stream-returns-goal, chacha-cc_stream-returns-then-n-eq1-goal, chacha-cc_stream-loop-b-init-goal,
-    chacha-le16-loop-j-preserved-goal, chacha-le16-returns-goal, chacha-le8-loop-j-preserved-goal, chacha-le8-returns-goal, chacha-poly1305-loop-i-preserved-goal, chacha-poly1305-returns-goal,
-    chacha-p_step-add-d1-requires-goal, chacha-p_step-returns-goal, chacha-mac_data-returns-goal, chacha-cp_tag-returns-goal, chacha-cp_seal-cp_tag-t-requires-goal, chacha-cp_open-diff_sum-requires-goal,
+    chacha-le16-loop-j-preserved-goal, chacha-le16-returns-goal, chacha-le8-loop-j-preserved-goal, chacha-le8-returns-goal, chacha-whole-returns-goal, chacha-absorb-loop-rest-preserved-goal, chacha-absorb-returns-goal, chacha-cp_tag-returns-goal,
+    chacha-p_step-add-d1-requires-goal, chacha-p_step-returns-goal, chacha-cp_seal-cp_tag-t-requires-goal, chacha-cp_open-diff_sum-requires-goal,
     chacha-cp_open-returns-goal, conn-record_seal_c-cp_seal-body-requires-goal, conn-record_seal_c-returns-goal, conn-record_open_c-cp_open-requires-goal, conn-record_open_c-returns-goal
 
 -- List facts (as in the parent module).
@@ -223,36 +223,170 @@ pmod A B R = grind
 pub pblk-full : (m : List ℕ) (i : ℕ) → 16 ≤ length m - i → pblk m i ≡ le_at m i 16 + 2 ^ 128
 pblk-full m i h = grind (h)
 
-pub chacha-poly1305-loop-i-preserved {𝓁} : chacha-poly1305-loop-i-preserved-goal {𝓁}
-chacha-poly1305-loop-i-preserved k =
-    let inv = k.loop-i.invariant in
-    let M = vals (λ y. y.field-0) k.args.m.now in
-    let L = length k.args.m.now in
-    let i = k.loop-i.i in
-    let R = clamp_r (vals (λ y. y.field-0) k.args.key.now) in
-    let H = pv3 (v3 (λ y. y.field-0) k.loop-i.h) in
-    let lm : length M ≡ L = length-vals (λ y. y.field-0) k.args.m.now in
-    let full : 16 ≤ L - i = grind (k.loop-i-test, k.len.ensures.value, inv.4, k.requires) in
-    let pb : pblk M i ≡ pv3 (v3 (λ y. y.field-0) k.p_block.result) = grind (pblk-full M i (grind (full, lm)), k.p_block.ensures.value.0) in
-    let q : (L - i) / 16 ≡ suc ((L - k.i.result) / 16) = grind (full, inv.4, k.requires, k.i.is) in
-    let st = pf-step ((L - k.i.result) / 16) (H % P1305) R M i in
-    let e : ((H % P1305 + pblk M i) * R) % P1305 ≡ pv3 (v3 (λ y. y.field-0) k.p_step-h.result) % P1305 =
-      grind (pmod H (pblk M i) R, pb, k.p_clamp-r.ensures.value.0, k.p_step-h.ensures.value.0) in
-    let a : poly_from ((L - k.i.result) / 16) (pv3 (v3 (λ y. y.field-0) k.p_step-h.result) % P1305) R M k.i.result ≡ poly_from (L / 16) 0 R M 0 =
-      grind (inv.0, q, st, e, k.i.is) in
-    (a, grind (k.p_step-h.ensures.value), grind (k.p_step-h.ensures.value), grind (k.p_step-h.ensures.value), grind (inv.4, k.i.is), grind (full, k.i.is))
+take-drop : (n : ℕ) (l : List ℕ) → take n l ++ drop n l ≡ l
+take-drop zero l = grind
+take-drop (suc n) [] = grind
+take-drop (suc n) (x ∷ r) = grind (take-drop n r)
 
-pub chacha-poly1305-returns {𝓁} : chacha-poly1305-returns-goal {𝓁}
-chacha-poly1305-returns k =
-    let inv = k.loop-i.invariant in
-    let M = vals (λ y. y.field-0) k.args.m.now in
-    let L = length k.args.m.now in
-    let R = clamp_r (vals (λ y. y.field-0) k.args.key.now) in
-    let H = pv3 (v3 (λ y. y.field-0) k.loop-i.h) in
-    let z : (L - k.loop-i.i) / 16 ≡ 0 = grind (inv, k.loop-i-test, k.len.ensures.value) in
-    let a : H % P1305 ≡ poly_from (L / 16) 0 R M 0 = grind (inv.0, z, pf-zero (H % P1305) R M k.loop-i.i) in
-    let d : (length M + 15) / 16 ≡ L / 16 = grind (k.requires, length-vals (λ y. y.field-0) k.args.m.now) in
-    grind (k.p_tag.ensures.value, k.le_block.ensures.value, a, d)
+-- Bytes of two lists joined, and zeros after the end.
+get-left : (xs ys : List ℕ) (i : ℕ) → i < length xs → get_or (xs ++ ys) i 0 ≡ get_or xs i 0
+get-left [] ys i h = absurd (grind (h))
+get-left (x ∷ r) ys zero h = refl
+get-left (x ∷ r) ys (suc i) h = get-left r ys i (grind (h))
+
+get-right : (xs ys : List ℕ) (i j : ℕ) → j ≡ length xs + i → get_or (xs ++ ys) j 0 ≡ get_or ys i 0
+get-right [] ys i j h =
+    let e : j ≡ i = grind (h) in
+    ap (λ z. get_or ys z 0) e
+get-right (x ∷ r) ys i zero h = absurd (grind (h))
+get-right (x ∷ r) ys i (suc j) h = get-right r ys i j (grind (h))
+
+get-zeros : (k i : ℕ) → ◌≡◌ {A = ℕ} (get_or (replicate k 0) i 0) 0
+unfolding native.List.replicate
+get-zeros zero i = grind
+get-zeros (suc k) zero = refl
+get-zeros (suc k) (suc i) = get-zeros k i
+
+get-pad : (xs : List ℕ) (k i : ℕ) → get_or (xs ++ replicate k 0) i 0 ≡ get_or xs i 0
+get-pad [] k i = get-zeros k i ∙ grind
+get-pad (x ∷ r) k zero = refl
+get-pad (x ∷ r) k (suc i) = get-pad r k i
+
+le-step : (m : List ℕ) (i n : ℕ) → le_at m i (suc n) ≡ get_or m i 0 + 256 * le_at m (suc i) n
+unfolding Rattle.tls.specs.le_at
+le-step m i n = refl
+
+le-none : (m : List ℕ) (i : ℕ) → le_at m i 0 ≡ 0
+unfolding Rattle.tls.specs.le_at
+le-none m i = refl
+
+le-left : (n : ℕ) (xs ys : List ℕ) (i : ℕ) → i + n ≤ length xs → le_at (xs ++ ys) i n ≡ le_at xs i n
+le-left zero xs ys i h = le-none (xs ++ ys) i ∙ sym (le-none xs i)
+le-left (suc n) xs ys i h =
+    le-step (xs ++ ys) i n ∙ ap (λ z. z + 256 * le_at (xs ++ ys) (suc i) n) (get-left xs ys i (grind (h)))
+    ∙ ap (λ z. get_or xs i 0 + 256 * z) (le-left n xs ys (suc i) (grind (h))) ∙ sym (le-step xs i n)
+
+le-right : (n : ℕ) (xs ys : List ℕ) (i j : ℕ) → j ≡ length xs + i → le_at (xs ++ ys) j n ≡ le_at ys i n
+le-right zero xs ys i j h = le-none (xs ++ ys) j ∙ sym (le-none ys i)
+le-right (suc n) xs ys i j h =
+    le-step (xs ++ ys) j n ∙ ap (λ z. z + 256 * le_at (xs ++ ys) (suc j) n) (get-right xs ys i j h)
+    ∙ ap (λ z. get_or ys i 0 + 256 * z) (le-right n xs ys (suc i) (suc j) (grind (h))) ∙ sym (le-step ys i n)
+
+le-pad : (n : ℕ) (xs : List ℕ) (k i : ℕ) → le_at (xs ++ replicate k 0) i n ≡ le_at xs i n
+le-pad zero xs k i = le-none (xs ++ replicate k 0) i ∙ sym (le-none xs i)
+le-pad (suc n) xs k i =
+    le-step (xs ++ replicate k 0) i n ∙ ap (λ z. z + 256 * le_at (xs ++ replicate k 0) (suc i) n) (get-pad xs k i)
+    ∙ ap (λ z. get_or xs i 0 + 256 * z) (le-pad n xs k (suc i)) ∙ sym (le-step xs i n)
+
+pblk-left : (xs ys : List ℕ) (i : ℕ) → i + 16 ≤ length xs → pblk (xs ++ ys) i ≡ pblk xs i
+pblk-left xs ys i h =
+    pblk-full (xs ++ ys) i (grind (h, length-append)) ∙ ap (λ z. z + 2 ^ 128) (le-left 16 xs ys i h) ∙ sym (pblk-full xs i (grind (h)))
+
+pblk-right : (xs ys : List ℕ) (i j : ℕ) → j ≡ length xs + i → pblk (xs ++ ys) j ≡ pblk ys i
+pblk-right xs ys i j h =
+    let d : length (xs ++ ys) - j ≡ length ys - i = grind (h, length-append) in
+    ap (λ z. z + 2 ^ (8 * cond (leb 16 (length (xs ++ ys) - j)) 16 (length (xs ++ ys) - j))) (le-right 16 xs ys i j h)
+    ∙ ap (λ z. le_at ys i 16 + 2 ^ (8 * cond (leb 16 z) 16 z)) d
+
+-- Blocks of the first list, then blocks of the second.
+pf-left : (n a r : ℕ) (xs ys : List ℕ) (i : ℕ) → i + 16 * n ≤ length xs → poly_from n a r (xs ++ ys) i ≡ poly_from n a r xs i
+pf-left zero a r xs ys i h = pf-zero a r (xs ++ ys) i ∙ sym (pf-zero a r xs i)
+pf-left (suc n) a r xs ys i h =
+    pf-step n a r (xs ++ ys) i ∙ ap (λ z. poly_from n (((a + z) * r) % P1305) r (xs ++ ys) (i + 16)) (pblk-left xs ys i (grind (h)))
+    ∙ pf-left n (((a + pblk xs i) * r) % P1305) r xs ys (i + 16) (grind (h)) ∙ sym (pf-step n a r xs i)
+
+pf-right : (n a r : ℕ) (xs ys : List ℕ) (i j : ℕ) → j ≡ length xs + i → poly_from n a r (xs ++ ys) j ≡ poly_from n a r ys i
+pf-right zero a r xs ys i j h = pf-zero a r (xs ++ ys) j ∙ sym (pf-zero a r ys i)
+pf-right (suc n) a r xs ys i j h =
+    pf-step n a r (xs ++ ys) j ∙ ap (λ z. poly_from n (((a + z) * r) % P1305) r (xs ++ ys) (j + 16)) (pblk-right xs ys i j h)
+    ∙ pf-right n (((a + pblk ys i) * r) % P1305) r xs ys (i + 16) (j + 16) (grind (h)) ∙ sym (pf-step n a r ys i)
+
+pf-add : (n k a r : ℕ) (m : List ℕ) (i : ℕ) → poly_from (n + k) a r m i ≡ poly_from k (poly_from n a r m i) r m (i + 16 * n)
+pf-add zero k a r m i =
+    let e : 0 + k ≡ k = omega in
+    let f : i + 16 * 0 ≡ i = omega in
+    ap (λ z. poly_from z a r m i) e ∙ ap (λ z. poly_from k z r m i) (sym (pf-zero a r m i)) ∙ ap (λ z. poly_from k (poly_from 0 a r m i) r m z) (sym f)
+pf-add (suc n) k a r m i =
+    let e : suc n + k ≡ suc (n + k) = grind in
+    let f : (i + 16) + 16 * n ≡ i + 16 * suc n = grind in
+    let A = ((a + pblk m i) * r) % P1305 in
+    ap (λ z. poly_from z a r m i) e ∙ pf-step (n + k) a r m i ∙ pf-add n k A r m (i + 16)
+    ∙ ap (λ z. poly_from k (poly_from n A r m (i + 16)) r m z) f ∙ ap (λ z. poly_from k z r m (i + 16 * suc n)) (sym (pf-step n a r m i))
+
+pf-app : (n k a r : ℕ) (xs ys : List ℕ) → length xs ≡ 16 * n → poly_from (n + k) a r (xs ++ ys) 0 ≡ poly_from k (poly_from n a r xs 0) r ys 0
+pf-app n k a r xs ys h =
+    pf-add n k a r (xs ++ ys) 0 ∙ ap (λ z. poly_from k z r (xs ++ ys) (0 + 16 * n)) (pf-left n a r xs ys 0 (grind (h)))
+    ∙ pf-right k (poly_from n a r xs 0) r xs ys 0 (0 + 16 * n) (grind (h))
+
+length-pad : (xs : List ℕ) (n : ℕ) → length xs ≡ n → length (xs ++ pad16 n) ≡ 16 * ((n + 15) / 16)
+length-pad xs n h =
+    let e : length (xs ++ pad16 n) ≡ n + (16 - n % 16) % 16 = grind (h, length-append, length-replicate) in
+    let f : n + (16 - n % 16) % 16 ≡ 16 * ((n + 15) / 16) = omega in
+    e ∙ f
+
+pub chacha-whole-returns {𝓁} : chacha-whole-returns-goal {𝓁}
+unfolding Rattle.tls.specs.le_at
+chacha-whole-returns k = grind
+
+pub chacha-absorb-loop-rest-preserved {𝓁} : chacha-absorb-loop-rest-preserved-goal {𝓁}
+chacha-absorb-loop-rest-preserved k =
+    let inv = k.loop-rest.invariant in
+    let L = k.loop-rest.rest.now in
+    let B = vals (λ y. y.field-0) k.in-Some.field-0.0.now in
+    let T = vals (λ y. y.field-0) k.in-Some.field-0.1.now in
+    let t = length k.in-Some.field-0.1.now in
+    let R = pv3 (v3 (λ y. y.field-0) k.args.r) in
+    let H = pv3 (v3 (λ y. y.field-0) k.loop-rest.h) in
+    let big : 16 ≤ length L = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let vb : k.in-Some.field-0.0.now ≡ take 16 L = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let vt : k.in-Some.field-0.1.now ≡ drop 16 L = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let lb : length B ≡ 16 = length-vals (λ y. y.field-0) k.in-Some.field-0.0.now ∙ ap length vb ∙ length-take 16 L big in
+    let lt : length L ≡ 16 + t = grind (vt, big, length-drop) in
+    let J : vals (λ y. y.field-0) L ≡ B ++ T =
+      sym (take-drop 16 (vals (λ y. y.field-0) L)) ∙ ap (λ z. z ++ drop 16 (vals (λ y. y.field-0) L)) (sym (ap (vals (λ y. y.field-0)) vb ∙ vals-take (λ y. y.field-0) 16 L))
+      ∙ ap (λ z. B ++ z) (sym (ap (vals (λ y. y.field-0)) vt ∙ vals-drop (λ y. y.field-0) 16 L)) in
+    let pd : (16 - (16 + t) % 16) % 16 ≡ (16 - t % 16) % 16 = omega in
+    let nn : ((16 + t) + 15) / 16 ≡ 1 + (t + 15) / 16 = omega in
+    let one : poly_from 1 (H % P1305) R B 0 ≡ pv3 (v3 (λ y. y.field-0) k.p_step-h.result) % P1305 =
+      pf-step 0 (H % P1305) R B 0 ∙ pf-zero (((H % P1305 + pblk B 0) * R) % P1305) R B 16
+      ∙ grind (pmod H (pblk B 0) R, pblk-full B 0 (grind (lb)), k.p_whole.ensures.value.0, k.p_step-h.ensures.value.0) in
+    let whole : poly_from ((length L + 15) / 16) (H % P1305) R (vals (λ y. y.field-0) L ++ pad16 (length L)) 0
+        ≡ poly_from ((t + 15) / 16) (pv3 (v3 (λ y. y.field-0) k.p_step-h.result) % P1305) R (T ++ pad16 t) 0 =
+      ap (λ z. poly_from ((z + 15) / 16) (H % P1305) R (vals (λ y. y.field-0) L ++ pad16 z) 0) lt
+      ∙ ap (λ z. poly_from ((16 + t + 15) / 16) (H % P1305) R (z ++ pad16 (16 + t)) 0) J
+      ∙ ap (λ z. poly_from ((16 + t + 15) / 16) (H % P1305) R ((B ++ T) ++ replicate z 0) 0) pd
+      ∙ ap (λ z. poly_from ((16 + t + 15) / 16) (H % P1305) R z 0) (append_assoc B T (pad16 t))
+      ∙ ap (λ z. poly_from z (H % P1305) R (B ++ (T ++ pad16 t)) 0) nn
+      ∙ pf-app 1 ((t + 15) / 16) (H % P1305) R B (T ++ pad16 t) lb
+      ∙ ap (λ z. poly_from ((t + 15) / 16) z R (T ++ pad16 t) 0) one in
+    (sym whole ∙ inv.0, grind (k.p_step-h.ensures.value), grind (k.p_step-h.ensures.value), grind (k.p_step-h.ensures.value))
+
+pub chacha-absorb-returns {𝓁} : chacha-absorb-returns-goal {𝓁}
+chacha-absorb-returns k =
+    let inv = k.loop-rest.invariant in
+    let L = k.loop-rest.rest.now in
+    let V = vals (λ y. y.field-0) L in
+    let n = length L in
+    let R = pv3 (v3 (λ y. y.field-0) k.args.r) in
+    let H = pv3 (v3 (λ y. y.field-0) k.loop-rest.h) in
+    let small : n < 16 = grind (k.split_first_chunk.ensures.value, k.in-None.is) in
+    let ln : length V ≡ n = length-vals (λ y. y.field-0) L in
+    elim k.if-len-gt0.branch [
+      inl x ↦
+        let pos : 0 < n = grind (x.if-len-gt0.is, k.len.ensures.value) in
+        let n1 : (n + 15) / 16 ≡ 1 = omega only (pos, small) in
+        let lp : length (V ++ pad16 n) ≡ 16 = length-pad V n ln ∙ ap (λ z. 16 * z) n1 in
+        let one : poly_from 1 (H % P1305) R (V ++ pad16 n) 0 ≡ pv3 (v3 (λ y. y.field-0) x.p_step.result) % P1305 =
+          pf-step 0 (H % P1305) R (V ++ pad16 n) 0 ∙ pf-zero (((H % P1305 + pblk (V ++ pad16 n) 0) * R) % P1305) R (V ++ pad16 n) 16
+          ∙ grind (pmod H (pblk (V ++ pad16 n) 0) R, pblk-full (V ++ pad16 n) 0 (grind (lp)), le-pad 16 V ((16 - n % 16) % 16) 0,
+              x.p_block.ensures.value.0, x.p_step.ensures.value.0) in
+        (ap (λ z. pv3 (v3 (λ y. y.field-0) z) % P1305) x.value-is ∙ sym one ∙ ap (λ z. poly_from z (H % P1305) R (V ++ pad16 n) 0) (sym n1) ∙ inv.0,
+          grind (x.value-is, x.p_step.ensures.value), grind (x.value-is, x.p_step.ensures.value), grind (x.value-is, x.p_step.ensures.value))
+    | inr x ↦
+        let z0 : (n + 15) / 16 ≡ 0 = grind (x.if-len-gt0.is, k.len.ensures.value) in
+        (ap (λ z. pv3 (v3 (λ y. y.field-0) z) % P1305) x.value-is ∙ sym (pf-zero (H % P1305) R (V ++ pad16 n) 0) ∙ ap (λ z. poly_from z (H % P1305) R (V ++ pad16 n) 0) (sym z0) ∙ inv.0,
+          grind (x.value-is, inv.1), grind (x.value-is, inv.2), grind (x.value-is, inv.3))
+    ]
 
 pub mul-lt : (x y a b : ℕ) → x < 2 ^ a → y < 2 ^ b → x * y < 2 ^ (a + b)
 mul-lt x y a b hx hy =
@@ -330,27 +464,61 @@ chacha-p_step-returns k =
     (m, grind (o0), grind (o1, e2b, e1b), grind (o2))
 
 -- AEAD_CHACHA20_POLY1305.
-pub chacha-mac_data-returns {𝓁} : chacha-mac_data-returns-goal {𝓁}
-chacha-mac_data-returns k =
-    let A = vals (λ y. y.field-0) k.args.a.now in
-    let C = vals (λ y. y.field-0) k.args.c.now in
-    let la : length k.args.a.now ≡ length A = sym (length-vals (λ y. y.field-0) k.args.a.now) in
-    let lc : length k.args.c.now ≡ length C = sym (length-vals (λ y. y.field-0) k.args.c.now) in
-    let V : vals (λ y. y.field-0) k.append-4.result ≡ mac_data A C =
-      grind (k.append-4.ensures.value, k.append-3.ensures.value, k.append-2.ensures.value, k.append.ensures.value, k.copy.ensures.value,
-        k.as_slice-2.ensures.value, k.as_slice-3.ensures.value, k.as_slice-4.ensures.value, k.as_slice-5.ensures.value, k.fill-pa.ensures.value,
-        k.fill-pc.ensures.value, k.classify_all.ensures.value, k.extend_from_copies.ensures.value, k.as_slice.ensures.value, k.le8-lens.ensures.value,
-        k.le8.ensures.value, k.len.ensures.value, k.len-2.ensures.value, k.len-3.ensures.value, k.len-4.ensures.value, la, lc, append_assoc) in
-    let N : length k.append-4.result ≡ length A + (16 - length A % 16) % 16 + length C + (16 - length C % 16) % 16 + 16 =
-      grind (sym (length-vals (λ y. y.field-0) k.append-4.result), V, length-append, length-replicate, length-le) in
-    (V, grind (N), grind (N, k.requires, la, lc))
+-- The three parts of what is authenticated, one after the other.
+mac-poly : (A C W : List ℕ) (r : ℕ) → length W ≡ 16
+    → poly_from ((length (A ++ (pad16 (length A) ++ (C ++ (pad16 (length C) ++ W)))) + 15) / 16) 0 r (A ++ (pad16 (length A) ++ (C ++ (pad16 (length C) ++ W)))) 0
+      ≡ poly_from 1 (poly_from ((length C + 15) / 16) (poly_from ((length A + 15) / 16) 0 r (A ++ pad16 (length A)) 0) r (C ++ pad16 (length C)) 0) r W 0
+mac-poly A C W r h =
+    let na = (length A + 15) / 16 in
+    let nc = (length C + 15) / 16 in
+    let X = A ++ pad16 (length A) in
+    let Y = C ++ pad16 (length C) in
+    let lx : length X ≡ 16 * na = length-pad A (length A) refl in
+    let ly : length Y ≡ 16 * nc = length-pad C (length C) refl in
+    let J : A ++ (pad16 (length A) ++ (C ++ (pad16 (length C) ++ W))) ≡ X ++ (Y ++ W) =
+      sym (append_assoc A (pad16 (length A)) (C ++ (pad16 (length C) ++ W))) ∙ ap (λ z. X ++ z) (sym (append_assoc C (pad16 (length C)) W)) in
+    let lj : length (X ++ (Y ++ W)) ≡ 16 * na + (16 * nc + 16) = grind only (length-append, lx, ly, h) in
+    let N : (length (X ++ (Y ++ W)) + 15) / 16 ≡ na + (nc + 1) = ap (λ z. (z + 15) / 16) lj ∙ omega in
+    ap (λ z. poly_from ((length z + 15) / 16) 0 r z 0) J ∙ ap (λ z. poly_from z 0 r (X ++ (Y ++ W)) 0) N
+    ∙ pf-app na (nc + 1) 0 r X (Y ++ W) lx ∙ pf-app nc 1 (poly_from na 0 r X 0) r Y W ly
 
 pub chacha-cp_tag-returns {𝓁} : chacha-cp_tag-returns-goal {𝓁}
+unfolding native.List.replicate
 chacha-cp_tag-returns k =
-    let K : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ poly_key (vals (λ y. y.field-0) k.args.key.now) k.args.nonce.now =
-      grind (k.as_slice-2.ensures.value, k.take_s-otk.ensures.value, k.as_slice.ensures.value, k.cc_stream.ensures.value,
-        cs-one (vals (λ y. y.field-0) k.args.key.now) 0 k.args.nonce.now) in
-    grind (k.poly1305.ensures.value, K, k.as_slice-3.ensures.value, k.mac_data.ensures.value)
+    let A = vals (λ y. y.field-0) k.args.a.now in
+    let C = vals (λ y. y.field-0) k.args.c.now in
+    let Q = poly_key (vals (λ y. y.field-0) k.args.key.now) k.args.nonce.now in
+    let O : vals (λ y. y.field-0) k.take_s-otk.result ≡ Q =
+      grind (k.take_s-otk.ensures.value, k.as_slice.ensures.value, k.cc_stream.ensures.value, cs-one (vals (λ y. y.field-0) k.args.key.now) 0 k.args.nonce.now) in
+    let R = pv3 (v3 (λ y. y.field-0) k.p_clamp-r.result) in
+    let RR : R ≡ clamp_r Q = k.p_clamp-r.ensures.value.0 ∙ ap (λ z. clamp_r (vals (λ y. y.field-0) z)) k.as_slice-2.ensures.value ∙ ap clamp_r O in
+    let la : length k.args.a.now ≡ length A = sym (length-vals (λ y. y.field-0) k.args.a.now) in
+    let lc : length k.args.c.now ≡ length C = sym (length-vals (λ y. y.field-0) k.args.c.now) in
+    let W = le_bytes 8 (length A) ++ le_bytes 8 (length C) in
+    let vw : vals (λ y. y.field-0) k.as_slice-5.result.now ≡ W =
+      grind (k.as_slice-5.ensures.value, k.classify_all.ensures.value, k.as_slice-4.ensures.value, k.extend_from_copies.ensures.value, k.as_slice-3.ensures.value,
+        k.le8-lens.ensures.value, k.le8.ensures.value, k.len.ensures.value, k.len-2.ensures.value, la, lc) in
+    let lw : length W ≡ 16 = grind only (length-append, length-le 8 (length A), length-le 8 (length C)) in
+    let l5 : length k.as_slice-5.result.now ≡ 16 = sym (length-vals (λ y. y.field-0) k.as_slice-5.result.now) ∙ ap length vw ∙ lw in
+    let H1 = pv3 (v3 (λ y. y.field-0) k.absorb.result) % P1305 in
+    let H2 = pv3 (v3 (λ y. y.field-0) k.absorb-2.result) % P1305 in
+    let z : pv3 (v3 (λ y. y.field-0) (k.classify.result, k.classify-2.result, k.classify-3.result)) % P1305 ≡ 0 =
+      grind (k.classify.ensures.value, k.classify-2.ensures.value, k.classify-3.ensures.value) in
+    let e1 : H1 ≡ poly_from ((length A + 15) / 16) 0 R (A ++ pad16 (length A)) 0 =
+      k.absorb.ensures.value.0 ∙ ap (λ q. poly_from ((length k.args.a.now + 15) / 16) q R (A ++ pad16 (length k.args.a.now)) 0) z
+      ∙ ap (λ q. poly_from ((q + 15) / 16) 0 R (A ++ pad16 q) 0) la in
+    let e2 : H2 ≡ poly_from ((length C + 15) / 16) H1 R (C ++ pad16 (length C)) 0 =
+      k.absorb-2.ensures.value.0 ∙ ap (λ q. poly_from ((q + 15) / 16) H1 R (C ++ pad16 q) 0) lc in
+    let e3 : pv3 (v3 (λ y. y.field-0) k.absorb-h.result) % P1305 ≡ poly_from 1 H2 R W 0 =
+      k.absorb-h.ensures.value.0 ∙ ap (λ q. poly_from ((q + 15) / 16) H2 R (vals (λ y. y.field-0) k.as_slice-5.result.now ++ pad16 q) 0) l5
+      ∙ ap (λ q. poly_from 1 H2 R (q ++ []) 0) vw ∙ ap (λ q. poly_from 1 H2 R q 0) (append-nil W) in
+    let all : pv3 (v3 (λ y. y.field-0) k.absorb-h.result) % P1305 ≡ poly_from ((length (mac_data A C) + 15) / 16) 0 (clamp_r Q) (mac_data A C) 0 =
+      e3 ∙ ap (λ q. poly_from 1 q R W 0) e2 ∙ ap (λ q. poly_from 1 (poly_from ((length C + 15) / 16) q R (C ++ pad16 (length C)) 0) R W 0) e1
+      ∙ sym (mac-poly A C W R lw) ∙ ap (λ q. poly_from ((length (mac_data A C) + 15) / 16) 0 q (mac_data A C) 0) RR in
+    let s : k.le_block.result.field-0 ≡ le_at Q 16 16 =
+      k.le_block.ensures.value ∙ ap (λ q. le_at (vals (λ y. y.field-0) q) 16 16) k.as_slice-6.ensures.value ∙ ap (λ q. le_at q 16 16) O in
+    k.p_tag.ensures.value ∙ ap (λ q. le_bytes 16 ((q + k.le_block.result.field-0) % 2 ^ 128)) all
+    ∙ ap (λ q. le_bytes 16 ((poly_from ((length (mac_data A C) + 15) / 16) 0 (clamp_r Q) (mac_data A C) 0 + q) % 2 ^ 128)) s
 
 pub chacha-cp_seal-cp_tag-t-requires {𝓁} : chacha-cp_seal-cp_tag-t-requires-goal {𝓁}
 chacha-cp_seal-cp_tag-t-requires k =
