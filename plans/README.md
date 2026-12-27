@@ -7,7 +7,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 | Plan | What it brings | State |
 |---|---|---|
-| [SPEED-PLAN.md](SPEED-PLAN.md) | larger files several times faster | waits for its decisions (S1 to S6) |
+| [SPEED-PLAN.md](SPEED-PLAN.md) | larger files several times faster | S1 to S6 decided, phase 1 under way |
 
 ## Done
 

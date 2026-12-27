@@ -92,9 +92,10 @@ docker run "${flags[@]}" --name rw-release "$image" bash -ec "
 bazel --batch --output_user_root=/build/cache build --jobs=$RW_JOBS --define checked=off $targets
 cmp bazel-bin/web/web bazel-bin/web/web.verdict
 cmp bazel-bin/tlsweb/tlsweb bazel-bin/tlsweb/tlsweb.verdict
-cmp bazel-bin/port80/port80 bazel-bin/port80/port80.verdict" > "$dir/logs/build.log" 2>&1 \
+cmp bazel-bin/port80/port80 bazel-bin/port80/port80.verdict
+cmp bazel-bin/certs/certs bazel-bin/certs/certs.verdict" > "$dir/logs/build.log" 2>&1 \
     || { tail -20 "$dir/logs/build.log"; bad "build or verdict comparison (logs/build.log)"; mv "$ev" "$dir/evidence.failed.txt"; exit 1; }
-note "verdict: tlsweb, web and port80 are byte-identical to their .verdict outputs"
+note "verdict: tlsweb, web, port80 and certs are byte-identical to their .verdict outputs"
 note "compiler_sha256: $(docker run --rm "$image" sha256sum /opt/rattle | cut -d' ' -f1)"
 note "toolchain_revision: $toolchain"
 note "check_image: $image $(docker image inspect -f '{{.Id}}' "$image")"

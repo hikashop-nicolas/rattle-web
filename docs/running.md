@@ -6,7 +6,7 @@ How to install tlsweb, keep sites apart, update it, renew certificates and read 
 
 ## What you need
 
-- Linux on x86-64, version 5.6 or later.
+- Linux 5.6 or later on an x86-64 processor with AVX2 (Intel since 2013, AMD since 2015, but not every cheap one). `grep -c avx2 /proc/cpuinfo` shows 0 where it is missing. The proofs assume such a processor, and nothing checks it at startup.
 - The three programs: `tlsweb` (HTTPS), `port80` (plain HTTP, which sends everybody to HTTPS) and `certs` (gets and renews certificates). Each is one file that needs nothing else. [Download them](https://github.com/hikashop-nicolas/rattle-web/releases), or [build them](WORKING.md#releasing-tlsweb).
 - A domain name for each site that leads to this machine. Its certificate [comes by itself](#certificates), or you bring one with a P-256 key.
 - Ports 443 and 80 open in the firewall, for IPv4 and for IPv6.

@@ -3,7 +3,7 @@
 A 10 MB file goes out 11 to 19 times slower than from nginx, Caddy or Apache, a 59 KB file 5 to 10 times slower ([README](../README.md#how-fast-it-is)). This plan closes most of that gap for browsers, with every proof kept: each new
 function is proved equal to the specification that stands today, which does not change.
 
-S1 to S6 below are open. Nothing of this is built, apart from the trials that gave the figures.
+The owner settled S1 to S6 on 2026-12-27, each as recommended.
 
 ## Where the time goes
 
@@ -45,7 +45,7 @@ The trial is unproved. It computes eight ChaCha20 blocks at once with Rattle's o
 
 ## Decisions
 
-| | Question | Recommended | Instead |
+| | Question | Decided | Instead |
 |---|---|---|---|
 | S1 | Build with O3? | **yes, all the programs.** The verdict passes with it today (an earlier try, on 2026-12-22, failed) and covers the O3 code as it does the usual code. The binary grows by 14 % | only tlsweb |
 | S2 | How to write the fast ChaCha20? | **ordinary Rattle with vectors** (`Simd`): checked like the rest, and already faster than the rest of the server | an `asm fn`: a little faster still, a much longer proof |
@@ -59,6 +59,8 @@ The trial is unproved. It computes eight ChaCha20 blocks at once with Rattle's o
 Each ends with the verdicts, new deliberate bugs, and one round on the test server.
 
 1. **O3** (S1): the build files, `docs/running.md` (the processor must have AVX2, which the compiler assumes already), a full release check. Stack use is looked at, because O3 code can need more.
+   **Built 2026-12-27** (branch perf/o3): `o3 = True` in the four build files, no change to the code or its proofs. The largest frames are alike (72 KB against 69 KB in tlsweb, of 8 MB), and after 900 mixed requests on
+   30 connections tlsweb holds 3.8 MB in all against 3.6 MB. The release script now also compares `certs` with its verdict.
 2. **ChaCha20, eight blocks at a time** (S2, S3): `SecretV`, eight blocks proved equal to eight calls of the block function in the specification, then the key stream xored straight into the text.
 3. **Poly1305 on whole words, and fewer copies:** the tag is computed over the record where it lies instead of over a joined copy, and the record is built in one buffer.
 4. **A new profile,** then the largest thing left outside encryption: probably the copies between file, HTTP/2 frame and record.
