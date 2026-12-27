@@ -59,9 +59,11 @@ The trial is unproved. It computes eight ChaCha20 blocks at once with Rattle's o
 Each ends with the verdicts, new deliberate bugs, and one round on the test server.
 
 1. **O3** (S1): the build files, `docs/running.md` (the processor must have AVX2, which the compiler assumes already), a full release check. Stack use is looked at, because O3 code can need more.
-   **Built 2026-12-27** (branch perf/o3): `o3 = True` in the four build files, no change to the code or its proofs. The largest frames are alike (72 KB against 69 KB in tlsweb, of 8 MB), and after 900 mixed requests on
+   **Merged 2026-12-27** (841b9ab): `o3 = True` in the four build files, no change to the code or its proofs. The largest frames are alike (72 KB against 69 KB in tlsweb, of 8 MB), and after 900 mixed requests on
    30 connections tlsweb holds 3.8 MB in all against 3.6 MB. The release script now also compares `certs` with its verdict.
 2. **ChaCha20, eight blocks at a time** (S2, S3): `SecretV`, eight blocks proved equal to eight calls of the block function in the specification, then the key stream xored straight into the text.
+   **Built 2026-12-27** (branch perf/chacha8): [tls/src/wide.rt](../tls/src/wide.rt) on `Secret32x8`, a register of eight secret words. A record of 16 KB takes about 40 us on the test server instead of 100, before the tag is touched.
+   The specification has one new name, `word_at` (a lane of a register). The text is xored 64 bytes at a time, for AES too, into a new buffer: doing it in place goes with the copies of phase 3.
 3. **Poly1305 on whole words, and fewer copies:** the tag is computed over the record where it lies instead of over a joined copy, and the record is built in one buffer.
 4. **A new profile,** then the largest thing left outside encryption: probably the copies between file, HTTP/2 frame and record.
 5. **AES, 16 blocks at a time** (S4), with several blocks of GHASH per reduction. AES stays slower than ChaCha20 here.

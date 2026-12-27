@@ -6,12 +6,12 @@ from RattleGenerated.Prelude use ◌||◌, Bool, true, leb, ◌&&◌, ◌^◌, b
 from Prim.Native.Nat use suc, zero
 from std.Path use ap, sym, ◌∙◌
 from Rattle.tls.specs use s4, keys_after, rk_rounds, aes_rk, sched, map, RCON, dsum, gcm_s, gcm_h, keystream, xorl, inc32, gcm_j0, gcm_tag, gcm_ct, aes_block, load_st, store_st, gf128, be_at, ghash_from, bytes_from, rounds, add_key, shift_rows, sub_bytes, mix_columns, next_rk, St, aes128, vals, block
-from native.List use take_left, drop_left, length-map, length-append, get_or, get_elem?
+from native.List use take_left, drop_left, length-map, length-append, get_or, get_elem?, set, take, drop, length-drop
 from std.List use append_assoc, append-nil, map-append
 from native.Bits use bit_and-two-pow-sub-one
 from Rattle.tls.crate.needs use gcm-gcm_ks-returns-goal, gcm-gcm_seal-split_at-e-requires-goal, gcm-gcm_seal-gcm_tag_e-t-requires-clause-unnamed-1-goal, gcm-gcm_seal-returns-goal, gcm-gcm_open-split_at-e-requires-goal, gcm-gcm_open-diff_sum-requires-goal, gcm-gcm_open-returns-goal, gcm-gcm_tag_e-returns-goal
 from Rattle.tls.crate.needs use aes-rkeys-loop-rest-preserved-goal, aes-rkeys-returns-goal, aes-aes_rk-returns-in-None-goal, aes-aes_rk-loop-rest-init-goal, aes-aes_rk-loop-rest-preserved-goal, aes-aes_rk-returns-goal, aes-aes_k-returns-goal
-from Rattle.tls.crate.needs use secret-impl-Secret128-2-low51-returns-goal, aes-aes128-returns-goal, gcm-gcm_j0-loop-j-preserved-goal, gcm-gcm_j0-returns-goal, gcm-gcm_h-returns-goal, gcm-xor_into-loop-rest-preserved-goal, gcm-xor_into-returns-goal, gcm-load_block-loop-j-preserved-goal, gcm-load_block-returns-goal, gcm-ghash-loop-b-preserved-goal, gcm-ghash-returns-goal, gcm-block_bytes-loop-j-preserved-goal, aes-aes_block-loop-rest-preserved-goal, aes-aes_block-returns-goal, aes-push_col-returns-goal
+from Rattle.tls.crate.needs use secret-impl-Secret128-2-low51-returns-goal, aes-aes128-returns-goal, gcm-gcm_j0-loop-j-preserved-goal, gcm-gcm_j0-returns-goal, gcm-gcm_h-returns-goal, gcm-xor_into-loop-rest-preserved-goal, gcm-xor_into-loop-rest-2-preserved-goal, gcm-xor64-loop-i-preserved-goal, gcm-xor64-returns-goal, gcm-xor_into-returns-goal, gcm-load_block-loop-j-preserved-goal, gcm-load_block-returns-goal, gcm-ghash-loop-b-preserved-goal, gcm-ghash-returns-goal, gcm-block_bytes-loop-j-preserved-goal, aes-aes_block-loop-rest-preserved-goal, aes-aes_block-returns-goal, aes-push_col-returns-goal
 from Rattle.tls.crate.proofs.Sha use length-vals, vals-append, vals-drop, vals-replicate, vals-take
 
 pub aes-push_col-returns {𝓁} : aes-push_col-returns-goal {𝓁}
@@ -179,17 +179,144 @@ aes-sched key m =
     let R : aes_rk (sched key) B ≡ aes_block K B = sym (rounds-rk RCON (add_key B K) K) in
     grind (R, aes-def key m)
 
+-- xorl on one more byte, on two parts, and on a part of the second list.
+xor-step : (A B : List ℕ) (i o : ℕ) → i < length A
+    → set (xorl (take i A) B o ++ drop i A) i (bit_xor (get_or A i 0) (get_or B (o + i) 0)) ≡ xorl (take (suc i) A) B o ++ drop (suc i) A
+xor-step [] B i o h = absurd (grind (h))
+xor-step (x ∷ r) B zero o h =
+    let e : o + 0 ≡ o = omega in
+    ap (λ z. bit_xor x (get_or B z 0) ∷ r) e
+xor-step (x ∷ r) B (suc i) o h =
+    let e : suc o + i ≡ o + suc i = grind in
+    ap (λ z. bit_xor x (get_or B o 0) ∷ set (xorl (take i r) B (suc o) ++ drop i r) i (bit_xor (get_or r i 0) (get_or B z 0))) (sym e)
+    ∙ ap (λ z. bit_xor x (get_or B o 0) ∷ z) (xor-step r B i (suc o) (grind (h)))
+
+vals-set : {A : Type 0} (f : A → ℕ) (xs : List A) (i : ℕ) (v : A) → vals f (set xs i v) ≡ set (vals f xs) i (f v)
+vals-set f [] i v = refl
+vals-set f (x ∷ r) zero v = refl
+vals-set f (x ∷ r) (suc i) v = ap (λ z. f x ∷ z) (vals-set f r i v)
+
+vals-get : {A : Type 0} (f : A → ℕ) (xs : List A) (i : ℕ) (v : A) → get_elem? xs i ≡ Some v → get_or (vals f xs) i 0 ≡ f v
+vals-get f [] i v h = absurd (grind (h))
+vals-get f (x ∷ r) zero v h = grind (h)
+vals-get f (x ∷ r) (suc i) v h = vals-get f r i v h
+
+xorl-parts : (xs ys B : List ℕ) (o : ℕ) → xorl (xs ++ ys) B o ≡ xorl xs B o ++ xorl ys B (o + length xs)
+xorl-parts [] ys B o =
+    let e : o + 0 ≡ o = omega in
+    ap (xorl ys B) (sym e)
+xorl-parts (x ∷ r) ys B o =
+    let e : suc o + length r ≡ o + suc (length r) = grind in
+    ap (λ z. bit_xor x (get_or B o 0) ∷ z) (xorl-parts r ys B (suc o) ∙ ap (λ z. xorl r B (suc o) ++ xorl ys B z) e)
+
+get-part : (B : List ℕ) (i n j : ℕ) → j < n → get_or (take n (drop i B)) j 0 ≡ get_or B (i + j) 0
+get-part [] i n j h = grind
+get-part (x ∷ r) zero zero j h = absurd (grind (h))
+get-part (x ∷ r) zero (suc n) zero h = refl
+get-part (x ∷ r) zero (suc n) (suc j) h =
+    let e : 0 + j ≡ j = omega in
+    let f : 0 + suc j ≡ suc j = omega in
+    get-part r zero n j (grind (h)) ∙ ap (λ z. get_or r z 0) e ∙ ap (λ z. get_or (x ∷ r) z 0) (sym f)
+get-part (x ∷ r) (suc i) n j h =
+    let e : suc i + j ≡ suc (i + j) = grind in
+    get-part r i n j h ∙ ap (λ z. get_or (x ∷ r) z 0) (sym e)
+
+xorl-part : (xs B : List ℕ) (i n o : ℕ) → o + length xs ≤ n → xorl xs (take n (drop i B)) o ≡ xorl xs B (i + o)
+xorl-part [] B i n o h = refl
+xorl-part (x ∷ r) B i n o h =
+    let e : i + suc o ≡ suc (i + o) = grind in
+    ap (λ z. bit_xor x z ∷ xorl r (take n (drop i B)) (suc o)) (get-part B i n o (grind (h)))
+    ∙ ap (λ z. bit_xor x (get_or B (i + o) 0) ∷ z) (xorl-part r B i n (suc o) (grind (h)) ∙ ap (xorl r B) e)
+
+pub gcm-xor64-loop-i-preserved {𝓁} : gcm-xor64-loop-i-preserved-goal {𝓁}
+gcm-xor64-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let A = vals (λ y. y.field-0) k.args.a.now in
+    let B = vals (λ y. y.field-0) k.args.b.now in
+    let i = k.loop-i.i in
+    let L : i < length A = grind (k.loop-i-test, length-vals (λ y. y.field-0) k.args.a.now, k.ranges.a-length) in
+    let X : k.xor-out.result.field-0 ≡ bit_xor (get_or A i 0) (get_or B (0 + i) 0) =
+      grind (k.xor-out.ensures.value, vals-get (λ y. y.field-0) k.args.a.now i k.element-a.value k.element-a.is, vals-get (λ y. y.field-0) k.args.b.now i k.element-b.value k.element-b.is) in
+    let N : suc i ≡ k.i.result = grind (k.i.is) in
+    (vals-set (λ y. y.field-0) k.loop-i.out i k.xor-out.result ∙ ap (λ z. set z i k.xor-out.result.field-0) inv.0 ∙ ap (set (xorl (take i A) B 0 ++ drop i A) i) X
+      ∙ xor-step A B i 0 L ∙ ap (λ z. xorl (take z A) B 0 ++ drop z A) N, grind (k.loop-i-test, k.i.is))
+
+take-all : (l : List ℕ) → take (length l) l ≡ l
+take-all [] = grind
+take-all (x ∷ r) = ap (λ z. x ∷ z) (take-all r)
+
+drop-all : (l : List ℕ) → drop (length l) l ≡ []
+drop-all [] = grind
+drop-all (x ∷ r) = drop-all r
+
+pub gcm-xor64-returns {𝓁} : gcm-xor64-returns-goal {𝓁}
+gcm-xor64-returns k =
+    let A = vals (λ y. y.field-0) k.args.a.now in
+    let B = vals (λ y. y.field-0) k.args.b.now in
+    let e : k.loop-i.i ≡ length A = grind only (k.loop-i.invariant.1, k.loop-i-test.is, length-vals (λ y. y.field-0) k.args.a.now, k.ranges.a-length) in
+    k.loop-i.invariant.0 ∙ ap (λ z. xorl (take z A) B 0 ++ drop z A) e ∙ ap (λ z. xorl z B 0 ++ drop (length A) A) (take-all A)
+    ∙ ap (λ z. xorl A B 0 ++ z) (drop-all A) ∙ grind only (append-nil)
+
+take-drop : (n : ℕ) (l : List ℕ) → take n l ++ drop n l ≡ l
+take-drop zero l = grind
+take-drop (suc n) [] = grind
+take-drop (suc n) (x ∷ r) = grind (take-drop n r)
+
+drop-drop : {A : Type 0} (i n : ℕ) (l : List A) → drop n (drop i l) ≡ drop (i + n) l
+drop-drop zero n l = grind
+drop-drop (suc i) zero [] = grind
+drop-drop (suc i) (suc n) [] = grind
+drop-drop (suc i) n (x ∷ r) = grind (drop-drop i n r)
+
+length-front : (n : ℕ) (xs : List ℕ) → n ≤ length xs → length (take n xs) ≡ n
+length-front zero xs h = refl
+length-front (suc n) [] h = absurd (grind (h))
+length-front (suc n) (x ∷ r) h = grind (length-front n r (grind (h)))
+
+-- 64 bytes from the front of both.
+xorl-front : (R B : List ℕ) (i : ℕ) → 64 ≤ length R → xorl R B i ≡ xorl (take 64 R) (take 64 (drop i B)) 0 ++ xorl (drop 64 R) B (i + 64)
+xorl-front R B i h =
+    let l : length (take 64 R) ≡ 64 = length-front 64 R h in
+    let z : i + 0 ≡ i = grind in
+    ap (λ q. xorl q B i) (sym (take-drop 64 R)) ∙ xorl-parts (take 64 R) (drop 64 R) B i
+    ∙ ap (λ q. xorl (take 64 R) B i ++ xorl (drop 64 R) B (i + q)) l
+    ∙ ap (λ q. q ++ xorl (drop 64 R) B (i + 64)) (sym (xorl-part (take 64 R) B i 64 0 (grind (l)) ∙ ap (xorl (take 64 R) B) z))
+
 pub gcm-xor_into-loop-rest-preserved {𝓁} : gcm-xor_into-loop-rest-preserved-goal {𝓁}
 gcm-xor_into-loop-rest-preserved k =
     let inv = k.loop-rest.invariant in
-    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
-    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ vals (λ y. y.field-0) k.loop-rest.out ++ (bit_xor k.in-Some.field-0.0.now.field-0 (get_or (vals (λ y. y.field-0) k.args.b.now) k.loop-rest.i 0) ∷ []) =
+    let R = vals (λ y. y.field-0) k.loop-rest.rest.now in
+    let B = vals (λ y. y.field-0) k.args.b.now in
+    let i = k.loop-rest.i in
+    let big : 64 ≤ length k.loop-rest.rest.now = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x : k.in-Some.field-0.0.now ≡ take 64 k.loop-rest.rest.now = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let t : k.in-Some.field-0.1.now ≡ drop 64 k.loop-rest.rest.now = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let y : k.in-Some-split_first_chunk.field-0.0.now ≡ take 64 k.loop-rest.more.now = grind (k.split_first_chunk-in-Some.ensures.value, k.in-Some-split_first_chunk.is) in
+    let u : k.in-Some-split_first_chunk.field-0.1.now ≡ drop 64 k.loop-rest.more.now = grind (k.split_first_chunk-in-Some.ensures.value, k.in-Some-split_first_chunk.is) in
+    let vx : vals (λ y. y.field-0) k.in-Some.field-0.0.now ≡ take 64 R = ap (vals (λ y. y.field-0)) x ∙ vals-take (λ y. y.field-0) 64 k.loop-rest.rest.now in
+    let vt : vals (λ y. y.field-0) k.in-Some.field-0.1.now ≡ drop 64 R = ap (vals (λ y. y.field-0)) t ∙ vals-drop (λ y. y.field-0) 64 k.loop-rest.rest.now in
+    let vy : vals (λ y. y.field-0) k.in-Some-split_first_chunk.field-0.0.now ≡ take 64 (drop i B) =
+      ap (vals (λ y. y.field-0)) (y ∙ ap (take 64) inv.2) ∙ vals-take (λ y. y.field-0) 64 (drop i k.args.b.now) ∙ ap (take 64) (vals-drop (λ y. y.field-0) i k.args.b.now) in
+    let F1 = xorl-front R B i (grind (big, length-vals (λ y. y.field-0) k.loop-rest.rest.now)) in
+    (grind (inv.0, F1, vx, vt, vy, k.extend_from_copies.ensures.value, k.as_slice.ensures.value, k.xor64.ensures.value, vals-append, append_assoc, k.i.is),
+      grind (inv.1, t, big, k.i.is, length-drop),
+      u ∙ ap (drop 64) inv.2 ∙ drop-drop i 64 k.args.b.now ∙ ap (λ z. drop z k.args.b.now) (sym k.i.is))
+
+pub gcm-xor_into-loop-rest-2-preserved {𝓁}: gcm-xor_into-loop-rest-2-preserved-goal {𝓁}
+gcm-xor_into-loop-rest-2-preserved k =
+    let inv = k.loop-rest-2.invariant in
+    let e : k.loop-rest-2.rest.now ≡ k.in-Some-split_first.field-0.0.now ∷ k.in-Some-split_first.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some-split_first.is) in
+    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ vals (λ y. y.field-0) k.loop-rest-2.out ++ (bit_xor k.in-Some-split_first.field-0.0.now.field-0 (get_or (vals (λ y. y.field-0) k.args.b.now) k.loop-rest-2.i 0) ∷ []) =
       grind (k.push.ensures.value, k.xor.ensures.value, k.byte_at.ensures.value, vals-append) in
     (grind (inv.0, e, p, append_assoc, k.i.is), grind (inv.1, e, k.i.is))
 
 pub gcm-xor_into-returns {𝓁} : gcm-xor_into-returns-goal {𝓁}
 gcm-xor_into-returns k =
-    grind (k.loop-rest.invariant, k.split_first, k.in-None, append-nil)
+    let e : k.loop-rest-2.rest.now ≡ [] = grind only (k.split_first.ensures.value, k.in-None-split_first.is) in
+    let O = vals (λ y. y.field-0) k.loop-rest-2.out in
+    let B = vals (λ y. y.field-0) k.args.b.now in
+    let n : O ++ [] ≡ O = grind only (append-nil) in
+    sym n ∙ ap (λ z. O ++ xorl (vals (λ y. y.field-0) z) B k.loop-rest-2.i) (sym e) ∙ k.loop-rest-2.invariant.0
 
 pub gcm-gcm_tag_e-returns {𝓁} : gcm-gcm_tag_e-returns-goal {𝓁}
 gcm-gcm_tag_e-returns k =

@@ -1,0 +1,84 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Wide ⦃this_target : ThisTarget⦄ where
+
+-- ChaCha20 on eight blocks at once: every lane does the rounds of chacha.rt, so the bytes are those of eight blocks in a row.
+from RattleGenerated.Prelude use ◌<◌, ◌≤◌, ℕ, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌++◌, List, bit_xor, length, refl, [], ◌∷◌
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from std.List use append_assoc, append-nil
+from native.List use get_or, get_or-replicate, replicate
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with
+from Rattle.tls.specs use vals, word_at, s4, drounds, col_round, diag_round, chacha_block, cc_stream, rotl32
+from Rattle.tls.crate.proofs.Chacha use dr-step, dr-zero, cs-add, cs-zero, cs-one, vals-append
+use Rattle.tls.crate.needs as needs
+
+pub secret-impl-Secret32x8-add-returns {𝓁} : needs.secret-impl-Secret32x8-add-returns-goal {𝓁}
+secret-impl-Secret32x8-add-returns k = λ j h.
+    ap (word_at j) k.add.ensures.value ∙ get_or-zip_with _ k.args.self.field-0 k.args.other.field-0 j 0 0 0 (grind (h, k.ranges.self-field-0-length)) (grind (h, k.ranges.other-field-0-length))
+
+pub secret-impl-Secret32x8-xor-returns {𝓁} : needs.secret-impl-Secret32x8-xor-returns-goal {𝓁}
+secret-impl-Secret32x8-xor-returns k = λ j h.
+    ap (word_at j) k.bitxor.ensures.value ∙ get_or-zip_with _ k.args.self.field-0 k.args.other.field-0 j 0 0 0 (grind (h, k.ranges.self-field-0-length)) (grind (h, k.ranges.other-field-0-length))
+
+add-mod : (u v : ℕ) → (u % 2 ^ 32 + v) % 2 ^ 32 ≡ (u + v) % 2 ^ 32
+add-mod u v = omega
+
+-- Two shifts and a sum are the rotation: no bit is in both.
+rot-is : (x n : ℕ) → 0 < n → n < 32 → (x * 2 ^ (n % 32) % 2 ^ 32 + x / 2 ^ ((32 - n) % 32)) % 2 ^ 32 ≡ rotl32 n x
+rot-is x n p q =
+    let a : n % 32 ≡ n = omega only (q) in
+    let b : (32 - n) % 32 ≡ 32 - n = omega only (p, q) in
+    let c : 32 - (32 - n) ≡ n = omega only (q) in
+    rw (a, b, c) (add-mod (x * 2 ^ n) (x / 2 ^ (32 - n)))
+
+pub secret-impl-Secret32x8-rotl-returns {𝓁} : needs.secret-impl-Secret32x8-rotl-returns-goal {𝓁}
+secret-impl-Secret32x8-rotl-returns k = λ j h.
+    let x = word_at j k.args.self.field-0 in
+    let n = k.args.n in
+    let S1 : word_at j k.splat.result ≡ n = ap (word_at j) k.splat.ensures.value ∙ get_or-replicate n 0 8 h in
+    let S2 : word_at j k.splat-2.result ≡ 32 - n = ap (word_at j) k.splat-2.ensures.value ∙ get_or-replicate (32 - n) 0 8 h in
+    let L : word_at j k.shl.result ≡ x * 2 ^ (n % 32) % 2 ^ 32 =
+      ap (word_at j) k.shl.ensures.value ∙ get_or-zip_with _ k.args.self.field-0 k.splat.result j 0 0 0 (grind (h, k.ranges.self-field-0-length)) (grind (h, k.splat.range-length))
+      ∙ ap (λ z. x * 2 ^ (z % 32) % 2 ^ 32) S1 in
+    let R : word_at j k.shr.result ≡ x / 2 ^ ((32 - n) % 32) =
+      ap (word_at j) k.shr.ensures.value ∙ get_or-zip_with _ k.args.self.field-0 k.splat-2.result j 0 0 0 (grind (h, k.ranges.self-field-0-length)) (grind (h, k.splat-2.range-length))
+      ∙ ap (λ z. x / 2 ^ (z % 32)) S2 in
+    ap (word_at j) k.add.ensures.value ∙ get_or-zip_with _ k.shl.result k.shr.result j 0 0 0 (grind (h, k.shl.range-length)) (grind (h, k.shr.range-length))
+    ∙ ap (λ z. (z + word_at j k.shr.result) % 2 ^ 32) L ∙ ap (λ z. (x * 2 ^ (n % 32) % 2 ^ 32 + z) % 2 ^ 32) R
+    ∙ rot-is x n k.requires.0 k.requires.1
+
+pub wide-rounds20x8-loop-i-preserved {𝓁} : needs.wide-rounds20x8-loop-i-preserved-goal {𝓁}
+wide-rounds20x8-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let r : 10 - k.loop-i.i ≡ suc (10 - (k.loop-i.i + 1)) = grind (k.loop-i-test) in
+    (λ j h.
+      let st = dr-step (10 - (k.loop-i.i + 1)) (s4 (λ y. word_at j y.field-0) k.loop-i.t) in
+      grind (inv.0 j h, r, st, k.col_round8.ensures.value j h, k.diag_round8-t.ensures.value j h, k.i.is), grind (k.loop-i-test, k.i.is))
+
+pub wide-rounds20x8-returns {𝓁} : needs.wide-rounds20x8-returns-goal {𝓁}
+wide-rounds20x8-returns k = λ j h.
+    let z : 10 - k.loop-i.i ≡ 0 = grind (k.loop-i-test) in
+    grind (k.loop-i.invariant.0 j h, z, dr-zero (s4 (λ y. word_at j y.field-0) k.loop-i.t))
+
+pub wide-eight-loop-j-init {𝓁} : needs.wide-eight-loop-j-init-goal {𝓁}
+wide-eight-loop-j-init k = (grind (cs-zero (vals (λ y. y.field-0) k.args.key.now) k.args.ctr k.args.nonce.now, append-nil), grind)
+
+pub wide-eight-loop-j-preserved {𝓁} : needs.wide-eight-loop-j-preserved-goal {𝓁}
+unfolding Rattle.tls.specs.chacha_block
+wide-eight-loop-j-preserved k =
+    let inv = k.loop-j.invariant in
+    let j = k.loop-j.j in
+    let h = k.loop-j-test.is in
+    let key = vals (λ y. y.field-0) k.args.key.now in
+    let B : vals (λ y. y.field-0) k.st_array.result ≡ chacha_block key (k.args.ctr + j) k.args.nonce.now =
+      grind (k.st_array.ensures.value, k.row_of.ensures.value, k.row_of-2.ensures.value, k.row_of-3.ensures.value, k.row_of-4.ensures.value,
+        k.add_row8.ensures.value j h, k.add_row8-2.ensures.value j h, k.add_row8-3.ensures.value j h, k.add_row8-4.ensures.value j h,
+        k.rounds20x8-s.ensures.value j h, k.init8-s0.ensures.value j h) in
+    let st = cs-add j 1 key k.args.ctr k.args.nonce.now in
+    (grind (inv.0, B, st, cs-one key (k.args.ctr + j) k.args.nonce.now, k.extend_from_copies.ensures.value, k.as_slice.ensures.value, vals-append, append_assoc, k.j.is),
+      grind (k.loop-j-test, k.j.is))
+
+pub wide-eight-returns {𝓁} : needs.wide-eight-returns-goal {𝓁}
+wide-eight-returns k =
+    let e : k.loop-j.j ≡ 8 = grind (k.loop-j.invariant.1, k.loop-j-test) in
+    grind (k.loop-j.invariant.0, e, k.end-out)

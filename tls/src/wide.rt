@@ -1,0 +1,137 @@
+// ChaCha20 (RFC 8439 2.3), eight blocks at once: the same rounds as chacha.rt, on registers of eight words, where
+// lane j works on the block of counter ctr + j.
+// Guarantees: the bytes are those of the eight blocks in a row. Proofs: proofs/Wide.antt.
+use crate::secret::{Secret8, Secret32, Secret32x8};
+use crate::chacha::{Cst, cc_init};
+
+type Row8 = (Secret32x8, Secret32x8, Secret32x8, Secret32x8);
+type Cst8 = (Row8, Row8, Row8, Row8);
+
+// a += b; d ^= a; d <<<= r1; c += d; b ^= c; b <<<= r2.
+#[total]
+fn qhalf8(q: Row8, r1: u32, r2: u32) -> Row8
+    requires { (0 < r1) × (r1 < 32) × (0 < r2) × (r2 < 32) }
+    ensures { (j : ℕ) → j < 8 → specs.c4 (λ x. specs.word_at j x.field-0) result ≡ specs.qhalf r1 r2 (specs.c4 (λ x. specs.word_at j x.field-0) q) }
+{
+    let a = q.0.add(q.1);
+    let d = q.3.xor(a).rotl(r1);
+    let c = q.2.add(d);
+    (a, q.1.xor(c).rotl(r2), c, d)
+}
+
+#[total]
+fn qround8(q: Row8) -> Row8
+    ensures { (j : ℕ) → j < 8 → specs.c4 (λ x. specs.word_at j x.field-0) result ≡ specs.qround (specs.c4 (λ x. specs.word_at j x.field-0) q) }
+{
+    qhalf8(qhalf8(q, 16, 12), 8, 7)
+}
+
+#[total]
+fn col_round8(s: Cst8) -> Cst8
+    ensures { (j : ℕ) → j < 8 → specs.s4 (λ x. specs.word_at j x.field-0) result ≡ specs.col_round (specs.s4 (λ x. specs.word_at j x.field-0) s) }
+{
+    let a = qround8((s.0.0, s.1.0, s.2.0, s.3.0));
+    let b = qround8((s.0.1, s.1.1, s.2.1, s.3.1));
+    let c = qround8((s.0.2, s.1.2, s.2.2, s.3.2));
+    let d = qround8((s.0.3, s.1.3, s.2.3, s.3.3));
+    ((a.0, b.0, c.0, d.0), (a.1, b.1, c.1, d.1), (a.2, b.2, c.2, d.2), (a.3, b.3, c.3, d.3))
+}
+
+#[total]
+fn diag_round8(s: Cst8) -> Cst8
+    ensures { (j : ℕ) → j < 8 → specs.s4 (λ x. specs.word_at j x.field-0) result ≡ specs.diag_round (specs.s4 (λ x. specs.word_at j x.field-0) s) }
+{
+    let x = qround8((s.0.0, s.1.1, s.2.2, s.3.3));
+    let y = qround8((s.0.1, s.1.2, s.2.3, s.3.0));
+    let z = qround8((s.0.2, s.1.3, s.2.0, s.3.1));
+    let w = qround8((s.0.3, s.1.0, s.2.1, s.3.2));
+    ((x.0, y.0, z.0, w.0), (w.1, x.1, y.1, z.1), (z.2, w.2, x.2, y.2), (y.3, z.3, w.3, x.3))
+}
+
+// 20 rounds: ten column rounds, each followed by a diagonal round.
+#[total]
+fn rounds20x8(s: Cst8) -> Cst8
+    ensures { (j : ℕ) → j < 8 → specs.s4 (λ x. specs.word_at j x.field-0) result ≡ specs.drounds 10 (specs.s4 (λ x. specs.word_at j x.field-0) s) }
+{
+    let mut t = s;
+    let mut i: u32 = 0;
+    while i < 10 {
+        t = diag_round8(col_round8(t));
+        i += 1;
+    }
+    t
+}
+
+#[total]
+fn splat_row(r: (Secret32, Secret32, Secret32, Secret32)) -> Row8
+    ensures { (j : ℕ) → j < 8 → specs.c4 (λ x. specs.word_at j x.field-0) result ≡ specs.c4 (λ x. x.field-0) r }
+{
+    (Secret32x8::splat(r.0), Secret32x8::splat(r.1), Secret32x8::splat(r.2), Secret32x8::splat(r.3))
+}
+
+// The state of the block ctr, and in lane j that of ctr + j.
+#[total]
+fn init8(key: &[Secret8], ctr: u32, nonce: &[u8]) -> Cst8
+    requires { ctr + 7 < 2 ^ 32 }
+    ensures { (j : ℕ) → j < 8 → specs.s4 (λ x. specs.word_at j x.field-0) result ≡ specs.cc_init (specs.vals (λ x. x.field-0) key.now) (ctr + j) nonce.now }
+{
+    let s = cc_init(key, ctr, nonce);
+    let d = splat_row(s.3);
+    (splat_row(s.0), splat_row(s.1), splat_row(s.2), (Secret32x8::count(ctr), d.1, d.2, d.3))
+}
+
+#[total]
+fn add_row8(a: Row8, b: Row8) -> Row8
+    ensures { (j : ℕ) → j < 8 → specs.c4 (λ x. specs.word_at j x.field-0) result ≡ specs.add_row (specs.c4 (λ x. specs.word_at j x.field-0) a) (specs.c4 (λ x. specs.word_at j x.field-0) b) }
+{
+    (a.0.add(b.0), a.1.add(b.1), a.2.add(b.2), a.3.add(b.3))
+}
+
+#[total]
+fn row_of(r: Row8, j: usize) -> (Secret32, Secret32, Secret32, Secret32)
+    requires { j < 8 }
+    ensures { specs.c4 (λ x. x.field-0) result ≡ specs.c4 (λ x. specs.word_at j x.field-0) r }
+{
+    (r.0.word(j), r.1.word(j), r.2.word(j), r.3.word(j))
+}
+
+// The 64 bytes of a state, words little-endian.
+#[total]
+pub fn st_array(s: Cst) -> [Secret8; 64]
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.st_bytes (specs.s4 (λ x. x.field-0) s) }
+{
+    [
+        s.0.0.byte(0), s.0.0.byte(1), s.0.0.byte(2), s.0.0.byte(3),
+        s.0.1.byte(0), s.0.1.byte(1), s.0.1.byte(2), s.0.1.byte(3),
+        s.0.2.byte(0), s.0.2.byte(1), s.0.2.byte(2), s.0.2.byte(3),
+        s.0.3.byte(0), s.0.3.byte(1), s.0.3.byte(2), s.0.3.byte(3),
+        s.1.0.byte(0), s.1.0.byte(1), s.1.0.byte(2), s.1.0.byte(3),
+        s.1.1.byte(0), s.1.1.byte(1), s.1.1.byte(2), s.1.1.byte(3),
+        s.1.2.byte(0), s.1.2.byte(1), s.1.2.byte(2), s.1.2.byte(3),
+        s.1.3.byte(0), s.1.3.byte(1), s.1.3.byte(2), s.1.3.byte(3),
+        s.2.0.byte(0), s.2.0.byte(1), s.2.0.byte(2), s.2.0.byte(3),
+        s.2.1.byte(0), s.2.1.byte(1), s.2.1.byte(2), s.2.1.byte(3),
+        s.2.2.byte(0), s.2.2.byte(1), s.2.2.byte(2), s.2.2.byte(3),
+        s.2.3.byte(0), s.2.3.byte(1), s.2.3.byte(2), s.2.3.byte(3),
+        s.3.0.byte(0), s.3.0.byte(1), s.3.0.byte(2), s.3.0.byte(3),
+        s.3.1.byte(0), s.3.1.byte(1), s.3.1.byte(2), s.3.1.byte(3),
+        s.3.2.byte(0), s.3.2.byte(1), s.3.2.byte(2), s.3.2.byte(3),
+        s.3.3.byte(0), s.3.3.byte(1), s.3.3.byte(2), s.3.3.byte(3),
+    ]
+}
+
+// Appends the eight blocks from counter ctr.
+#[total]
+pub fn eight(out: &mut Vec<Secret8>, key: &[Secret8], ctr: u32, nonce: &[u8])
+    requires { ctr + 7 < 2 ^ 32 }
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.cc_stream 8 (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
+{
+    let s0 = init8(key, ctr, nonce);
+    let s = rounds20x8(s0);
+    let t = (add_row8(s.0, s0.0), add_row8(s.1, s0.1), add_row8(s.2, s0.2), add_row8(s.3, s0.3));
+    let mut j: usize = 0;
+    while j < 8 {
+        out.extend_from_copies(st_array((row_of(t.0, j), row_of(t.1, j), row_of(t.2, j), row_of(t.3, j))).as_slice());
+        j += 1;
+    }
+}

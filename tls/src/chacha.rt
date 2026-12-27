@@ -6,11 +6,12 @@ use crate::gcm::{xor_into, diff_sum};
 use crate::resume::{take_s};
 use crate::schedule::{classify_all, pub_at};
 use crate::sha::{byte_at, append, copy};
+use crate::wide::{eight};
 
 // ---- ChaCha20 (RFC 8439 2.1 to 2.4), on Secret32 words: additions, xors and rotations only ----
 
 type Row = (Secret32, Secret32, Secret32, Secret32);
-type Cst = (Row, Row, Row, Row);
+pub type Cst = (Row, Row, Row, Row);
 
 // a += b; d ^= a; d <<<= r1; c += d; b ^= c; b <<<= r2.
 #[total]
@@ -85,7 +86,7 @@ fn le_pub(b: &[u8], i: usize) -> u32
 }
 
 #[total]
-fn cc_init(key: &[Secret8], ctr: u32, nonce: &[u8]) -> Cst
+pub fn cc_init(key: &[Secret8], ctr: u32, nonce: &[u8]) -> Cst
     ensures { specs.s4 (λ x. x.field-0) result ≡ specs.cc_init (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
 {
     ((Secret32::classify(1634760805), Secret32::classify(857760878), Secret32::classify(2036477234), Secret32::classify(1797285236)),
@@ -134,20 +135,25 @@ fn cc_block(out: &mut Vec<Secret8>, key: &[Secret8], ctr: u32, nonce: &[u8])
     push_row(out, add_row(s.3, s0.3));
 }
 
-// n blocks of keystream from counter ctr (2.4).
+// n blocks of keystream from counter ctr (2.4): eight at a time, and what is too many is cut off. A single one alone.
 #[total]
 fn cc_stream(key: &[Secret8], ctr: u32, nonce: &[u8], n: usize) -> Vec<Secret8>
-    requires { ctr + n < 2 ^ 32 }
+    requires { ctr + n + 8 < 2 ^ 32 }
     ensures { specs.vals (λ x. x.field-0) result ≡ specs.cc_stream n (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
 {
-    let mut out: Vec<Secret8> = Vec::with_capacity(64 * n);
+    let mut out: Vec<Secret8> = Vec::with_capacity(64 * n + 512);
+    if n == 1 {
+        cc_block(&mut out, key, ctr, nonce);
+        return out;
+    }
     let mut c = ctr;
     let mut b: usize = 0;
     while b < n {
-        cc_block(&mut out, key, c, nonce);
-        c += 1;
-        b += 1;
+        eight(&mut out, key, c, nonce);
+        c += 8;
+        b += 8;
     }
+    out.truncate(64 * n);
     out
 }
 

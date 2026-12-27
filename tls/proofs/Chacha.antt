@@ -13,7 +13,7 @@ from Rattle.tls.specs use qround, chacha_block, chacha20, poly1305, poly_key, cp
     drounds, diag_round, col_round, St, s4, cc_stream, poly_from, pblk, P1305, pv3, v3, clamp_r, dsum, opt_vals, rec_aad, rec_nonce, rec_seal_c, rec_open_c
 from Rattle.tls.crate.needs use secret-impl-Secret32-byte-returns-goal, secret-impl-Secret64-3-low44-returns-goal, secret-impl-Secret64-3-low42-returns-goal,
     secret-impl-Secret128-3-low44-returns-goal, secret-impl-Secret128-3-low42-returns-goal, chacha-push_word-returns-goal, chacha-push_row-returns-goal, chacha-cc_block-returns-goal,
-    chacha-chacha20-returns-goal, chacha-le_block-returns-goal, chacha-rounds20-loop-i-preserved-goal, chacha-rounds20-returns-goal, chacha-cc_stream-loop-b-preserved-goal, chacha-cc_stream-returns-goal,
+    chacha-chacha20-returns-goal, chacha-le_block-returns-goal, chacha-rounds20-loop-i-preserved-goal, chacha-rounds20-returns-goal, chacha-cc_stream-loop-b-preserved-goal, chacha-cc_stream-returns-goal, chacha-cc_stream-returns-then-n-eq1-goal, chacha-cc_stream-loop-b-init-goal,
     chacha-le16-loop-j-preserved-goal, chacha-le16-returns-goal, chacha-le8-loop-j-preserved-goal, chacha-le8-returns-goal, chacha-poly1305-loop-i-preserved-goal, chacha-poly1305-returns-goal,
     chacha-p_step-add-d1-requires-goal, chacha-p_step-returns-goal, chacha-mac_data-returns-goal, chacha-cp_tag-returns-goal, chacha-cp_seal-cp_tag-t-requires-goal, chacha-cp_open-diff_sum-requires-goal,
     chacha-cp_open-returns-goal, conn-record_seal_c-cp_seal-body-requires-goal, conn-record_seal_c-returns-goal, conn-record_open_c-cp_open-requires-goal, conn-record_open_c-returns-goal
@@ -116,18 +116,59 @@ cs-zero key c nonce = refl
 pub cs-one : (key : List ℕ) (c : ℕ) (nonce : List ℕ) → cc_stream 1 key c nonce ≡ chacha_block key c nonce
 cs-one key c nonce = grind (cs-step 0 key c nonce, cs-zero key (c + 1) nonce, append-nil)
 
+-- A stream in two parts, and how long it is.
+pub cs-add : (a b : ℕ) (key : List ℕ) (c : ℕ) (nonce : List ℕ) → cc_stream (a + b) key c nonce ≡ cc_stream a key c nonce ++ cc_stream b key (c + a) nonce
+unfolding Rattle.tls.specs.cc_stream
+cs-add zero b key c nonce =
+    let e : 0 + b ≡ b = omega in
+    let f : c + 0 ≡ c = omega in
+    ap (λ z. cc_stream z key c nonce) e ∙ ap (λ z. cc_stream b key z nonce) (sym f)
+cs-add (suc a) b key c nonce =
+    let e : (c + 1) + a ≡ c + suc a = grind in
+    let f : suc a + b ≡ suc (a + b) = grind in
+    ap (λ z. cc_stream z key c nonce) f
+    ∙ ap (λ z. chacha_block key c nonce ++ z) (cs-add a b key (c + 1) nonce ∙ ap (λ z. cc_stream a key (c + 1) nonce ++ cc_stream b key z nonce) e)
+    ∙ sym (append_assoc (chacha_block key c nonce) (cc_stream a key (c + 1) nonce) (cc_stream b key (c + suc a) nonce))
+
+pub length-block : (key : List ℕ) (c : ℕ) (nonce : List ℕ) → length (chacha_block key c nonce) ≡ 64
+unfolding Rattle.tls.specs.chacha_block
+length-block key c nonce = refl
+
+pub length-stream : (n : ℕ) (key : List ℕ) (c : ℕ) (nonce : List ℕ) → length (cc_stream n key c nonce) ≡ 64 * n
+length-stream zero key c nonce = grind (cs-zero key c nonce)
+length-stream (suc n) key c nonce = grind (cs-step n key c nonce, length-append, length-block key c nonce, length-stream n key (c + 1) nonce)
+
+take-front : (xs ys : List ℕ) (n : ℕ) → length xs ≡ n → take n (xs ++ ys) ≡ xs
+take-front [] ys zero h = refl
+take-front [] ys (suc n) h = absurd (grind (h))
+take-front (x ∷ r) ys zero h = absurd (grind (h))
+take-front (x ∷ r) ys (suc n) h = ap (λ z. x ∷ z) (take-front r ys n (grind (h)))
+
+-- What is too many blocks is cut off.
+pub cs-cut : (n b : ℕ) (key : List ℕ) (c : ℕ) (nonce : List ℕ) → n ≤ b → take (64 * n) (cc_stream b key c nonce) ≡ cc_stream n key c nonce
+cs-cut n b key c nonce h =
+    let e : n + (b - n) ≡ b = grind (h) in
+    ap (λ z. take (64 * n) (cc_stream z key c nonce)) (sym e) ∙ ap (take (64 * n)) (cs-add n (b - n) key c nonce)
+    ∙ take-front (cc_stream n key c nonce) (cc_stream (b - n) key (c + n) nonce) (64 * n) (length-stream n key c nonce)
+
+pub chacha-cc_stream-loop-b-init {𝓁} : chacha-cc_stream-loop-b-init-goal {𝓁}
+chacha-cc_stream-loop-b-init k =
+    (grind (k.with_capacity-out.ensures.value, cs-zero (vals (λ y. y.field-0) k.args.key.now) k.args.ctr k.args.nonce.now), grind, grind)
+
 pub chacha-cc_stream-loop-b-preserved {𝓁} : chacha-cc_stream-loop-b-preserved-goal {𝓁}
 chacha-cc_stream-loop-b-preserved k =
     let inv = k.loop-b.invariant in
-    let b = k.loop-b.b in
-    let r : k.args.n - b ≡ suc (k.args.n - (b + 1)) = grind (k.loop-b-test) in
-    let st = cs-step (k.args.n - (b + 1)) (vals (λ y. y.field-0) k.args.key.now) k.loop-b.c k.args.nonce.now in
-    (grind (inv.0, r, st, k.cc_block.ensures.value, k.c.is, k.b.is, append_assoc), grind (k.loop-b-test, k.b.is), grind (inv.2, k.c.is, k.b.is))
+    let st = cs-add k.loop-b.b 8 (vals (λ y. y.field-0) k.args.key.now) k.args.ctr k.args.nonce.now in
+    (grind (inv.0, inv.2, st, k.eight.ensures.value, k.b.is), grind (k.loop-b-test, k.b.is), grind (inv.2, k.c.is, k.b.is))
+
+pub chacha-cc_stream-returns-then-n-eq1 {𝓁} : chacha-cc_stream-returns-then-n-eq1-goal {𝓁}
+chacha-cc_stream-returns-then-n-eq1 k =
+    grind (k.cc_block.ensures.value, k.with_capacity-out.ensures.value, k.if-n-eq1.is, cs-one (vals (λ y. y.field-0) k.args.key.now) k.args.ctr k.args.nonce.now)
 
 pub chacha-cc_stream-returns {𝓁} : chacha-cc_stream-returns-goal {𝓁}
 chacha-cc_stream-returns k =
-    let z : k.args.n - k.loop-b.b ≡ 0 = grind (k.loop-b.invariant, k.loop-b-test) in
-    grind (k.loop-b.invariant, z, cs-zero (vals (λ y. y.field-0) k.args.key.now) k.loop-b.c k.args.nonce.now, append-nil)
+    let cut = cs-cut k.args.n k.loop-b.b (vals (λ y. y.field-0) k.args.key.now) k.args.ctr k.args.nonce.now (grind (k.loop-b-test)) in
+    grind (k.loop-b.invariant.0, k.truncate.ensures.keeps, vals-take (λ y. y.field-0) (64 * k.args.n) k.loop-b.out, cut)
 
 pub chacha-chacha20-returns {𝓁} : chacha-chacha20-returns-goal {𝓁}
 chacha-chacha20-returns k =
