@@ -5,9 +5,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-| Plan | What it brings | State |
-|---|---|---|
-| [SPEED-PLAN.md](SPEED-PLAN.md) | larger files several times faster | S1 to S6 decided, phases 1 to 4 merged, phase 5 built, S7 open |
+None at the moment.
 
 ## Done
 
@@ -31,3 +29,4 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 | [RUNNING-PLAN.md](done/RUNNING-PLAN.md) | a clean stop, counters, new certificates without a restart, a guide and the first download | a log of every request: [LOG-PLAN.md](done/LOG-PLAN.md) |
 | [LOG-PLAN.md](done/LOG-PLAN.md) | a log of requests, one line each, with logrotate, fail2ban and GoAccess in the guide | other forms, sending it elsewhere |
 | [ACME-PLAN.md](done/ACME-PLAN.md) | certificates that the project gets from Let's Encrypt and renews itself | names with `*`, other authorities |
+| [SPEED-PLAN.md](done/SPEED-PLAN.md) | larger files about 5 times faster for browsers, nearly 4 times with AES alone | several records per system call (S7) |

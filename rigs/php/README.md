@@ -340,27 +340,42 @@ and limits, HTTP/2 unless said, two rounds with the fronts alternating (both sho
 | a 59 KB file, 32 visitors | 5.8, 5.8 | 6.6, 7.9 | 8.7, 10 | 57, 56 | 74, 72 | 104, 87 |
 | a 59 KB file, 100 a second, while 8 visitors load pages | 0.85, 0.88 | 3.0, 3.1 | 6.4, 9.8 | 10, 11 | 26, 25 | 41, 35 |
 
-PHP decides the time of a page: there the two are alike, the slowest pages included. Files are another matter: with one core each, nginx sent 5,300 of these files a second and tlsweb 560.
+PHP decides the time of a page: there the two are alike, the slowest pages included. Files are another matter: with one core each, nginx sent 5,300 of these files a second and tlsweb 560, in version 0.3.0; it sends about 4,000 now (next section).
 p99 of a page rests on 160 to 590 requests, so it moves from round to round. Neither server failed a request.
 
 ### Beside nginx, Caddy and Apache
 
-`bench/servers.sh DIR` compares four servers, on the folder that `bench/pack.sh` makes. 26 December 2026, version 0.3.0, the same machine, each server alone on one core:
+`bench/servers.sh DIR` compares four servers, on the folder that `bench/pack.sh` makes. 27 December 2026, commit 035e450 (after version 0.3.0), the same machine, each server alone on one core:
 nginx 1.29.8, Caddy 2.11.9 and Apache 2.4.72 from their official Alpine images, whose digests are in the script. Two rounds of 5 s after a 2 s warm-up, 12 s for the WordPress page; averages of both.
-30 requests at a time for small files, 3 for the 10 MB one, 8 for PHP. No failed request. Each cell: requests a second (MB a second for 10 MB), then processor time of the server for each:
+30 requests at a time for small files, 3 for the 10 MB one, 8 for PHP. No failed request. Each cell: requests a second (MB a second for 10 MB), then processor time of the server for each.
+
+The client offers AES-128-GCM, ChaCha20-Poly1305 and AES-256-GCM, in the order of browsers. Rattle Web picked ChaCha20-Poly1305 each time, the others AES-128-GCM:
 
 | | Rattle Web | nginx | Caddy | Apache |
 | --- | ---: | ---: | ---: | ---: |
-| WordPress home page, HTTP/2 | 27.6, 7.93 ms | 27.4, 1.57 ms | 27.2, 3.04 ms | 27.6, 2.28 ms |
-| one-line script, HTTP/1.1 | 8,100, 0.11 ms | 8,700, 0.10 ms | 3,500, 0.28 ms | 5,400, 0.17 ms |
-| one-line script, HTTP/2 | 9,500, 0.10 ms | 9,500, 0.09 ms | 2,600, 0.38 ms | 4,900, 0.19 ms |
-| 1 KB, HTTP/1.1 | 8,900, 0.11 ms | 15,000, 0.07 ms | 7,400, 0.13 ms | 9,600, 0.10 ms |
-| 1 KB, HTTP/2 | 14,100, 0.07 ms | 27,000, 0.04 ms | 4,400, 0.23 ms | 10,800, 0.09 ms |
-| 59 KB, HTTP/1.1 | 540, 1.86 ms | 6,000, 0.16 ms | 4,800, 0.20 ms | 3,500, 0.28 ms |
-| 59 KB, HTTP/2 | 560, 1.76 ms | 5,800, 0.17 ms | 2,900, 0.34 ms | 5,600, 0.17 ms |
-| 10 MB, HTTP/1.1 | 34 MB, 305 ms | 695 MB, 15 ms | 746 MB, 14 ms | 736 MB, 14 ms |
-| 10 MB, HTTP/2 | 34 MB, 301 ms | 562 MB, 18 ms | 369 MB, 28 ms | 653 MB, 16 ms |
-| a new connection | 730, 1.32 ms | 1,100, 0.82 ms | 1,000, 0.83 ms | 810, 1.12 ms |
+| WordPress home page, HTTP/2 | 27.2, 1.96 ms | 27.8, 1.53 ms | 26.7, 3.04 ms | 26.3, 2.17 ms |
+| one-line script, HTTP/1.1 | 8,000, 0.11 ms | 9,300, 0.09 ms | 3,500, 0.28 ms | 5,200, 0.18 ms |
+| one-line script, HTTP/2 | 9,800, 0.09 ms | 10,200, 0.08 ms | 2,600, 0.37 ms | 4,700, 0.20 ms |
+| 1 KB, HTTP/1.1 | 15,100, 0.07 ms | 14,800, 0.07 ms | 7,800, 0.13 ms | 9,900, 0.10 ms |
+| 1 KB, HTTP/2 | 29,700, 0.03 ms | 27,300, 0.04 ms | 4,300, 0.23 ms | 10,900, 0.09 ms |
+| 59 KB, HTTP/1.1 | 3,700, 0.27 ms | 6,000, 0.16 ms | 4,700, 0.21 ms | 3,600, 0.28 ms |
+| 59 KB, HTTP/2 | 4,000, 0.24 ms | 5,800, 0.17 ms | 2,600, 0.39 ms | 5,300, 0.19 ms |
+| 10 MB, HTTP/1.1 | 267 MB, 39 ms | 668 MB, 16 ms | 712 MB, 15 ms | 690 MB, 15 ms |
+| 10 MB, HTTP/2 | 260 MB, 40 ms | 517 MB, 20 ms | 342 MB, 30 ms | 596 MB, 17 ms |
+| a new connection | 900, 1.01 ms | 1,010, 0.85 ms | 1,020, 0.79 ms | 800, 1.17 ms |
+
+The client offers only AES-128-GCM:
+
+| | Rattle Web | nginx | Caddy | Apache |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KB, HTTP/1.1 | 12,200, 0.08 ms | 15,400, 0.06 ms | 7,800, 0.13 ms | 9,200, 0.11 ms |
+| 1 KB, HTTP/2 | 25,000, 0.04 ms | 26,800, 0.04 ms | 4,300, 0.23 ms | 10,200, 0.10 ms |
+| 59 KB, HTTP/1.1 | 1,900, 0.53 ms | 5,900, 0.17 ms | 4,600, 0.22 ms | 3,500, 0.28 ms |
+| 59 KB, HTTP/2 | 1,900, 0.51 ms | 5,700, 0.17 ms | 2,800, 0.35 ms | 5,100, 0.20 ms |
+| 10 MB, HTTP/1.1 | 131 MB, 81 ms | 654 MB, 16 ms | 777 MB, 13 ms | 698 MB, 15 ms |
+| 10 MB, HTTP/2 | 124 MB, 85 ms | 540 MB, 19 ms | 362 MB, 29 ms | 648 MB, 16 ms |
+
+Version 0.3.0 the day before, with AES-128-GCM over HTTP/2: 14,100 a second for 1 KB, 560 for 59 KB, 34 MB a second for 10 MB, 7.93 ms for a WordPress page. With ChaCha20-Poly1305 0.3.0 sent 53 MB a second for 10 MB.
 
 The processor time includes the warm-up's requests and is divided by the measured rate over the whole time, so it is approximate, for all alike. New connections are full handshakes with one request of 1 KB each, from three
 clients. No server had a log of requests or compression on. nginx ran one worker process, Apache its event module with the default number of processes and threads.

@@ -1,6 +1,6 @@
 # Speed of larger files · plan of 27 December 2026
 
-A 10 MB file goes out 11 to 19 times slower than from nginx, Caddy or Apache, a 59 KB file 5 to 10 times slower ([README](../README.md#how-fast-it-is)). This plan closes most of that gap for browsers, with every proof kept: each new
+**Done 2026-12-27**, all six phases; S7 is left for later. In 0.3.0, with AES for all, a 10 MB file went out 11 to 19 times slower than from nginx, Caddy or Apache, a 59 KB file 5 to 10 times slower. Now, for a client that offers every cipher, it is 1.3 to 2.3 times at 10 MB and at most 1.5 times at 59 KB ([README](../../README.md#how-fast-it-is)). This plan closed most of that gap for browsers, with every proof kept: each new
 function is proved equal to the specification that stands today, which does not change.
 
 The owner settled S1 to S6 on 2026-12-27, each as recommended.
@@ -62,7 +62,7 @@ Each ends with the verdicts, new deliberate bugs, and one round on the test serv
    **Merged 2026-12-27** (841b9ab): `o3 = True` in the four build files, no change to the code or its proofs. The largest frames are alike (72 KB against 69 KB in tlsweb, of 8 MB), and after 900 mixed requests on
    30 connections tlsweb holds 3.8 MB in all against 3.6 MB. The release script now also compares `certs` with its verdict.
 2. **ChaCha20, eight blocks at a time** (S2, S3): `SecretV`, eight blocks proved equal to eight calls of the block function in the specification, then the key stream xored straight into the text.
-   **Merged 2026-12-27** (28410b8): [tls/src/wide.rt](../tls/src/wide.rt) on `Secret32x8`, a register of eight secret words. A record of 16 KB takes about 40 us on the test server instead of 100, before the tag is touched.
+   **Merged 2026-12-27** (28410b8): [tls/src/wide.rt](../../tls/src/wide.rt) on `Secret32x8`, a register of eight secret words. A record of 16 KB takes about 40 us on the test server instead of 100, before the tag is touched.
    The specification has one new name, `word_at` (a lane of a register). The text is xored 64 bytes at a time, for AES too, into a new buffer: doing it in place goes with the copies of phase 3.
 3. **Poly1305 on whole words, and fewer copies:** the tag is computed over the record where it lies instead of over a joined copy, and the record is built in one buffer.
    **Merged 2026-12-27** (56ba7c8), the tag only: `absorb` takes header, text and lengths where they lie, 16 bytes at a time, and the padding is never written. A record of 16 KB: 32 us instead of 40 on the test server.
@@ -71,13 +71,15 @@ Each ends with the verdicts, new deliberate bugs, and one round on the test serv
    **Merged 2026-12-27** (7e69857). The server itself on the test server, one core, ChaCha20, HTTP/2: a file of 10 MB goes out at 260 MB/s (53 in 0.3.0, 120 after phase 1), one of 59 KB 4,200 times a second (870, 2,020), one of 1 KB 36,000 times (19,700, 31,300).
    A record of 16 KB then costs 58 us: about 30 for the encryption, 20 in the kernel (most of it sending, about a quarter of it opening, checking, reading and closing the file), and only about 8 in the rest of the server. HTTP/2 costs no more than HTTP/1.1.
    So the copies were not the largest thing left. What was cheap is done: buffers get the size they will need at the start, where one byte more used to move all of them, and the key's state is made once per record instead of every 512 bytes. That gives 3 to 5% on large files.
-   What remains is to read and send several records per system call. It changes what the proofs say about reading a file and about turns between connections, for 5 to 15% at most, a guess. **S7, open. Recommendation: leave it,** and do phase 5 first.
+   What remains is to read and send several records per system call. It changes what the proofs say about reading a file and about turns between connections, for 5 to 15% at most, a guess. **S7, left for later, as recommended,** unless the owner wants it.
 5. **AES, 16 blocks at a time** (S4), with several blocks of GHASH per reduction. AES stays slower than ChaCha20 here.
-   **Built 2026-12-27** (branch perf/aes16). A record of 16 KB takes about 91 us on the test server instead of 280; ChaCha20 takes 31.
+   **Merged 2026-12-27** (035e450). A record of 16 KB takes about 91 us on the test server instead of 280; ChaCha20 takes 31.
    The bit planes are now registers of four lanes (`Secret64x4`) of four blocks each. The integrity check takes 64 bytes at a time with the first four powers of its key, and reduces once for the four products.
-   The proof that this is the same check rests on the field's algebra, in [tls/proofs/Gfield.antt](../tls/proofs/Gfield.antt): the product is linear on both sides and associative, for all inputs.
+   The proof that this is the same check rests on the field's algebra, in [tls/proofs/Gfield.antt](../../tls/proofs/Gfield.antt): the product is linear on both sides and associative, for all inputs.
    The whole server with AES, on one core of the test server, HTTP/2, against phase 4: a file of 10 MB goes out at about 129 MB/s instead of 56, one of 59 KB 2,040 times a second instead of 930, one of 1 KB 29,300 times instead of 22,500.
 6. **The table in the README again** (S6).
+   **Done 2026-12-27.** `rigs/php/bench/servers.sh` now measures files with AES alone and with what each server picks. With its own pick, ChaCha20, Rattle Web sends 10 MB files at 260 MB/s (53 in 0.3.0), half of nginx; with AES alone at 124 (34), and as many files of 1 KB as nginx.
+   A WordPress page costs the server 2 ms instead of 8.
 
 ## What stays as it is
 

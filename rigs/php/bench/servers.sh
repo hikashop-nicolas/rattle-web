@@ -2,8 +2,10 @@
 # tlsweb beside nginx, Caddy and Apache, on a quiet Linux host with Docker and 4 cores (never the development Mac).
 #   TOOL_IMAGE=an image with h2load, openssl and curl  ./servers.sh DIR [ROUNDS]
 # DIR is made by pack.sh. One line per measurement: server, case, requests a second, MB a second, mean time, CPU per request, failures.
-# Every server alike: core 3 alone, no log of requests, no compression, TLS 1.3 with TLS_AES_128_GCM_SHA256, a P-256 certificate,
+# Every server alike: core 3 alone, no log of requests, no compression, TLS 1.3, a P-256 certificate,
 # the same files and the same PHP-FPM (8 workers on cores 1 and 2). Else their settings are the usual ones.
+# The cipher: TLS_AES_128_GCM_SHA256 for all where the case ends in "aes"; where it ends in "own", what the server picks for a
+# client that offers all three in the order of browsers (AES-128, ChaCha20, AES-256). The last word of each line names the one used.
 # The client has core 0 when PHP works, and cores 0 to 2 for files and new connections, so that it is not what is measured.
 # Throwaway containers named rwsv-* on an internal network, no published port, low CPU weight and memory caps; the exit trap
 # removes the containers, the volumes and the network.
@@ -143,10 +145,13 @@ client() { $D run --rm "${low[@]}" --cpuset-cpus "$cores" --memory 256m "$TOOL" 
 stat() { $D exec "$P-$1" cat "/sys/fs/cgroup/$2"; }
 cpu_us() { stat "$1" cpu.stat | sed -n 's/^usage_usec //p'; }
 get() { client curl -sk --http2 -o /dev/null -w '%{http_code} %{size_download} %{http_version}' --connect-to "wp.localhost:443:$(ip "$1"):8443" "https://wp.localhost$2"; }
+AES=TLS_AES_128_GCM_SHA256
+OWN=TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384
+cipher=$AES
 load() { # load CASE FRONT PATH SECONDS h2load-options
   local label=$1 f=$2 path=$3 s=$4 a b out; shift 4
   a=$(cpu_us "$f")
-  out=$(client h2load -D "$s" --warm-up-time=2 --tls13-ciphers=TLS_AES_128_GCM_SHA256 --connect-to "$(ip "$f"):8443" "$@" "https://wp.localhost$path" 2>&1) || true
+  out=$(client h2load -D "$s" --warm-up-time=2 --tls13-ciphers="$cipher" --connect-to "$(ip "$f"):8443" "$@" "https://wp.localhost$path" 2>&1) || true
   b=$(cpu_us "$f")
   awk -v f="$f" -v l="$label" -v us=$((b - a)) -v s="$s" '
     /^finished in/ { rps = $4 } /^requests:/ { bad = $10 + $12 } /^status codes:/ { other = $5 + $7 + $9 } /^time for request:/ { mean = $6 }
@@ -190,15 +195,18 @@ for i in $(seq "$rounds"); do
   for f in "${all[@]}"; do
     $D unpause $P-$f >/dev/null
     cores=0-2
-    load "1 KB h1" $f /small.txt "$S" -t3 --h1 -c30
-    load "1 KB h2" $f /small.txt "$S" -t3 -c6 -m5
-    load "59 KB h1" $f $css "$S" -t3 --h1 -c30
-    load "59 KB h2" $f $css "$S" -t3 -c6 -m5
-    load "10 MB h1" $f /big.zip "$S" -t3 --h1 -c3
-    load "10 MB h2" $f /big.zip "$S" -t3 -c3 -m1
+    for c in aes own; do
+      case $c in aes) cipher=$AES ;; own) cipher=$OWN ;; esac
+      load "1 KB h1 $c" $f /small.txt "$S" -t3 --h1 -c30
+      load "1 KB h2 $c" $f /small.txt "$S" -t3 -c6 -m5
+      load "59 KB h1 $c" $f $css "$S" -t3 --h1 -c30
+      load "59 KB h2 $c" $f $css "$S" -t3 -c6 -m5
+      load "10 MB h1 $c" $f /big.zip "$S" -t3 --h1 -c3
+      load "10 MB h2 $c" $f /big.zip "$S" -t3 -c3 -m1
+    done
     connect $f
     cores=0
-    load "script h1" $f /hello.php "$S" -t1 --h1 -c8
+    load "script h1" $f /hello.php "$S" -t1 --h1 -c8 # with the cipher the server picks, as are the next two
     load "script h2" $f /hello.php "$S" -t1 -c2 -m4
     load "page h2" $f / $((S * 5 / 2)) -t1 -c2 -m4
     echo "$f memory of its own: $(stat $f memory.stat | awk '$1 == "anon" { printf "%.1f MB", $2 / 1e6 }')"

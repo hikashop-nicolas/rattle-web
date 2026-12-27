@@ -91,21 +91,29 @@ WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md), which e
 
 ## How fast it is
 
-Version 0.3.0 beside three well-known servers, 26 December 2026. Each had one processor core, and the same files, PHP, certificate and cipher, over HTTP/2. More is better, but for memory.
+The main branch of 27 December 2026, which is faster than the released 0.3.0, beside three well-known servers. Each had one processor core, and the same files, PHP and certificate, over HTTP/2. More is better, but for memory.
 
 | | Rattle Web | nginx | Caddy | Apache |
 | --- | ---: | ---: | ---: | ---: |
-| WordPress home page, pages a second | 27.6 | 27.4 | 27.2 | 27.6 |
-| One-line PHP script, requests a second | 9,500 | 9,500 | 2,600 | 4,900 |
-| 1 KB file, requests a second | 14,100 | 27,000 | 4,400 | 10,800 |
-| 59 KB file, requests a second | 560 | 5,800 | 2,900 | 5,600 |
-| 10 MB file, MB a second | 34 | 560 | 370 | 650 |
-| New HTTPS connections a second | 730 | 1,100 | 1,000 | 810 |
-| Memory of its own after the test, MB | 5 | 3 | 35 | 52 |
+| WordPress home page, pages a second | 27.2 | 27.8 | 26.7 | 26.3 |
+| One-line PHP script, requests a second | 9,800 | 10,200 | 2,600 | 4,700 |
+| 1 KB file, requests a second | 29,700 | 27,300 | 4,300 | 10,900 |
+| 59 KB file, requests a second | 4,000 | 5,800 | 2,600 | 5,300 |
+| 10 MB file, MB a second | 260 | 520 | 340 | 600 |
+| New HTTPS connections a second | 900 | 1,010 | 1,020 | 800 |
+| Memory of its own after the test, MB | 3 | 3 | 41 | 66 |
+
+Here the client offers every cipher, as browsers do, and each server picks: Rattle Web takes ChaCha20-Poly1305, the others AES-128-GCM. For a client that offers only AES-128-GCM:
+
+| | Rattle Web | nginx | Caddy | Apache |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KB file, requests a second | 25,000 | 26,800 | 4,300 | 10,200 |
+| 59 KB file, requests a second | 1,900 | 5,700 | 2,800 | 5,100 |
+| 10 MB file, MB a second | 124 | 540 | 360 | 650 |
 
 - **PHP sites:** WordPress is as fast behind any of the four, because PHP does nearly all the work. With a tiny script the server itself counts more: there Rattle Web keeps up with nginx.
-- **Small files:** half as many a second as nginx, more than Apache and Caddy.
-- **Larger files:** 5 to 10 times slower than the others at 59 KB, 11 to 19 times at 10 MB. They encrypt with the processor's own AES instructions, and Rattle Web computes AES in ordinary code. For the same reason it spends more processor time on a WordPress page: 8 ms, the others 2 to 3 ms.
+- **Small files:** as many a second as nginx, more than Apache and Caddy.
+- **Larger files:** at 59 KB between Caddy and the other two, at 10 MB half as fast as nginx. The others encrypt with the processor's own AES instructions, and Rattle Web computes its ciphers in ordinary, proved code. ChaCha20 suits that better, so it comes first here. With AES alone Rattle Web is 3 to 5 times slower than the others at 10 MB.
 
 These are averages of two short rounds on one virtual server with 4 cores, with each server's usual settings, without compression or a log. Other machines and settings give other numbers. [All the figures and the method](rigs/php/README.md#beside-nginx-caddy-and-apache).
 
