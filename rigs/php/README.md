@@ -345,7 +345,7 @@ p99 of a page rests on 160 to 590 requests, so it moves from round to round. Nei
 
 ### Beside nginx, Caddy and Apache
 
-`bench/servers.sh DIR` compares four servers, on the folder that `bench/pack.sh` makes. 27 December 2026, commit 035e450 (after version 0.3.0), the same machine, each server alone on one core:
+`bench/servers.sh DIR` compares four servers, on the folder that `bench/pack.sh` makes. 27 December 2026, version 0.4.0 (the programs of commit 035e450), the same machine, each server alone on one core:
 nginx 1.29.8, Caddy 2.11.9 and Apache 2.4.72 from their official Alpine images, whose digests are in the script. Two rounds of 5 s after a 2 s warm-up, 12 s for the WordPress page; averages of both.
 30 requests at a time for small files, 3 for the 10 MB one, 8 for PHP. No failed request. Each cell: requests a second (MB a second for 10 MB), then processor time of the server for each.
 

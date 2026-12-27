@@ -54,7 +54,7 @@ The HTTPS tests use temporary certificates. Use `localhost` or the example hostn
 
 ## What works today
 
-Three programs, [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64: `tlsweb` is the HTTPS server, `port80` answers plain HTTP, and `certs` gets certificates.
+Three programs, [ready to download](https://github.com/hikashop-nicolas/rattle-web/releases) for Linux on x86-64 processors with AVX2 (Intel since 2013, AMD since 2015, but not every cheap one): `tlsweb` is the HTTPS server, `port80` answers plain HTTP, and `certs` gets certificates.
 
 | | |
 | --- | --- |
@@ -91,7 +91,7 @@ WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md), which e
 
 ## How fast it is
 
-The main branch of 27 December 2026, which is faster than the released 0.3.0, beside three well-known servers. Each had one processor core, and the same files, PHP and certificate, over HTTP/2. More is better, but for memory.
+Version 0.4.0 beside three well-known servers, 27 December 2026. Each had one processor core, and the same files, PHP and certificate, over HTTP/2. More is better, but for memory.
 
 | | Rattle Web | nginx | Caddy | Apache |
 | --- | ---: | ---: | ---: | ---: |
@@ -114,6 +114,7 @@ Here the client offers every cipher, as browsers do, and each server picks: Ratt
 - **PHP sites:** WordPress is as fast behind any of the four, because PHP does nearly all the work. With a tiny script the server itself counts more: there Rattle Web keeps up with nginx.
 - **Small files:** as many a second as nginx, more than Apache and Caddy.
 - **Larger files:** at 59 KB between Caddy and the other two, at 10 MB half as fast as nginx. The others encrypt with the processor's own AES instructions, and Rattle Web computes its ciphers in ordinary, proved code. ChaCha20 suits that better, so it comes first here. With AES alone Rattle Web is 3 to 5 times slower than the others at 10 MB.
+- **Since 0.3.0:** a 10 MB file goes out about 5 times faster to browsers and nearly 4 times faster with AES alone, and a WordPress page costs the server 2 ms of processor time instead of 8.
 
 These are averages of two short rounds on one virtual server with 4 cores, with each server's usual settings, without compression or a log. Other machines and settings give other numbers. [All the figures and the method](rigs/php/README.md#beside-nginx-caddy-and-apache).
 
