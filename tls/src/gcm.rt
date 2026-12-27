@@ -1,62 +1,104 @@
 // GHASH and AES-128-GCM (SP 800-38D), 96-bit IV.
 // Guarantees: opening gives the plaintext only when the 16-byte tag matches.
-// Leaves to its caller: never using an IV twice under one key. Proofs: proofs/Ghash.antt, proofs/Gcm.antt.
-use crate::secret::{Secret8, Secret32, Secret64, Secret128};
+// Leaves to its caller: never using an IV twice under one key. Proofs: proofs/Ghash.antt, proofs/Ghashsum.antt, proofs/Gcm.antt.
+use crate::secret::{Secret8, Secret32, Secret64, Secret64x4, Secret128};
 use crate::aes::{St, aes_k};
-use crate::planes::{tr8, load4, keys4, aes4, push_eo};
+use crate::planes::{tr8, load16, keys4, aes16, push_lane};
 use crate::sha::{byte_at, append};
 
 // ---- GHASH (SP 800-38D 6.3, 6.4) ----
 
-// Carry-less product of two 64-bit words (BearSSL's ghash_ctmul64, with holes of 4 bits):
-// each part keeps every fifth bit, so the sums in the 25 integer products never carry into a kept bit.
+// Carry-less product of the low halves in every lane (as BearSSL's ghash_ctmul, with holes of 3 bits):
+// each part keeps every fourth bit, so the sums in the 16 integer products never carry into a kept bit.
 #[total]
-fn clmul64(a: Secret64, b: Secret64) -> Secret128
-    ensures { result.field-0 ≡ specs.clm 64 a.field-0 b.field-0 }
+#[inline(always)]
+fn clmul32(a: Secret64x4, b: Secret64x4) -> Secret64x4
+    ensures { (j : ℕ) → j < 4 → specs.word_at j result.field-0 ≡ specs.clm 32 (specs.word_at j a.field-0 % 2 ^ 32) (specs.word_at j b.field-0 % 2 ^ 32) }
 {
-    let a0 = a.and(Secret64::classify(0x1084_2108_4210_8421));
-    let a1 = a.and(Secret64::classify(0x2108_4210_8421_0842));
-    let a2 = a.and(Secret64::classify(0x4210_8421_0842_1084));
-    let a3 = a.and(Secret64::classify(0x8421_0842_1084_2108));
-    let a4 = a.and(Secret64::classify(0x0842_1084_2108_4210));
-    let b0 = b.and(Secret64::classify(0x1084_2108_4210_8421));
-    let b1 = b.and(Secret64::classify(0x2108_4210_8421_0842));
-    let b2 = b.and(Secret64::classify(0x4210_8421_0842_1084));
-    let b3 = b.and(Secret64::classify(0x8421_0842_1084_2108));
-    let b4 = b.and(Secret64::classify(0x0842_1084_2108_4210));
-    let z0 = a0.mul_wide(b0).xor(a1.mul_wide(b4)).xor(a2.mul_wide(b3)).xor(a3.mul_wide(b2)).xor(a4.mul_wide(b1));
-    let z1 = a0.mul_wide(b1).xor(a1.mul_wide(b0)).xor(a2.mul_wide(b4)).xor(a3.mul_wide(b3)).xor(a4.mul_wide(b2));
-    let z2 = a0.mul_wide(b2).xor(a1.mul_wide(b1)).xor(a2.mul_wide(b0)).xor(a3.mul_wide(b4)).xor(a4.mul_wide(b3));
-    let z3 = a0.mul_wide(b3).xor(a1.mul_wide(b2)).xor(a2.mul_wide(b1)).xor(a3.mul_wide(b0)).xor(a4.mul_wide(b4));
-    let z4 = a0.mul_wide(b4).xor(a1.mul_wide(b3)).xor(a2.mul_wide(b2)).xor(a3.mul_wide(b1)).xor(a4.mul_wide(b0));
-    z0.and(Secret128::classify(0x2108_4210_8421_0842_1084_2108_4210_8421))
-        .xor(z1.and(Secret128::classify(0x4210_8421_0842_1084_2108_4210_8421_0842)))
-        .xor(z2.and(Secret128::classify(0x8421_0842_1084_2108_4210_8421_0842_1084)))
-        .xor(z3.and(Secret128::classify(0x0842_1084_2108_4210_8421_0842_1084_2108)))
-        .xor(z4.and(Secret128::classify(0x1084_2108_4210_8421_0842_1084_2108_4210)))
+    let a0 = a.and(Secret64x4::splat(0x1111_1111));
+    let a1 = a.and(Secret64x4::splat(0x2222_2222));
+    let a2 = a.and(Secret64x4::splat(0x4444_4444));
+    let a3 = a.and(Secret64x4::splat(0x8888_8888));
+    let b0 = b.and(Secret64x4::splat(0x1111_1111));
+    let b1 = b.and(Secret64x4::splat(0x2222_2222));
+    let b2 = b.and(Secret64x4::splat(0x4444_4444));
+    let b3 = b.and(Secret64x4::splat(0x8888_8888));
+    let z0 = a0.mul_low(b0).xor(a1.mul_low(b3)).xor(a2.mul_low(b2)).xor(a3.mul_low(b1));
+    let z1 = a0.mul_low(b1).xor(a1.mul_low(b0)).xor(a2.mul_low(b3)).xor(a3.mul_low(b2));
+    let z2 = a0.mul_low(b2).xor(a1.mul_low(b1)).xor(a2.mul_low(b0)).xor(a3.mul_low(b3));
+    let z3 = a0.mul_low(b3).xor(a1.mul_low(b2)).xor(a2.mul_low(b1)).xor(a3.mul_low(b0));
+    z0.and(Secret64x4::splat(0x1111_1111_1111_1111))
+        .xor(z1.and(Secret64x4::splat(0x2222_2222_2222_2222)))
+        .xor(z2.and(Secret64x4::splat(0x4444_4444_4444_4444)))
+        .xor(z3.and(Secret64x4::splat(0x8888_8888_8888_8888)))
 }
 
-// Multiplication in GF(2^128): the 256-bit carry-less product from three 64-bit ones (Karatsuba),
-// then the reduction by x^128 = x^7 + x^2 + x + 1, in GCM's reflected bit order.
+// The same of 64-bit words, from three products of halves (Karatsuba): the high and the low word.
 #[total]
-fn gf128(x: Secret128, y: Secret128) -> Secret128
-    ensures { result.field-0 ≡ specs.gf128 x.field-0 y.field-0 }
+#[inline(never)]
+fn clmul64x4(a: &Secret64x4, b: &Secret64x4) -> (Secret64x4, Secret64x4)
+    ensures {
+        (j : ℕ) → j < 4 → specs.word_at j result.0.field-0 * 2 ^ 64 + specs.word_at j result.1.field-0
+            ≡ specs.clm 64 (specs.word_at j a.now.field-0) (specs.word_at j b.now.field-0)
+    }
 {
-    let x1 = x.shr(64).low64();
-    let x0 = x.lo64();
-    let y1 = y.shr(64).low64();
-    let y0 = y.lo64();
-    let lo = clmul64(x0, y0);
-    let hi = clmul64(x1, y1);
-    let mid = clmul64(x0.xor(x1), y0.xor(y1)).xor(lo).xor(hi);
-    let h = hi.xor(mid.shr(64));
-    let l = lo.xor(mid.shl(64));
+    let a1 = a.shr(32);
+    let b1 = b.shr(32);
+    let lo = clmul32(*a, *b);
+    let hi = clmul32(a1, b1);
+    let mid = clmul32(a.xor(a1), b.xor(b1)).xor(lo).xor(hi);
+    (hi.xor(mid.shr(32)), lo.xor(mid.shl(32)))
+}
+
+// The remainder of the product h * 2^128 + l, whose bits are GCM's in reverse:
+// x^128 = x^7 + x^2 + x + 1.
+#[total]
+fn reduce(h: Secret128, l: Secret128) -> Secret128
+    ensures { result.field-0 ≡ specs.rdw (bit_xor (h.field-0 * 2 ^ 128) l.field-0 * 2) }
+{
     let h2 = h.dbl().xor(l.shr(127));
     let l2 = l.dbl();
     let ov = l2.shl(127).xor(l2.shl(126)).xor(l2.shl(121));
     let f = l2.xor(l2.shr(1)).xor(l2.shr(2)).xor(l2.shr(7));
     let g = ov.xor(ov.shr(1)).xor(ov.shr(2)).xor(ov.shr(7));
     h2.xor(f).xor(g)
+}
+
+// Four products in GF(2^128), xored: lane j of x1 (high words) and x0 (low) times lane j of p1 and p0.
+// Each comes from three 64-bit ones (Karatsuba); the sum is reduced once.
+#[total]
+fn dot4(x1: Secret64x4, x0: Secret64x4, p1: Secret64x4, p0: Secret64x4) -> Secret128
+    ensures {
+        result.field-0
+            ≡ bit_xor (bit_xor (specs.lane_gf x1.field-0 x0.field-0 p1.field-0 p0.field-0 0) (specs.lane_gf x1.field-0 x0.field-0 p1.field-0 p0.field-0 1))
+                (bit_xor (specs.lane_gf x1.field-0 x0.field-0 p1.field-0 p0.field-0 2) (specs.lane_gf x1.field-0 x0.field-0 p1.field-0 p0.field-0 3))
+    }
+{
+    let l = clmul64x4(&x0, &p0);
+    let h = clmul64x4(&x1, &p1);
+    let m = clmul64x4(&x0.xor(x1), &p0.xor(p1));
+    let u3 = h.0.fold();
+    let u2 = h.1.xor(m.0).xor(l.0).xor(h.0).fold();
+    let u1 = l.0.xor(m.1).xor(l.1).xor(h.1).fold();
+    let u0 = l.1.fold();
+    reduce(Secret128::join(u3, u2), Secret128::join(u1, u0))
+}
+
+// A block's high or low word in the first lane.
+#[total]
+fn alone(x: Secret64) -> Secret64x4
+    ensures { result.field-0 ≡ x.field-0 ∷ 0 ∷ 0 ∷ 0 ∷ [] }
+{
+    let z = Secret64::classify(0);
+    Secret64x4::of(x, z, z, z)
+}
+
+// Multiplication in GF(2^128).
+#[total]
+fn gf128(x: Secret128, y: Secret128) -> Secret128
+    ensures { result.field-0 ≡ specs.gf128 x.field-0 y.field-0 }
+{
+    dot4(alone(x.shr(64).low64()), alone(x.lo64()), alone(y.shr(64).low64()), alone(y.lo64()))
 }
 
 // The 16 bytes of m from position i as a block (0 past the end).
@@ -74,18 +116,43 @@ fn load_block(m: &[Secret8], i: usize) -> Secret128
     acc
 }
 
+// GHASH over m, 64 bytes at a time with one reduction for the four blocks: ((y + a) h^4 + b h^3 + c h^2 + d h).
+// Returns the state and what is left of m, less than 64 bytes.
+#[total]
+fn ghash_wide(y0: Secret128, h: Secret128, m: &[Secret8]) -> (Secret128, &[Secret8])
+    requires { length m.now < 1152921504606846976 }
+    ensures { (specs.ghash_from ((length result.1.now + 15) / 16) result.0.field-0 h.field-0 (specs.vals (λ x. x.field-0) result.1.now) 0 ≡ specs.ghash_from ((length m.now + 15) / 16) y0.field-0 h.field-0 (specs.vals (λ x. x.field-0) m.now) 0) × (length result.1.now ≤ length m.now) }
+{
+    let h2 = gf128(h, h);
+    let h3 = gf128(h2, h);
+    let h4 = gf128(h3, h);
+    let p1 = Secret64x4::of(h4.shr(64).low64(), h3.shr(64).low64(), h2.shr(64).low64(), h.shr(64).low64());
+    let p0 = Secret64x4::of(h4.lo64(), h3.lo64(), h2.lo64(), h.lo64());
+    let mut y = y0;
+    let mut rest = m;
+    while let Some((x, tail)) = rest.split_first_chunk::<64>() {
+        let x1 = Secret64x4::of(Secret64::from_be(x, 0).xor(y.shr(64).low64()), Secret64::from_be(x, 16), Secret64::from_be(x, 32), Secret64::from_be(x, 48));
+        let x0 = Secret64x4::of(Secret64::from_be(x, 8).xor(y.lo64()), Secret64::from_be(x, 24), Secret64::from_be(x, 40), Secret64::from_be(x, 56));
+        y = dot4(x1, x0, p1, p0);
+        rest = tail;
+    }
+    (y, rest)
+}
+
 // GHASH of m (zero-padded to whole blocks), continuing from y0.
 #[total]
 fn ghash(y0: Secret128, h: Secret128, m: &[Secret8]) -> Secret128
     requires { length m.now < 1152921504606846976 }
     ensures { result.field-0 ≡ specs.ghash_from ((length m.now + 15) / 16) y0.field-0 h.field-0 (specs.vals (λ x. x.field-0) m.now) 0 }
 {
-    let n = (m.len() + 15) / 16;
-    let mut y = y0;
-    let mut b: usize = 0;
-    while b < n {
-        y = gf128(y.xor(load_block(m, b * 16)), h);
-        b += 1;
+    // The powers of h pay from two times four blocks on.
+    let (mut y, mut rest) = if m.len() >= 128 { ghash_wide(y0, h, m) } else { (y0, m) };
+    while let Some((x, tail)) = rest.split_first_chunk::<16>() {
+        y = gf128(y.xor(Secret128::join(Secret64::from_be(x, 0), Secret64::from_be(x, 8))), h);
+        rest = tail;
+    }
+    if rest.len() > 0 {
+        y = gf128(y.xor(load_block(rest, 0)), h);
     }
     y
 }
@@ -116,6 +183,16 @@ pub fn inc32(j: u128) -> u128
     j - lo + ((lo + 1) & 4294967295)
 }
 
+// The counter block n places after j.
+#[total]
+fn add32(j: u128, n: u128) -> u128
+    requires { n < 4294967296 }
+    ensures { result ≡ specs.ctr_at j n }
+{
+    let lo = j & 4294967295;
+    j - lo + ((lo + n) & 4294967295)
+}
+
 #[total]
 fn gcm_j0(iv: &[u8]) -> u128
     ensures { result ≡ specs.gcm_j0 iv.now }
@@ -140,7 +217,7 @@ pub fn gcm_h(key: &[Secret8], rk: &[St]) -> Secret128
     load_block(aes_k(key, rk, z.as_slice()).as_slice(), 0)
 }
 
-// Four blocks per pass of aes4; the last pass keeps only the blocks still wanted.
+// Sixteen blocks per pass of aes16; at the end only the blocks wanted are kept.
 #[total]
 fn keystream(key: &[Secret8], rk: &[St], cb0: u128, n: usize) -> Vec<Secret8>
     requires { n < 1152921504606846976 }
@@ -148,24 +225,19 @@ fn keystream(key: &[Secret8], rk: &[St], cb0: u128, n: usize) -> Vec<Secret8>
     ensures { specs.vals (λ x. x.field-0) result ≡ specs.keystream n (specs.vals (λ x. x.field-0) key.now) cb0 }
 {
     let kp = keys4(rk);
-    let mut out: Vec<Secret8> = Vec::with_capacity(n * 16);
+    let mut out: Vec<Secret8> = Vec::with_capacity((n * 16).saturating_add(256));
     let mut cb = cb0;
     let mut b: usize = 0;
     while b < n {
-        let w = tr8(aes4(kp.as_slice(), load4(cb)));
-        push_eo(&mut out, w.0, w.4);
-        if b + 1 < n {
-            push_eo(&mut out, w.1, w.5);
-        }
-        if b + 2 < n {
-            push_eo(&mut out, w.2, w.6);
-        }
-        if b + 3 < n {
-            push_eo(&mut out, w.3, w.7);
-        }
-        cb = inc32(inc32(inc32(inc32(cb))));
-        b += 4;
+        let w = tr8(aes16(kp.as_slice(), load16(cb)));
+        push_lane(&mut out, w, 0);
+        push_lane(&mut out, w, 1);
+        push_lane(&mut out, w, 2);
+        push_lane(&mut out, w, 3);
+        cb = add32(cb, 16);
+        b += 16;
     }
+    out.truncate(16 * n);
     out
 }
 
@@ -212,7 +284,7 @@ pub fn xor_into(a: &[Secret8], b: &[Secret8]) -> Vec<Secret8>
 }
 
 // E(K, J0) for the tag, then the keystream for n bytes of text: one call, so the tag block
-// goes through aes4 with the others.
+// goes through aes16 with the others.
 #[total]
 fn gcm_ks(key: &[Secret8], rk: &[St], iv: &[u8], n: usize) -> Vec<Secret8>
     requires { n < 1152921504606846976 }

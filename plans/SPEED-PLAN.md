@@ -68,11 +68,15 @@ Each ends with the verdicts, new deliberate bugs, and one round on the test serv
    **Merged 2026-12-27** (56ba7c8), the tag only: `absorb` takes header, text and lengths where they lie, 16 bytes at a time, and the padding is never written. A record of 16 KB: 32 us instead of 40 on the test server.
    Of these 32, the rounds take about 8, turning registers into bytes 5, the tag 12, and all the copies together about 3 with O3: building the record in one buffer would gain little, so it waits for the profile of phase 4.
 4. **A new profile,** then the largest thing left outside encryption: probably the copies between file, HTTP/2 frame and record.
-   **Built 2026-12-27** (branch perf/copies). The server itself on the test server, one core, ChaCha20, HTTP/2: a file of 10 MB goes out at 260 MB/s (53 in 0.3.0, 120 after phase 1), one of 59 KB 4,200 times a second (870, 2,020), one of 1 KB 36,000 times (19,700, 31,300).
+   **Merged 2026-12-27** (7e69857). The server itself on the test server, one core, ChaCha20, HTTP/2: a file of 10 MB goes out at 260 MB/s (53 in 0.3.0, 120 after phase 1), one of 59 KB 4,200 times a second (870, 2,020), one of 1 KB 36,000 times (19,700, 31,300).
    A record of 16 KB then costs 58 us: about 30 for the encryption, 20 in the kernel (most of it sending, about a quarter of it opening, checking, reading and closing the file), and only about 8 in the rest of the server. HTTP/2 costs no more than HTTP/1.1.
    So the copies were not the largest thing left. What was cheap is done: buffers get the size they will need at the start, where one byte more used to move all of them, and the key's state is made once per record instead of every 512 bytes. That gives 3 to 5% on large files.
    What remains is to read and send several records per system call. It changes what the proofs say about reading a file and about turns between connections, for 5 to 15% at most, a guess. **S7, open. Recommendation: leave it,** and do phase 5 first.
 5. **AES, 16 blocks at a time** (S4), with several blocks of GHASH per reduction. AES stays slower than ChaCha20 here.
+   **Built 2026-12-27** (branch perf/aes16). A record of 16 KB takes about 91 us on the test server instead of 280; ChaCha20 takes 31.
+   The bit planes are now registers of four lanes (`Secret64x4`) of four blocks each. The integrity check takes 64 bytes at a time with the first four powers of its key, and reduces once for the four products.
+   The proof that this is the same check rests on the field's algebra, in [tls/proofs/Gfield.antt](../tls/proofs/Gfield.antt): the product is linear on both sides and associative, for all inputs.
+   The whole server with AES, on one core of the test server, HTTP/2, against phase 4: a file of 10 MB goes out at about 129 MB/s instead of 56, one of 59 KB 2,040 times a second instead of 930, one of 1 KB 29,300 times instead of 22,500.
 6. **The table in the README again** (S6).
 
 ## What stays as it is

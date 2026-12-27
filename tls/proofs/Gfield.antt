@@ -1,0 +1,151 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Gfield ⦃this_target : ThisTarget⦄ where
+
+-- GCM's field: the product is linear on both sides and associative, so four blocks take one sum of products with powers of h.
+from RattleGenerated.Prelude use ◌^◌, bit_xor, eqb, true, ◌<◌, ℕ, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌≤◌, refl
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from native.Nat use pow-add, pow-suc
+from native.Bool use all_below, of_all_below
+from native.Bits use zero-bit_xor, bit_xor-zero, bit_xor-lt-two-pow, bit_xor-mul-two-pow, bit_xor-div-two-pow, bit_xor-mod-two-pow, mul-two-pow-lt-two-pow
+from Rattle.tls.specs use clm, gf128, rdw, rd, fo, ov
+from Rattle.tls.crate.proofs.Ghash use clm-suc, clm-zero, clm-of-zero, clm-lin-a, clm-lin-b, clm-shift-a, clm-shift-b, lin-ext, xor-assoc3, rdw-lin, rdw-lt, rdw-zero, rdw-top, rdw-ax, ax, ax-lin, E, gf-clm
+
+-- The field product of any two numbers, linear with no bound on them.
+pub gm : ℕ → ℕ → ℕ
+gm x y = rdw (clm 128 x y * 2)
+
+pub gm-gf : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → gf128 x y ≡ gm x y
+unfolding gm
+gm-gf x y hx hy = gf-clm x y hx hy
+
+pub gm-lt : (x y : ℕ) → gm x y < 2 ^ 128
+unfolding gm
+gm-lt x y = rdw-lt (clm 128 x y * 2)
+
+pub gm-a : (x x2 y : ℕ) → gm (bit_xor x x2) y ≡ bit_xor (gm x y) (gm x2 y)
+unfolding gm
+gm-a x x2 y = grind (clm-lin-a 128 x x2 y, bit_xor-mul-two-pow 1 (clm 128 x y) (clm 128 x2 y), rdw-lin (clm 128 x y * 2) (clm 128 x2 y * 2))
+
+pub gm-b : (x y y2 : ℕ) → gm x (bit_xor y y2) ≡ bit_xor (gm x y) (gm x y2)
+unfolding gm
+gm-b x y y2 = grind (clm-lin-b 128 x y y2, bit_xor-mul-two-pow 1 (clm 128 x y) (clm 128 x y2), rdw-lin (clm 128 x y * 2) (clm 128 x y2 * 2))
+
+pub clm-one : (n b : ℕ) → clm (suc n) 1 b ≡ b
+clm-one n b = grind (clm-suc n 1 b, clm-of-zero n b, bit_xor-zero b)
+
+pub clm-bit : (j b : ℕ) → j < 128 → clm 128 (2 ^ j) b ≡ b * 2 ^ j
+clm-bit j b h =
+  let e : suc (127 - j) + j ≡ 128 = grind (h) in
+  grind (ap (λ t. clm t (1 * 2 ^ j) b) e, clm-shift-a j (suc (127 - j)) 1 b, clm-one (127 - j) b)
+
+-- A product with x^(127-j), which is the number 2^j.
+pub gm-bit : (j y : ℕ) → j < 128 → gm (2 ^ j) y ≡ rdw (y * 2 ^ suc j)
+unfolding gm
+gm-bit j y h = grind (clm-bit j y h, pow-suc 2 j)
+
+pub gm-one : (y : ℕ) → y < 2 ^ 128 → gm (2 ^ 127) y ≡ y
+gm-one y h = gm-bit 127 y (grind) ∙ rdw-top y h
+
+pub ax-bit : (j : ℕ) → ax (2 ^ suc j) ≡ 2 ^ j
+ax-bit j = grind (pow-suc 2 j, bit_xor-zero (2 ^ j))
+
+pub ax-one : ax 1 ≡ E
+ax-one = grind (zero-bit_xor E)
+
+pub E-basis : all_below 128 (λ i. eqb (rdw (E * 2 ^ i * 2)) (rdw (2 ^ i))) ≡ true
+unfolding rdw rd fo ov
+E-basis = refl
+
+pub clm-E-one : clm 128 E 1 ≡ E
+unfolding clm
+clm-E-one = refl
+
+pub E-times : (i : ℕ) → clm 128 E (2 ^ i) ≡ E * 2 ^ i
+E-times i = grind (clm-shift-b 128 E 1 i, clm-E-one)
+
+pub gm-E-b : (i : ℕ) → i < 128 → gm E (2 ^ i) ≡ rdw (2 ^ i)
+unfolding gm
+gm-E-b i h = grind (E-times i, of_all_below 128 (λ i. eqb (rdw (E * 2 ^ i * 2)) (rdw (2 ^ i))) E-basis i h)
+
+pub gm-E : (y : ℕ) → y < 2 ^ 128 → gm E y ≡ rdw y
+gm-E y h = lin-ext (λ y. gm E y) (λ y. rdw y) (gm-b E) rdw-lin 128 gm-E-b y h
+
+pub gm-ax-bit : (y : ℕ) → y < 2 ^ 128 → (j : ℕ) → j < 128 → gm (ax (2 ^ j)) y ≡ ax (gm (2 ^ j) y)
+gm-ax-bit y hy zero h =
+  ap (λ t. gm t y) ax-one ∙ gm-E y hy ∙ rdw-ax y (grind (hy)) ∙ ap ax (sym (gm-bit 0 y (grind)))
+gm-ax-bit y hy (suc j) h =
+  let b : y * 2 ^ suc j < 2 ^ 255 = mul-two-pow-lt-two-pow 128 (suc j) 255 y hy (grind (h)) in
+  let p : y * 2 ^ suc j * 2 ≡ y * 2 ^ suc (suc j) = grind (pow-suc 2 (suc j)) in
+  ap (λ t. gm t y) (ax-bit j) ∙ gm-bit j y (grind (h)) ∙ rdw-ax (y * 2 ^ suc j) b ∙ ap (λ t. ax (rdw t)) p ∙ ap ax (sym (gm-bit (suc j) y h))
+
+pub two-lt : (n : ℕ) → n < 128 → 2 ^ n < 2 ^ 128
+two-lt n h = grind (mul-two-pow-lt-two-pow 1 n 128 1 (grind) (grind (h)))
+
+-- The product takes the multiplication by x out.
+pub gm-ax : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → gm (ax x) y ≡ ax (gm x y)
+gm-ax x y hx hy =
+  let bit : (j : ℕ) → j < 128 → gm (ax (2 ^ j)) y ≡ ax (gm (2 ^ j) y) = gm-ax-bit y hy in
+  lin-ext (λ x. gm (ax x) y) (λ x. ax (gm x y))
+    (λ a b. ap (λ t. gm t y) (ax-lin a b) ∙ gm-a (ax a) (ax b) y)
+    (λ a b. ap ax (gm-a a b y) ∙ ax-lin (gm a y) (gm b y)) 128 bit x hx
+
+pub ax-lt : (x : ℕ) → x < 2 ^ 128 → ax x < 2 ^ 128
+ax-lt x h = bit_xor-lt-two-pow 128 (x / 2) (E * (x % 2)) (grind (h)) (grind)
+
+pub assoc-bit : (d y z : ℕ) → d < 128 → y < 2 ^ 128 → z < 2 ^ 128 → gm (gm (2 ^ (127 - d)) y) z ≡ gm (2 ^ (127 - d)) (gm y z)
+assoc-bit zero y z hd hy hz = ap (λ t. gm t z) (gm-one y hy) ∙ sym (gm-one (gm y z) (gm-lt y z))
+assoc-bit (suc d) y z hd hy hz =
+  let u = 2 ^ (127 - d) in
+  let e : 127 - d ≡ suc (127 - suc d) = grind (hd) in
+  let a : 2 ^ (127 - suc d) ≡ ax u = sym (ax-bit (127 - suc d)) ∙ ap (λ t. ax (2 ^ t)) (sym e) in
+  let hu : u < 2 ^ 128 = two-lt (127 - d) (grind) in
+  let ih = assoc-bit d y z (grind (hd)) hy hz in
+  ap (λ t. gm (gm t y) z) a ∙ ap (λ t. gm t z) (gm-ax u y hu hy) ∙ gm-ax (gm u y) z (gm-lt u y) hz
+    ∙ ap ax ih ∙ sym (gm-ax u (gm y z) hu (gm-lt y z)) ∙ ap (λ t. gm t (gm y z)) (sym a)
+
+pub gm-assoc : (x y z : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → z < 2 ^ 128 → gm (gm x y) z ≡ gm x (gm y z)
+gm-assoc x y z hx hy hz =
+  lin-ext (λ x. gm (gm x y) z) (λ x. gm x (gm y z))
+    (λ a b. ap (λ t. gm t z) (gm-a a b y) ∙ gm-a (gm a y) (gm b y) z) (λ a b. gm-a a b (gm y z)) 128
+    (λ j hj. let e : 127 - (127 - j) ≡ j = grind (hj) in
+      ap (λ t. gm (gm (2 ^ t) y) z) (sym e) ∙ assoc-bit (127 - j) y z (grind) hy hz ∙ ap (λ t. gm (2 ^ t) (gm y z)) e) x hx
+
+-- Four steps of GHASH are one sum of products with h^4, h^3, h^2 and h.
+pub four-m : (a b c d h : ℕ) → a < 2 ^ 128 → b < 2 ^ 128 → c < 2 ^ 128 → h < 2 ^ 128
+    → gm (bit_xor (gm (bit_xor (gm (bit_xor (gm a h) b) h) c) h) d) h
+      ≡ bit_xor (bit_xor (gm a (gm (gm (gm h h) h) h)) (gm b (gm (gm h h) h))) (bit_xor (gm c (gm h h)) (gm d h))
+four-m a b c d h ha hb hc hh =
+  let h2 = gm h h in
+  let h3 = gm h2 h in
+  let l2 = gm-lt h h in
+  let l3 = gm-lt h2 h in
+  let s1 : gm (bit_xor (gm a h) b) h ≡ bit_xor (gm a h2) (gm b h) = gm-a (gm a h) b h ∙ ap (λ t. bit_xor t (gm b h)) (gm-assoc a h h ha hh hh) in
+  let s2 : gm (bit_xor (bit_xor (gm a h2) (gm b h)) c) h ≡ bit_xor (bit_xor (gm a h3) (gm b h2)) (gm c h) =
+    grind (gm-a (bit_xor (gm a h2) (gm b h)) c h, gm-a (gm a h2) (gm b h) h, gm-assoc a h2 h ha l2 hh, gm-assoc b h h hb hh hh) in
+  let s3 : gm (bit_xor (bit_xor (bit_xor (gm a h3) (gm b h2)) (gm c h)) d) h ≡ bit_xor (bit_xor (bit_xor (gm a (gm h3 h)) (gm b h3)) (gm c h2)) (gm d h) =
+    grind (gm-a (bit_xor (bit_xor (gm a h3) (gm b h2)) (gm c h)) d h, gm-a (bit_xor (gm a h3) (gm b h2)) (gm c h) h, gm-a (gm a h3) (gm b h2) h,
+      gm-assoc a h3 h ha l3 hh, gm-assoc b h2 h hb l2 hh, gm-assoc c h h hc hh hh) in
+  ap (λ t. gm (bit_xor (gm (bit_xor t c) h) d) h) s1 ∙ ap (λ t. gm (bit_xor t d) h) s2 ∙ s3
+    ∙ sym (xor-assoc3 (bit_xor (gm a (gm h3 h)) (gm b h3)) (gm c h2) (gm d h))
+
+pub gf-lt : (x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → gf128 x y < 2 ^ 128
+gf-lt x y hx hy = grind (gm-gf x y hx hy, gm-lt x y)
+
+pub four : (a b c d h : ℕ) → a < 2 ^ 128 → b < 2 ^ 128 → c < 2 ^ 128 → d < 2 ^ 128 → h < 2 ^ 128
+    → gf128 (bit_xor (gf128 (bit_xor (gf128 (bit_xor (gf128 a h) b) h) c) h) d) h
+      ≡ bit_xor (bit_xor (gf128 a (gf128 (gf128 (gf128 h h) h) h)) (gf128 b (gf128 (gf128 h h) h))) (bit_xor (gf128 c (gf128 h h)) (gf128 d h))
+four a b c d h ha hb hc hd hh =
+  let x = bit_xor-lt-two-pow 128 in
+  let u1 = gm a h in
+  let u2 = gm (bit_xor u1 b) h in
+  let u3 = gm (bit_xor u2 c) h in
+  let b1 = x u1 b (gm-lt a h) hb in
+  let b2 = x u2 c (gm-lt (bit_xor u1 b) h) hc in
+  let b3 = x u3 d (gm-lt (bit_xor u2 c) h) hd in
+  let h2 = gm h h in
+  let h3 = gm h2 h in
+  let l2 = gm-lt h h in
+  let l3 = gm-lt h2 h in
+  grind (four-m a b c d h ha hb hc hh, gm-gf a h ha hh, gm-gf (bit_xor u1 b) h b1 hh, gm-gf (bit_xor u2 c) h b2 hh, gm-gf (bit_xor u3 d) h b3 hh,
+    gm-gf h h hh hh, gm-gf h2 h l2 hh, gm-gf h3 h l3 hh, gm-gf a (gm h3 h) ha (gm-lt h3 h), gm-gf b h3 hb l3, gm-gf c h2 hc l2, gm-gf d h hd hh)

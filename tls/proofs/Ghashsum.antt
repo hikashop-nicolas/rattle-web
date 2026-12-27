@@ -1,0 +1,414 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ghashsum ⦃this_target : ThisTarget⦄ where
+
+-- GHASH four blocks at a time: the products in the lanes, their one reduction, and the loops over the text.
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌, ◌^◌, bit_and, bit_xor, ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌≤◌, length, refl, Some
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from native.List use get_or, take, drop, get_or-take, get_or-drop, length-drop
+from native.Nat use pow-suc, add-mod, add-mod-mod, mod-mul-mod, add_assoc
+from native.Bits use digit_laws, eq_of_test_bit-eq, bit_xor-zero, bit_xor-lt-two-pow, test_bit_of_lt-two-pow, mul-two-pow-bit_xor, bit_xor-mul-two-pow, bit_xor-mod-two-pow, bit_xor-div-two-pow
+use Rattle.tls.crate.needs as needs
+from Rattle.tls.contracts use secret-Secret8-Value
+from Rattle.tls.specs use clm, gf128, lane_gf, rd, rdw, fo, ov, word_at, vals, be_at, ghash_from
+from Rattle.tls.crate.proofs.Sha use length-vals, vals-drop, vals-take, vals-item
+from Rattle.tls.crate.proofs.Ghash use fast32, pa, pa-mod, pa-bound, m64, zt, clm-of-zero, clm-bound, kara32, split64, hl32, kara, split128, dbl-hi, dbl-lo, rdw-lin, rdw-zero, gf-clm
+from Rattle.tls.crate.proofs.Gfield use gf-lt, four
+from Rattle.tls.crate.proofs.Gcm use be-step, be-zero, gh-step, gh-zero
+
+-- ---- The products of the lanes ----
+
+pub low-prod : (x y p q : ℕ) → x ≡ p → y ≡ q → p < 2 ^ 32 → q < 2 ^ 32 → (x % 2 ^ 32) * (y % 2 ^ 32) ≡ p * q
+low-prod x y p q ex ey hp hq = grind (ex, ey, hp, hq)
+
+pub gcm-clmul32-returns {𝓁} : needs.gcm-clmul32-returns-goal {𝓁}
+gcm-clmul32-returns k = λ j h.
+    let wa = word_at j k.args.a.field-0 in
+    let wb = word_at j k.args.b.field-0 in
+    let a = wa % 2 ^ 32 in
+    let b = wb % 2 ^ 32 in
+    let f = fast32 a b (grind) (grind) in
+    let A0 : word_at j k.and-a0.result.field-0 ≡ pa a 0 =
+      (k.and-a0.ensures.value j h) ∙ ap (λ t. bit_and wa t) (k.splat.ensures.value j h) ∙ sym (pa-mod wa 0 (grind)) in
+    let A1 : word_at j k.and-a1.result.field-0 ≡ pa a 1 =
+      (k.and-a1.ensures.value j h) ∙ ap (λ t. bit_and wa t) (k.splat-2.ensures.value j h) ∙ sym (pa-mod wa 1 (grind)) in
+    let A2 : word_at j k.and-a2.result.field-0 ≡ pa a 2 =
+      (k.and-a2.ensures.value j h) ∙ ap (λ t. bit_and wa t) (k.splat-3.ensures.value j h) ∙ sym (pa-mod wa 2 (grind)) in
+    let A3 : word_at j k.and-a3.result.field-0 ≡ pa a 3 =
+      (k.and-a3.ensures.value j h) ∙ ap (λ t. bit_and wa t) (k.splat-4.ensures.value j h) ∙ sym (pa-mod wa 3 (grind)) in
+    let B0 : word_at j k.and-b0.result.field-0 ≡ pa b 0 =
+      (k.and-b0.ensures.value j h) ∙ ap (λ t. bit_and wb t) (k.splat-5.ensures.value j h) ∙ sym (pa-mod wb 0 (grind)) in
+    let B1 : word_at j k.and-b1.result.field-0 ≡ pa b 1 =
+      (k.and-b1.ensures.value j h) ∙ ap (λ t. bit_and wb t) (k.splat-6.ensures.value j h) ∙ sym (pa-mod wb 1 (grind)) in
+    let B2 : word_at j k.and-b2.result.field-0 ≡ pa b 2 =
+      (k.and-b2.ensures.value j h) ∙ ap (λ t. bit_and wb t) (k.splat-7.ensures.value j h) ∙ sym (pa-mod wb 2 (grind)) in
+    let B3 : word_at j k.and-b3.result.field-0 ≡ pa b 3 =
+      (k.and-b3.ensures.value j h) ∙ ap (λ t. bit_and wb t) (k.splat-8.ensures.value j h) ∙ sym (pa-mod wb 3 (grind)) in
+    let m00 : word_at j k.mul_low.result.field-0 ≡ pa a 0 * pa b 0 =
+      (k.mul_low.ensures.value j h) ∙ low-prod (word_at j k.and-a0.result.field-0) (word_at j k.and-b0.result.field-0) (pa a 0) (pa b 0) A0 B0 (pa-bound a 0) (pa-bound b 0) in
+    let m01 : word_at j k.mul_low-2.result.field-0 ≡ pa a 1 * pa b 3 =
+      (k.mul_low-2.ensures.value j h) ∙ low-prod (word_at j k.and-a1.result.field-0) (word_at j k.and-b3.result.field-0) (pa a 1) (pa b 3) A1 B3 (pa-bound a 1) (pa-bound b 3) in
+    let m02 : word_at j k.mul_low-3.result.field-0 ≡ pa a 2 * pa b 2 =
+      (k.mul_low-3.ensures.value j h) ∙ low-prod (word_at j k.and-a2.result.field-0) (word_at j k.and-b2.result.field-0) (pa a 2) (pa b 2) A2 B2 (pa-bound a 2) (pa-bound b 2) in
+    let m03 : word_at j k.mul_low-4.result.field-0 ≡ pa a 3 * pa b 1 =
+      (k.mul_low-4.ensures.value j h) ∙ low-prod (word_at j k.and-a3.result.field-0) (word_at j k.and-b1.result.field-0) (pa a 3) (pa b 1) A3 B1 (pa-bound a 3) (pa-bound b 1) in
+    let m10 : word_at j k.mul_low-5.result.field-0 ≡ pa a 0 * pa b 1 =
+      (k.mul_low-5.ensures.value j h) ∙ low-prod (word_at j k.and-a0.result.field-0) (word_at j k.and-b1.result.field-0) (pa a 0) (pa b 1) A0 B1 (pa-bound a 0) (pa-bound b 1) in
+    let m11 : word_at j k.mul_low-6.result.field-0 ≡ pa a 1 * pa b 0 =
+      (k.mul_low-6.ensures.value j h) ∙ low-prod (word_at j k.and-a1.result.field-0) (word_at j k.and-b0.result.field-0) (pa a 1) (pa b 0) A1 B0 (pa-bound a 1) (pa-bound b 0) in
+    let m12 : word_at j k.mul_low-7.result.field-0 ≡ pa a 2 * pa b 3 =
+      (k.mul_low-7.ensures.value j h) ∙ low-prod (word_at j k.and-a2.result.field-0) (word_at j k.and-b3.result.field-0) (pa a 2) (pa b 3) A2 B3 (pa-bound a 2) (pa-bound b 3) in
+    let m13 : word_at j k.mul_low-8.result.field-0 ≡ pa a 3 * pa b 2 =
+      (k.mul_low-8.ensures.value j h) ∙ low-prod (word_at j k.and-a3.result.field-0) (word_at j k.and-b2.result.field-0) (pa a 3) (pa b 2) A3 B2 (pa-bound a 3) (pa-bound b 2) in
+    let m20 : word_at j k.mul_low-9.result.field-0 ≡ pa a 0 * pa b 2 =
+      (k.mul_low-9.ensures.value j h) ∙ low-prod (word_at j k.and-a0.result.field-0) (word_at j k.and-b2.result.field-0) (pa a 0) (pa b 2) A0 B2 (pa-bound a 0) (pa-bound b 2) in
+    let m21 : word_at j k.mul_low-10.result.field-0 ≡ pa a 1 * pa b 1 =
+      (k.mul_low-10.ensures.value j h) ∙ low-prod (word_at j k.and-a1.result.field-0) (word_at j k.and-b1.result.field-0) (pa a 1) (pa b 1) A1 B1 (pa-bound a 1) (pa-bound b 1) in
+    let m22 : word_at j k.mul_low-11.result.field-0 ≡ pa a 2 * pa b 0 =
+      (k.mul_low-11.ensures.value j h) ∙ low-prod (word_at j k.and-a2.result.field-0) (word_at j k.and-b0.result.field-0) (pa a 2) (pa b 0) A2 B0 (pa-bound a 2) (pa-bound b 0) in
+    let m23 : word_at j k.mul_low-12.result.field-0 ≡ pa a 3 * pa b 3 =
+      (k.mul_low-12.ensures.value j h) ∙ low-prod (word_at j k.and-a3.result.field-0) (word_at j k.and-b3.result.field-0) (pa a 3) (pa b 3) A3 B3 (pa-bound a 3) (pa-bound b 3) in
+    let m30 : word_at j k.mul_low-13.result.field-0 ≡ pa a 0 * pa b 3 =
+      (k.mul_low-13.ensures.value j h) ∙ low-prod (word_at j k.and-a0.result.field-0) (word_at j k.and-b3.result.field-0) (pa a 0) (pa b 3) A0 B3 (pa-bound a 0) (pa-bound b 3) in
+    let m31 : word_at j k.mul_low-14.result.field-0 ≡ pa a 1 * pa b 2 =
+      (k.mul_low-14.ensures.value j h) ∙ low-prod (word_at j k.and-a1.result.field-0) (word_at j k.and-b2.result.field-0) (pa a 1) (pa b 2) A1 B2 (pa-bound a 1) (pa-bound b 2) in
+    let m32 : word_at j k.mul_low-15.result.field-0 ≡ pa a 2 * pa b 1 =
+      (k.mul_low-15.ensures.value j h) ∙ low-prod (word_at j k.and-a2.result.field-0) (word_at j k.and-b1.result.field-0) (pa a 2) (pa b 1) A2 B1 (pa-bound a 2) (pa-bound b 1) in
+    let m33 : word_at j k.mul_low-16.result.field-0 ≡ pa a 3 * pa b 0 =
+      (k.mul_low-16.ensures.value j h) ∙ low-prod (word_at j k.and-a3.result.field-0) (word_at j k.and-b0.result.field-0) (pa a 3) (pa b 0) A3 B0 (pa-bound a 3) (pa-bound b 0) in
+    let z0 : word_at j k.xor-z0.result.field-0 ≡ zt a b 0 = grind ((k.xor.ensures.value j h), (k.xor-2.ensures.value j h), (k.xor-z0.ensures.value j h), m00, m01, m02, m03) in
+    let z1 : word_at j k.xor-z1.result.field-0 ≡ zt a b 1 = grind ((k.xor-3.ensures.value j h), (k.xor-4.ensures.value j h), (k.xor-z1.ensures.value j h), m10, m11, m12, m13) in
+    let z2 : word_at j k.xor-z2.result.field-0 ≡ zt a b 2 = grind ((k.xor-5.ensures.value j h), (k.xor-6.ensures.value j h), (k.xor-z2.ensures.value j h), m20, m21, m22, m23) in
+    let z3 : word_at j k.xor-z3.result.field-0 ≡ zt a b 3 = grind ((k.xor-7.ensures.value j h), (k.xor-8.ensures.value j h), (k.xor-z3.ensures.value j h), m30, m31, m32, m33) in
+    let k0 : word_at j k.and.result.field-0 ≡ bit_and (zt a b 0) (m64 0) = grind ((k.and.ensures.value j h), (k.splat-9.ensures.value j h), z0) in
+    let k1 : word_at j k.and-2.result.field-0 ≡ bit_and (zt a b 1) (m64 1) = grind ((k.and-2.ensures.value j h), (k.splat-10.ensures.value j h), z1) in
+    let k2 : word_at j k.and-3.result.field-0 ≡ bit_and (zt a b 2) (m64 2) = grind ((k.and-3.ensures.value j h), (k.splat-11.ensures.value j h), z2) in
+    let k3 : word_at j k.and-4.result.field-0 ≡ bit_and (zt a b 3) (m64 3) = grind ((k.and-4.ensures.value j h), (k.splat-12.ensures.value j h), z3) in
+    grind ((k.xor-9.ensures.value j h), (k.xor-10.ensures.value j h), (k.xor-11.ensures.value j h), k0, k1, k2, k3, f)
+
+-- The two words of a 64-bit product from three products of halves.
+pub kara-64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → let l = clm 32 (a % 2 ^ 32) (b % 2 ^ 32) in
+      let c = clm 32 (a / 2 ^ 32) (b / 2 ^ 32) in
+      let m = bit_xor (bit_xor (clm 32 (bit_xor (a % 2 ^ 32) (a / 2 ^ 32)) (bit_xor (b % 2 ^ 32) (b / 2 ^ 32))) l) c in
+      bit_xor c (m / 2 ^ 32) * 2 ^ 64 + bit_xor l (m * 2 ^ 32 % 2 ^ 64) ≡ clm 64 a b
+kara-64 a b ha hb =
+  let a0 = a % 2 ^ 32 in
+  let a1 = a / 2 ^ 32 in
+  let b0 = b % 2 ^ 32 in
+  let b1 = b / 2 ^ 32 in
+  let l = clm 32 a0 b0 in
+  let c = clm 32 a1 b1 in
+  let m = bit_xor (clm 32 a0 b1) (clm 32 a1 b0) in
+  let hl : l < 2 ^ 64 = clm-bound 32 32 a0 b0 (grind) in
+  let hx : bit_xor l (m * 2 ^ 32 % 2 ^ 64) < 2 ^ 64 = bit_xor-lt-two-pow 64 l (m * 2 ^ 32 % 2 ^ 64) hl (grind) in
+  grind (kara32 a0 a1 b0 b1, split64 a b ha, hl32 c m l hl, mul-two-pow-bit_xor 64 (bit_xor c (m / 2 ^ 32)) (bit_xor l (m * 2 ^ 32 % 2 ^ 64)) hx)
+
+pub half-xor : (a : ℕ) → a < 2 ^ 64 → bit_xor a (a / 2 ^ 32) % 2 ^ 32 ≡ bit_xor (a % 2 ^ 32) (a / 2 ^ 32)
+half-xor a h = grind (bit_xor-mod-two-pow 32 a (a / 2 ^ 32))
+
+pub gcm-clmul64x4-returns {𝓁} : needs.gcm-clmul64x4-returns-goal {𝓁}
+gcm-clmul64x4-returns k = λ j h.
+    let a = word_at j k.args.a.now.field-0 in
+    let b = word_at j k.args.b.now.field-0 in
+    let ha : a < 2 ^ 64 = (k.ranges.a-field-0-lanes j h) in
+    let hb : b < 2 ^ 64 = (k.ranges.b-field-0-lanes j h) in
+    let e1 : a / 2 ^ 32 % 2 ^ 32 ≡ a / 2 ^ 32 = grind (ha) in
+    let e2 : b / 2 ^ 32 % 2 ^ 32 ≡ b / 2 ^ 32 = grind (hb) in
+    let l = (k.clmul32-lo.ensures.value j h) in
+    let c : word_at j k.clmul32-hi.result.field-0 ≡ clm 32 (a / 2 ^ 32) (b / 2 ^ 32) =
+      grind ((k.clmul32-hi.ensures.value j h), (k.shr-a1.ensures.value j h), (k.shr-b1.ensures.value j h), e1, e2) in
+    let m : word_at j k.clmul32.result.field-0 ≡ clm 32 (bit_xor (a % 2 ^ 32) (a / 2 ^ 32)) (bit_xor (b % 2 ^ 32) (b / 2 ^ 32)) =
+      grind ((k.clmul32.ensures.value j h), (k.xor.ensures.value j h), (k.xor-2.ensures.value j h), (k.shr-a1.ensures.value j h), (k.shr-b1.ensures.value j h), half-xor a ha, half-xor b hb) in
+    grind (kara-64 a b ha hb, l, c, m, (k.xor-3.ensures.value j h), (k.xor-mid.ensures.value j h), (k.shr.ensures.value j h), (k.xor-4.ensures.value j h), (k.shl.ensures.value j h), (k.xor-5.ensures.value j h))
+
+pub gcm-reduce-returns {𝓁} : needs.gcm-reduce-returns-goal {𝓁}
+unfolding rdw rd fo ov
+gcm-reduce-returns k =
+    grind (dbl-hi k.args.h.field-0 k.args.l.field-0 k.ranges.l-field-0, dbl-lo k.args.h.field-0 k.args.l.field-0)
+
+-- Four words, the highest first, as one number with xor for sum.
+pub quad : ℕ → ℕ → ℕ → ℕ → ℕ
+quad a b c d = bit_xor (bit_xor (a * 2 ^ 64) b * 2 ^ 128) (bit_xor (c * 2 ^ 64) d)
+
+pub quad-xor : (a b c d a2 b2 c2 d2 : ℕ) → quad (bit_xor a a2) (bit_xor b b2) (bit_xor c c2) (bit_xor d d2) ≡ bit_xor (quad a b c d) (quad a2 b2 c2 d2)
+unfolding quad
+quad-xor a b c d a2 b2 c2 d2 = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub quad-mid : (hh hl mh ml lh ll : ℕ) →
+    bit_xor (bit_xor (bit_xor (hh * 2 ^ 64) hl * 2 ^ 128) (bit_xor (bit_xor (bit_xor (mh * 2 ^ 64) ml) (bit_xor (lh * 2 ^ 64) ll)) (bit_xor (hh * 2 ^ 64) hl) * 2 ^ 64)) (bit_xor (lh * 2 ^ 64) ll)
+      ≡ quad hh (bit_xor (bit_xor (bit_xor hl mh) lh) hh) (bit_xor (bit_xor (bit_xor lh ml) ll) hl) ll
+unfolding quad
+quad-mid hh hl mh ml lh ll = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub quad-def : (a b c d : ℕ) → quad a b c d ≡ bit_xor (bit_xor (a * 2 ^ 64) b * 2 ^ 128) (bit_xor (c * 2 ^ 64) d)
+unfolding quad
+quad-def a b c d = refl
+
+pub quad-four : (h l a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 : ℕ) → h ≡ bit_xor ((bit_xor (bit_xor a0 a1) (bit_xor a2 a3)) * 2 ^ 64) (bit_xor (bit_xor b0 b1) (bit_xor b2 b3)) → l ≡ bit_xor ((bit_xor (bit_xor c0 c1) (bit_xor c2 c3)) * 2 ^ 64) (bit_xor (bit_xor d0 d1) (bit_xor d2 d3))
+    → bit_xor (h * 2 ^ 128) l ≡ bit_xor (bit_xor (quad a0 b0 c0 d0) (quad a1 b1 c1 d1)) (bit_xor (quad a2 b2 c2 d2) (quad a3 b3 c3 d3))
+quad-four h l a0 a1 a2 a3 b0 b1 b2 b3 c0 c1 c2 c3 d0 d1 d2 d3 eh el =
+  ap (λ t. bit_xor (t * 2 ^ 128) l) eh ∙ ap (λ t. bit_xor (bit_xor ((bit_xor (bit_xor a0 a1) (bit_xor a2 a3)) * 2 ^ 64) (bit_xor (bit_xor b0 b1) (bit_xor b2 b3)) * 2 ^ 128) t) el
+    ∙ sym (quad-def (bit_xor (bit_xor a0 a1) (bit_xor a2 a3)) (bit_xor (bit_xor b0 b1) (bit_xor b2 b3)) (bit_xor (bit_xor c0 c1) (bit_xor c2 c3)) (bit_xor (bit_xor d0 d1) (bit_xor d2 d3))) ∙ quad-xor (bit_xor a0 a1) (bit_xor b0 b1) (bit_xor c0 c1) (bit_xor d0 d1) (bit_xor a2 a3) (bit_xor b2 b3) (bit_xor c2 c3) (bit_xor d2 d3)
+    ∙ ap (λ t. bit_xor t (quad (bit_xor a2 a3) (bit_xor b2 b3) (bit_xor c2 c3) (bit_xor d2 d3))) (quad-xor a0 b0 c0 d0 a1 b1 c1 d1)
+    ∙ ap (λ t. bit_xor (bit_xor (quad a0 b0 c0 d0) (quad a1 b1 c1 d1)) t) (quad-xor a2 b2 c2 d2 a3 b3 c3 d3)
+
+-- One lane: the words of the 128-bit product.
+pub lane-words : (x1 x0 p1 p0 hh hl mh ml lh ll : ℕ) → x1 < 2 ^ 64 → x0 < 2 ^ 64 → p1 < 2 ^ 64 → p0 < 2 ^ 64
+    → hl < 2 ^ 64 → ml < 2 ^ 64 → ll < 2 ^ 64 → hh * 2 ^ 64 + hl ≡ clm 64 x1 p1 → mh * 2 ^ 64 + ml ≡ clm 64 (bit_xor x0 x1) (bit_xor p0 p1) → lh * 2 ^ 64 + ll ≡ clm 64 x0 p0
+    → rdw (quad hh (bit_xor (bit_xor (bit_xor hl mh) lh) hh) (bit_xor (bit_xor (bit_xor lh ml) ll) hl) ll * 2) ≡ gf128 (x1 * 2 ^ 64 + x0) (p1 * 2 ^ 64 + p0)
+lane-words x1 x0 p1 p0 hh hl mh ml lh ll b1 b0 q1 q0 bhl bml bll eh em el =
+  let X = x1 * 2 ^ 64 + x0 in
+  let P = p1 * 2 ^ 64 + p0 in
+  let hX : X < 2 ^ 128 = grind (b1, b0) in
+  let hP : P < 2 ^ 128 = grind (q1, q0) in
+  let dx : X / 2 ^ 64 ≡ x1 = grind (b0) in
+  let mx : X % 2 ^ 64 ≡ x0 = grind (b0) in
+  let dp : P / 2 ^ 64 ≡ p1 = grind (q0) in
+  let mp : P % 2 ^ 64 ≡ p0 = grind (q0) in
+  let wh : bit_xor (hh * 2 ^ 64) hl ≡ clm 64 x1 p1 = mul-two-pow-bit_xor 64 hh hl bhl ∙ eh in
+  let wm : bit_xor (mh * 2 ^ 64) ml ≡ clm 64 (bit_xor x0 x1) (bit_xor p0 p1) = mul-two-pow-bit_xor 64 mh ml bml ∙ em in
+  let wl : bit_xor (lh * 2 ^ 64) ll ≡ clm 64 x0 p0 = mul-two-pow-bit_xor 64 lh ll bll ∙ el in
+  let c : clm 128 X P ≡ quad hh (bit_xor (bit_xor (bit_xor hl mh) lh) hh) (bit_xor (bit_xor (bit_xor lh ml) ll) hl) ll =
+    grind (split128 X P hX, dx, mx, dp, mp, kara x0 x1 p0 p1, wh, wm, wl, quad-mid hh hl mh ml lh ll) in
+  ap (λ t. rdw (t * 2)) (sym c) ∙ sym (gf-clm X P hX hP)
+
+pub rdw-four : (a b c d : ℕ) → rdw (bit_xor (bit_xor a b) (bit_xor c d) * 2) ≡ bit_xor (bit_xor (rdw (a * 2)) (rdw (b * 2))) (bit_xor (rdw (c * 2)) (rdw (d * 2)))
+rdw-four a b c d = grind (bit_xor-mul-two-pow 1 (bit_xor a b) (bit_xor c d), bit_xor-mul-two-pow 1 a b, bit_xor-mul-two-pow 1 c d,
+  rdw-lin (bit_xor a b * 2) (bit_xor c d * 2), rdw-lin (a * 2) (b * 2), rdw-lin (c * 2) (d * 2))
+
+pub gcm-dot4-returns {𝓁} : needs.gcm-dot4-returns-goal {𝓁}
+gcm-dot4-returns k =
+    let at : List ℕ → ℕ → ℕ = λ v j. word_at j v in
+    let Q : ℕ → ℕ = λ j. quad (at k.clmul64x4-h.result.0.field-0 j) (at k.xor-5.result.field-0 j) (at k.xor-8.result.field-0 j) (at k.clmul64x4-l.result.1.field-0 j) in
+    let G : ℕ → ℕ = λ j. lane_gf k.args.x1.field-0 k.args.x0.field-0 k.args.p1.field-0 k.args.p0.field-0 j in
+    let lane : (j : ℕ) → j < 4 → rdw (Q j * 2) ≡ G j = λ j h.
+      let w = lane-words (at k.args.x1.field-0 j) (at k.args.x0.field-0 j) (at k.args.p1.field-0 j) (at k.args.p0.field-0 j)
+        (at k.clmul64x4-h.result.0.field-0 j) (at k.clmul64x4-h.result.1.field-0 j) (at k.clmul64x4-m.result.0.field-0 j) (at k.clmul64x4-m.result.1.field-0 j)
+        (at k.clmul64x4-l.result.0.field-0 j) (at k.clmul64x4-l.result.1.field-0 j)
+        (k.ranges.x1-field-0-lanes j h) (k.ranges.x0-field-0-lanes j h) (k.ranges.p1-field-0-lanes j h) (k.ranges.p0-field-0-lanes j h)
+        (k.clmul64x4-h.range-field-1-field-0-lanes j h) (k.clmul64x4-m.range-field-1-field-0-lanes j h) (k.clmul64x4-l.range-field-1-field-0-lanes j h)
+        (k.clmul64x4-h.ensures.value j h) (grind ((k.clmul64x4-m.ensures.value j h), (k.xor.ensures.value j h), (k.xor-2.ensures.value j h))) (k.clmul64x4-l.ensures.value j h) in
+      let u : at k.xor-5.result.field-0 j ≡ bit_xor (bit_xor (bit_xor (at k.clmul64x4-h.result.1.field-0 j) (at k.clmul64x4-m.result.0.field-0 j)) (at k.clmul64x4-l.result.0.field-0 j)) (at k.clmul64x4-h.result.0.field-0 j) =
+        grind ((k.xor-3.ensures.value j h), (k.xor-4.ensures.value j h), (k.xor-5.ensures.value j h)) in
+      let v : at k.xor-8.result.field-0 j ≡ bit_xor (bit_xor (bit_xor (at k.clmul64x4-l.result.0.field-0 j) (at k.clmul64x4-m.result.1.field-0 j)) (at k.clmul64x4-l.result.1.field-0 j)) (at k.clmul64x4-h.result.1.field-0 j) =
+        grind ((k.xor-6.ensures.value j h), (k.xor-7.ensures.value j h), (k.xor-8.ensures.value j h)) in
+      grind (w, u, v) in
+    let hi : k.join.result.field-0 ≡ bit_xor (k.fold-u3.result.field-0 * 2 ^ 64) k.fold-u2.result.field-0 =
+      k.join.ensures.value ∙ sym (mul-two-pow-bit_xor 64 k.fold-u3.result.field-0 k.fold-u2.result.field-0 k.fold-u2.range-field-0) in
+    let lo : k.join-2.result.field-0 ≡ bit_xor (k.fold-u1.result.field-0 * 2 ^ 64) k.fold-u0.result.field-0 =
+      k.join-2.ensures.value ∙ sym (mul-two-pow-bit_xor 64 k.fold-u1.result.field-0 k.fold-u0.result.field-0 k.fold-u0.range-field-0) in
+    let q : bit_xor (k.join.result.field-0 * 2 ^ 128) k.join-2.result.field-0 ≡ bit_xor (bit_xor (Q 0) (Q 1)) (bit_xor (Q 2) (Q 3)) =
+      quad-four _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (hi ∙ grind (k.fold-u3.ensures.value, k.fold-u2.ensures.value)) (lo ∙ grind (k.fold-u1.ensures.value, k.fold-u0.ensures.value)) in
+    k.reduce.ensures.value ∙ ap (λ t. rdw (t * 2)) q ∙ rdw-four (Q 0) (Q 1) (Q 2) (Q 3)
+      ∙ grind (lane 0 (grind), lane 1 (grind), lane 2 (grind), lane 3 (grind))
+
+pub gf-none : (y : ℕ) → y < 2 ^ 128 → gf128 0 y ≡ 0
+gf-none y h = grind (gf-clm 0 y (grind) h, clm-of-zero 128 y, rdw-zero)
+
+pub gcm-gf128-returns {𝓁} : needs.gcm-gf128-returns-goal {𝓁}
+gcm-gf128-returns k =
+    let x = k.args.x.field-0 in
+    let y = k.args.y.field-0 in
+    let ex : x / 2 ^ 64 * 2 ^ 64 + x % 2 ^ 64 ≡ x = grind in
+    let ey : y / 2 ^ 64 * 2 ^ 64 + y % 2 ^ 64 ≡ y = grind in
+    grind (k.dot4.ensures.value, k.alone.ensures.value, k.alone-2.ensures.value, k.alone-3.ensures.value, k.alone-4.ensures.value,
+      k.low64.ensures.value, k.low64-2.ensures.value, k.shr.ensures.value, k.shr-2.ensures.value, k.lo64.ensures.value, k.lo64-2.ensures.value,
+      ex, ey, gf-none 0 (grind), bit_xor-zero (gf128 x y))
+
+-- ---- Bytes of the text ----
+
+-- The same bytes at two places give the same number.
+pub be-ext : (n i i2 acc : ℕ) (m m2 : List ℕ) → ((j : ℕ) → j < n → get_or m (i + j) 0 ≡ get_or m2 (i2 + j) 0) → be_at m i n acc ≡ be_at m2 i2 n acc
+be-ext zero i i2 acc m m2 h = be-zero m i acc ∙ sym (be-zero m2 i2 acc)
+be-ext (suc n) i i2 acc m m2 h =
+  let g : get_or m i 0 ≡ get_or m2 i2 0 = grind (h 0 (grind)) in
+  let ih = be-ext n (suc i) (suc i2) (((acc * 256) % 2 ^ 128 + get_or m i 0) % 2 ^ 128) m m2 (λ j hj. grind (h (suc j) (grind (hj)))) in
+  be-step m i n acc ∙ ih ∙ ap (λ t. be_at m2 (suc i2) n (((acc * 256) % 2 ^ 128 + t) % 2 ^ 128)) g ∙ sym (be-step m2 i2 n acc)
+
+pub be-take : (c i n : ℕ) (m : List ℕ) → i + n ≤ c → be_at (take c m) i n 0 ≡ be_at m i n 0
+be-take c i n m h = be-ext n i i 0 (take c m) m (λ j hj. get_or-take c m (i + j) 0 (grind (h, hj)))
+
+pub gh-drop : (n y h c i : ℕ) (m : List ℕ) → ghash_from n y h (drop c m) i ≡ ghash_from n y h m (c + i)
+gh-drop zero y h c i m = gh-zero y h (drop c m) i ∙ sym (gh-zero y h m (c + i))
+gh-drop (suc n) y h c i m =
+  let b : be_at (drop c m) i 16 0 ≡ be_at m (c + i) 16 0 =
+    be-ext 16 i (c + i) 0 (drop c m) m (λ j hj. get_or-drop c m (i + j) 0 ∙ ap (λ t. get_or m t 0) (sym (add_assoc c i j))) in
+  gh-step n y h (drop c m) i ∙ ap (λ t. ghash_from n (gf128 (bit_xor y t) h) h (drop c m) (i + 16)) b
+    ∙ gh-drop n (gf128 (bit_xor y (be_at m (c + i) 16 0)) h) h c (i + 16) m
+    ∙ ap (λ t. ghash_from n (gf128 (bit_xor y (be_at m (c + i) 16 0)) h) h m t) (sym (add_assoc c i 16)) ∙ sym (gh-step n y h m (c + i))
+
+pub mul-red : (x p r : ℕ) → (x % 2 ^ 128 * p + r) % 2 ^ 128 ≡ (x * p + r) % 2 ^ 128
+mul-red x p r = grind (add-mod (x % 2 ^ 128 * p) r (2 ^ 128), add-mod (x * p) r (2 ^ 128), mod-mul-mod x p (2 ^ 128))
+
+pub dist3 : (a g p r : ℕ) → (a + g) * p + r ≡ a * p + (g * p + r)
+dist3 a g p r = grind
+
+-- What came before is only shifted by the bytes that follow.
+pub be-acc : (n i acc : ℕ) (m : List ℕ) → be_at m i n acc % 2 ^ 128 ≡ (acc * 256 ^ n + be_at m i n 0) % 2 ^ 128
+be-acc zero i acc m = grind (be-zero m i acc, be-zero m i 0)
+be-acc (suc n) i acc m =
+  let g = get_or m i 0 in
+  let r = be_at m (suc i) n 0 in
+  let a1 = be-acc n (suc i) (((acc * 256) % 2 ^ 128 + g) % 2 ^ 128) m in
+  let a0 = be-acc n (suc i) (((0 * 256) % 2 ^ 128 + g) % 2 ^ 128) m in
+  let p = 256 ^ n in
+  let e1 : (((acc * 256) % 2 ^ 128 + g) % 2 ^ 128 * p + r) % 2 ^ 128 ≡ (acc * 256 * p + (g * p + r)) % 2 ^ 128 =
+    mul-red ((acc * 256) % 2 ^ 128 + g) p r ∙ ap (λ t. t % 2 ^ 128) (dist3 ((acc * 256) % 2 ^ 128) g p r) ∙ mul-red (acc * 256) p (g * p + r) in
+  let e0 : (((0 * 256) % 2 ^ 128 + g) % 2 ^ 128 * p + r) % 2 ^ 128 ≡ (g * p + r) % 2 ^ 128 = mul-red ((0 * 256) % 2 ^ 128 + g) p r ∙ grind in
+  let s0 : be_at m i (suc n) 0 % 2 ^ 128 ≡ (g * p + r) % 2 ^ 128 = ap (λ t. t % 2 ^ 128) (be-step m i n 0) ∙ a0 ∙ e0 in
+  let q : acc * 256 * p ≡ acc * 256 ^ suc n = grind (pow-suc 256 n) in
+  ap (λ t. t % 2 ^ 128) (be-step m i n acc) ∙ a1 ∙ e1 ∙ ap (λ t. (t + (g * p + r)) % 2 ^ 128) q
+    ∙ sym (add-mod-mod (acc * 256 ^ suc n) (g * p + r) (2 ^ 128)) ∙ ap (λ t. (acc * 256 ^ suc n + t) % 2 ^ 128) (sym s0)
+    ∙ add-mod-mod (acc * 256 ^ suc n) (be_at m i (suc n) 0) (2 ^ 128)
+
+pub be-lt : (n i acc : ℕ) (m : List ℕ) → acc < 2 ^ 128 → be_at m i n acc < 2 ^ 128
+be-lt zero i acc m h = grind (be-zero m i acc, h)
+be-lt (suc n) i acc m h = grind (be-step m i n acc, be-lt n (suc i) (((acc * 256) % 2 ^ 128 + get_or m i 0) % 2 ^ 128) m (grind))
+
+pub i8 : (i : ℕ) → suc (suc (suc (suc (suc (suc (suc (suc i))))))) ≡ i + 8
+i8 i = grind
+
+pub be-split : (i : ℕ) (m : List ℕ) → be_at m i 16 0 ≡ be_at m (i + 8) 8 (be_at m i 8 0)
+unfolding Rattle.tls.specs.be_at
+be-split i m = ap (λ t. be_at m t 8 (be_at m i 8 0)) (i8 i)
+
+-- A block from its two words.
+pub be-halves : (i : ℕ) (m : List ℕ) → be_at m i 8 0 < 2 ^ 64 → be_at m (i + 8) 8 0 < 2 ^ 64
+    → be_at m i 8 0 * 2 ^ 64 + be_at m (i + 8) 8 0 ≡ be_at m i 16 0
+be-halves i m hh hl =
+  let a = be_at m i 8 0 in
+  grind (be-split i m, be-acc 8 (i + 8) a m, be-lt 8 (i + 8) a m (grind (hh)), hh, hl)
+
+pub secret-impl-Secret64-5-from_be-returns {𝓁} : needs.secret-impl-Secret64-5-from_be-returns-goal {𝓁}
+unfolding Rattle.tls.specs.be_at
+secret-impl-Secret64-5-from_be-returns _ k =
+    let at = vals-item (λ x. x.field-0) k.args.b.now in
+    grind (k.from_be_bytes.ensures.value.0, at k.args.i _ k.element-b.is, at (k.args.i + 1) _ k.element-b-2.is, at (k.args.i + 2) _ k.element-b-3.is, at (k.args.i + 3) _ k.element-b-4.is,
+      at (k.args.i + 4) _ k.element-b-5.is, at (k.args.i + 5) _ k.element-b-6.is, at (k.args.i + 6) _ k.element-b-7.is, at (k.args.i + 7) _ k.element-b-8.is,
+      k.ranges-b-field-0.value, k.ranges-b-field-0-2.value, k.ranges-b-field-0-3.value, k.ranges-b-field-0-4.value, k.ranges-b-field-0-5.value, k.ranges-b-field-0-6.value, k.ranges-b-field-0-7.value, k.ranges-b-field-0-8.value)
+
+-- ---- The loops ----
+
+-- One block, then the rest.
+pub gh-one : (y h : ℕ) (v : List ℕ) → 0 < length v
+    → ghash_from ((length v + 15) / 16) y h v 0 ≡ ghash_from ((length (drop 16 v) + 15) / 16) (gf128 (bit_xor y (be_at v 0 16 0)) h) h (drop 16 v) 0
+gh-one y h v p =
+  let n = (length (drop 16 v) + 15) / 16 in
+  let e : (length v + 15) / 16 ≡ suc n = grind (length-drop 16 v, p) in
+  ap (λ t. ghash_from t y h v 0) e ∙ gh-step n y h v 0 ∙ sym (gh-drop n (gf128 (bit_xor y (be_at v 0 16 0)) h) h 16 0 v)
+
+pub gh-end : (y h : ℕ) (v : List ℕ) → length v ≡ 0 → ghash_from ((length v + 15) / 16) y h v 0 ≡ y
+gh-end y h v e = ap (λ t. ghash_from ((t + 15) / 16) y h v 0) e ∙ gh-zero y h v 0
+
+-- The head of the state goes into the first block, word by word.
+pub xor-words : (y a b : ℕ) → y < 2 ^ 128 → a < 2 ^ 64 → b < 2 ^ 64
+    → bit_xor a (y / 2 ^ 64) * 2 ^ 64 + bit_xor b (y % 2 ^ 64) ≡ bit_xor y (a * 2 ^ 64 + b)
+xor-words y a b hy ha hb =
+  let l : bit_xor b (y % 2 ^ 64) < 2 ^ 64 = bit_xor-lt-two-pow 64 b (y % 2 ^ 64) hb (grind) in
+  let e : bit_xor (bit_xor a (y / 2 ^ 64) * 2 ^ 64) (bit_xor b (y % 2 ^ 64)) ≡ bit_xor y (bit_xor (a * 2 ^ 64) b) =
+    eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf in
+  sym (mul-two-pow-bit_xor 64 (bit_xor a (y / 2 ^ 64)) (bit_xor b (y % 2 ^ 64)) l) ∙ e ∙ ap (λ t. bit_xor y t) (mul-two-pow-bit_xor 64 a b hb)
+
+pub gh-four : (y h : ℕ) (v : List ℕ) → 64 ≤ length v → y < 2 ^ 128 → h < 2 ^ 128
+    → ghash_from ((length v + 15) / 16) y h v 0
+      ≡ ghash_from ((length (drop 64 v) + 15) / 16)
+          (bit_xor (bit_xor (gf128 (bit_xor y (be_at v 0 16 0)) (gf128 (gf128 (gf128 h h) h) h)) (gf128 (be_at v 16 16 0) (gf128 (gf128 h h) h)))
+            (bit_xor (gf128 (be_at v 32 16 0) (gf128 h h)) (gf128 (be_at v 48 16 0) h))) h (drop 64 v) 0
+gh-four y h v p hy hh =
+  let n = (length (drop 64 v) + 15) / 16 in
+  let e : (length v + 15) / 16 ≡ suc (suc (suc (suc n))) = grind (length-drop 64 v, p) in
+  let b : (i : ℕ) → be_at v i 16 0 < 2 ^ 128 = λ i. be-lt 16 i 0 v (grind) in
+  let y1 = gf128 (bit_xor y (be_at v 0 16 0)) h in
+  let y2 = gf128 (bit_xor y1 (be_at v 16 16 0)) h in
+  let y3 = gf128 (bit_xor y2 (be_at v 32 16 0)) h in
+  let y4 = gf128 (bit_xor y3 (be_at v 48 16 0)) h in
+  let f = four (bit_xor y (be_at v 0 16 0)) (be_at v 16 16 0) (be_at v 32 16 0) (be_at v 48 16 0) h
+    (bit_xor-lt-two-pow 128 y (be_at v 0 16 0) hy (b 0)) (b 16) (b 32) (b 48) hh in
+  ap (λ t. ghash_from t y h v 0) e ∙ gh-step (suc (suc (suc n))) y h v 0 ∙ gh-step (suc (suc n)) y1 h v 16 ∙ gh-step (suc n) y2 h v 32 ∙ gh-step n y3 h v 48
+    ∙ sym (gh-drop n y4 h 64 0 v) ∙ ap (λ t. ghash_from n t h (drop 64 v) 0) f
+
+pub gcm-ghash_wide-loop-rest-preserved {𝓁} : needs.gcm-ghash_wide-loop-rest-preserved-goal {𝓁}
+gcm-ghash_wide-loop-rest-preserved k =
+    let f = λ (x : secret-Secret8-Value). x.field-0 in
+    let r = k.loop-rest.rest.now in
+    let v = vals f r in
+    let y = k.loop-rest.y.field-0 in
+    let h = k.args.h.field-0 in
+    let g : (64 ≤ length r) × (k.in-Some.field-0.0.now ≡ take 64 r) × (k.in-Some.field-0.1.now ≡ drop 64 r) = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let ex : vals f k.in-Some.field-0.0.now ≡ take 64 v = ap (vals f) g.1 ∙ vals-take f 64 r in
+    let et : vals f k.in-Some.field-0.1.now ≡ drop 64 v = ap (vals f) g.2 ∙ vals-drop f 64 r in
+    let lt : length k.in-Some.field-0.1.now ≡ length (drop 64 v) = sym (length-vals f k.in-Some.field-0.1.now) ∙ ap length et in
+    let w : (i : ℕ) → i + 8 ≤ 64 → be_at (vals f k.in-Some.field-0.0.now) i 8 0 ≡ be_at v i 8 0 = λ i hi. ap (λ t. be_at t i 8 0) ex ∙ be-take 64 i 8 v hi in
+    let w0 : k.from_be.result.field-0 ≡ be_at v 0 8 0 = k.from_be.ensures.value ∙ w 0 (grind) in
+    let w1 : k.from_be-in-Some-4.result.field-0 ≡ be_at v 8 8 0 = k.from_be-in-Some-4.ensures.value ∙ w 8 (grind) in
+    let w2 : k.from_be-in-Some.result.field-0 ≡ be_at v 16 8 0 = k.from_be-in-Some.ensures.value ∙ w 16 (grind) in
+    let w3 : k.from_be-in-Some-5.result.field-0 ≡ be_at v 24 8 0 = k.from_be-in-Some-5.ensures.value ∙ w 24 (grind) in
+    let w4 : k.from_be-in-Some-2.result.field-0 ≡ be_at v 32 8 0 = k.from_be-in-Some-2.ensures.value ∙ w 32 (grind) in
+    let w5 : k.from_be-in-Some-6.result.field-0 ≡ be_at v 40 8 0 = k.from_be-in-Some-6.ensures.value ∙ w 40 (grind) in
+    let w6 : k.from_be-in-Some-3.result.field-0 ≡ be_at v 48 8 0 = k.from_be-in-Some-3.ensures.value ∙ w 48 (grind) in
+    let w7 : k.from_be-in-Some-7.result.field-0 ≡ be_at v 56 8 0 = k.from_be-in-Some-7.ensures.value ∙ w 56 (grind) in
+    let b0 : k.from_be.result.field-0 * 2 ^ 64 + k.from_be-in-Some-4.result.field-0 ≡ be_at v 0 16 0 =
+      grind (w0, w1, be-halves 0 v (grind (w0, k.from_be.range-field-0)) (grind (w1, k.from_be-in-Some-4.range-field-0))) in
+    let b1 : k.from_be-in-Some.result.field-0 * 2 ^ 64 + k.from_be-in-Some-5.result.field-0 ≡ be_at v 16 16 0 =
+      grind (w2, w3, be-halves 16 v (grind (w2, k.from_be-in-Some.range-field-0)) (grind (w3, k.from_be-in-Some-5.range-field-0))) in
+    let b2 : k.from_be-in-Some-2.result.field-0 * 2 ^ 64 + k.from_be-in-Some-6.result.field-0 ≡ be_at v 32 16 0 =
+      grind (w4, w5, be-halves 32 v (grind (w4, k.from_be-in-Some-2.range-field-0)) (grind (w5, k.from_be-in-Some-6.range-field-0))) in
+    let b3 : k.from_be-in-Some-3.result.field-0 * 2 ^ 64 + k.from_be-in-Some-7.result.field-0 ≡ be_at v 48 16 0 =
+      grind (w6, w7, be-halves 48 v (grind (w6, k.from_be-in-Some-3.range-field-0)) (grind (w7, k.from_be-in-Some-7.range-field-0))) in
+    let yb = xor-words y k.from_be.result.field-0 k.from_be-in-Some-4.result.field-0 k.ranges-loop-rest.y-field-0 k.from_be.range-field-0 k.from_be-in-Some-4.range-field-0 in
+    let words : (z : ℕ) → z / 2 ^ 64 * 2 ^ 64 + z % 2 ^ 64 ≡ z = λ z. grind in
+    let X1 : k.of-x1.result.field-0 ≡ bit_xor k.from_be.result.field-0 (y / 2 ^ 64) ∷ k.from_be-in-Some.result.field-0 ∷ k.from_be-in-Some-2.result.field-0 ∷ k.from_be-in-Some-3.result.field-0 ∷ [] =
+      grind (k.of-x1.ensures.value, k.xor.ensures.value, k.low64-in-Some.ensures.value, k.shr-in-Some.ensures.value) in
+    let X0 : k.of-x0.result.field-0 ≡ bit_xor k.from_be-in-Some-4.result.field-0 (y % 2 ^ 64) ∷ k.from_be-in-Some-5.result.field-0 ∷ k.from_be-in-Some-6.result.field-0 ∷ k.from_be-in-Some-7.result.field-0 ∷ [] =
+      grind (k.of-x0.ensures.value, k.xor-in-Some.ensures.value, k.lo64-in-Some.ensures.value) in
+    let h2 = k.gf128-h2.result.field-0 in
+    let h3 = k.gf128-h3.result.field-0 in
+    let h4 = k.gf128-h4.result.field-0 in
+    let P1 : k.of-p1.result.field-0 ≡ h4 / 2 ^ 64 ∷ h3 / 2 ^ 64 ∷ h2 / 2 ^ 64 ∷ h / 2 ^ 64 ∷ [] =
+      grind (k.of-p1.ensures.value, k.low64.ensures.value, k.low64-2.ensures.value, k.low64-3.ensures.value, k.low64-4.ensures.value, k.shr.ensures.value, k.shr-2.ensures.value, k.shr-3.ensures.value, k.shr-4.ensures.value) in
+    let P0 : k.of-p0.result.field-0 ≡ h4 % 2 ^ 64 ∷ h3 % 2 ^ 64 ∷ h2 % 2 ^ 64 ∷ h % 2 ^ 64 ∷ [] =
+      grind (k.of-p0.ensures.value, k.lo64.ensures.value, k.lo64-2.ensures.value, k.lo64-3.ensures.value, k.lo64-4.ensures.value) in
+    let d : k.dot4-y.result.field-0 ≡ bit_xor (bit_xor (gf128 (bit_xor y (be_at v 0 16 0)) h4) (gf128 (be_at v 16 16 0) h3)) (bit_xor (gf128 (be_at v 32 16 0) h2) (gf128 (be_at v 48 16 0) h)) =
+      grind (k.dot4-y.ensures.value, X1, X0, P1, P0, yb, b0, b1, b2, b3, words h4, words h3, words h2, words h) in
+    let lv = length-vals f r in
+    let st = gh-four y h v (grind (g.0, lv)) k.ranges-loop-rest.y-field-0 k.ranges.h-field-0 in
+    (grind (k.loop-rest.invariant.0, st, d, et, lt, lv, k.gf128-h2.ensures.value, k.gf128-h3.ensures.value, k.gf128-h4.ensures.value),
+     grind (k.loop-rest.invariant.1, lt, lv, length-drop 64 v))
+
+pub gcm-ghash-loop-rest-preserved {𝓁} : needs.gcm-ghash-loop-rest-preserved-goal {𝓁}
+gcm-ghash-loop-rest-preserved k =
+    let f = λ (x : secret-Secret8-Value). x.field-0 in
+    let r = k.loop-rest.rest.now in
+    let v = vals f r in
+    let y = k.loop-rest.y.field-0 in
+    let g : (16 ≤ length r) × (k.in-Some.field-0.0.now ≡ take 16 r) × (k.in-Some.field-0.1.now ≡ drop 16 r) = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let ex : vals f k.in-Some.field-0.0.now ≡ take 16 v = ap (vals f) g.1 ∙ vals-take f 16 r in
+    let et : vals f k.in-Some.field-0.1.now ≡ drop 16 v = ap (vals f) g.2 ∙ vals-drop f 16 r in
+    let lt : length k.in-Some.field-0.1.now ≡ length (drop 16 v) = sym (length-vals f k.in-Some.field-0.1.now) ∙ ap length et in
+    let w0 : k.from_be.result.field-0 ≡ be_at v 0 8 0 = k.from_be.ensures.value ∙ ap (λ t. be_at t 0 8 0) ex ∙ be-take 16 0 8 v (grind) in
+    let w1 : k.from_be-in-Some.result.field-0 ≡ be_at v 8 8 0 = k.from_be-in-Some.ensures.value ∙ ap (λ t. be_at t 8 8 0) ex ∙ be-take 16 8 8 v (grind) in
+    let b0 = be-halves 0 v (grind (w0, k.from_be.range-field-0)) (grind (w1, k.from_be-in-Some.range-field-0)) in
+    let lv = length-vals f r in
+    let st = gh-one y k.args.h.field-0 v (grind (g.0, lv)) in
+    (grind (k.loop-rest.invariant.0, st, et, lt, lv, b0, w0, w1, k.join.ensures.value, k.xor.ensures.value, k.gf128-y.ensures.value),
+     grind (k.loop-rest.invariant.1, lt, lv, length-drop 16 v))
+
+pub gcm-ghash-returns {𝓁} : needs.gcm-ghash-returns-goal {𝓁}
+gcm-ghash-returns k =
+    let f = λ (x : secret-Secret8-Value). x.field-0 in
+    let r = k.loop-rest.rest.now in
+    let v = vals f r in
+    let y = k.loop-rest.y.field-0 in
+    let h = k.args.h.field-0 in
+    let lv = length-vals f r in
+    let small : length r < 16 = grind (k.split_first_chunk.ensures.value, k.in-None.is) in
+    elim k.if-len-gt0.branch [
+      inl way ↦
+        let p : 0 < length v = grind (way.if-len-gt0.is, k.len-2.ensures.value, lv) in
+        let y1 = gf128 (bit_xor y (be_at v 0 16 0)) h in
+        let st = gh-one y h v p ∙ gh-end y1 h (drop 16 v) (grind (length-drop 16 v, small, lv)) in
+        grind (k.loop-rest.invariant.0, st, lv, way.y-is, way.gf128-y-then-len-gt0.ensures.value, way.xor-then-len-gt0.ensures.value, way.load_block.ensures.value)
+    | inr way ↦
+        grind (k.loop-rest.invariant.0, gh-end y h v (grind (way.if-len-gt0.is, k.len-2.ensures.value, lv)), lv, way.y-is)
+    ]
