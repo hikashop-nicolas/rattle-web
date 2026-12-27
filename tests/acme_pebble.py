@@ -102,9 +102,10 @@ def client():
     r = ask(["elsewhere.example.org"], site); check("a name that leads nowhere: given up at its check", r[0] == "no" and r[1] == 6, r)
     r = ask([NAMES[0]], site, addr=addr); check("an address given instead of looked up", not good([NAMES[0]], site, r), r)
     r = ask([NAMES[0]], site, directory=b"https://nobody.invalid/dir"); check("an authority whose name leads nowhere", r == ("no", 0, b"lookup"), r)
-    r = ask([NAMES[0]], site, folder=b"/tmp"); check("no folder for the challenge: given up before it is announced", r[0] == "no" and r[1] == 4 and r[2] == b"missing", r)
+    # These two with an account of their own: Pebble uses 1 earlier check in 100 of the same account again, even with PEBBLE_AUTHZREUSE=0.
+    r = ask([NAMES[0]], site, key(), folder=b"/tmp"); check("no folder for the challenge: given up before it is announced", r[0] == "no" and r[1] == 4 and r[2] == b"missing", r)
     r = ask([NAMES[0]], site, top=other); check("an authority with another root: nothing is sent", r == ("no", 0, b"proof"), r)
-    r = ask([NAMES[0]], account); check("the account's key as the site's: the authority refuses the request", r[0] == "no" and r[1] == 7, r)
+    own = key(); r = ask([NAMES[0]], own, own); check("the account's key as the site's: the authority refuses the request", r[0] == "no" and r[1] == 7, r)
     r = [ask(n, site) for n in ([], ["a b"], ["*.example.com"])]; check("no names, or none that a certificate can have: nothing is sent", all(x == ("no", 0, b"names") for x in r), r)
     print("result:", "FAIL" if A.fail else "PASS")
     return A.fail
