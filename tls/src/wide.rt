@@ -2,7 +2,7 @@
 // lane j works on the block of counter ctr + j.
 // Guarantees: the bytes are those of the eight blocks in a row. Proofs: proofs/Wide.antt.
 use crate::secret::{Secret8, Secret32, Secret32x8};
-use crate::chacha::{Cst, cc_init};
+use crate::chacha::Cst;
 
 type Row8 = (Secret32x8, Secret32x8, Secret32x8, Secret32x8);
 type Cst8 = (Row8, Row8, Row8, Row8);
@@ -69,13 +69,12 @@ fn splat_row(r: (Secret32, Secret32, Secret32, Secret32)) -> Row8
     (Secret32x8::splat(r.0), Secret32x8::splat(r.1), Secret32x8::splat(r.2), Secret32x8::splat(r.3))
 }
 
-// The state of the block ctr, and in lane j that of ctr + j.
+// The state s, with the counter ctr + j in lane j.
 #[total]
-fn init8(key: &[Secret8], ctr: u32, nonce: &[u8]) -> Cst8
+fn init8(s: &Cst, ctr: u32) -> Cst8
     requires { ctr + 7 < 2 ^ 32 }
-    ensures { (j : ℕ) → j < 8 → specs.s4 (λ x. specs.word_at j x.field-0) result ≡ specs.cc_init (specs.vals (λ x. x.field-0) key.now) (ctr + j) nonce.now }
+    ensures { (j : ℕ) → j < 8 → specs.s4 (λ x. specs.word_at j x.field-0) result ≡ (specs.c4 (λ x. x.field-0) s.now.0, specs.c4 (λ x. x.field-0) s.now.1, specs.c4 (λ x. x.field-0) s.now.2, (ctr + j, s.now.3.1.field-0, s.now.3.2.field-0, s.now.3.3.field-0)) }
 {
-    let s = cc_init(key, ctr, nonce);
     let d = splat_row(s.3);
     (splat_row(s.0), splat_row(s.1), splat_row(s.2), (Secret32x8::count(ctr), d.1, d.2, d.3))
 }
@@ -120,13 +119,14 @@ pub fn st_array(s: Cst) -> [Secret8; 64]
     ]
 }
 
-// Appends the eight blocks from counter ctr.
+// Appends the eight blocks from counter ctr; st is the state of block 0, made once for all of them.
 #[total]
-pub fn eight(out: &mut Vec<Secret8>, key: &[Secret8], ctr: u32, nonce: &[u8])
+pub fn eight(out: &mut Vec<Secret8>, st: &Cst, key: &[Secret8], ctr: u32, nonce: &[u8])
     requires { ctr + 7 < 2 ^ 32 }
+    requires start { specs.s4 (λ x. x.field-0) st.now ≡ specs.cc_init (specs.vals (λ x. x.field-0) key.now) 0 nonce.now }
     ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.cc_stream 8 (specs.vals (λ x. x.field-0) key.now) ctr nonce.now }
 {
-    let s0 = init8(key, ctr, nonce);
+    let s0 = init8(st, ctr);
     let s = rounds20x8(s0);
     let t = (add_row8(s.0, s0.0), add_row8(s.1, s0.1), add_row8(s.2, s0.2), add_row8(s.3, s0.3));
     let mut j: usize = 0;
