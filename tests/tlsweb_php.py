@@ -602,20 +602,28 @@ def places(web):
     check("a silent PHP is 504 after 60 s", len(hang) == 64 and all(c == 504 and 58 <= w <= 70 for c, w in hang), sorted(hang)[:3] + sorted(hang)[-3:])
     r = ask("/hello.php"); check("the places are free again", r.body == b"hello from php", r.head)
 
-    # ---- the CPU many small records cost: each limit is a few times what was measured (PHP-PLAN.md D29) ----
-    # The best of 3 rounds, each the mean of `times` replies: one reply of large records takes 2 ms, too little to divide by.
-    def cost(n, size, times=1):
+    # ---- the CPU many small records cost (PHP-PLAN.md D29) ----
+    # Against that of small files: large records would be no measure, they get cheaper with every faster cipher.
+    def cost(n, size):
         best = 1e9
         for _ in range(3):
-            c = cpu(web.pid)
-            for _ in range(times): r = s(n)
-            best = min(best, (cpu(web.pid) - c) / times)
+            c = cpu(web.pid); r = s(n); best = min(best, cpu(web.pid) - c)
             if len(r.body) != size or r.cut: return 1e9
         return best
-    for name, limit, a, b in (("100000 body bytes, one to a record", 400, ("tiny", 100000), ("wide", 100000)),
-                              ("30000 one-byte STDERR records", 8, ("tinyerr", 12), ("widebytes", 270000))):
-        x, y = cost(*a), cost(*b, times=20)
-        check(f"CPU of {name}: at most {limit} times that of large records", x <= limit * y and y < 1e9, f"{x:.1f} ms against {y:.1f} ms")
+
+    def files(n=1000):
+        best = 1e9
+        for _ in range(3):
+            with dial() as t:
+                b = b""; c = cpu(web.pid)
+                for _ in range(n): t.sendall(req("/style.css")); r = Reply(t, buf=b); b = r.more
+                best = min(best, cpu(web.pid) - c)
+            if r.body != b"body{}\n": return 0
+        return best
+    y = files()
+    for name, limit, a in (("100000 body bytes, one to a record", 20, ("tiny", 100000)), ("30000 one-byte STDERR records", 1, ("tinyerr", 12))):
+        x = cost(*a)
+        check(f"CPU of {name}: at most {limit} times that of 1000 small files", 0 < x <= limit * y, f"{x:.1f} ms against {y:.1f} ms")
         print(f"     {x:.1f} ms against {y:.1f} ms", flush=True)
 
 

@@ -476,20 +476,27 @@ def streams(web):
     for t in ts: t.join()
     check("streams and connections that come and go: every reply is its own", done[0] > 100 and not bad, (done, bad[:2]))
     time.sleep(.5); check("none of their connections is left", fds() <= base, (base, fds()))
-    # The same bytes in tiny records and in large ones (D29).
-    # The best of 3 rounds, each the mean of `times` replies: one reply of large records takes 2 ms, too little to divide by.
-    def cost(n, size, times=1):
+    # The CPU many small records cost, against that of small files (D29; why not large records: tlsweb_php.py).
+    def cost(n, size):
         best = 1e9
         for _ in range(3):
-            c = cpu(web.pid)
-            for _ in range(times): r = stub(n)
-            best = min(best, (cpu(web.pid) - c) / times)
+            c = cpu(web.pid); r = stub(n); best = min(best, cpu(web.pid) - c)
             if len(r.body) != size or not whole(r): return 1e9
         return best
-    for name, limit, a, b in (("100000 body bytes, one to a record", 400, ("tiny", 100000), ("wide", 100000)),
-                              ("30000 one-byte STDERR records", 8, ("tinyerr", 12), ("widebytes", 270000))):
-        x, y = cost(*a), cost(*b, times=20)
-        check(f"CPU of {name}: at most {limit} times that of large records", x <= limit * y and y < 1e9, f"{x:.1f} ms against {y:.1f} ms")
+
+    def files(n=1000):
+        best = 1e9
+        for _ in range(3):
+            with H2() as t:
+                c = cpu(web.pid)
+                for _ in range(n): r = t.ask("/style.css")
+                best = min(best, cpu(web.pid) - c)
+            if bytes(r.body) != b"body{}\n": return 0
+        return best
+    y = files()
+    for name, limit, a in (("100000 body bytes, one to a record", 20, ("tiny", 100000)), ("30000 one-byte STDERR records", 1, ("tinyerr", 12))):
+        x = cost(*a)
+        check(f"CPU of {name}: at most {limit} times that of 1000 small files", 0 < x <= limit * y, f"{x:.1f} ms against {y:.1f} ms")
         print(f"     {x:.1f} ms against {y:.1f} ms", flush=True)
 
 
