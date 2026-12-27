@@ -6,10 +6,14 @@ mod Stop ⦃this_target : ThisTarget⦄ where
 --   close and the loop goes on behind it from the table as it was: Count.antt (booked-passed).
 -- Assumes: what a signalfd gives, and what close does (the kernel). That the end comes in time is said in clock readings.
 from RattleGenerated.Prelude use
-    Bool, List, [], ◌∷◌, None, Option, Some, false, inl, inr, pos, true, ℕ, ◌≡◌, ◌⊎◌, refl
+    Bool, List, [], ◌∷◌, None, Option, Some, false, inl, inr, pos, true, ℕ, ◌≡◌, ◌⊎◌, ◌<◌, refl
+from Prim.Native.Nat use suc, zero
 from std.Path use ap, sym, ◌∙◌
 from RattleStatements.Proofs.OwnCalls use own_steps
-from Rattle.tlsweb.specs use Every
+from Rattle.tlsweb.specs use Every, get_or
+from Rattle.std.specs.System.Io use bytes_read, count_of
+from native.List use take, length, get_elem?
+from Rattle.tlsweb.crate.proofs.Records use positive, zcount, got-bytes
 from Rattle.tlsweb.crate.proofs.Table use atleast3
 use Rattle.tlsweb.crate.needs as needs
 
@@ -27,6 +31,30 @@ stop-open-returns k =
     let (it, g) = k.epoll_ctl_add.ensures.io in
     record { plain = tt; io = (_, _, _, (_, (rw (k.in-Ok.is) at k.new.ensures).io), at, sym h.0 ∙ (atleast3 _ k.if-made-lt3.is).0 ∙ ap pos (sym k.q.is),
       it, sym g.0 ∙ k.if-epoll_ctl_add-ne0.is) }
+
+-- The first byte of what a read gave, from the buffer it was put in; and 0 when it gave none.
+first-taken : (n : ℕ) (xs : List ℕ) (v : ℕ) → 0 < n → get_elem? xs 0 ≡ Some v → v ≡ get_or (take n xs) 0 0
+first-taken zero _ _ h _ = absurd (grind (h))
+first-taken (suc _) [] _ _ g = absurd (grind (g))
+first-taken (suc _) (_ ∷ _) _ _ g = grind (g)
+
+none-taken : (xs : List ℕ) → length xs ≡ 0 → 0 ≡ get_or xs 0 0
+none-taken [] _ = refl
+none-taken (_ ∷ _) h = absurd (grind (h))
+
+pub stop-hear-returns-in-Some {𝓁} : needs.stop-hear-returns-in-Some-goal {𝓁}
+unfolding native.List.replicate
+stop-hear-returns-in-Some k =
+    let (r, start, answer) = k.read.ensures.io in
+    let V : k.match-read.value ≡ get_or (bytes_read r.call) 0 0 = elim k.match-read.branch [
+        inl b ↦
+          let gb = got-bytes r start _ (positive _ _ (sym answer ∙ b.in-Ok.is)) in
+          b.value-is ∙ elim b.if-n-gt0.branch [
+            inl c ↦ c.value-is ∙ first-taken b.in-Ok.field-0 k.borrow-read.new _ c.if-n-gt0.is c.element-said.is ∙ ap (λ z. get_or z 0 0) (sym gb.1)
+          | inr c ↦ c.value-is ∙ none-taken (bytes_read r.call) (r.has_bytes ∙ grind (gb.0, c.if-n-gt0.is)) ]
+      | inr b ↦ b.value-is ∙ none-taken (bytes_read r.call) (r.has_bytes ∙ zcount r.call.result _ (sym answer ∙ b.in-Err.is)) ] in
+    record { plain = record { silent = λ f. absurd (grind (f, k.if-told.is)) }; io = (inr (_, k.in-Some.is, r), λ q _ e.
+      let Q : q ≡ k.in-Some.field-0 = grind (e, k.in-Some.is) in rw (Q) (r, V)) }
 
 pub stop-deserted-loop-rest-preserved {𝓁} : needs.stop-deserted-loop-rest-preserved-goal {𝓁}
 unfolding Every

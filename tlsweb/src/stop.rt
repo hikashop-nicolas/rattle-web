@@ -42,20 +42,25 @@ pub fn open(ep: u32) -> Option<u32>
 #[never_panics]
 pub fn hear(door: Door, told: bool) -> u8
     always io { specs.Own (specs.Heeded door io.old) io.log }
-    ensures io { (io.new ≡ io.old) ⊎ specs.Heeded door io.old io.new }
+    ensures io { ((io.new ≡ io.old) ⊎ specs.Heeded door io.old io.new) × ((q : ℕ) → (told ≡ true) → (door.1 ≡ Some q) → specs.Numbered q io.old io.new result) }
+    ensures silent { (told ≡ false) → result ≡ 0 }
 {
-    let mut said = [0u8; 128];
     if told {
         if let Some(q) = door.1 {
-            let _ = io::read(q, &mut said);
+            let mut said = [0u8; 128];
+            return match io::read(q, &mut said) {
+                Ok(n) => if n > 0 { said[0] } else { 0 },
+                Err(_) => 0,
+            };
         }
     }
-    said[0]
+    0
 }
 
 // TERM or INT.
 #[total]
 pub fn ends(signal: u8) -> bool
+    ensures { result ≡ (eqb signal 15 || eqb signal 2) }
 {
     signal == 15 || signal == 2
 }
@@ -70,10 +75,11 @@ pub fn bar(s: u32)
     unsafe { linux::close(s) };
 }
 
-// When a stop asked for now is over.
+// When a stop asked for now is over: LIMIT from now, for any real clock.
 #[total]
 pub fn limit(now: u64) -> u64
     ensures { (result ≢ 0) × (result ≤ now + 30) }
+    ensures whole { now < 18446744069414584320 → result ≡ now + 30 }
 {
     if now < 0xffff_ffff_0000_0000 { now + LIMIT } else { now }
 }
@@ -82,6 +88,8 @@ pub fn limit(now: u64) -> u64
 #[total]
 pub fn shuts(bye: u64, now: u64, fresh: bool) -> bool
     ensures { bye ≢ 0 → bye < now + 30 → result ≡ true }
+    ensures only { (result ≡ true) → (bye ≢ 0) × ((fresh ≡ false) ⊎ (bye < now + 30)) }
+    ensures nobody { bye ≢ 0 → (fresh ≡ false) → result ≡ true }
 {
     bye != 0 && (!fresh || bye <= now || bye - now < LIMIT)
 }
@@ -89,6 +97,7 @@ pub fn shuts(bye: u64, now: u64, fresh: bool) -> bool
 // Whether the event is the open door's.
 #[total]
 pub fn knocks(door: Door, fd: u32) -> bool
+    ensures { ((result ≡ true) → door.0 ≡ Some fd) × ((door.0 ≡ Some fd) → result ≡ true) }
 {
     match door.0 { None => false, Some(s) => s == fd }
 }
@@ -98,6 +107,7 @@ pub fn knocks(door: Door, fd: u32) -> bool
 #[total]
 pub fn settled(born: u64, now: u64, long: bool) -> bool
     ensures { (born + 2 ≤ now → result ≡ true) × ((long ≡ true) → result ≡ true) }
+    ensures only { (result ≡ true) → (long ≡ true) ⊎ (born + 2 ≤ now) }
 {
     long || (now >= 2 && born <= now - 2)
 }
@@ -106,6 +116,7 @@ pub fn settled(born: u64, now: u64, long: bool) -> bool
 #[total]
 pub fn lasted(bye: u64, now: u64) -> bool
     ensures { bye ≢ 0 → bye ≤ now + 28 → result ≡ true }
+    ensures only { (result ≡ true) → (bye ≢ 0) × (bye ≤ now + 28) }
 {
     bye != 0 && (bye <= now || bye - now <= LIMIT - 2)
 }
