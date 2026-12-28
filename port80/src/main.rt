@@ -422,6 +422,7 @@ fn data(events: &[u8; 768], j: usize) -> usize
 #[total]
 fn holds(conns: &[Conn], fd: u32) -> bool
     ensures { result ≡ false → specs.Unheld fd (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) }
+    ensures found { result ≡ true → specs.Unheld fd (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) → ⊥ }
 {
     let mut i = 0;
     while i < conns.len() {
@@ -433,7 +434,7 @@ fn holds(conns: &[Conn], fd: u32) -> bool
 
 #[total]
 fn vacancy(conns: &[Conn]) -> Option<usize>
-    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+    ensures { elim result [ Some i ↦ (i < length conns.now) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) i specs.free ≡ specs.free) | None ↦ specs.Every (λ k. k.tag ≢ 0) conns.now ] }
 {
     let mut i = 0;
     while i < conns.len() {
@@ -446,7 +447,7 @@ fn vacancy(conns: &[Conn]) -> Option<usize>
 // The place of the connection that came first.
 #[total]
 fn oldest(conns: &[Conn]) -> Option<usize>
-    ensures { elim result [ Some i ↦ specs.Eldest (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) i | None ↦ ⊤ ] }
+    ensures { elim result [ Some i ↦ specs.Eldest (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.now) i | None ↦ specs.Every (λ k. k.tag ≡ 0) conns.now ] }
 {
     let mut best: Option<usize> = None;
     let mut low: u64 = 0;
@@ -467,7 +468,7 @@ fn evict(conns: &mut Vec<Conn>) -> Option<usize>
     requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
     always io { specs.Own (specs.Evicting (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old) io.log }
     ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
-    ensures place { elim result [ Some i ↦ (i < length conns.new) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+    ensures place { elim result [ Some i ↦ (i < length conns.new) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) i specs.free ≡ specs.free) | None ↦ (conns.new ≡ conns.old) × specs.Every (λ k. k.tag ≡ 0) conns.old ] }
     ensures due { (t : ℕ) → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
     ensures io { ((io.new ≡ io.old) × (conns.new ≡ conns.old)) ⊎ specs.Evicted (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) io.new }
 {
@@ -489,7 +490,7 @@ fn spare(conns: &mut Vec<Conn>) -> Option<usize>
     requires { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.old }
     always io { specs.Own (specs.Evicting (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old) io.log }
     ensures { specs.Every (λ k. specs.Calm k.tag k.state k.head) conns.new × (length conns.new ≡ length conns.old) }
-    ensures place { elim result [ Some i ↦ (i < length conns.new) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) i specs.free ≡ specs.free) | None ↦ ⊤ ] }
+    ensures place { elim result [ Some i ↦ (i < length conns.new) × (specs.get_or (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) i specs.free ≡ specs.free) | None ↦ length conns.new ≡ 0 ] }
     ensures due { (t : ℕ) → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.old → specs.Every (λ k. (k.until < t) → k.tag ≡ 0) conns.new }
     ensures io { ((io.new ≡ io.old) × (conns.new ≡ conns.old)) ⊎ specs.Evicted (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.old) io.old (specs.map (λ k. specs.place k.tag k.fd k.until k.born k.head k.more k.out k.n) conns.new) io.new }
 {
@@ -733,8 +734,11 @@ fn leave(door: Door, told: bool, fresh: bool, bye: &mut u64, t: u64) -> Door
     door
 }
 
+// Whether no connection is left.
 #[total]
 fn deserted(conns: &[Conn]) -> bool
+    ensures { (result ≡ true) → specs.Every (λ k. k.tag ≡ 0) conns.now }
+    ensures left { (result ≡ false) → specs.Every (λ k. k.tag ≡ 0) conns.now → ⊥ }
 {
     let mut i = 0;
     while i < conns.len() {

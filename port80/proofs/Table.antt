@@ -70,6 +70,53 @@ holds-returns k =
       | inr a ↦ free-live (sym (past-map k.args.conns.now j cm free (grind (a, k.loop-i-test.is, k.len.ensures.value))) ∙ e)
       ]
 
+-- Yes only for a descriptor that a live connection has.
+pub holds-returns-then-fd-fd-clause-found {𝓁} : needs.holds-returns-then-fd-fd-clause-found-goal {𝓁}
+holds-returns-then-fd-fd-clause-found k =
+    let v = k.element-conns.value in
+    λ _ U. U k.loop-i.i v.until v.born (phase_of v.tag v.head v.more v.out v.n) (at-map k.args.conns.now k.loop-i.i v cm free k.element-conns.is ∙ place-live v k.if-tag-ne0.is ∙ rw (k.if-fd-fd.is) refl)
+
+-- One more place looked at.
+seen-one : {P : Conn-Value → Type 0} (l : List Conn-Value) (i n : ℕ) (v : Conn-Value) → n ≡ i + 1 → get_elem? l i ≡ Some v → P v
+    → ((j : ℕ) (x : Conn-Value) → j < i → get_elem? l j ≡ Some x → P x) → (j : ℕ) (x : Conn-Value) → j < n → get_elem? l j ≡ Some x → P x
+seen-one {P = P} l i n v N g p h j x lt e = elim (below-succ j i (grind (lt, N))) [
+      inl a ↦ h j x a e
+    | inr q ↦ let E : v ≡ x = grind (g, rw (q) at e) in subst P E p
+    ]
+
+-- All places looked at.
+seen-all : {P : Conn-Value → Type 0} (l : List Conn-Value) (i : ℕ) → length l ≤ i → ((j : ℕ) (x : Conn-Value) → j < i → get_elem? l j ≡ Some x → P x) → Every P l
+seen-all l i b h = every-of l (λ j v g. h j v (grind (get-some-lt l j v g, b)) g)
+
+pub vacancy-loop-i-init {𝓁} : needs.vacancy-loop-i-init-goal {𝓁}
+vacancy-loop-i-init k = (grind, λ j v lt e. absurd (grind (lt)))
+
+pub vacancy-loop-i-preserved {𝓁} : needs.vacancy-loop-i-preserved-goal {𝓁}
+vacancy-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     seen-one k.args.conns.now k.loop-i.i _ k.element-conns.value k.i.is k.element-conns.is k.if-tag-eq0.is inv.1)
+
+-- No place only when a connection has each of them.
+pub vacancy-returns {𝓁} : needs.vacancy-returns-goal {𝓁}
+vacancy-returns k = seen-all k.args.conns.now k.loop-i.i (grind (k.loop-i-test.is, k.len.ensures.value)) k.loop-i.invariant.1
+
+pub deserted-loop-i-init {𝓁} : needs.deserted-loop-i-init-goal {𝓁}
+deserted-loop-i-init k = (grind, λ j v lt e. absurd (grind (lt)))
+
+pub deserted-loop-i-preserved {𝓁} : needs.deserted-loop-i-preserved-goal {𝓁}
+deserted-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     seen-one k.args.conns.now k.loop-i.i _ k.element-conns.value k.i.is k.element-conns.is k.if-tag-ne0.is inv.1)
+
+pub deserted-returns {𝓁} : needs.deserted-returns-goal {𝓁}
+deserted-returns k = λ _. seen-all k.args.conns.now k.loop-i.i (grind (k.loop-i-test.is, k.len.ensures.value)) k.loop-i.invariant.1
+
+-- A connection that is still there is a reason to stay.
+pub deserted-returns-then-tag-ne0-clause-left {𝓁} : needs.deserted-returns-then-tag-ne0-clause-left-goal {𝓁}
+deserted-returns-then-tag-ne0-clause-left k = λ _ E. k.if-tag-ne0.is (every-at k.args.conns.now k.loop-i.i k.element-conns.value E k.element-conns.is)
+
 pub vacancy-returns-then-tag-eq0 {𝓁} : needs.vacancy-returns-then-tag-eq0-goal {𝓁}
 vacancy-returns-then-tag-eq0 k =
     let v = k.element-conns.value in
@@ -105,7 +152,7 @@ evict-close-always k =
 
 pub evict-returns {𝓁} : needs.evict-returns-goal {𝓁}
 evict-returns k = elim k.match-oldest.branch [
-    inl b ↦ rw (b.value-is, b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain, refl); place = tt; due = λ t h. h }; io = inl (refl, refl) })
+    inl b ↦ rw (b.value-is, b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain, refl); place = (refl, rw (k.as_slice.ensures.value) at (rw b.in-None.is at k.oldest.ensures).value); due = λ t h. h }; io = inl (refl, refl) })
   | inr b ↦
       let E = rw (k.as_slice.ensures.value) at (rw b.in-Some.is at k.oldest.ensures).value in
       let X = eldest-of E (rw (b.deref-fd.ensures.value) at b.element-value.is) in
@@ -122,6 +169,29 @@ evict-returns k = elim k.match-oldest.branch [
           place = (rw (length-set l i K) L, rw (S) (get_or-set_same (map cm l) i free free (rw (length-map l cm) L)));
           due = λ t h. every-set l i K h (due-free K t Z) };
         io = inr (_, _, _, _, _, X.0, X.1, b.close.ensures.io.0, S) })
+  ]
+
+-- Without a place, no connection has one and none is free: the table has no place at all.
+no-places : (l : List Conn-Value) → Every (λ k. ¬ (k.tag ≡ 0)) l → Every (λ k. k.tag ≡ 0) l → length l ≡ 0
+unfolding Every
+no-places [] a b = refl
+no-places (x ∷ l) a b = absurd (a.0 b.0)
+
+evicted-place : (r : Option ℕ) (old new : List Conn-Value) → Every (λ k. ¬ (k.tag ≡ 0)) old
+    → elim r [ Some i ↦ (i < length new) × (get_or (map cm new) i free ≡ free) | None ↦ (new ≡ old) × Every (λ k. k.tag ≡ 0) old ]
+    → elim r [ Some i ↦ (i < length new) × (get_or (map cm new) i free ≡ free) | None ↦ length new ≡ 0 ]
+evicted-place (Some i) old new a b = b
+evicted-place None old new a b = ap length b.0 ∙ no-places old a b.1
+
+pub spare-returns {𝓁} : needs.spare-returns-goal {𝓁}
+spare-returns k = elim k.match-vacancy.branch [
+    inl b ↦
+      let V = rw (k.as_slice.ensures.value) at (rw b.in-Some.is at k.vacancy.ensures).value in
+      rw (b.value-is, b.io-is, b.end-conns) (record { plain = record { value = (k.requires.plain, refl); place = V; due = λ t h. h }; io = inl (refl, refl) })
+  | inr b ↦
+      let V = rw (k.as_slice.ensures.value) at (rw b.in-None.is at k.vacancy.ensures).value in
+      let P = b.evict.ensures.plain in
+      rw (b.value-is, b.io-is) (record { plain = record { value = P.value; place = evicted-place b.evict.result _ _ V P.place; due = P.due }; io = b.evict.ensures.io })
   ]
 
 -- ---- The oldest ----
@@ -158,9 +228,15 @@ best-old l i n (Some o) low v N g W B = (B.0, B.1, B.2, B.3, λ j fd u b p lt e.
         elim W [ inl z ↦ absurd (F.0 z) | inr z ↦ grind (z.1, F.2) ]
     ])
 
+zero-or : (n : ℕ) → (n ≡ 0) ⊎ (¬ (n ≡ 0))
+zero-or zero = inl refl
+zero-or (suc n) = inr (λ h. absurd (grind (h)))
+
 pub best-done : (l : List Conn-Value) (i : ℕ) (best : Option ℕ) (low : ℕ) → length l ≤ i → Best l i best low
-    → elim best [ Some o ↦ Eldest (map cm l) o | None ↦ ⊤ ]
-best-done l i None low h B = tt
+    → elim best [ Some o ↦ Eldest (map cm l) o | None ↦ Every (λ k. k.tag ≡ 0) l ]
+best-done l i None low h B = every-of l (λ j v g. elim (zero-or v.tag) [
+      inl z ↦ z
+    | inr z ↦ absurd (B j _ _ _ _ (grind (get-some-lt l j v g, h)) (at-map l j v cm free g ∙ place-live v z)) ])
 best-done l i (Some o) low h B = (B.0, B.1, low, B.2, B.3, λ j fd u b p e. elim (lt-or-ge j i) [
       inl a ↦ B.4 j fd u b p a e
     | inr a ↦ absurd (free-live (sym (past-map l j cm free (grind (a, h))) ∙ e)) ])
