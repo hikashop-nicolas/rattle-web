@@ -4,6 +4,9 @@ mod Table ⦃this_target : ThisTarget⦄ where
 -- The table of connections: which slot is in which stage, and a run of the whole table.
 -- Proves: a step of one slot leaves the others as they were, and what the start-up loaded stays as it is.
 use Rattle.tlsweb.crate.needs as needs
+from Rattle.tlsweb.specs use held, fpm_has, owns, Hup
+from RattleGenerated.Prelude use Bool
+from std.Path use subst
 from Rattle.tlsweb.specs use Arrivals, Booked, Lo, Tending
 from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, pos
 from native.List use take, drop, get_or, get_elem?
@@ -211,6 +214,70 @@ table-holds-returns k =
         inl a ↦ inv.1 j who ph ib a e
       | inr a ↦ free-live (sym (past-map k.args.conns.now j _ free (grind (a, k.loop-i-test.is, k.len.ensures.value))) ∙ e)
       ]
+
+every-get : {A : Type 0} (l : List A) (f : A → Bool) → ((j : ℕ) → j < length l → get_or (map f l) j false ≡ false) → Every (λ x. f x ≡ false) l
+unfolding Every
+every-get [] f h = tt
+every-get (x ∷ l) f h = (h 0 omega, every-get l f (λ j b. h (suc j) (grind (b))))
+
+nth-of : {A : Type 0} {P : A → Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → Every P l → P x
+unfolding Every
+nth-of [] i x h E = absurd (grind (h))
+nth-of {P = P} (y ∷ l) zero x h E = subst P (grind (h)) E.0
+nth-of (y ∷ l) (suc i) x h E = nth-of l i x (grind (h)) E.1
+
+-- Yes only for a descriptor that a live connection has.
+pub table-holds-returns-then-fd-fd-clause-found {𝓁} : needs.table-holds-returns-then-fd-fd-clause-found-goal {𝓁}
+table-holds-returns-then-fd-fd-clause-found k = λ _ E.
+    let F : held k.args.fd k.element-conns.value.tag k.element-conns.value.fd ≡ false = nth-of _ _ _ k.element-conns.is E in
+    grind (F, k.if-tag-ne0.is, k.if-fd-fd.is)
+
+-- ---- Whose event it is ----
+
+owns-yes : (fd tag own up : ℕ) (us : List Hup) → ¬ (tag ≡ 0) → (own ≡ fd) ⊎ ((9 ≤ tag) × (up ≡ fd)) ⊎ (fpm_has fd us ≡ true) → owns fd tag own up us ≡ true
+owns-yes fd tag own up us n (inl e) = grind (n, e)
+owns-yes fd tag own up us n (inr (inl e)) = grind (n, e.0, e.1)
+owns-yes fd tag own up us n (inr (inr e)) = grind (n, e)
+
+owns-no : (fd tag own up : ℕ) (us : List Hup)
+    → (tag ≡ 0) ⊎ ((¬ (own ≡ fd)) × ((tag < 9) ⊎ (¬ (up ≡ fd))) × (fpm_has fd us ≡ false)) → owns fd tag own up us ≡ false
+owns-no fd tag own up us (inl e) = grind (e)
+owns-no fd tag own up us (inr (a, inl b, c)) = grind (a, b, c)
+owns-no fd tag own up us (inr (a, inr b, c)) = grind (a, b, c)
+
+abbrev mine : ℕ → Conn-Value → Bool
+mine fd k = owns fd k.tag k.fd k.up.0 k.ph.0
+
+pub table-slot_of-loop-i-preserved {𝓁} : needs.table-slot_of-loop-i-preserved-goal {𝓁}
+table-slot_of-loop-i-preserved k =
+    let inv = k.loop-i.invariant in
+    let v = k.element-conns.value in
+    let N : mine k.args.fd v ≡ false = owns-no k.args.fd v.tag v.fd v.up.0 v.ph.0 (elim k.not-then-tag-ne0.branch [
+        inl b ↦ inl b.if-tag-ne0.is
+      | inr b ↦ inr (b.if-fd-fd.is, elim b.not-then-tag-ge9.branch [ inl c ↦ inl c.if-tag-ge9.is | inr c ↦ inr c.if-up-fd.is ],
+          rw (b.as_slice.ensures.value) at (sym b.at_php.ensures.value ∙ b.if-at_php.is)) ]) in
+    (grind (k.i.is, k.loop-i-test.is, k.len.ensures.value, inv.0),
+     λ j lt. elim (below-succ j k.loop-i.i (omega (lt, k.i.is))) [
+         inl a ↦ inv.1 j a
+       | inr q ↦ rw (q) (at-map k.args.conns.now k.loop-i.i v (mine k.args.fd) false k.element-conns.is ∙ N) ])
+
+pub table-slot_of-returns-then-at_php-clause-whose {𝓁} : needs.table-slot_of-returns-then-at_php-clause-whose-goal {𝓁}
+table-slot_of-returns-then-at_php-clause-whose k =
+    let v = k.element-conns.value in
+    at-map k.args.conns.now k.loop-i.i v (mine k.args.fd) false k.element-conns.is
+      ∙ owns-yes k.args.fd v.tag v.fd v.up.0 v.ph.0 k.if-tag-ne0.is (elim k.after-if-fd-fd.branch [
+          inl b ↦ elim b.after-if-fd-fd-then-tag-ne0.branch [ inl c ↦ inl c.if-fd-fd.is | inr c ↦ inr (inl (c.if-tag-ge9.is, c.if-up-fd.is)) ]
+        | inr b ↦ inr (inr (rw (b.as_slice.ensures.value) at (sym b.at_php.ensures.value ∙ b.if-at_php.is))) ])
+
+pub table-slot_of-returns-clause-whose {𝓁} : needs.table-slot_of-returns-clause-whose-goal {𝓁}
+table-slot_of-returns-clause-whose k =
+    every-get k.args.conns.now (mine k.args.fd) (λ j lt. k.loop-i.invariant.1 j (omega (lt, k.loop-i-test.is, k.len.ensures.value)))
+
+-- What epoll answered is what enroll tells.
+pub table-enroll-returns {𝓁} : needs.table-enroll-returns-goal {𝓁}
+table-enroll-returns k =
+    let (it, g) = k.epoll_ctl_add.ensures.io in
+    record { plain = tt; io = ((_, it), λ h. sym g.0 ∙ grind (h), λ h z. absurd (grind (h, g.0 ∙ z))) }
 
 -- ---- start ----
 
