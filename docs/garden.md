@@ -32,6 +32,8 @@ matches the spec. They cannot show that the spec matches the RFC and the rest of
   (`diff.categorize_discrepancy`, whole streams, so a pipelined second request counts). Interim
   responses (100) are cut before parsing, because Garden's parser would read a 100 without a length to
   the end of the stream. Timeouts are 0.5 s, because the references are ASan builds on shared runners.
+  Our echo waits 3 s for the rest of a request before it answers 400: well over the 0.5 s, so that a
+  runner that stalls for a moment still records silence.
   Each discrepancy is looked up in `conformance/garden-known.tsv` by case, reference, our reading and
   theirs. The job fails on one it does not find. Outputs are in the artifact `garden-<sha>`
   (`report.md`, `discrepancies.tsv`, every reading in `readings.jsonl`) and in the run's summary.
