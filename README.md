@@ -100,7 +100,6 @@ Version 0.4.0 beside three well-known servers, 27 December 2026. Each had one pr
 | 1 KB file, requests a second | 29,700 | 27,300 | 4,300 | 10,900 |
 | 59 KB file, requests a second | 4,000 | 5,800 | 2,600 | 5,300 |
 | 10 MB file, MB a second | 260 | 520 | 340 | 600 |
-| New HTTPS connections a second | 900 | 1,010 | 1,020 | 800 |
 | Memory of its own after the test, MB | 3 | 3 | 41 | 66 |
 
 Here the client offers every cipher, as browsers do, and each server picks: Rattle Web takes ChaCha20-Poly1305, the others AES-128-GCM. For a client that offers only AES-128-GCM:
@@ -111,12 +110,20 @@ Here the client offers every cipher, as browsers do, and each server picks: Ratt
 | 59 KB file, requests a second | 1,900 | 5,700 | 2,800 | 5,100 |
 | 10 MB file, MB a second | 124 | 540 | 360 | 650 |
 
+New connections were measured again on 30 December, with the code after 0.4.0, which can also agree on keys the post-quantum way (X25519MLKEM768), as current browsers ask. All four servers chose it when it was offered:
+
+| | Rattle Web | nginx | Caddy | Apache |
+| --- | ---: | ---: | ---: | ---: |
+| New connections a second, post-quantum | 760 | 960 | 860 | 670 |
+| New connections a second, X25519 alone | 890 | 1,160 | 1,160 | 810 |
+| Processor time that post-quantum adds | 18% | 22% | 32% | 16% |
+
 - **PHP sites:** WordPress is as fast behind any of the four, because PHP does nearly all the work. With a tiny script the server itself counts more: there Rattle Web keeps up with nginx.
 - **Small files:** as many a second as nginx, more than Apache and Caddy.
 - **Larger files:** at 59 KB between Caddy and the other two, at 10 MB half as fast as nginx. The others encrypt with the processor's own AES instructions, and Rattle Web computes its ciphers in ordinary, proved code. ChaCha20 suits that better, so it comes first here. With AES alone Rattle Web is 3 to 5 times slower than the others at 10 MB.
 - **Since 0.3.0:** a 10 MB file goes out about 5 times faster to browsers and nearly 4 times faster with AES alone, and a WordPress page costs the server 2 ms of processor time instead of 8.
 
-These are averages of two short rounds on one virtual server with 4 cores, with each server's usual settings, without compression or a log. Other machines and settings give other numbers. [All the figures and the method](rigs/php/README.md#beside-nginx-caddy-and-apache).
+These are averages of two or three short rounds on one virtual server with 4 cores, with each server's usual settings, without compression or a log. Other machines and settings give other numbers. [All the figures and the method](rigs/php/README.md#beside-nginx-caddy-and-apache).
 
 ## Read a proof
 

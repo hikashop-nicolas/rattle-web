@@ -75,6 +75,9 @@ Each ends with the verdicts and new deliberate bugs. The server itself does not 
    By hand, OpenSSL 4.1, curl 8.23, Chrome 159, Firefox 162 and Apple's network library all got the hybrid, and clients without it still get X25519.
 5. **Speed.** One round on the test server: new connections a second and processor time for each, with and without the hybrid. The aim is at most a fifth more processor time for a full handshake. If it costs more, the transform and Keccak go on vectors, as ChaCha20 did.
    The README's table then also names the key exchange each server picked: a client that offers the hybrid may already get it from the others.
+   **Done 2026-12-30:** the hybrid adds 18% of processor time to a full handshake, 977 to 1,154 µs, against 22% for nginx, 32% for Caddy and 16% for Apache, which all pick it too ([figures and method](../rigs/php/README.md#new-connections-with-and-without-the-post-quantum-key-exchange)).
+   At first it was about 25%. Two changes brought it down, both proved to give the same results: the two hellos are hashed once instead of four times, and the matrix is drawn from 504 bytes of SHAKE128, from 840 only when those are not enough, about once in a hundred.
+   Nothing went on vectors, as the aim is met, though not by much. The transform and Keccak remain the places to look if more is wanted.
 6. **The documents:** A5 and the inventory, the requirements matrix with RFC 10024's rows, README, `docs/config.md`.
 
 ## Costs and risks

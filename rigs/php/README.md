@@ -380,6 +380,20 @@ Version 0.3.0 the day before, with AES-128-GCM over HTTP/2: 14,100 a second for 
 The processor time includes the warm-up's requests and is divided by the measured rate over the whole time, so it is approximate, for all alike. New connections are full handshakes with one request of 1 KB each, from three
 clients. No server had a log of requests or compression on. nginx ran one worker process, Apache its event module with the default number of processes and threads.
 
+### New connections, with and without the post-quantum key exchange
+
+`OTHERS=1 bench/hybrid.sh TLSWEB` measures full handshakes, each with one request for 1 KB over HTTP/1.1, from three clients, the server alone on one core. 30 December 2026, the code after 0.4.0, the same machine and images as above,
+three rounds of 5 s, averages. The client is OpenSSL 3.5. It offers X25519 alone, then a share for X25519MLKEM768 and one for X25519, as browsers do; every server then picked X25519MLKEM768. Connections a second, then processor time for each:
+
+| | Rattle Web | nginx | Caddy | Apache |
+| --- | ---: | ---: | ---: | ---: |
+| X25519 | 894, 977 µs | 1,162, 789 µs | 1,163, 729 µs | 810, 1,121 µs |
+| X25519MLKEM768 | 764, 1,154 µs | 962, 959 µs | 864, 962 µs | 669, 1,297 µs |
+| what the hybrid adds | 177 µs, 18% | 171 µs, 22% | 233 µs, 32% | 176 µs, 16% |
+
+Rounds of Rattle Web differ by up to 3%, so a single one may give 16 to 21% instead of 18; Caddy's differ by up to 20%. These rates are not comparable with the "new connection" row above: `openssl s_time` counts whole seconds and `servers.sh` divides by the
+time it asked for, which makes its rates up to a sixth too high; `hybrid.sh` starts each client on a whole second. The processor times do not depend on this.
+
 `bench/redirects.sh OLD_TLSWEB NEW_TLSWEB` measures what `redirect` lines cost, in the same way; the results are in REDIRECTS-PLAN.md.
 `bench/access.sh OLD_TLSWEB NEW_TLSWEB` does the same for `allow`, `deny` and `header` lines (ACCESS-PLAN.md K4), and
 `bench/gzip.sh TLSWEB FILES` for `compress on`, against nginx (COMPRESSION-PLAN.md, phase 5).
