@@ -176,7 +176,7 @@ The [HTTPS event loop](tlsweb/src/main.rt) handles up to 256 connections per pro
 
 The two other programs stand beside it: [port80](port80/src/main.rt) never opens a key, and [certs](certs/) shares only files with the server.
 
-**Where it stands** · Every [plan](plans/README.md) so far is finished; each says what was decided and what was left out. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
+**Where it stands** · The [plans](plans/README.md) say what is done and what is being prepared; each finished one says what was decided and what was left out. The [original proposal](docs/proposal.md) describes the longer-term plans for database adapters and server-rendered administration.
 
 ---
 

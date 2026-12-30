@@ -5,7 +5,9 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-None at the moment.
+| Plan | What it would bring |
+|---|---|
+| [PQ-PLAN.md](PQ-PLAN.md) | a post-quantum key exchange beside X25519, as current browsers offer; Q1 to Q8 are open |
 
 ## Done
 
