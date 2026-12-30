@@ -41,9 +41,9 @@ function named below is proved equal to the spec of the same name. Hand test: `t
 
 | Row | Section | Keyword | Requirement (paraphrased) | Status | Evidence |
 |---|---|---|---|---|---|
-| Q-01 | 4.1.3 | def | ServerHello.cipher_suite is the single suite the server selected from ClientHello.cipher_suites. | Proved | `cs_of` (3 when the client lists 0x1303, else 1), code `cs_pick`; `server_hello_q q` writes 0x13, q; `sh_of`, `shp_of` use `cs_of ch` |
+| Q-01 | 4.1.3 | def | ServerHello.cipher_suite is the single suite the server selected from ClientHello.cipher_suites. | Proved | `cs_of` (3 when the client lists 0x1303, else 1), code `cs_pick`; `server_hello_q q g` writes 0x13, q; `sh_of`, `shp_of` use `cs_of ch` |
 | Q-02 | 4.1.1 | MUST | If the server finds no acceptable suite it aborts with handshake_failure. | Tested (no alert) | `ch_frame` accepts the hello only when it lists 0x1301 or 0x1303; otherwise no ServerHello. Hand test "AES-256-GCM only (not ours): refused" (the connection is closed; the alert itself is not sent, as for every malformed hello) |
-| Q-03 | 9.1 | MUST | TLS_AES_128_GCM_SHA256 must be implemented. | Proved | the AES-GCM record layer (unchanged), `server_hello` = `server_hello_q 1`, the RFC 8448 theorems |
+| Q-03 | 9.1 | MUST | TLS_AES_128_GCM_SHA256 must be implemented. | Proved | the AES-GCM record layer (unchanged), `server_hello` = `server_hello_q 1 29`, the RFC 8448 theorems |
 | Q-04 | 9.1 | SHOULD | TLS_CHACHA20_POLY1305_SHA256 should be implemented. | Proved | `rec_seal_c`, `rec_open_c` (RFC 8439 AEAD under the record header as AAD), selected as suite 3 |
 | Q-05 | 7.3 | def | The traffic key length is the AEAD's: 32 bytes for ChaCha20-Poly1305, 16 for AES-128-GCM; the IV is 12 bytes for both. | Proved | `klen`, `tkey_q`, `Keyed_q`; code `traffic_q` (`expand_label(s, "key", "", 32)` for suite 3) |
 | Q-06 | 5.2, 5.3 | def | Records are sealed with the negotiated AEAD; the nonce is the IV xor the record number; the header is the additional data. | Proved | `rec_seal_q`, `rec_open_q`, `sv_rec_q` (handshake flight), `ap_out_t`, `ap_in_t`, `ap_alert_t`, `tk_out_t`, `fin_of q` (client Finished); code `seal_k`, `open_k` (dispatch on the key length, `KeysOk`, lemmas `keyed-ok`, `seal-lq`, `open-lq`) |
@@ -53,5 +53,6 @@ function named below is proved equal to the spec of the same name. Hand test: `t
 | Q-10 | 4.1.3 | def | The server's suite is kept for the rest of the connection. | Proved | the suite byte is carried with the kept secrets (`kept q`, 65 bytes) and tags the application secrets (`q ∷ secret`, `cs_q`, `cs_s`); `Keyed` is `Keyed_q (cs_q ts) (cs_s ts)` |
 
 The RFC 8448 example handshake uses AES-128-GCM; its theorems (`sh-8448`, the key schedule and
-record vectors) keep their statements: `server_hello` is `server_hello_q 1` and `ap_in`, `ap_out`,
+record vectors) keep their statements: `server_hello` is `server_hello_q 1 29` (29 is X25519; the hybrid's rows
+are in [requirements.md](requirements.md)) and `ap_in`, `ap_out`,
 `sv_rec` are unchanged.

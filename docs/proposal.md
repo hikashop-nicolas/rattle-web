@@ -265,7 +265,7 @@ The code today:
 rattle-web/
 ├── http/          HTTP/1.1 library: reader, parser, framing, replies (src/, specs/, proofs/)
 ├── web/           the plain HTTP demo server (Milestone 1, loopback)
-├── tls/           TLS 1.3: ChaCha20-Poly1305, AES-GCM, X25519, P-256, P-384 (checks only), SHA-256, SHA-384, certificate chains, handshake (and the client's side of it), records, resumption, ALPN
+├── tls/           TLS 1.3: ChaCha20-Poly1305, AES-GCM, X25519, ML-KEM-768 (the server's half), SHA-3, P-256, P-384 (checks only), SHA-256, SHA-384, certificate chains, handshake (and the client's side of it), records, resumption, ALPN
 ├── tlsweb/        the HTTPS server: event loop, connections, timeouts, files, PHP, logs
 ├── port80/        the plain HTTP program: redirects and certificate challenges
 ├── certs/         the program that gets and renews certificates

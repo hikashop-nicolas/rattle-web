@@ -58,27 +58,30 @@ for runs that return, and its secrets are plain integers. It is Apache-2.0, this
 Each ends with the verdicts and new deliberate bugs. The server itself does not change before phase 4.
 
 1. **Keccak and the four hashes**, on `Secret64`, against NIST's vectors. This phase also tells whether the checker can compute a whole encapsulation as a theorem in reasonable time; if not, the small parts become theorems and the whole is tested.
-   **Done 2026-12-30:** [tls/src/keccak.rt](../tls/src/keccak.rt), proved equal to [the definition](../tls/specs/Keccak.antt) for every message. Ten published or recomputed values are theorems, one of them a message as long as a client's key.
+   **Done 2026-12-30:** [tls/src/keccak.rt](../../tls/src/keccak.rt), proved equal to [the definition](../../tls/specs/Keccak.antt) for every message. Ten published or recomputed values are theorems, one of them a message as long as a client's key.
    All ten take the checker seconds, so a whole encapsulation as a theorem looks within reach. Nothing in the server calls this code yet.
 2. **Arithmetic modulo 3329:** additions, the product without division, the transform and its inverse, packing and rounding. The proofs that no number overflows are here.
-   **Done 2026-12-30:** [tls/src/poly.rt](../tls/src/poly.rt) and [tls/src/packing.rt](../tls/src/packing.rt), proved equal to [the definition](../tls/specs/Poly.antt) for every polynomial whose numbers are below 3329.
+   **Done 2026-12-30:** [tls/src/poly.rt](../../tls/src/poly.rt) and [tls/src/packing.rt](../../tls/src/packing.rt), proved equal to [the definition](../../tls/specs/Poly.antt) for every polynomial whose numbers are below 3329.
    Numbers are always fully reduced, by a product and a shift that give the exact remainder. The tables are proved to be the powers of 17 that the standard asks for, and one example compares the product through the transform with one computed term by term.
    Each pass writes a new list; phase 5 decides whether it goes on vectors.
 3. **Encapsulation:** sampling, the matrix, the key check, and Algorithm 17 as a whole. Tested with NIST's 25 vectors for ML-KEM-768 encapsulation and its 10 for the key check, and by letting OpenSSL open what we send.
-   **Done 2026-12-30:** [tls/src/mlkem.rt](../tls/src/mlkem.rt), proved equal to [the definition](../tls/specs/Mlkem.antt) of Algorithm 17 for every key and every 32 random bytes. NIST's first example is a theorem: the checker computes the whole operation from the definition.
-   The code checks a key by asking that every number in it is below 3329. A [theorem](../tls/proofs/Keycheck.antt) says that this is the standard's own check, which encodes the key again and compares.
-   [The test](../tests/mlkem_openssl.py) agrees with NIST on all 35 examples and with OpenSSL 3.5 on 40 keys of its own and 60 keys at the limit. One encapsulation takes about 2 ms on the development machine, much more than such code needs: work for phase 5.
+   **Done 2026-12-30:** [tls/src/mlkem.rt](../../tls/src/mlkem.rt), proved equal to [the definition](../../tls/specs/Mlkem.antt) of Algorithm 17 for every key and every 32 random bytes. NIST's first example is a theorem: the checker computes the whole operation from the definition.
+   The code checks a key by asking that every number in it is below 3329. A [theorem](../../tls/proofs/Keycheck.antt) says that this is the standard's own check, which encodes the key again and compares.
+   [The test](../../tests/mlkem_openssl.py) agrees with NIST on all 35 examples and with OpenSSL 3.5 on 40 keys of its own and 60 keys at the limit. One encapsulation takes about 2 ms on the development machine, much more than such code needs: work for phase 5.
 4. **The handshake:** 96 random bytes per connection instead of 64, the hybrid share for full and resumed handshakes, and RFC 10024's checks: the client's key, and an X25519 result that is not all zero. A share that fails gets the alert `illegal_parameter`.
    Tests with OpenSSL 3.5 and 4.1, curl and real browsers, and with shares that are wrong in one place at a time.
-   **Done 2026-12-30:** [tls/src/share.rt](../tls/src/share.rt), proved equal to [the definition](../tls/specs/Share.antt) for every ClientHello. [Theorems](../tls/proofs/Share.antt) say that the hybrid is taken whenever its share is there, and that a share that fails gets no answer but the alert.
-   [The test](../tests/tlsweb_hybrid.py) makes 41 checks with OpenSSL 3.5: first visits, tickets from one key exchange to the other, and wrong shares, which OpenSSL's own server refuses in the same way.
+   **Done 2026-12-30:** [tls/src/share.rt](../../tls/src/share.rt), proved equal to [the definition](../../tls/specs/Share.antt) for every ClientHello. [Theorems](../../tls/proofs/Share.antt) say that the hybrid is taken whenever its share is there, and that a share that fails gets no answer but the alert.
+   [The test](../../tests/tlsweb_hybrid.py) makes 41 checks with OpenSSL 3.5: first visits, tickets from one key exchange to the other, and wrong shares, which OpenSSL's own server refuses in the same way.
    By hand, OpenSSL 4.1, curl 8.23, Chrome 159, Firefox 162 and Apple's network library all got the hybrid, and clients without it still get X25519.
 5. **Speed.** One round on the test server: new connections a second and processor time for each, with and without the hybrid. The aim is at most a fifth more processor time for a full handshake. If it costs more, the transform and Keccak go on vectors, as ChaCha20 did.
    The README's table then also names the key exchange each server picked: a client that offers the hybrid may already get it from the others.
-   **Done 2026-12-30:** the hybrid adds 18% of processor time to a full handshake, 977 to 1,154 µs, against 22% for nginx, 32% for Caddy and 16% for Apache, which all pick it too ([figures and method](../rigs/php/README.md#new-connections-with-and-without-the-post-quantum-key-exchange)).
+   **Done 2026-12-30:** the hybrid adds 18% of processor time to a full handshake, 977 to 1,154 µs, against 22% for nginx, 32% for Caddy and 16% for Apache, which all pick it too ([figures and method](../../rigs/php/README.md#new-connections-with-and-without-the-post-quantum-key-exchange)).
    At first it was about 25%. Two changes brought it down, both proved to give the same results: the two hellos are hashed once instead of four times, and the matrix is drawn from 504 bytes of SHAKE128, from 840 only when those are not enough, about once in a hundred.
    Nothing went on vectors, as the aim is met, though not by much. The transform and Keccak remain the places to look if more is wanted.
 6. **The documents:** A5 and the inventory, the requirements matrix with RFC 10024's rows, README, `docs/config.md`.
+   **Done 2026-12-30:** A5 names ML-KEM-768 and SHA-3, and says that one of the two exchanges is enough where both are used. The [inventory](../../docs/PROOFS.md) has two new capabilities, [the exchange](../../docs/PROOFS.md#the-post-quantum-key-exchange)
+   and [ML-KEM itself](../../docs/PROOFS.md#ml-kem-768-the-servers-half), with 14 theorems. [The matrix](../../conformance/requirements.md) has RFC 10024's 13 rows, and [the configuration guide](../../docs/config.md#encryption) says what is chosen and how to see it.
+   The pages in `site/` describe the server that serves them, so they change when it does.
 
 ## Costs and risks
 

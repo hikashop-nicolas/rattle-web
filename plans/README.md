@@ -5,9 +5,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 ## Open
 
-| Plan | What it would bring |
-|---|---|
-| [PQ-PLAN.md](PQ-PLAN.md) | a post-quantum key exchange beside X25519, as current browsers offer; phases 1 to 5 of 6 are done |
+None at the moment.
 
 ## Done
 
@@ -32,3 +30,4 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 | [LOG-PLAN.md](done/LOG-PLAN.md) | a log of requests, one line each, with logrotate, fail2ban and GoAccess in the guide | other forms, sending it elsewhere |
 | [ACME-PLAN.md](done/ACME-PLAN.md) | certificates that the project gets from Let's Encrypt and renews itself | names with `*`, other authorities |
 | [SPEED-PLAN.md](done/SPEED-PLAN.md) | larger files about 5 times faster for browsers, nearly 4 times with AES alone | several records per system call (S7) |
+| [PQ-PLAN.md](done/PQ-PLAN.md) | a post-quantum key exchange (X25519MLKEM768) beside X25519, as current browsers offer | the groups with P-256 and P-384, the same for `certs`, vector instructions for more speed |

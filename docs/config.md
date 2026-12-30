@@ -489,6 +489,26 @@ What serves a request in a PHP site, in this order:
 5. The path names nothing (not found, not a folder on the way, or a name over 255 bytes, which no file can have) and is not under `static`: the longest
    `front` line's script, with an empty `PATH_INFO`. A 403 or 500 never falls back.
 
+## <a id="encryption"></a>Encryption (PQ-PLAN.md)
+
+There is nothing to set: no line chooses versions, ciphers or key exchanges. The server speaks TLS 1.3 only and picks from what the client offers:
+
+| | First choice | Else |
+|---|---|---|
+| Key exchange | X25519MLKEM768 | X25519 |
+| Cipher | ChaCha20-Poly1305 | AES-128-GCM |
+| Certificate | ECDSA with P-256 | none |
+
+**X25519MLKEM768** protects against someone who records a visit today and has a quantum computer one day: it joins X25519 and ML-KEM, so that both would have to be broken. Current versions of Chrome and Firefox and
+Apple's systems ask for it by themselves; a client that sends only an X25519 share gets X25519, as before. It came after version 0.4.0. OpenSSL 3.5 or later shows what a server picks:
+
+```bash
+echo | openssl s_client -connect blog.example.com:443 -servername blog.example.com 2>/dev/null | grep "Negotiated TLS1.3 group"
+```
+
+It costs about a fifth more processor time for each new connection ([measured](../rigs/php/README.md#new-connections-with-and-without-the-post-quantum-key-exchange)), and nothing after that. The client's first message is about 1,200 bytes longer and no longer
+fits one network packet. If a few visitors cannot connect at all, look for a firewall in front that expects it to.
+
 ## Errors
 
 Anything else refuses to start: an unknown name, a missing or extra value, a second `root` or `index`

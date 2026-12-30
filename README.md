@@ -58,7 +58,7 @@ Three programs, [ready to download](https://github.com/hikashop-nicolas/rattle-w
 
 | | |
 | --- | --- |
-| **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
+| **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, a [post-quantum key exchange](docs/config.md#encryption) as current browsers use (new since 0.4.0, not in the downloads yet), session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
 | **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
 | **Rules** | [Redirects](docs/config.md#redirects), [who may come in](docs/config.md#who-may-come-in) by address, [extra header fields](docs/config.md#extra-fields-on-replies), a limit on connections per address |
@@ -146,21 +146,22 @@ Together those bytes must match the replies to a prefix of the requests received
 | Does a compressed PHP page unpack to exactly what PHP wrote? | [The same for PHP](tlsweb/proofs/ZipPhp.antt) |
 | Can a visitor whom the rules refuse get a file, or reach PHP? | [Access proofs](tlsweb/proofs/Access.antt) · [Which rule decides](http/proofs/Access.antt) |
 | Can a plain HTTP request choose where it is redirected? | [Redirect and challenge proofs](http/proofs/Plain.antt) · [What the program opens and sends](port80/proofs/Order.antt) |
+| Is the post-quantum key exchange the one of the standards? | [Key exchange proofs](tls/proofs/Share.antt) · [NIST's example](tls/proofs/VectorsMlkem.antt) |
 | Can a certificate for another name or key be accepted from Let's Encrypt? | [Certificate proofs](tls/proofs/Issued.antt) |
 | Can a site serve the folder of the automatic certificates' keys? | [Configuration proofs](http/proofs/Acmeconf.antt) |
 | When can TLS send `close_notify` after HTTP/2 sends `GOAWAY`? | [Connection shutdown proof](tlsweb/proofs/Close.antt) |
 
-**[What is proved, and what it rests on](docs/PROOFS.md)** lists 40 major capabilities. For each it gives the claim in plain words, the theorem, the assumptions, and a deliberate bug that the checker catches. The program `certs` is proved in part: what it accepts and when it tries again. The conversation with Let's Encrypt around that is [tested only](docs/running.md#not-covered).
+**[What is proved, and what it rests on](docs/PROOFS.md)** lists 42 major capabilities. For each it gives the claim in plain words, the theorem, the assumptions, and a deliberate bug that the checker catches. The program `certs` is proved in part: what it accepts and when it tries again. The conversation with Let's Encrypt around that is [tested only](docs/running.md#not-covered).
 
 ### Protocol coverage
 
-The [requirements matrix](conformance/requirements.md) tracks **777 requirements across seven RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
+The [requirements matrix](conformance/requirements.md) tracks **790 requirements across eight RFCs**. Each row links a standards section to the project's evidence or explains why it falls outside the current scope.
 
 | Proved | Not applicable | Excluded |
 | ---: | ---: | ---: |
-| 427 | 311 | 39 |
+| 436 | 313 | 41 |
 
-Proofs only help if they notice mistakes. The project keeps [more than 2,300 deliberate bugs](conformance/controls.txt), and checks that each one makes the build fail.
+Proofs only help if they notice mistakes. The project keeps [more than 2,500 deliberate bugs](conformance/controls.txt), and checks that each one makes the build fail.
 
 Every [release build](docs/WORKING.md#releasing-tlsweb) must pass **146 of 146** [h2spec](conformance/h2spec.md) tests for HTTP/2, on top of the project's own socket tests. [HTTP Garden](docs/garden.md) compares how our HTTP/1.1 parser and five other servers read the same requests. [GitHub Actions](docs/ci.md) runs all of these checks.
 

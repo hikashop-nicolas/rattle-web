@@ -1,8 +1,8 @@
-# Requirements matrix: RFC 9112, RFC 9110, RFC 9111, RFC 9113, RFC 7541, RFC 7301 and RFC 1952
+# Requirements matrix: RFC 9112, RFC 9110, RFC 9111, RFC 9113, RFC 7541, RFC 7301, RFC 1952 and RFC 10024
 
 This index links requirements to the project’s evidence. Look up the section and keyword in the linked RFC for the normative text. IDs follow document order within each RFC. A row can cover several keywords.
 
-[RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html) · [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html) · [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html) · [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541.html) · [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301.html) · [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952.html)
+[RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html) · [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html) · [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html) · [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541.html) · [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301.html) · [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952.html) · [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)
 
 ## Counts
 
@@ -15,7 +15,8 @@ This index links requirements to the project’s evidence. Look up the section a
 | RFC 7541 | 16 | 0 | 4 | 0 | 0 | 20 |
 | RFC 7301 | 7 | 0 | 1 | 0 | 0 | 8 |
 | RFC 1952 | 7 | 0 | 1 | 0 | 0 | 8 |
-| All | 427 | 0 | 311 | 39 | 0 | 777 |
+| RFC 10024 | 9 | 0 | 2 | 2 | 0 | 13 |
+| All | 436 | 0 | 313 | 41 | 0 | 790 |
 
 No Open row is left (HTTP/1.1 since 2026-12-20; HTTP/2 since phase H7, 2026-12-21, branch h2/h7, which classified the last 79: 72 Proved, 1 Tested, 1 Not applicable, 5 Excluded with an open item each, see the gap list). The counts were recomputed from the rows on 2026-12-21, and again after open item O-1 (branch h2/reset-memory) made T-029, T-046, T-047 and T-069 Proved, after O-2 (branch tlsweb/hsts: T-214 stayed Excluded for O-3, its HSTS half Proved), after O-3 (branch tls/ticket-rotation: T-214 Proved, no HTTP/2 row is Excluded for now), and after the close proofs (branch h2/close-proofs) made T-044, T-045, T-120, T-121 and T-211 Proved (T-038 stays Tested: it is about timing), and after request bodies (branch http/request-bodies, `BODIES-PLAN.md` D9) made S-135, S-136, S-137, S-140, S-141, S-143, S-144 and S-158 Proved (S-138, S-139, S-142 and S-250 stay Excluded until the FastCGI handler). Recounted again after the last Tested rows (branch proofs/last-tested): M-014 and S-007 Proved (8000-octet request lines and targets, `http/proofs/Target.antt`, and `:path` over HTTP/2, `h2/proofs/Size.antt`); T-038 stays Tested, with its input half proved (see its row). And after branch proofs/t038: T-038 Proved, tlsweb now processes a whole frame before it sends what waits; no row is Tested. Proved rows that also have a socket test name it; "Tested" is used only where no proof covers the row.
 
@@ -849,6 +850,26 @@ The RFC writes its rules with a small "must". Names are in `gzip/specs/Lib.antt`
 | G-007 | [2.3.1.2](https://www.rfc-editor.org/rfc/rfc1952.html#section-2.3.1.2) | must | compressor | Proved | the fields that may have default values have them: MTIME and XFL 0, OS 255 (`head`) |
 | G-008 | [2.3.1.2](https://www.rfc-editor.org/rfc/rfc1952.html#section-2.3.1.2) | must | decompressor | Not applicable | the server unpacks nothing; its reader (`gunzip`) is a part of the statement, not of the program |
 
+## RFC 10024, X25519MLKEM768 in TLS 1.3 (rows X-001 to X-013)
+
+Besides its MUSTs, "def" marks what the RFC defines without a keyword, and "advice" what it recommends in lower case. Definitions are in `tls/specs/Share.antt`, `tls/specs/Mlkem.antt` and `tls/specs/Messages.antt`, theorems in `tls/proofs/Share.antt` and `tls/proofs/Keycheck.antt`; the code's contracts equate it with the definitions. `tests/tlsweb_hybrid.py` tries each Proved row but the two of section 6 with OpenSSL 3.5, and `tests/mlkem_openssl.py` the ML-KEM part with NIST's examples.
+
+| Id | § | Keyword | Role | Status | Evidence |
+|---|---|---|---|---|---|
+| X-001 | [4.1](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.1) | def | server | Proved | the client's share is 1,216 bytes, ML-KEM-768's key (1,184) then X25519's (32): `share_of` (length and place), `share_h` cuts it at 1,184; `share-good` |
+| X-002 | [4.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2) | def | server | Proved | the server's share is 1,120 bytes, ML-KEM's ciphertext (1,088, `length-encaps`) then our X25519 key: `both_parts`, `share-good`; `hybrid-hello` has a whole ServerHello of that length |
+| X-003 | [4.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2) | MUST | server | Proved | the check of FIPS 203, 7.2: `key_ok` in `encaps`, equal to the standard's own (`standard-check`); a key that fails gives no share (`share-bad-key`), no reply (`hybrid-no-reply`) and the alert illegal_parameter (`hybrid-alert`; `no_application_protocol` instead when the client also offers no protocol of ours) |
+| X-004 | [4.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2) | MUST | client | Not applicable | the length of the server's ciphertext: client only |
+| X-005 | [4.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2) | MUST | client | Not applicable | a decapsulation that fails: client only |
+| X-006 | [4.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.2) | MUST | both | Proved | for X25519, 4.3.8.2 of RFC 9846 asks for a key of 32 bytes: a share of any other length than 1,216 is refused (`share_of`) with illegal_parameter (`hybrid-alert`) |
+| X-007 | [4.3](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.3) | def | both | Proved | 64 bytes, ML-KEM's secret then X25519's: `both_parts`, `share-good` |
+| X-008 | [4.3](https://www.rfc-editor.org/rfc/rfc10024.html#section-4.3) | MUST | both | Proved | an X25519 result of 32 zero bytes gives no share (`share-bad-zero`), no reply (`hybrid-no-reply`) and illegal_parameter (`hybrid-alert`) |
+| X-009 | [6](https://www.rfc-editor.org/rfc/rfc10024.html#section-6) | advice | both | Proved | the random bytes and all that is made from them are `Secret*` values (`tls/src/secret.rt`), which the type checker keeps out of conditions and indexes; no division on them (`tls/src/poly.rt`). That each instruction takes the same time for every value is not claimed |
+| X-010 | [6](https://www.rfc-editor.org/rfc/rfc10024.html#section-6) | advice | both | Proved | ML-KEM's randomness and the X25519 key are separate parts of 96 bytes from one getrandom call per connection (`share_of`: bytes 64 to 95 and 32 to 63). That these bytes cannot be guessed is assumption A5 of [PROOFS.md](../docs/PROOFS.md) |
+| X-011 | [7.1](https://www.rfc-editor.org/rfc/rfc10024.html#section-7.1) | def | both | Proved | the group's number is 4588: `HYBRID`, `kex-hybrid`, `hybrid-hello` (17, 236) |
+| X-012 | [7.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-7.2) | def | both | Excluded | SecP256r1MLKEM768 is not offered (PQ-PLAN.md Q2); a client with only this group is refused |
+| X-013 | [7.3](https://www.rfc-editor.org/rfc/rfc10024.html#section-7.3) | def | both | Excluded | SecP384r1MLKEM1024 is not offered (PQ-PLAN.md Q2); a client with only this group is refused |
+
 ## Gap list (Open rows)
 
 Grouped by the phase that should close them. Rows with the same cause are listed together.
@@ -899,5 +920,5 @@ Points where the RFCs ask for more than the plan says:
 
 - A change that affects a row updates its status and evidence in the same branch.
 - Phase 3 touches every row whose evidence is "fixed replies": they stay Proved once the serializer's theorem implies the same property.
-- Row ids follow the order of the sentences in each RFC (M for 9112, S for 9110, C for 9111, T for 9113, K for 7541, A for 7301, G for 1952) and do not change.
+- Row ids follow the order of the sentences in each RFC (M for 9112, S for 9110, C for 9111, T for 9113, K for 7541, A for 7301, G for 1952, X for 10024) and do not change.
 - An HTTP/2 phase that closes a row sets its status and evidence and keeps the Phase column as the phase that did it.
