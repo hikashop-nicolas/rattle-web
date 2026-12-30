@@ -400,8 +400,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         name="${BASH_REMATCH[2]}"; line="${BASH_REMATCH[1]}: ${BASH_REMATCH[3]}"
     fi
     for t in "${targets[@]}"; do
-        p="${t%%|*}"; read -r f c <<<"${t#*|}"
-        if [[ -n "$p" && "$line" == "$p: "* ]]; then line="${line#"$p: "}"; file=$f; check=$c; break; fi
+        p="${t%%|*}"
+        if [[ -n "$p" && "$line" == "$p: "* ]]; then read -r file check <<<"${t#*|}"; line="${line#"$p: "}"; break; fi
     done
     id="L$n-$(printf '%s' "$raw" | shasum | cut -c1-8)"
     [[ "$file" != */specs/* || ( "$name" != - && "$name" != types ) ]] || die "line $n mutates a spec: say which proof must fail (prefix@NAME)"
