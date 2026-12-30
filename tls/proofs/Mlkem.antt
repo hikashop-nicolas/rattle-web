@@ -9,8 +9,10 @@ from std.Path use ap, sym, ◌∙◌
 from std.List use append_assoc, append-nil
 from native.List use get_elem?, length-append
 from Rattle.tls.specs use vals, Q, under, each, both, qadd, qsub, products, base0, base1, GAMMAS, mul_ntts, bits, number, all_bits, numbers, decompress_q
-from Rattle.tls.specs use is_poly, draws, picked, ones, cbd_from, sample_cbd, dot, byte_decode, byte_decode12, sponge, squeezed, state_out, absorbed, shake256, sha3_512
+from Rattle.tls.specs use keccak_f, squeeze_more, is_poly, draws, picked, ones, cbd_from, sample_cbd, dot, byte_decode, byte_decode12, sponge, squeezed, state_out, absorbed, shake256, sha3_512
 from Rattle.tls.crate.proofs.Sha use length-vals, vals-take, vals-drop, vals-append, drop-drop2
+from Rattle.tls.crate.proofs.Sha use take-all
+from Rattle.tls.crate.proofs.Keccak use squeeze-zero, squeeze-step
 from Rattle.tls.crate.proofs.Poly use under-nil, under-cons, under-head, under-more, under-append, under-drop, under-both, length-both, length-take, each-nil, each-cons, length-each, products-nil, products-cons, nth
 from Rattle.tls.crate.proofs.Packing use bits-zero, bits-suc, number-nil, number-cons, all-cons, numbers-zero, numbers-suc
 from Rattle.tls.specs use opt_vals, opt_two, all256, sha3_256, shake128, ntt, noise, u_part, v_part, column, in_a_row, encrypt, key_part, key_ok, with_key, encaps_g, encaps_internal, encaps, u_bytes, inv_ntt, compress_q
@@ -210,8 +212,8 @@ mlkem-keep-returns k =
       inl w ↦ grind (w.push.ensures.value, w.classify.ensures.value, w.len.ensures.value, w.if-d-lt3329.is, w.if-len-lt256.is, vals-append)
     | inr w ↦ grind (w, append-nil) ]
 
-pub mlkem-sample_ntt-loop-rest-preserved {𝓁} : needs.mlkem-sample_ntt-loop-rest-preserved-goal {𝓁}
-mlkem-sample_ntt-loop-rest-preserved k =
+pub mlkem-draw-loop-rest-preserved {𝓁} : needs.mlkem-draw-loop-rest-preserved-goal {𝓁}
+mlkem-draw-loop-rest-preserved k =
     let R = k.loop-rest.rest.now in
     let c : k.in-Some.field-0.0.now ≡ take 3 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
     let T : k.in-Some.field-0.1.now ≡ drop 3 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
@@ -247,27 +249,106 @@ sampled o r n w h e = sym (append-nil o) ∙ ap (λ l. o ++ l) (sym (ap (picked 
 pub whole-vals : {A : Type 0} (f : A → ℕ) (l : List A) → opt_vals f (cond (eqb (length l) 256) (Some l) None) ≡ all256 (vals f l)
 whole-vals f l = grind (length-vals f l)
 
-pub mlkem-sample_ntt-returns {𝓁} : needs.mlkem-sample_ntt-returns-goal {𝓁}
-mlkem-sample_ntt-returns k =
+pub mlkem-draw-returns {𝓁} : needs.mlkem-draw-returns-goal {𝓁}
+mlkem-draw-returns k =
     let R = k.loop-rest.rest.now in
     let O = vals (λ y. y.field-0) k.loop-rest.out in
-    let W = picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) in
+    let W = picked 256 (draws (vals (λ y. y.field-0) k.args.s.now)) in
     let h : length (vals (λ y. y.field-0) R) < 3 = grind (k.split_first_chunk.ensures.value, k.in-None.is, length-vals (λ y. y.field-0) R) in
-    let e : O ≡ W = sampled O (vals (λ y. y.field-0) R) (256 - length k.loop-rest.out) W h k.loop-rest.invariant.0 in
-    let l = length-vals (λ y. y.field-0) k.loop-rest.out in
-    ap (opt_vals (λ y. y.field-0)) (elim k.if-len-eq256.branch [ inl b ↦ grind (b.value-is, b.if-len-eq256.is, k.len.ensures.value) | inr b ↦ grind (b.value-is, b.if-len-eq256.is, k.len.ensures.value) ]) ∙ whole-vals (λ y. y.field-0) k.loop-rest.out ∙ ap all256 e
+    sampled O (vals (λ y. y.field-0) R) (256 - length k.loop-rest.out) W h k.loop-rest.invariant.0
+
+-- Algorithm 7 needs only as many bytes as it takes to have 256 numbers.
+pub draws-cat : (k : ℕ) (l r : List ℕ) → length l ≡ 3 * k → draws (l ++ r) ≡ draws l ++ draws r
+draws-cat zero [] r h = ap (λ d. d ++ draws r) (sym (draws-short [] (grind)))
+draws-cat zero (a ∷ l) r h = grind (h)
+draws-cat (suc k) [] r h = grind (h)
+draws-cat (suc k) (a ∷ []) r h = grind (h)
+draws-cat (suc k) (a ∷ b ∷ []) r h = grind (h)
+draws-cat (suc k) (a ∷ b ∷ c ∷ l) r h =
+    draws-three a b c (l ++ r) ∙ ap (λ d. (a + 256 * (b % 16)) ∷ (b / 16 + 16 * c) ∷ d) (draws-cat k l r (grind (h)))
+      ∙ ap (λ d. d ++ draws r) (sym (draws-three a b c l))
+
+pub picked-full : (n : ℕ) (a b : List ℕ) → length (picked n a) ≡ n → picked n (a ++ b) ≡ picked n a
+picked-full zero a b h = picked-none (a ++ b) ∙ sym (picked-none a)
+picked-full (suc n) [] b h = grind (h, picked-end (suc n))
+picked-full (suc n) (d ∷ a) b h =
+    grind (h, picked-suc n d a, picked-suc n d (a ++ b), picked-full n a b, picked-full (suc n) a b)
+
+pub take-past : (n : ℕ) (a b : List ℕ) → take (length a + n) (a ++ b) ≡ a ++ take n b
+take-past n [] b = grind
+take-past n (x ∷ a) b =
+    let m : suc (length a) + n ≡ suc (length a + n) = grind in
+    ap (λ j. take j (x ∷ (a ++ b))) m ∙ ap (λ l. x ∷ l) (take-past n a b)
+
+pub length-sq : (s : Rattle.tls.specs.K25) → length (squeezed 168 s) ≡ 168
+length-sq s = length-take 168 (state_out s) (grind (length-state s))
+
+-- The first 504 bytes of SHAKE128 are the beginning of the first 840.
+abbrev pub later : List ℕ → List ℕ
+later m = take 336 (squeeze_more 168 2 (keccak_f (keccak_f (absorbed 168 31 m))))
+
+abbrev pub first3 : Rattle.tls.specs.K25 → List ℕ
+first3 s = squeezed 168 s ++ (squeezed 168 (keccak_f s) ++ squeezed 168 (keccak_f (keccak_f s)))
+
+pub length-first3 : (s : Rattle.tls.specs.K25) → length (first3 s) ≡ 504
+length-first3 s = grind only (length-append, length-sq s, length-sq (keccak_f s), length-sq (keccak_f (keccak_f s)))
+
+pub shake-504 : (m : List ℕ) → shake128 m 504 ≡ first3 (absorbed 168 31 m)
+shake-504 m =
+    let s = absorbed 168 31 m in
+    let t = keccak_f s in
+    let e : squeeze_more 168 2 s ≡ squeezed 168 t ++ squeezed 168 (keccak_f t) =
+      squeeze-step 168 1 s ∙ ap (λ l. squeezed 168 t ++ l) (squeeze-step 168 0 t ∙ ap (λ l. squeezed 168 (keccak_f t) ++ l) (squeeze-zero 168 (keccak_f t)) ∙ append-nil (squeezed 168 (keccak_f t))) in
+    ap (λ l. take 504 (squeezed 168 s ++ l)) e ∙ take-all 504 (first3 s) (grind only (length-first3 s))
+
+pub shake-840 : (m : List ℕ) → shake128 m 840 ≡ shake128 m 504 ++ later m
+shake-840 m =
+    let s = absorbed 168 31 m in
+    let t = keccak_f s in
+    let u = keccak_f t in
+    let r = squeeze_more 168 2 u in
+    let e : squeeze_more 168 4 s ≡ squeezed 168 t ++ (squeezed 168 u ++ r) =
+      squeeze-step 168 3 s ∙ ap (λ l. squeezed 168 t ++ l) (squeeze-step 168 2 t) in
+    let f : squeezed 168 s ++ (squeezed 168 t ++ (squeezed 168 u ++ r)) ≡ first3 s ++ r =
+      ap (λ l. squeezed 168 s ++ l) (sym (append_assoc (squeezed 168 t) (squeezed 168 u) r)) ∙ sym (append_assoc (squeezed 168 s) (squeezed 168 t ++ squeezed 168 u) r) in
+    ap (λ l. take 840 (squeezed 168 s ++ l)) e ∙ ap (take 840) f ∙ ap (λ n. take (n + 336) (first3 s ++ r)) (sym (length-first3 s))
+      ∙ take-past 336 (first3 s) r ∙ ap (λ l. l ++ later m) (sym (shake-504 m))
+
+pub few-enough : (m : List ℕ) → length (picked 256 (draws (shake128 m 504))) ≡ 256
+    → picked 256 (draws (shake128 m 840)) ≡ picked 256 (draws (shake128 m 504))
+few-enough m h =
+    ap (λ l. picked 256 (draws l)) (shake-840 m) ∙ ap (picked 256) (draws-cat 168 (shake128 m 504) (later m) (ap length (shake-504 m) ∙ length-first3 (absorbed 168 31 m)))
+      ∙ picked-full 256 (draws (shake128 m 504)) (draws (later m)) h
+
+pub mlkem-sample_ntt-returns-then-len-eq256 {𝓁} : needs.mlkem-sample_ntt-returns-then-len-eq256-goal {𝓁}
+mlkem-sample_ntt-returns-then-len-eq256 k =
+    let M = vals (λ y. y.field-0) k.args.seed.now in
+    let O = vals (λ y. y.field-0) k.draw-few.result in
+    let e : O ≡ picked 256 (draws (shake128 M 504)) = grind only (k.draw-few.ensures.value, k.as_slice.ensures.value, k.shake128.ensures.value) in
+    let l : length O ≡ 256 = length-vals (λ y. y.field-0) k.draw-few.result ∙ sym k.len.ensures.value ∙ k.if-len-eq256.is in
+    let w : O ≡ picked 256 (draws (shake128 M 840)) = e ∙ sym (few-enough M (sym (ap length e) ∙ l)) in
+    grind only (w, l)
+
+pub mlkem-sample_ntt-returns-then-len-eq256-clause-unnamed-2 {𝓁} : needs.mlkem-sample_ntt-returns-then-len-eq256-clause-unnamed-2-goal {𝓁}
+mlkem-sample_ntt-returns-then-len-eq256-clause-unnamed-2 k =
+    let O = vals (λ y. y.field-0) k.draw-few.result in
+    let l : length O ≡ 256 = length-vals (λ y. y.field-0) k.draw-few.result ∙ sym k.len.ensures.value ∙ k.if-len-eq256.is in
+    poly-in O l (ap (under Q) k.draw-few.ensures.value ∙ under-picked 256 (draws (vals (λ y. y.field-0) k.as_slice.result.now)))
+
+pub mlkem-sample_ntt-returns {𝓁} : needs.mlkem-sample_ntt-returns-goal {𝓁}
+mlkem-sample_ntt-returns k =
+    let O = vals (λ y. y.field-0) k.draw-out.result in
+    let e : O ≡ picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) = grind only (k.draw-out.ensures.value, k.as_slice-2.ensures.value, k.shake128-2.ensures.value) in
+    ap (opt_vals (λ y. y.field-0)) (elim k.if-len-eq256-2.branch [ inl b ↦ grind (b.value-is, b.if-len-eq256-2.is, k.len-2.ensures.value) | inr b ↦ grind (b.value-is, b.if-len-eq256-2.is, k.len-2.ensures.value) ])
+      ∙ whole-vals (λ y. y.field-0) k.draw-out.result ∙ ap all256 e
 
 pub mlkem-sample_ntt-returns-clause-unnamed-2 {𝓁} : needs.mlkem-sample_ntt-returns-clause-unnamed-2-goal {𝓁}
 mlkem-sample_ntt-returns-clause-unnamed-2 k =
-    let R = k.loop-rest.rest.now in
-    let O = vals (λ y. y.field-0) k.loop-rest.out in
-    let W = picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) in
-    let h : length (vals (λ y. y.field-0) R) < 3 = grind (k.split_first_chunk.ensures.value, k.in-None.is, length-vals (λ y. y.field-0) R) in
-    let e : O ≡ W = sampled O (vals (λ y. y.field-0) R) (256 - length k.loop-rest.out) W h k.loop-rest.invariant.0 in
-    let l = length-vals (λ y. y.field-0) k.loop-rest.out in
-    let u : under Q O ≡ true = ap (under Q) e ∙ under-picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) in
-    elim k.if-len-eq256.branch [
-      inl b ↦ let i : is_poly O ≡ true = poly-in O (l ∙ sym k.len.ensures.value ∙ b.if-len-eq256.is) u in rw (b.value-is) i
+    let O = vals (λ y. y.field-0) k.draw-out.result in
+    let l = length-vals (λ y. y.field-0) k.draw-out.result in
+    let u : under Q O ≡ true = ap (under Q) k.draw-out.ensures.value ∙ under-picked 256 (draws (vals (λ y. y.field-0) k.as_slice-2.result.now)) in
+    elim k.if-len-eq256-2.branch [
+      inl b ↦ let i : is_poly O ≡ true = poly-in O (l ∙ sym k.len-2.ensures.value ∙ b.if-len-eq256-2.is) u in rw (b.value-is) i
     | inr b ↦ rw (b.value-is) tt ]
 
 pub mlkem-small-red-requires {𝓁} : needs.mlkem-small-red-requires-goal {𝓁}

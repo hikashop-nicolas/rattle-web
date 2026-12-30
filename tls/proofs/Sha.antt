@@ -9,7 +9,7 @@ from Rattle.tls.specs use pm, lv, v5, expand_from, hmac, xorc, key_block, v8, H0
 from native.List use take-append-drop, take, drop, replicate, length-append, length-replicate, get_or, get_elem?
 from std.List use append_assoc, append-nil
 from Rattle.core.specs.Numbers.Bits use big_endian
-from Rattle.tls.crate.needs use secret-impl-Secret32-push_be-returns-goal, sha-hkdf_expand-hmac-t-requires-goal, sha-hkdf_expand-loop-i-preserved-goal, sha-hkdf_expand-returns-goal, sha-xor_with-loop-rest-preserved-goal, sha-xor_with-returns-goal, sha-key_block-returns-goal, sha-hmac-sha256-h-requires-goal, sha-hmac-sha256-requires-goal, secret-impl-Secret8-push_u64_be-returns-goal, sha-byte_at-returns-goal, sha-append-returns-goal, sha-rounds16-returns-goal, sha-compress-returns-goal, sha-pad_to-returns-goal, sha-pad-returns-goal, sha-sha256-returns-goal, sha-run_blocks-loop-rest-preserved-goal, sha-run_blocks-returns-goal, sha-sha256_from-returns-goal, server-pre_hash-sha256_from-h-requires-goal, server-pre_hash-returns-goal, server-hash_from-sha256_from-requires-goal, server-hash_from-returns-goal, server-fin_from-verify_data-requires-goal
+from Rattle.tls.crate.needs use server-pre_more-split_at-r-requires-goal, server-pre_more-sha256_from-h-requires-goal, server-pre_more-returns-goal, secret-impl-Secret32-push_be-returns-goal, sha-hkdf_expand-hmac-t-requires-goal, sha-hkdf_expand-loop-i-preserved-goal, sha-hkdf_expand-returns-goal, sha-xor_with-loop-rest-preserved-goal, sha-xor_with-returns-goal, sha-key_block-returns-goal, sha-hmac-sha256-h-requires-goal, sha-hmac-sha256-requires-goal, secret-impl-Secret8-push_u64_be-returns-goal, sha-byte_at-returns-goal, sha-append-returns-goal, sha-rounds16-returns-goal, sha-compress-returns-goal, sha-pad_to-returns-goal, sha-pad-returns-goal, sha-sha256-returns-goal, sha-run_blocks-loop-rest-preserved-goal, sha-run_blocks-returns-goal, sha-sha256_from-returns-goal, server-pre_hash-sha256_from-h-requires-goal, server-pre_hash-returns-goal, server-hash_from-sha256_from-requires-goal, server-hash_from-returns-goal, server-fin_from-verify_data-requires-goal
 
 pub div64-step : (n : ℕ) → 64 ≤ n → n / 64 ≡ suc ((n - 64) / 64)
 div64-step n h = omega (h)
@@ -286,6 +286,67 @@ server-pre_hash-returns k =
     (c,
      grind (k.run_blocks-s.ensures.value, k.h0.ensures.value, k.as_slice.ensures.value, c, lc),
      grind (k.sha256_from-h.ensures.value, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value, k.new-e.ensures.value, c, append-nil))
+
+-- The state after P's whole blocks, taken on over the rest of P and T.
+pub blocks-on : (P T : List ℕ) → blocks (length (drop (64 * (length P / 64)) (P ++ T)) / 64) (blocks (length P / 64) H0 P) (drop (64 * (length P / 64)) (P ++ T)) ≡ blocks (length (P ++ T) / 64) H0 (P ++ T)
+blocks-on P T =
+    let kk = length P / 64 in
+    let C = P ++ T in
+    let nle : 64 * kk ≤ length P = omega in
+    let lc : length C ≡ length P + length T = length-append P T in
+    let ld : length (drop (64 * kk) C) ≡ length C - 64 * kk = length-drop (64 * kk) C in
+    let j = length (drop (64 * kk) C) / 64 in
+    let cnt : kk + j ≡ length C / 64 = grind (ld, lc, nle) in
+    ap (λ h. blocks j h (drop (64 * kk) C)) (sym (blocks-prefix kk H0 P T nle)) ∙ sym (blocks-split kk j H0 C (grind (lc, nle))) ∙ ap (λ n. blocks n H0 C) cnt
+
+pub server-pre_more-split_at-r-requires {𝓁} : server-pre_more-split_at-r-requires-goal {𝓁}
+server-pre_more-split_at-r-requires k =
+    let lp = length-vals (λ y. y.field-0) k.args.p.now.1 in
+    grind (k.deref.ensures.value, k.append-c.ensures.value, k.copy.ensures.value, k.as_slice.ensures.value, k.len.ensures.value, length-vals, length-append, lp)
+
+-- The bytes of both, and the state over them.
+pub on-bytes : (P T c r : List ℕ) (n l : ℕ) (s0 s : S8) → c ≡ P ++ T → n ≡ length P → l ≡ length r → r ≡ drop (n / 64 * 64) c
+    → s0 ≡ blocks (n / 64) H0 P → s ≡ blocks (l / 64) s0 r → s ≡ blocks (length c / 64) H0 c
+on-bytes P T c r n l s0 s ec en el er e0 es =
+    let m : n / 64 * 64 ≡ 64 * (length P / 64) = grind (en) in
+    let R : r ≡ drop (64 * (length P / 64)) (P ++ T) = er ∙ ap (λ x. drop x c) m ∙ ap (drop (64 * (length P / 64))) ec in
+    let L : l ≡ length (drop (64 * (length P / 64)) (P ++ T)) = el ∙ ap length R in
+    let Z : s0 ≡ blocks (length P / 64) H0 P = e0 ∙ ap (λ x. blocks (x / 64) H0 P) en in
+    es ∙ ap (λ x. blocks (x / 64) s0 r) L ∙ ap (λ x. blocks (length (drop (64 * (length P / 64)) (P ++ T)) / 64) x r) Z
+      ∙ ap (blocks (length (drop (64 * (length P / 64)) (P ++ T)) / 64) (blocks (length P / 64) H0 P)) R ∙ blocks-on P T ∙ ap (λ x. blocks (length x / 64) H0 x) (sym ec)
+
+pub server-pre_more-sha256_from-h-requires {𝓁} : server-pre_more-sha256_from-h-requires-goal {𝓁}
+server-pre_more-sha256_from-h-requires k =
+    let P = vals (λ y. y.field-0) k.args.p.now.1 in
+    let c = k.append-c.result in
+    let C : vals (λ y. y.field-0) c ≡ P ++ k.args.t.now =
+      grind only (k.append-c.ensures.value, k.copy.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value, k.classify_all.ensures.value) in
+    let D : k.deref.result.now ≡ c = grind (k.deref.ensures.value) in
+    let R : vals (λ y. y.field-0) k.split_at-r.result.1.now ≡ drop (length k.args.p.now.1 / 64 * 64) (vals (λ y. y.field-0) c) =
+      grind (k.split_at-r.ensures.rest, k.len.ensures.value, D, vals-drop) in
+    let G = on-bytes P k.args.t.now (vals (λ y. y.field-0) c) (vals (λ y. y.field-0) k.split_at-r.result.1.now) (length k.args.p.now.1) (length k.split_at-r.result.1.now)
+      (v8 (λ y. y.field-0) k.args.p.now.0) (v8 (λ y. y.field-0) k.run_blocks-s.result) C (sym (length-vals (λ y. y.field-0) k.args.p.now.1)) (sym (length-vals (λ y. y.field-0) k.split_at-r.result.1.now)) R k.requires.1 k.run_blocks-s.ensures.value in
+    let lc = length-vals (λ y. y.field-0) c in
+    let lp = length-vals (λ y. y.field-0) k.args.p.now.1 in
+    let ll : length c ≡ length k.args.p.now.1 + length k.args.t.now = sym lc ∙ ap length C ∙ length-append P k.args.t.now ∙ ap (λ x. x + length k.args.t.now) lp in
+    (grind (k.requires.0, k.as_slice-3.ensures.value, k.as_slice-4.ensures.value, k.new-e.ensures.value, ll),
+     rw (k.as_slice-3.ensures.value) (G ∙ ap (λ x. blocks (x / 64) H0 (vals (λ y. y.field-0) c)) lc))
+
+pub server-pre_more-returns {𝓁} : server-pre_more-returns-goal {𝓁}
+server-pre_more-returns k =
+    let P = vals (λ y. y.field-0) k.args.p.now.1 in
+    let c = k.append-c.result in
+    let C : vals (λ y. y.field-0) c ≡ P ++ k.args.t.now =
+      grind only (k.append-c.ensures.value, k.copy.ensures.value, k.as_slice.ensures.value, k.as_slice-2.ensures.value, k.classify_all.ensures.value) in
+    let D : k.deref.result.now ≡ c = grind (k.deref.ensures.value) in
+    let R : vals (λ y. y.field-0) k.split_at-r.result.1.now ≡ drop (length k.args.p.now.1 / 64 * 64) (vals (λ y. y.field-0) c) =
+      grind (k.split_at-r.ensures.rest, k.len.ensures.value, D, vals-drop) in
+    let G = on-bytes P k.args.t.now (vals (λ y. y.field-0) c) (vals (λ y. y.field-0) k.split_at-r.result.1.now) (length k.args.p.now.1) (length k.split_at-r.result.1.now)
+      (v8 (λ y. y.field-0) k.args.p.now.0) (v8 (λ y. y.field-0) k.run_blocks-s.result) C (sym (length-vals (λ y. y.field-0) k.args.p.now.1)) (sym (length-vals (λ y. y.field-0) k.split_at-r.result.1.now)) R k.requires.1 k.run_blocks-s.ensures.value in
+    let lc = length-vals (λ y. y.field-0) c in
+    let lp = length-vals (λ y. y.field-0) k.args.p.now.1 in
+    (C, G ∙ ap (λ x. blocks (x / 64) H0 (vals (λ y. y.field-0) c)) lc,
+     grind (k.sha256_from-h.ensures.value, k.as_slice-3.ensures.value, k.as_slice-4.ensures.value, k.new-e.ensures.value, C, append-nil))
 
 pub server-hash_from-sha256_from-requires {𝓁} : server-hash_from-sha256_from-requires-goal {𝓁}
 server-hash_from-sha256_from-requires k =

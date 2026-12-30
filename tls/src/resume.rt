@@ -8,7 +8,7 @@ use crate::gcm::{gcm_h, gcm_seal, diff_sum, gcm_open};
 use crate::messages::{be16_at, cs_pick, ext_in, ch_kex, hs_msg, server_hello, alpn_ok, encrypted_extensions};
 use crate::schedule::{L_C_HS, L_S_HS, L_C_AP, L_S_AP, classify_all, expand_label, derive_secret, empty_hash,
     early_secret, master_secret, zeros32, verify_data, declassify_all, pub_at, inner_split};
-use crate::server::{cat, pre_hash, hash_from, hash_pub, fin_from, seal_hs, flight, server_keys};
+use crate::server::{Pre, cat, pre_hash, hash_from, hash_pub, fin_from, seal_hs, flight, server_keys};
 use crate::sha::{append, copy};
 use crate::share::{Share, share_of};
 ghost { from native.List use take };
@@ -241,13 +241,16 @@ fn binder_ok(m: &[u8], q: usize, psk: &[Secret8]) -> bool
 // pre_shared_key in the ServerHello (4.2.11): identity 0 accepted.
 const PSK_0: [u8; 6] = [0, 41, 0, 2, 0, 0];
 
-// What the server keeps for the client Finished: the client handshake traffic secret, the master secret, the suite.
+// What the server keeps for the client Finished: the client handshake traffic secret, the master secret, the suite. th: the hash of both hellos.
 #[total]
-fn kept_of(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> Vec<u8>
-    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 1280) }
-    ensures { (result ≡ specs.kept q (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now) × (length result ≡ 65) }
+fn kept_of(q: u8, hs: &[Secret8], th: &[Secret8]) -> Vec<u8>
+    requires { (length hs.now ≡ 32) × (length th.now ≡ 32) }
+    ensures {
+        (result ≡ (specs.derive_secret (specs.vals (λ x. x.field-0) hs.now) specs.L_C_HS (specs.vals (λ x. x.field-0) th.now) ++ specs.master_secret (specs.vals (λ x. x.field-0) hs.now)) ++ (q ∷ []))
+            × (length result ≡ 65)
+    }
 {
-    let c = derive_secret(hs, &L_C_HS, hash_pub(cat(ch, sh).as_slice()).as_slice());
+    let c = derive_secret(hs, &L_C_HS, th);
     let mut out = cat(declassify_all(c.as_slice()).as_slice(), declassify_all(master_secret(hs).as_slice()).as_slice());
     out.push(q);
     out
@@ -255,8 +258,11 @@ fn kept_of(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> Vec<u8>
 
 // Resuming: EncryptedExtensions and Finished in one record, and the transcript through the server Finished.
 #[total]
-fn res_flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> (Vec<u8>, Vec<u8>)
-    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 1280) }
+fn res_flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8], p: &Pre) -> (Vec<u8>, Vec<u8>)
+    requires {
+        (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 1280)
+            × (specs.vals (λ x. x.field-0) p.now.1 ≡ ch.now ++ sh.now) × (specs.v8 (λ x. x.field-0) p.now.0 ≡ specs.blocks (length p.now.1 / 64) specs.H0 (specs.vals (λ x. x.field-0) p.now.1)) × (specs.vals (λ x. x.field-0) p.now.2 ≡ specs.sha256 (ch.now ++ sh.now))
+    }
     ensures {
         (result.0 ≡ specs.sv_rec_q q (specs.sv_shs (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now)
             (specs.encrypted_extensions ch.now ++ specs.sv_fin (specs.sv_shs (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now) (specs.rs_pre ch.now sh.now)))
@@ -264,11 +270,10 @@ fn res_flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> (Vec<u8>, Vec<u8>)
     }
 {
     let chsh = cat(ch, sh);
-    let ph = pre_hash(chsh.as_slice());
-    let s = derive_secret(hs, &L_S_HS, ph.2.as_slice());
+    let s = derive_secret(hs, &L_S_HS, p.2.as_slice());
     let ee = encrypted_extensions(ch);
     let pre = cat(chsh.as_slice(), ee.as_slice());
-    let fin = fin_from(s.as_slice(), &ph, pre.as_slice());
+    let fin = fin_from(s.as_slice(), p, pre.as_slice());
     (seal_hs(q, s.as_slice(), cat(ee.as_slice(), fin.as_slice()).as_slice()), cat(pre.as_slice(), fin.as_slice()))
 }
 
@@ -284,9 +289,10 @@ fn hello_res(rr: &[u8], ch: &[u8], psk: &[Secret8], s: &Share) -> (Vec<u8>, Vec<
     let q = cs_pick(ch);
     let sh = server_hello(q, s.0, rnd.as_slice(), sid.as_slice(), s.1.as_slice(), &PSK_0);
     let hs = server_keys(psk, s.2.as_slice());
-    let (body, t4) = res_flight(q, hs.as_slice(), ch, sh.as_slice());
+    let p = pre_hash(cat(ch, sh.as_slice()).as_slice());
+    let (body, t4) = res_flight(q, hs.as_slice(), ch, sh.as_slice(), &p);
     let first = cat(plain_record(22, sh.as_slice()).as_slice(), ccs_bytes(sid.as_slice()).as_slice());
-    (cat(first.as_slice(), body.as_slice()), t4, kept_of(q, hs.as_slice(), ch, sh.as_slice()))
+    (cat(first.as_slice(), body.as_slice()), t4, kept_of(q, hs.as_slice(), p.2.as_slice()))
 }
 
 // A full handshake, and what we keep.
@@ -303,11 +309,12 @@ fn hello_full(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], s: &Share)
     let q = cs_pick(ch);
     let sh = server_hello(q, s.0, rnd.as_slice(), sid.as_slice(), s.1.as_slice(), &[]);
     let hs = server_keys(zeros32().as_slice(), s.2.as_slice());
-    match flight(q, hs.as_slice(), ch, sh.as_slice(), chain, d) {
+    let p = pre_hash(cat(ch, sh.as_slice()).as_slice());
+    match flight(q, hs.as_slice(), ch, sh.as_slice(), &p, chain, d) {
         None => None,
         Some((body, t4)) => {
             let first = cat(plain_record(22, sh.as_slice()).as_slice(), ccs_bytes(sid.as_slice()).as_slice());
-            Some((cat(first.as_slice(), body.as_slice()), t4, kept_of(q, hs.as_slice(), ch, sh.as_slice())))
+            Some((cat(first.as_slice(), body.as_slice()), t4, kept_of(q, hs.as_slice(), p.2.as_slice())))
         }
     }
 }
