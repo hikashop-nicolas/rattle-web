@@ -1,0 +1,158 @@
+-- Keccak-f[1600] and the functions built on it: SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (FIPS 202).
+-- The state A[x, y] is five rows of five lanes, naturals below 2^64: s.y.x here. Bit z of a lane is worth 2^z (3.1.2, B.1).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], bit_and, bit_xor, cond, drop, eqb, length, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌∷◌
+from native.List use get_or, replicate
+from Rattle.tls.specs.Aes use rotr64
+
+abbrev pub Row5 : Type 0 → Type 0
+Row5 A = A × A × A × A × A
+
+abbrev pub K25 : Type 0
+K25 = Row5 (Row5 ℕ)
+
+abbrev pub r5 : {A B : Type 0} → (A → B) → Row5 A → Row5 B
+r5 f a = (f a.0, f a.1, f a.2, f a.3, f a.4)
+
+abbrev pub r25 : {A B : Type 0} → (A → B) → Row5 (Row5 A) → Row5 (Row5 B)
+r25 f s = (r5 f s.0, r5 f s.1, r5 f s.2, r5 f s.3, r5 f s.4)
+
+-- A lane turned n places towards its high bits, 0 < n < 64.
+abbrev pub rol : ℕ → ℕ → ℕ
+rol n x = rotr64 (64 - n) x
+
+abbrev pub xor5 : Row5 ℕ → Row5 ℕ → Row5 ℕ
+xor5 a b = (bit_xor a.0 b.0, bit_xor a.1 b.1, bit_xor a.2 b.2, bit_xor a.3 b.3, bit_xor a.4 b.4)
+
+abbrev pub xor25 : K25 → K25 → K25
+xor25 s t = (xor5 s.0 t.0, xor5 s.1 t.1, xor5 s.2 t.2, xor5 s.3 t.3, xor5 s.4 t.4)
+
+-- 3.2.1 step 1: C[x], the parity of each column.
+abbrev pub parity : K25 → Row5 ℕ
+parity s = xor5 (xor5 (xor5 (xor5 s.0 s.1) s.2) s.3) s.4
+
+-- 3.2.1 step 2: D[x] = C[x - 1] xor C[x + 1] turned by one.
+abbrev pub spread : Row5 ℕ → Row5 ℕ
+spread c = (bit_xor c.4 (rol 1 c.1), bit_xor c.0 (rol 1 c.2), bit_xor c.1 (rol 1 c.3), bit_xor c.2 (rol 1 c.4), bit_xor c.3 (rol 1 c.0))
+
+-- 3.2.1 step 3.
+abbrev pub add_all : K25 → Row5 ℕ → K25
+add_all s d = (xor5 s.0 d, xor5 s.1 d, xor5 s.2 d, xor5 s.3 d, xor5 s.4 d)
+
+abbrev pub theta : K25 → K25
+theta s = add_all s (spread (parity s))
+
+-- 3.2.2: the offsets of table 2, modulo 64.
+abbrev pub rho : K25 → K25
+rho s = (
+    (s.0.0, rol 1 s.0.1, rol 62 s.0.2, rol 28 s.0.3, rol 27 s.0.4),
+    (rol 36 s.1.0, rol 44 s.1.1, rol 6 s.1.2, rol 55 s.1.3, rol 20 s.1.4),
+    (rol 3 s.2.0, rol 10 s.2.1, rol 43 s.2.2, rol 25 s.2.3, rol 39 s.2.4),
+    (rol 41 s.3.0, rol 45 s.3.1, rol 15 s.3.2, rol 21 s.3.3, rol 8 s.3.4),
+    (rol 18 s.4.0, rol 2 s.4.1, rol 61 s.4.2, rol 56 s.4.3, rol 14 s.4.4))
+
+-- 3.2.3: A'[x, y] = A[x + 3 y, x].
+abbrev pub turn_pi : K25 → K25
+turn_pi s = (
+    (s.0.0, s.1.1, s.2.2, s.3.3, s.4.4),
+    (s.0.3, s.1.4, s.2.0, s.3.1, s.4.2),
+    (s.0.1, s.1.2, s.2.3, s.3.4, s.4.0),
+    (s.0.4, s.1.0, s.2.1, s.3.2, s.4.3),
+    (s.0.2, s.1.3, s.2.4, s.3.0, s.4.1))
+
+-- 3.2.4: A'[x] = A[x] xor ((not A[x + 1]) and A[x + 2]).
+abbrev pub chi1 : ℕ → ℕ → ℕ → ℕ
+chi1 a b c = bit_xor a (bit_and (bit_xor b 18446744073709551615) c)
+
+abbrev pub chi5 : Row5 ℕ → Row5 ℕ
+chi5 a = (chi1 a.0 a.1 a.2, chi1 a.1 a.2 a.3, chi1 a.2 a.3 a.4, chi1 a.3 a.4 a.0, chi1 a.4 a.0 a.1)
+
+abbrev pub chi : K25 → K25
+chi s = (chi5 s.0, chi5 s.1, chi5 s.2, chi5 s.3, chi5 s.4)
+
+-- 3.2.5: the round constants of the 24 rounds.
+abbrev pub KRC : List ℕ
+KRC = [
+    1, 32898, 9223372036854808714, 9223372039002292224,
+    32907, 2147483649, 9223372039002292353, 9223372036854808585,
+    138, 136, 2147516425, 2147483658,
+    2147516555, 9223372036854775947, 9223372036854808713, 9223372036854808579,
+    9223372036854808578, 9223372036854775936, 32778, 9223372039002259466,
+    9223372039002292353, 9223372036854808704, 2147483649, 9223372039002292232 ]
+
+abbrev pub iota : ℕ → K25 → K25
+iota c s = ((bit_xor s.0.0 c, s.0.1, s.0.2, s.0.3, s.0.4), s.1, s.2, s.3, s.4)
+
+-- 3.3: one round, and the rounds with the constants cs.
+abbrev pub kround : ℕ → K25 → K25
+kround c s = iota c (chi (turn_pi (rho (theta s))))
+
+unfoldable pub krounds : List ℕ → K25 → K25
+krounds [] s = s
+krounds (c ∷ cs) s = krounds cs (kround c s)
+
+abbrev pub keccak_f : K25 → K25
+keccak_f s = krounds KRC s
+
+-- B.1: eight bytes from i are a lane, least significant first; 0 past the end.
+abbrev pub lane_at : List ℕ → ℕ → ℕ
+lane_at b i = get_or b i 0 + get_or b (i + 1) 0 * 256 + get_or b (i + 2) 0 * 65536 + get_or b (i + 3) 0 * 16777216 + get_or b (i + 4) 0 * 4294967296
+    + get_or b (i + 5) 0 * 1099511627776 + get_or b (i + 6) 0 * 281474976710656 + get_or b (i + 7) 0 * 72057594037927936
+
+abbrev pub row_at : List ℕ → ℕ → Row5 ℕ
+row_at b i = (lane_at b i, lane_at b (i + 8), lane_at b (i + 16), lane_at b (i + 24), lane_at b (i + 32))
+
+-- A block of at most 200 bytes, with zeros up to 200: the capacity.
+abbrev pub block_in : List ℕ → K25
+block_in b = (row_at b 0, row_at b 40, row_at b 80, row_at b 120, row_at b 160)
+
+abbrev pub lane_bytes : ℕ → List ℕ
+lane_bytes x = [ x % 256, x / 2 ^ 8 % 256, x / 2 ^ 16 % 256, x / 2 ^ 24 % 256, x / 2 ^ 32 % 256, x / 2 ^ 40 % 256, x / 2 ^ 48 % 256, x / 2 ^ 56 % 256 ]
+
+abbrev pub row_out : Row5 ℕ → List ℕ
+row_out a = lane_bytes a.0 ++ (lane_bytes a.1 ++ (lane_bytes a.2 ++ (lane_bytes a.3 ++ lane_bytes a.4)))
+
+abbrev pub state_out : K25 → List ℕ
+state_out s = row_out s.0 ++ (row_out s.1 ++ (row_out s.2 ++ (row_out s.3 ++ row_out s.4)))
+
+-- 5.1 and B.2: the suffix bits and the first 1 of the padding are the byte d, the last 1 is 128 in the last byte of a block of r bytes.
+abbrev pub pad_end : ℕ → ℕ → List ℕ
+pad_end d q = cond (eqb q 1) ((d + 128) ∷ []) ((d ∷ replicate (q - 2) 0) ++ (128 ∷ []))
+
+abbrev pub kpad : ℕ → ℕ → List ℕ → List ℕ
+kpad r d m = m ++ pad_end d (r - length m % r)
+
+-- 4, steps 5 and 6: the sponge takes n blocks of r bytes in.
+unfoldable pub absorb_blocks : ℕ → ℕ → K25 → List ℕ → K25
+absorb_blocks r zero s xs = s
+absorb_blocks r (suc n) s xs = absorb_blocks r n (keccak_f (xor25 s (block_in (take r xs)))) (drop r xs)
+
+abbrev pub K0 : K25
+K0 = ((0, 0, 0, 0, 0), (0, 0, 0, 0, 0), (0, 0, 0, 0, 0), (0, 0, 0, 0, 0), (0, 0, 0, 0, 0))
+
+abbrev pub absorbed : ℕ → ℕ → List ℕ → K25
+absorbed r d m = absorb_blocks r (length (kpad r d m) / r) K0 (kpad r d m)
+
+-- 4, steps 8 to 10: the first r bytes of the state, then n more blocks, each after another permutation.
+abbrev pub squeezed : ℕ → K25 → List ℕ
+squeezed r s = take r (state_out s)
+
+unfoldable pub squeeze_more : ℕ → ℕ → K25 → List ℕ
+squeeze_more r zero s = []
+squeeze_more r (suc n) s = squeezed r (keccak_f s) ++ squeeze_more r n (keccak_f s)
+
+abbrev pub sponge : ℕ → ℕ → List ℕ → ℕ → List ℕ
+sponge r d m l = take l (squeezed r (absorbed r d m) ++ squeeze_more r ((l - 1) / r) (absorbed r d m))
+
+-- 6.1 and 6.2: the rates are 200 - 2 * (output) bytes; the suffix 01 of SHA-3 makes d = 6, 1111 of SHAKE makes d = 31.
+abbrev pub sha3_256 : List ℕ → List ℕ
+sha3_256 m = sponge 136 6 m 32
+
+abbrev pub sha3_512 : List ℕ → List ℕ
+sha3_512 m = sponge 72 6 m 64
+
+abbrev pub shake128 : List ℕ → ℕ → List ℕ
+shake128 m l = sponge 168 31 m l
+
+abbrev pub shake256 : List ℕ → ℕ → List ℕ
+shake256 m l = sponge 136 31 m l

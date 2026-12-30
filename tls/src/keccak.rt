@@ -1,0 +1,288 @@
+// Keccak-f[1600] and the functions built on it: SHA3-256, SHA3-512, SHAKE128 and SHAKE256 (FIPS 202), for ML-KEM.
+// Guarantees: the result of specs/Keccak.antt, for every message. Only xors, ands and turns by public amounts touch the data.
+// Leaves to its caller: only the length of a message is public. Proofs: proofs/Keccak.antt.
+use crate::secret::{Secret8, Secret64};
+use crate::ecdsa::{fill};
+use crate::resume::{take_s};
+use crate::sha::{append, byte_at, copy};
+
+type Five = (Secret64, Secret64, Secret64, Secret64, Secret64);
+// Five rows of five lanes: s.y.x is the lane A[x, y] of the standard.
+pub type State = (Five, Five, Five, Five, Five);
+
+const KRC: [u64; 24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008];
+
+// A lane turned n places towards its high bits.
+#[total]
+#[inline(always)]
+fn rol(x: Secret64, n: u32) -> Secret64
+    requires { n ≤ 64 }
+    ensures { result.field-0 ≡ specs.rol n x.field-0 }
+{
+    x.rotr(64 - n)
+}
+
+#[total]
+#[inline(always)]
+fn xor5(a: Five, b: Five) -> Five
+    ensures { specs.r5 (λ x. x.field-0) result ≡ specs.xor5 (specs.r5 (λ x. x.field-0) a) (specs.r5 (λ x. x.field-0) b) }
+{
+    (a.0.xor(b.0), a.1.xor(b.1), a.2.xor(b.2), a.3.xor(b.3), a.4.xor(b.4))
+}
+
+#[total]
+#[inline(always)]
+fn parity(s: State) -> Five
+    ensures { specs.r5 (λ x. x.field-0) result ≡ specs.parity (specs.r25 (λ x. x.field-0) s) }
+{
+    xor5(xor5(xor5(xor5(s.0, s.1), s.2), s.3), s.4)
+}
+
+#[total]
+#[inline(always)]
+fn spread(c: Five) -> Five
+    ensures { specs.r5 (λ x. x.field-0) result ≡ specs.spread (specs.r5 (λ x. x.field-0) c) }
+{
+    (c.4.xor(rol(c.1, 1)), c.0.xor(rol(c.2, 1)), c.1.xor(rol(c.3, 1)), c.2.xor(rol(c.4, 1)), c.3.xor(rol(c.0, 1)))
+}
+
+#[total]
+#[inline(always)]
+fn theta(s: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.theta (specs.r25 (λ x. x.field-0) s) }
+{
+    let d = spread(parity(s));
+    (xor5(s.0, d), xor5(s.1, d), xor5(s.2, d), xor5(s.3, d), xor5(s.4, d))
+}
+
+#[total]
+#[inline(always)]
+fn rol5(a: Five, n: (u32, u32, u32, u32, u32)) -> Five
+    requires { (n.0 ≤ 64) × (n.1 ≤ 64) × (n.2 ≤ 64) × (n.3 ≤ 64) × (n.4 ≤ 64) }
+    ensures { specs.r5 (λ x. x.field-0) result ≡ (specs.rol n.0 a.0.field-0, specs.rol n.1 a.1.field-0, specs.rol n.2 a.2.field-0, specs.rol n.3 a.3.field-0, specs.rol n.4 a.4.field-0) }
+{
+    (rol(a.0, n.0), rol(a.1, n.1), rol(a.2, n.2), rol(a.3, n.3), rol(a.4, n.4))
+}
+
+#[total]
+#[inline(always)]
+fn rho(s: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.rho (specs.r25 (λ x. x.field-0) s) }
+{
+    let a = rol5((s.0.1, s.0.1, s.0.2, s.0.3, s.0.4), (1, 1, 62, 28, 27));
+    ((s.0.0, a.1, a.2, a.3, a.4), rol5(s.1, (36, 44, 6, 55, 20)), rol5(s.2, (3, 10, 43, 25, 39)),
+        rol5(s.3, (41, 45, 15, 21, 8)), rol5(s.4, (18, 2, 61, 56, 14)))
+}
+
+#[total]
+#[inline(always)]
+fn turn_pi(s: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.turn_pi (specs.r25 (λ x. x.field-0) s) }
+{
+    ((s.0.0, s.1.1, s.2.2, s.3.3, s.4.4),
+        (s.0.3, s.1.4, s.2.0, s.3.1, s.4.2),
+        (s.0.1, s.1.2, s.2.3, s.3.4, s.4.0),
+        (s.0.4, s.1.0, s.2.1, s.3.2, s.4.3),
+        (s.0.2, s.1.3, s.2.4, s.3.0, s.4.1))
+}
+
+#[total]
+#[inline(always)]
+fn chi1(a: Secret64, b: Secret64, c: Secret64) -> Secret64
+    ensures { result.field-0 ≡ specs.chi1 a.field-0 b.field-0 c.field-0 }
+{
+    a.xor(b.xor(Secret64::classify(0xffff_ffff_ffff_ffff)).and(c))
+}
+
+#[total]
+#[inline(always)]
+fn chi5(a: Five) -> Five
+    ensures { specs.r5 (λ x. x.field-0) result ≡ specs.chi5 (specs.r5 (λ x. x.field-0) a) }
+{
+    (chi1(a.0, a.1, a.2), chi1(a.1, a.2, a.3), chi1(a.2, a.3, a.4), chi1(a.3, a.4, a.0), chi1(a.4, a.0, a.1))
+}
+
+#[total]
+#[inline(always)]
+fn chi(s: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.chi (specs.r25 (λ x. x.field-0) s) }
+{
+    (chi5(s.0), chi5(s.1), chi5(s.2), chi5(s.3), chi5(s.4))
+}
+
+#[total]
+#[inline(always)]
+fn iota(c: u64, s: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.iota c (specs.r25 (λ x. x.field-0) s) }
+{
+    ((s.0.0.xor(Secret64::classify(c)), s.0.1, s.0.2, s.0.3, s.0.4), s.1, s.2, s.3, s.4)
+}
+
+// One round (3.3).
+#[total]
+#[inline(always)]
+fn kround(c: u64, s: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.kround c (specs.r25 (λ x. x.field-0) s) }
+{
+    iota(c, chi(turn_pi(rho(theta(s)))))
+}
+
+// The permutation: 24 rounds.
+#[total]
+fn keccak_f(s0: State) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.keccak_f (specs.r25 (λ x. x.field-0) s0) }
+{
+    let mut s = s0;
+    let mut cs: &[u64] = &KRC;
+    while let Some((&c, tail)) = cs.split_first() {
+        s = kround(c, s);
+        cs = tail;
+    }
+    s
+}
+
+#[total]
+fn lane_at(b: &[Secret8], i: usize) -> Secret64
+    requires { i < 256 }
+    ensures { result.field-0 ≡ specs.lane_at (specs.vals (λ x. x.field-0) b.now) i }
+{
+    Secret64::from_le(byte_at(b, i), byte_at(b, i + 1), byte_at(b, i + 2), byte_at(b, i + 3),
+        byte_at(b, i + 4), byte_at(b, i + 5), byte_at(b, i + 6), byte_at(b, i + 7))
+}
+
+#[total]
+fn row_at(b: &[Secret8], i: usize) -> Five
+    requires { i < 200 }
+    ensures { specs.r5 (λ x. x.field-0) result ≡ specs.row_at (specs.vals (λ x. x.field-0) b.now) i }
+{
+    (lane_at(b, i), lane_at(b, i + 8), lane_at(b, i + 16), lane_at(b, i + 24), lane_at(b, i + 32))
+}
+
+// The state after the block b.
+#[total]
+fn take_in(s: State, b: &[Secret8]) -> State
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.keccak_f (specs.xor25 (specs.r25 (λ x. x.field-0) s) (specs.block_in (specs.vals (λ x. x.field-0) b.now))) }
+{
+    keccak_f((xor5(s.0, row_at(b, 0)), xor5(s.1, row_at(b, 40)), xor5(s.2, row_at(b, 80)), xor5(s.3, row_at(b, 120)), xor5(s.4, row_at(b, 160))))
+}
+
+#[total]
+fn push_lane(out: &mut Vec<Secret8>, x: Secret64)
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.lane_bytes x.field-0 }
+{
+    out.extend_from_copies(&[x.byte(0), x.byte(1), x.byte(2), x.byte(3), x.byte(4), x.byte(5), x.byte(6), x.byte(7)]);
+}
+
+#[total]
+fn push_row(out: &mut Vec<Secret8>, a: Five)
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.row_out (specs.r5 (λ x. x.field-0) a) }
+{
+    push_lane(out, a.0);
+    push_lane(out, a.1);
+    push_lane(out, a.2);
+    push_lane(out, a.3);
+    push_lane(out, a.4);
+}
+
+// The first r bytes of the state.
+#[total]
+fn squeezed(r: usize, s: State) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.squeezed r (specs.r25 (λ x. x.field-0) s) }
+{
+    let mut out: Vec<Secret8> = Vec::with_capacity(200);
+    push_row(&mut out, s.0);
+    push_row(&mut out, s.1);
+    push_row(&mut out, s.2);
+    push_row(&mut out, s.3);
+    push_row(&mut out, s.4);
+    take_s(out.as_slice(), r)
+}
+
+// The message m with its suffix and padding, d for both: whole blocks of r bytes.
+#[total]
+fn kpad(r: usize, d: u8, m: &[Secret8]) -> Vec<Secret8>
+    requires { (0 < r) × (r ≤ 200) × (d < 128) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.kpad r d (specs.vals (λ x. x.field-0) m.now) }
+{
+    let q = r - m.len() % r;
+    let mut p = copy(m);
+    if q == 1 {
+        p.push(Secret8::classify(d + 128));
+        return p;
+    }
+    p.push(Secret8::classify(d));
+    p.extend_from_copies(fill(q - 2, 0).as_slice());
+    p.push(Secret8::classify(128));
+    p
+}
+
+// The state after m, under one of the three rates in use.
+#[total]
+pub fn absorbed(r: usize, d: u8, m: &[Secret8]) -> State
+    requires { ((r ≡ 72) ⊎ (r ≡ 136) ⊎ (r ≡ 168)) × (d < 128) }
+    ensures { specs.r25 (λ x. x.field-0) result ≡ specs.absorbed r d (specs.vals (λ x. x.field-0) m.now) }
+{
+    let z = Secret64::classify(0);
+    let o = (z, z, z, z, z);
+    let mut s = (o, o, o, o, o);
+    let p = kpad(r, d, m);
+    let mut rest: &[Secret8] = p.as_slice();
+    while rest.len() >= r {
+        let (b, t) = rest.split_at(r);
+        s = take_in(s, b);
+        rest = t;
+    }
+    s
+}
+
+// l bytes of the sponge.
+#[total]
+fn sponge(r: usize, d: u8, m: &[Secret8], l: usize) -> Vec<Secret8>
+    requires { ((r ≡ 72) ⊎ (r ≡ 136) ⊎ (r ≡ 168)) × (d < 128) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sponge r d (specs.vals (λ x. x.field-0) m.now) l }
+{
+    let mut s = absorbed(r, d, m);
+    let mut out = squeezed(r, s);
+    let mut n = l.saturating_sub(1) / r;
+    while n > 0 {
+        s = keccak_f(s);
+        out = append(out, squeezed(r, s).as_slice());
+        n -= 1;
+    }
+    take_s(out.as_slice(), l)
+}
+
+#[total]
+pub fn sha3_256(m: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha3_256 (specs.vals (λ x. x.field-0) m.now) }
+{
+    sponge(136, 6, m, 32)
+}
+
+#[total]
+pub fn sha3_512(m: &[Secret8]) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sha3_512 (specs.vals (λ x. x.field-0) m.now) }
+{
+    sponge(72, 6, m, 64)
+}
+
+// l bytes of SHAKE128 and of SHAKE256.
+#[total]
+pub fn shake128(m: &[Secret8], l: usize) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.shake128 (specs.vals (λ x. x.field-0) m.now) l }
+{
+    sponge(168, 31, m, l)
+}
+
+#[total]
+pub fn shake256(m: &[Secret8], l: usize) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.shake256 (specs.vals (λ x. x.field-0) m.now) l }
+{
+    sponge(136, 31, m, l)
+}

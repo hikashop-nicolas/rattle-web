@@ -1,0 +1,161 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Keccak ⦃this_target : ThisTarget⦄ where
+
+-- Keccak and its sponge: the code computes what specs/Keccak.antt states, for every message.
+from RattleGenerated.Prelude use ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌++◌, ◌≤◌, ◌⊎◌, inl, inr, refl, length, take, drop
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from std.List use append_assoc, append-nil
+from native.List use replicate
+from Rattle.tls.specs use vals, K25, r25, kround, krounds, keccak_f, xor25, block_in, kpad, absorb_blocks, squeezed, squeeze_more
+from Rattle.tls.crate.proofs.Sha use length-drop, length-vals, vals-take, vals-drop
+from Rattle.tls.crate.proofs.Chacha use vals-append
+use Rattle.tls.crate.needs as needs
+
+pub krounds-nil : (s : K25) → krounds [] s ≡ s
+unfolding Rattle.tls.specs.krounds
+krounds-nil s = refl
+
+pub krounds-cons : (c : ℕ) (cs : List ℕ) (s : K25) → krounds (c ∷ cs) s ≡ krounds cs (kround c s)
+unfolding Rattle.tls.specs.krounds
+krounds-cons c cs s = refl
+
+pub absorb-zero : (r : ℕ) (s : K25) (xs : List ℕ) → absorb_blocks r 0 s xs ≡ s
+unfolding Rattle.tls.specs.absorb_blocks
+absorb-zero r s xs = refl
+
+pub absorb-step : (r n : ℕ) (s : K25) (xs : List ℕ)
+    → absorb_blocks r (suc n) s xs ≡ absorb_blocks r n (keccak_f (xor25 s (block_in (take r xs)))) (drop r xs)
+unfolding Rattle.tls.specs.absorb_blocks
+absorb-step r n s xs = refl
+
+pub squeeze-zero : (r : ℕ) (s : K25) → squeeze_more r 0 s ≡ []
+unfolding Rattle.tls.specs.squeeze_more
+squeeze-zero r s = refl
+
+pub squeeze-step : (r n : ℕ) (s : K25) → squeeze_more r (suc n) s ≡ squeezed r (keccak_f s) ++ squeeze_more r n (keccak_f s)
+unfolding Rattle.tls.specs.squeeze_more
+squeeze-step r n s = refl
+
+d72 : (n : ℕ) → 72 ≤ n → n / 72 ≡ suc ((n - 72) / 72)
+d72 n h = omega (h)
+
+d136 : (n : ℕ) → 136 ≤ n → n / 136 ≡ suc ((n - 136) / 136)
+d136 n h = omega (h)
+
+d168 : (n : ℕ) → 168 ≤ n → n / 168 ≡ suc ((n - 168) / 168)
+d168 n h = omega (h)
+
+-- One block fewer, for each of the three rates.
+pub fewer : (r n : ℕ) → (r ≡ 72) ⊎ (r ≡ 136) ⊎ (r ≡ 168) → r ≤ n → n / r ≡ suc ((n - r) / r)
+fewer r n e h = elim e [
+    inl x ↦ rw (x) (d72 n (grind (x, h)))
+  | inr (inl x) ↦ rw (x) (d136 n (grind (x, h)))
+  | inr (inr x) ↦ rw (x) (d168 n (grind (x, h))) ]
+
+pub none-left : (r n : ℕ) → (r ≡ 72) ⊎ (r ≡ 136) ⊎ (r ≡ 168) → n < r → n / r ≡ 0
+none-left r n e h = elim e [
+    inl x ↦ (let g : n < 72 = grind (x, h) in let z : n / 72 ≡ 0 = omega only (g) in rw (x) z)
+  | inr (inl x) ↦ (let g : n < 136 = grind (x, h) in let z : n / 136 ≡ 0 = omega only (g) in rw (x) z)
+  | inr (inr x) ↦ (let g : n < 168 = grind (x, h) in let z : n / 168 ≡ 0 = omega only (g) in rw (x) z) ]
+
+pub keccak-keccak_f-loop-cs-preserved {𝓁} : needs.keccak-keccak_f-loop-cs-preserved-goal {𝓁}
+keccak-keccak_f-loop-cs-preserved k =
+    let vs = r25 (λ y. y.field-0) k.loop-cs.s in
+    let e : k.loop-cs.cs.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let c = krounds-cons k.in-Some.field-0.0.now k.in-Some.field-0.1.now vs in
+    rw (k.kround-s.ensures.value) (sym c ∙ ap (λ l. krounds l vs) (sym e) ∙ k.loop-cs.invariant)
+
+pub keccak-keccak_f-returns {𝓁} : needs.keccak-keccak_f-returns-goal {𝓁}
+keccak-keccak_f-returns k =
+    let vs = r25 (λ y. y.field-0) k.loop-cs.s in
+    let e : k.loop-cs.cs.now ≡ [] = grind (k.split_first.ensures.value, k.in-None) in
+    sym (krounds-nil vs) ∙ ap (λ l. krounds l vs) (sym e) ∙ k.loop-cs.invariant
+
+pub keccak-push_lane-returns {𝓁} : needs.keccak-push_lane-returns-goal {𝓁}
+keccak-push_lane-returns k =
+    grind (k.extend_from_copies.ensures.value, vals-append, k.byte.ensures.value, k.byte-2.ensures.value, k.byte-3.ensures.value, k.byte-4.ensures.value,
+      k.byte-5.ensures.value, k.byte-6.ensures.value, k.byte-7.ensures.value, k.byte-8.ensures.value)
+
+pub keccak-push_row-returns {𝓁} : needs.keccak-push_row-returns-goal {𝓁}
+keccak-push_row-returns k =
+    grind (k.push_lane.ensures.value, k.push_lane-2.ensures.value, k.push_lane-3.ensures.value, k.push_lane-4.ensures.value, k.push_lane-5.ensures.value, append_assoc)
+
+pub keccak-kpad-returns-then-q-eq1 {𝓁} : needs.keccak-kpad-returns-then-q-eq1-goal {𝓁}
+keccak-kpad-returns-then-q-eq1 k =
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let L = length-vals (λ y. y.field-0) k.args.m.now in
+    let Q : k.args.r - length m % k.args.r ≡ 1 = grind (L, k.if-q-eq1.is, k.q, k.len) in
+    let e : vals (λ y. y.field-0) k.borrow-push.new ≡ m ++ ((k.args.d + 128) ∷ []) =
+      grind (k.push.ensures.value, k.classify.ensures.value, k.copy-p.ensures.value, vals-append) in
+    e ∙ grind (Q)
+
+pub keccak-kpad-returns {𝓁} : needs.keccak-kpad-returns-goal {𝓁}
+keccak-kpad-returns k =
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let L = length-vals (λ y. y.field-0) k.args.m.now in
+    let q = k.args.r - length m % k.args.r in
+    let Q : k.q.result ≡ q = grind (L, k.q, k.len) in
+    let N : ¬ (q ≡ 1) = grind (Q, k.if-q-eq1.is) in
+    let e1 : vals (λ y. y.field-0) k.borrow-push-2.new ≡ m ++ (k.args.d ∷ []) =
+      grind (k.push-2.ensures.value, k.classify-2.ensures.value, k.copy-p.ensures.value, vals-append) in
+    let e2 : vals (λ y. y.field-0) k.borrow-extend_from_copies.new ≡ vals (λ y. y.field-0) k.borrow-push-2.new ++ replicate (q - 2) 0 =
+      grind (k.extend_from_copies.ensures.value, k.as_slice.ensures.value, k.fill.ensures.value, Q, vals-append) in
+    let e3 : vals (λ y. y.field-0) k.borrow-push-3.new ≡ vals (λ y. y.field-0) k.borrow-extend_from_copies.new ++ (128 ∷ []) =
+      grind (k.push-3.ensures.value, k.classify-3.ensures.value, vals-append) in
+    grind (e1, e2, e3, N, append_assoc)
+
+pub keccak-absorbed-loop-rest-init {𝓁} : needs.keccak-absorbed-loop-rest-init-goal {𝓁}
+keccak-absorbed-loop-rest-init k =
+    let P = k.as_slice-rest.result.now in
+    let e : vals (λ y. y.field-0) P ≡ kpad k.args.r k.args.d (vals (λ y. y.field-0) k.args.m.now) = grind (k.as_slice-rest.ensures.value, k.kpad-p.ensures.value) in
+    let l : length P ≡ length (kpad k.args.r k.args.d (vals (λ y. y.field-0) k.args.m.now)) = sym (length-vals (λ y. y.field-0) P) ∙ ap length e in
+    let z = k.classify-z.ensures.value in
+    rw (z, e, l) refl
+
+pub keccak-absorbed-loop-rest-preserved {𝓁} : needs.keccak-absorbed-loop-rest-preserved-goal {𝓁}
+keccak-absorbed-loop-rest-preserved k =
+    let rest = k.loop-rest.rest.now in
+    let r = k.args.r in
+    let vs = r25 (λ y. y.field-0) k.loop-rest.s in
+    let vr = vals (λ y. y.field-0) rest in
+    let big : r ≤ length rest = grind only (k.loop-rest-test, k.len) in
+    let step = absorb-step r ((length rest - r) / r) vs vr in
+    let fuel = fewer r (length rest) k.requires.0 big in
+    let e2 : vals (λ y. y.field-0) k.split_at-b.result.1.now ≡ drop r vr =
+      ap (vals (λ y. y.field-0)) k.split_at-b.ensures.rest ∙ vals-drop (λ y. y.field-0) r rest in
+    let e1 : r25 (λ y. y.field-0) k.take_in-s.result ≡ keccak_f (xor25 vs (block_in (take r vr))) =
+      k.take_in-s.ensures.value ∙ ap (λ b. keccak_f (xor25 vs (block_in (vals (λ y. y.field-0) b)))) k.split_at-b.ensures.front
+        ∙ ap (λ b. keccak_f (xor25 vs (block_in b))) (vals-take (λ y. y.field-0) r rest) in
+    let e3 : length k.split_at-b.result.1.now ≡ length rest - r =
+      ap length k.split_at-b.ensures.rest ∙ length-drop r rest in
+    rw (e2, e1, e3) (sym step ∙ ap (λ n. absorb_blocks r n vs vr) (sym fuel) ∙ k.loop-rest.invariant)
+
+pub keccak-absorbed-returns {𝓁} : needs.keccak-absorbed-returns-goal {𝓁}
+keccak-absorbed-returns k =
+    let small : length k.loop-rest.rest.now / k.args.r ≡ 0 = none-left k.args.r (length k.loop-rest.rest.now) k.requires.0 (grind only (k.loop-rest-test, k.len)) in
+    let vs = r25 (λ y. y.field-0) k.loop-rest.s in
+    let vr = vals (λ y. y.field-0) k.loop-rest.rest.now in
+    sym (absorb-zero k.args.r vs vr) ∙ ap (λ n. absorb_blocks k.args.r n vs vr) (sym small) ∙ k.loop-rest.invariant
+
+pub keccak-sponge-loop-n-preserved {𝓁} : needs.keccak-sponge-loop-n-preserved-goal {𝓁}
+keccak-sponge-loop-n-preserved k =
+    let r = k.args.r in
+    let vs = r25 (λ y. y.field-0) k.loop-n.s in
+    let vo = vals (λ y. y.field-0) k.loop-n.out in
+    let m = k.n-2.result in
+    let f : k.loop-n.n ≡ suc m = grind (k.n-2, k.loop-n-test) in
+    let E : r25 (λ y. y.field-0) k.keccak_f-s.result ≡ keccak_f vs = k.keccak_f-s.ensures.value in
+    let O : vals (λ y. y.field-0) k.append-out.result ≡ vo ++ squeezed r (keccak_f vs) =
+      k.append-out.ensures.value ∙ ap (λ b. vo ++ vals (λ y. y.field-0) b) k.as_slice.ensures.value ∙ ap (λ b. vo ++ b) (k.squeezed.ensures.value ∙ ap (squeezed r) E) in
+    rw (O, E) (append_assoc vo (squeezed r (keccak_f vs)) (squeeze_more r m (keccak_f vs)) ∙ ap (λ b. vo ++ b) (sym (squeeze-step r m vs))
+      ∙ ap (λ n. vo ++ squeeze_more r n vs) (sym f) ∙ k.loop-n.invariant)
+
+pub keccak-sponge-returns {𝓁} : needs.keccak-sponge-returns-goal {𝓁}
+keccak-sponge-returns k =
+    let z : k.loop-n.n ≡ 0 = grind (k.loop-n-test) in
+    let r = k.args.r in
+    let vs = r25 (λ y. y.field-0) k.loop-n.s in
+    let vo = vals (λ y. y.field-0) k.loop-n.out in
+    let e : vo ≡ vo ++ squeeze_more r k.loop-n.n vs = sym (append-nil vo) ∙ ap (λ b. vo ++ b) (sym (squeeze-zero r vs)) ∙ ap (λ n. vo ++ squeeze_more r n vs) (sym z) in
+    k.take_s.ensures.value.0 ∙ ap (λ b. take k.args.l (vals (λ y. y.field-0) b)) k.as_slice-2.ensures.value ∙ ap (take k.args.l) (e ∙ k.loop-n.invariant)
