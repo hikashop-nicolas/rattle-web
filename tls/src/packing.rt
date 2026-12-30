@@ -1,0 +1,88 @@
+// ML-KEM's rounding and packing (FIPS 203, 4.2.1): polynomials to bytes and back.
+// Guarantees: the results of specs/Poly.antt. Proofs: proofs/Packing.antt.
+use crate::secret::{Secret8, Secret64};
+use crate::poly::{over_q};
+
+#[total]
+#[inline(always)]
+fn compress10(x: Secret64) -> Secret64
+    requires { x.field-0 < specs.Q }
+    ensures { result.field-0 ≡ specs.compress_q 10 x.field-0 }
+{
+    over_q(x.mul_small(1024).add(Secret64::classify(1664))).and(Secret64::classify(1023))
+}
+
+#[total]
+#[inline(always)]
+fn compress4(x: Secret64) -> Secret64
+    requires { x.field-0 < specs.Q }
+    ensures { result.field-0 ≡ specs.compress_q 4 x.field-0 }
+{
+    over_q(x.mul_small(16).add(Secret64::classify(1664))).and(Secret64::classify(15))
+}
+
+// Four numbers of 10 bits in five bytes.
+#[total]
+pub fn encode10(f: &[Secret64]) -> Vec<Secret8>
+    requires { (length f.now ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.byte_encode 10 (specs.each (specs.compress_q 10) (specs.vals (λ x. x.field-0) f.now)) }
+{
+    let mut out: Vec<Secret8> = Vec::with_capacity(320);
+    let mut rest = f;
+    while let Some((&[a, b, c, d], t)) = rest.split_first_chunk::<4>() {
+        let lo = compress10(a).add(compress10(b).mul_small(1024));
+        let hi = compress10(c).add(compress10(d).mul_small(1024));
+        let w = lo.add(hi.mul_small(1048576));
+        out.extend_from_copies(&[w.byte(0), w.byte(1), w.byte(2), w.byte(3), w.byte(4)]);
+        rest = t;
+    }
+    out
+}
+
+// Two numbers of 4 bits in a byte.
+#[total]
+pub fn encode4(f: &[Secret64]) -> Vec<Secret8>
+    requires { (length f.now ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.byte_encode 4 (specs.each (specs.compress_q 4) (specs.vals (λ x. x.field-0) f.now)) }
+{
+    let mut out: Vec<Secret8> = Vec::with_capacity(128);
+    let mut rest = f;
+    while let Some((&[a, b], t)) = rest.split_first_chunk::<2>() {
+        out.push(compress4(a).add(compress4(b).mul_small(16)).byte(0));
+        rest = t;
+    }
+    out
+}
+
+// Two numbers of 12 bits from three bytes, not yet reduced.
+#[total]
+pub fn decode12(m: &[Secret8]) -> Vec<Secret64>
+    requires { length m.now ≡ 384 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.byte_decode 12 (specs.vals (λ x. x.field-0) m.now) }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut rest = m;
+    while let Some((&[a, b, c], t)) = rest.split_first_chunk::<3>() {
+        let w = Secret64::from8(a).add(Secret64::from8(b).mul_small(256)).add(Secret64::from8(c).mul_small(65536));
+        out.push(w.and(Secret64::classify(4095)));
+        out.push(w.shr(12));
+        rest = t;
+    }
+    out
+}
+
+// A message as a polynomial: each bit becomes 0 or 1665.
+#[total]
+pub fn decode1(m: &[Secret8]) -> Vec<Secret64>
+    requires { length m.now ≡ 32 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.each (specs.decompress_q 1) (specs.byte_decode 1 (specs.vals (λ x. x.field-0) m.now)) }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut rest = m;
+    while let Some((&a, t)) = rest.split_first() {
+        out.extend_from_copies(&[a.bit(0).mul_small(1665), a.bit(1).mul_small(1665), a.bit(2).mul_small(1665), a.bit(3).mul_small(1665),
+            a.bit(4).mul_small(1665), a.bit(5).mul_small(1665), a.bit(6).mul_small(1665), a.bit(7).mul_small(1665)]);
+        rest = t;
+    }
+    out
+}

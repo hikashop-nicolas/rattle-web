@@ -1,0 +1,459 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Packing ⦃this_target : ThisTarget⦄ where
+
+-- ML-KEM's rounding and packing: the bytes and numbers of FIPS 203, Algorithms 3 to 6. The code works on whole groups, the standard bit by bit.
+from RattleGenerated.Prelude use true, ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌++◌, ◌≤◌, refl, length, take, drop
+from RattleGenerated.Prelude use Some, None
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from std.List use append_assoc, append-nil
+from native.List use get_elem?
+from native.Nat use div-div-eq-div-mul, mod-add-div
+from native.Bits use bit_and-two-pow-sub-one
+from Rattle.tls.specs use vals, Q, under, each, bits, number, all_bits, numbers, compress_q, decompress_q
+from Rattle.tls.crate.proofs.Sha use length-drop, length-vals, vals-take, vals-drop, vals-append
+from Rattle.tls.crate.proofs.Poly use under-head, each-cons, each-nil, nth
+use Rattle.tls.crate.needs as needs
+
+pub bits-zero : (a : ℕ) → bits 0 a ≡ []
+unfolding Rattle.tls.specs.bits
+bits-zero a = refl
+
+pub bits-suc : (n a : ℕ) → bits (suc n) a ≡ (a % 2) ∷ bits n (a / 2)
+unfolding Rattle.tls.specs.bits
+bits-suc n a = refl
+
+pub number-nil : number [] ≡ 0
+unfolding Rattle.tls.specs.number
+number-nil = refl
+
+pub number-cons : (b : ℕ) (r : List ℕ) → number (b ∷ r) ≡ b + 2 * number r
+unfolding Rattle.tls.specs.number
+number-cons b r = refl
+
+pub all-cons : (d x : ℕ) (r : List ℕ) → all_bits d (x ∷ r) ≡ bits d x ++ all_bits d r
+unfolding Rattle.tls.specs.all_bits
+all-cons d x r = refl
+
+pub numbers-zero : (d : ℕ) (b : List ℕ) → numbers d 0 b ≡ []
+unfolding Rattle.tls.specs.numbers
+numbers-zero d b = refl
+
+pub numbers-suc : (d n : ℕ) (b : List ℕ) → numbers d (suc n) b ≡ number (take d b) ∷ numbers d n (drop d b)
+unfolding Rattle.tls.specs.numbers
+numbers-suc d n b = refl
+
+pub suc-in : (m n : ℕ) → suc (m + n) ≡ suc m + n
+suc-in m n = grind
+
+pub half-div : (a m : ℕ) → a / 2 / m ≡ a / (2 * m)
+half-div a m = div-div-eq-div-mul a 2 m
+
+pub half-mod : (a m : ℕ) → a % (2 * m) ≡ a % 2 + 2 * (a / 2 % m)
+half-mod a m =
+    let q = a / 2 / m in
+    let h1 : a % (2 * m) + 2 * m * q ≡ a = ap (λ v. a % (2 * m) + 2 * m * v) (half-div a m) ∙ mod-add-div a (2 * m) in
+    let h2 : a / 2 % m + m * q ≡ a / 2 = mod-add-div (a / 2) m in
+    grind (h1, h2)
+
+-- The bits of a number below 2^m, then those of another one, are the bits of one number.
+pub bits-join : (m n a y : ℕ) → a < 2 ^ m → bits m a ++ bits n y ≡ bits (m + n) (a + 2 ^ m * y)
+bits-join zero n a y h = grind (bits-zero a, h)
+bits-join (suc m) n a y h =
+    let z = 2 ^ m * y in
+    let w : 2 ^ suc m * y ≡ 2 * z = grind in
+    let h2 : a / 2 < 2 ^ m = grind (h) in
+    let p : (a + 2 * z) % 2 ≡ a % 2 = omega in
+    let q : (a + 2 * z) / 2 ≡ a / 2 + z = omega in
+    ap (λ l. l ++ bits n y) (bits-suc m a) ∙ ap (λ l. (a % 2) ∷ l) (bits-join m n (a / 2) y h2)
+      ∙ ap (λ v. v ∷ bits (m + n) (a / 2 + z)) (sym p) ∙ ap (λ v. ((a + 2 * z) % 2) ∷ bits (m + n) v) (sym q)
+      ∙ sym (bits-suc (m + n) (a + 2 * z)) ∙ ap (λ v. bits v (a + 2 * z)) (suc-in m n) ∙ ap (λ v. bits (suc m + n) (a + v)) (sym w)
+
+-- d bits taken off the front make the number again.
+pub front : (d n a : ℕ) (r : List ℕ) → number (take d (bits (d + n) a ++ r)) ≡ a % 2 ^ d
+front zero n a r = grind (number-nil)
+front (suc d) n a r =
+    let i = front d n (a / 2) r in
+    let m = 2 ^ d in
+    let e : a % (2 * m) ≡ a % 2 + 2 * (a / 2 % m) = half-mod a m in
+    grind (bits-suc (d + n) a, suc-in d n, number-cons (a % 2) (take d (bits (d + n) (a / 2) ++ r)), i, e)
+
+pub behind : (d n a : ℕ) (r : List ℕ) → drop d (bits (d + n) a ++ r) ≡ bits n (a / 2 ^ d) ++ r
+behind zero n a r = grind
+behind (suc d) n a r =
+    let i = behind d n (a / 2) r in
+    let e : a / 2 / 2 ^ d ≡ a / 2 ^ suc d = half-div a (2 ^ d) ∙ grind in
+    grind (bits-suc (d + n) a, suc-in d n, i, e)
+
+-- One number of d bits off the front of a longer one.
+pub one-off : (d c n a : ℕ) (r : List ℕ) → numbers d (suc c) (bits (d + n) a ++ r) ≡ (a % 2 ^ d) ∷ numbers d c (bits n (a / 2 ^ d) ++ r)
+one-off d c n a r = numbers-suc d c (bits (d + n) a ++ r) ∙ ap (λ v. v ∷ numbers d c (drop d (bits (d + n) a ++ r))) (front d n a r)
+    ∙ ap (λ l. (a % 2 ^ d) ∷ numbers d c l) (behind d n a r)
+
+pub packing-compress10-returns {𝓁} : needs.packing-compress10-returns-goal {𝓁}
+packing-compress10-returns k =
+    let x = k.args.x.field-0 in
+    let e : k.over_q.result.field-0 ≡ (2 * 2 ^ 10 * x + Q) / (2 * Q) = grind (k.over_q.ensures.value, k.add.ensures.value, k.mul_small.ensures.value, k.classify.ensures.value) in
+    grind (k.and.ensures.value, k.classify-2.ensures.value, bit_and-two-pow-sub-one 10 k.over_q.result.field-0, e)
+
+pub packing-compress4-returns {𝓁} : needs.packing-compress4-returns-goal {𝓁}
+packing-compress4-returns k =
+    let x = k.args.x.field-0 in
+    let e : k.over_q.result.field-0 ≡ (2 * 2 ^ 4 * x + Q) / (2 * Q) = grind (k.over_q.ensures.value, k.add.ensures.value, k.mul_small.ensures.value, k.classify.ensures.value) in
+    grind (k.and.ensures.value, k.classify-2.ensures.value, bit_and-two-pow-sub-one 4 k.over_q.result.field-0, e)
+
+-- Whole groups, as the bits of one number.
+pub join4 : (a b c d : ℕ) (r : List ℕ) → a < 1024 → b < 1024 → c < 1024 → d < 1024
+    → all_bits 10 (a ∷ b ∷ c ∷ d ∷ r) ≡ bits 40 (a + 1024 * (b + 1024 * (c + 1024 * d))) ++ all_bits 10 r
+join4 a b c d r ha hb hc hd =
+    let j1 = bits-join 10 10 c d hc in
+    let j2 = bits-join 10 20 b (c + 1024 * d) hb in
+    let j3 = bits-join 10 30 a (b + 1024 * (c + 1024 * d)) ha in
+    grind (all-cons, append_assoc, j1, j2, j3)
+
+pub join2 : (a b : ℕ) (r : List ℕ) → a < 16 → all_bits 4 (a ∷ b ∷ r) ≡ bits 8 (a + 16 * b) ++ all_bits 4 r
+join2 a b r ha = grind (all-cons, append_assoc, bits-join 4 4 a b ha)
+
+pub join3 : (a b c : ℕ) (r : List ℕ) → a < 256 → b < 256 → all_bits 8 (a ∷ b ∷ c ∷ r) ≡ bits 24 (a + 256 * (b + 256 * c)) ++ all_bits 8 r
+join3 a b c r ha hb = grind (all-cons, append_assoc, bits-join 8 8 b c hb, bits-join 8 16 a (b + 256 * c) ha)
+
+pub no-bits : (a : ℕ) (r : List ℕ) → bits 0 a ++ r ≡ r
+no-bits a r = grind (bits-zero a)
+
+pub five : (n w : ℕ) (r : List ℕ) → numbers 8 (suc (suc (suc (suc (suc n))))) (bits 40 w ++ r)
+    ≡ (w % 256) ∷ (w / 256 % 256) ∷ (w / 65536 % 256) ∷ (w / 16777216 % 256) ∷ (w / 4294967296 % 256) ∷ numbers 8 n r
+five n w r =
+    let w1 = w / 256 in
+    let w2 = w1 / 256 in
+    let w3 = w2 / 256 in
+    let w4 = w3 / 256 in
+    let e2 : w2 ≡ w / 65536 = omega in
+    let e3 : w3 ≡ w / 16777216 = omega in
+    let e4 : w4 ≡ w / 4294967296 = omega in
+    let o1 = one-off 8 (suc (suc (suc (suc n)))) 32 w r in
+    let o2 = one-off 8 (suc (suc (suc n))) 24 w1 r in
+    let o3 = one-off 8 (suc (suc n)) 16 w2 r in
+    let o4 = one-off 8 (suc n) 8 w3 r in
+    let o5 = one-off 8 n 0 w4 r in
+    grind (o1, o2, o3, o4, o5, e2, e3, e4, no-bits (w4 / 256) r)
+
+pub pair12 : (n w : ℕ) (r : List ℕ) → numbers 12 (suc (suc n)) (bits 24 w ++ r) ≡ (w % 4096) ∷ (w / 4096 % 4096) ∷ numbers 12 n r
+pair12 n w r = grind (one-off 12 (suc n) 12 w r, one-off 12 n 0 (w / 4096) r, no-bits (w / 4096 / 4096) r)
+
+pub eight : (n a : ℕ) (r : List ℕ) → numbers 1 (suc (suc (suc (suc (suc (suc (suc (suc n)))))))) (bits 8 a ++ r)
+    ≡ (a % 2) ∷ (a / 2 % 2) ∷ (a / 4 % 2) ∷ (a / 8 % 2) ∷ (a / 16 % 2) ∷ (a / 32 % 2) ∷ (a / 64 % 2) ∷ (a / 128 % 2) ∷ numbers 1 n r
+eight n a r =
+    let a1 = a / 2 in
+    let a2 = a1 / 2 in
+    let a3 = a2 / 2 in
+    let a4 = a3 / 2 in
+    let a5 = a4 / 2 in
+    let a6 = a5 / 2 in
+    let a7 = a6 / 2 in
+    let e2 : a2 ≡ a / 4 = omega in
+    let e3 : a3 ≡ a / 8 = omega in
+    let e4 : a4 ≡ a / 16 = omega in
+    let e5 : a5 ≡ a / 32 = omega in
+    let e6 : a6 ≡ a / 64 = omega in
+    let e7 : a7 ≡ a / 128 = omega in
+    let o1 = one-off 1 (suc (suc (suc (suc (suc (suc (suc n))))))) 7 a r in
+    let o2 = one-off 1 (suc (suc (suc (suc (suc (suc n)))))) 6 a1 r in
+    let o3 = one-off 1 (suc (suc (suc (suc (suc n))))) 5 a2 r in
+    let o4 = one-off 1 (suc (suc (suc (suc n)))) 4 a3 r in
+    let o5 = one-off 1 (suc (suc (suc n))) 3 a4 r in
+    let o6 = one-off 1 (suc (suc n)) 2 a5 r in
+    let o7 = one-off 1 (suc n) 1 a6 r in
+    let o8 = one-off 1 n 0 a7 r in
+    grind (o1, o2, o3, o4, o5, o6, o7, o8, e2, e3, e4, e5, e6, e7, no-bits (a7 / 2) r)
+
+pub compress-lt : (x : ℕ) → (compress_q 10 x < 1024) × (compress_q 4 x < 16)
+compress-lt x = (grind, grind)
+
+-- A bit becomes 0 or 1665.
+pub half-q : (a : ℕ) → decompress_q 1 (a % 2) ≡ a % 2 * 1665
+half-q a = grind
+
+pub packing-encode10-compress10-requires {𝓁} : needs.packing-encode10-compress10-requires-goal {𝓁}
+packing-encode10-compress10-requires k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 4 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 4 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 4 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let x3 = k.element-value-field-0-field-0-4.value in
+    let s3 = nth 4 3 R x3 (sym (ap (λ l. get_elem? l 3) c) ∙ k.element-value-field-0-field-0-4.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ x3 ∷ drop 4 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) (s2 ∙ ap (λ l. x2 ∷ l) (s3))) in
+    let D = drop 4 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ x2.field-0 ∷ x3.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (x2.field-0 ∷ x3.field-0 ∷ t) u0.1 in
+    let u2 = under-head Q x2.field-0 (x3.field-0 ∷ t) u1.1 in
+    let u3 = under-head Q x3.field-0 (t) u2.1 in
+    u0.0
+
+pub packing-encode10-compress10-in-Some-requires {𝓁} : needs.packing-encode10-compress10-in-Some-requires-goal {𝓁}
+packing-encode10-compress10-in-Some-requires k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 4 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 4 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 4 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let x3 = k.element-value-field-0-field-0-4.value in
+    let s3 = nth 4 3 R x3 (sym (ap (λ l. get_elem? l 3) c) ∙ k.element-value-field-0-field-0-4.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ x3 ∷ drop 4 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) (s2 ∙ ap (λ l. x2 ∷ l) (s3))) in
+    let D = drop 4 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ x2.field-0 ∷ x3.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (x2.field-0 ∷ x3.field-0 ∷ t) u0.1 in
+    let u2 = under-head Q x2.field-0 (x3.field-0 ∷ t) u1.1 in
+    let u3 = under-head Q x3.field-0 (t) u2.1 in
+    u1.0
+
+pub packing-encode10-compress10-in-Some-2-requires {𝓁} : needs.packing-encode10-compress10-in-Some-2-requires-goal {𝓁}
+packing-encode10-compress10-in-Some-2-requires k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 4 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 4 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 4 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let x3 = k.element-value-field-0-field-0-4.value in
+    let s3 = nth 4 3 R x3 (sym (ap (λ l. get_elem? l 3) c) ∙ k.element-value-field-0-field-0-4.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ x3 ∷ drop 4 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) (s2 ∙ ap (λ l. x2 ∷ l) (s3))) in
+    let D = drop 4 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ x2.field-0 ∷ x3.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (x2.field-0 ∷ x3.field-0 ∷ t) u0.1 in
+    let u2 = under-head Q x2.field-0 (x3.field-0 ∷ t) u1.1 in
+    let u3 = under-head Q x3.field-0 (t) u2.1 in
+    u2.0
+
+pub packing-encode10-compress10-in-Some-3-requires {𝓁} : needs.packing-encode10-compress10-in-Some-3-requires-goal {𝓁}
+packing-encode10-compress10-in-Some-3-requires k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 4 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 4 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 4 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let x3 = k.element-value-field-0-field-0-4.value in
+    let s3 = nth 4 3 R x3 (sym (ap (λ l. get_elem? l 3) c) ∙ k.element-value-field-0-field-0-4.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ x3 ∷ drop 4 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) (s2 ∙ ap (λ l. x2 ∷ l) (s3))) in
+    let D = drop 4 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ x2.field-0 ∷ x3.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (x2.field-0 ∷ x3.field-0 ∷ t) u0.1 in
+    let u2 = under-head Q x2.field-0 (x3.field-0 ∷ t) u1.1 in
+    let u3 = under-head Q x3.field-0 (t) u2.1 in
+    u3.0
+
+pub packing-encode4-compress4-requires {𝓁} : needs.packing-encode4-compress4-requires-goal {𝓁}
+packing-encode4-compress4-requires k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 2 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 2 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 2 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 2 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let e : R ≡ x0 ∷ x1 ∷ drop 2 R = s0 ∙ ap (λ l. x0 ∷ l) (s1) in
+    let D = drop 2 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (t) u0.1 in
+    u0.0
+
+pub packing-encode4-compress4-in-Some-requires {𝓁} : needs.packing-encode4-compress4-in-Some-requires-goal {𝓁}
+packing-encode4-compress4-in-Some-requires k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 2 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 2 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 2 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 2 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let e : R ≡ x0 ∷ x1 ∷ drop 2 R = s0 ∙ ap (λ l. x0 ∷ l) (s1) in
+    let D = drop 2 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (t) u0.1 in
+    u1.0
+
+pub packing-encode10-loop-rest-preserved {𝓁} : needs.packing-encode10-loop-rest-preserved-goal {𝓁}
+packing-encode10-loop-rest-preserved k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 4 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 4 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 4 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 4 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let x3 = k.element-value-field-0-field-0-4.value in
+    let s3 = nth 4 3 R x3 (sym (ap (λ l. get_elem? l 3) c) ∙ k.element-value-field-0-field-0-4.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ x3 ∷ drop 4 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) (s2 ∙ ap (λ l. x2 ∷ l) (s3))) in
+    let D = drop 4 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ x2.field-0 ∷ x3.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (x2.field-0 ∷ x3.field-0 ∷ t) u0.1 in
+    let u2 = under-head Q x2.field-0 (x3.field-0 ∷ t) u1.1 in
+    let u3 = under-head Q x3.field-0 (t) u2.1 in
+    let c0 = compress_q 10 x0.field-0 in
+    let c1 = compress_q 10 x1.field-0 in
+    let c2 = compress_q 10 x2.field-0 in
+    let c3 = compress_q 10 x3.field-0 in
+    let C = each (compress_q 10) t in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let n = 5 * (length D / 4) in
+    let w = c0 + 1024 * (c1 + 1024 * (c2 + 1024 * c3)) in
+    let W : k.add-w.result.field-0 ≡ w = grind (k.compress10.ensures.value, k.compress10-in-Some.ensures.value, k.compress10-in-Some-2.ensures.value, k.compress10-in-Some-3.ensures.value,
+      k.mul_small.ensures.value, k.mul_small-in-Some.ensures.value, k.mul_small-in-Some-2.ensures.value, k.add-lo.ensures.value, k.add-hi.ensures.value, k.add-w.ensures.value) in
+    let B = (w % 256) ∷ (w / 256 % 256) ∷ (w / 65536 % 256) ∷ (w / 16777216 % 256) ∷ (w / 4294967296 % 256) ∷ [] in
+    let p : vals (λ y. y.field-0) k.borrow-extend_from_copies.new ≡ O ++ B =
+      grind (k.extend_from_copies.ensures.value, vals-append, k.byte.ensures.value, k.byte-in-Some.ensures.value, k.byte-in-Some-2.ensures.value, k.byte-in-Some-3.ensures.value, k.byte-in-Some-4.ensures.value, W) in
+    let l : length R ≡ 4 + length D = ap length e ∙ grind in
+    let m : 5 * (length R / 4) ≡ suc (suc (suc (suc (suc n)))) = grind (l) in
+    let ce : each (compress_q 10) (vals (λ y. y.field-0) R) ≡ c0 ∷ c1 ∷ c2 ∷ c3 ∷ C = ap (λ l. each (compress_q 10) (vals (λ y. y.field-0) l)) e ∙ grind (each-cons) in
+    let j = join4 c0 c1 c2 c3 C (compress-lt x0.field-0).0 (compress-lt x1.field-0).0 (compress-lt x2.field-0).0 (compress-lt x3.field-0).0 in
+    let g : numbers 8 (5 * (length R / 4)) (all_bits 10 (each (compress_q 10) (vals (λ y. y.field-0) R))) ≡ B ++ numbers 8 n (all_bits 10 C) =
+      ap (λ v. numbers 8 v (all_bits 10 (each (compress_q 10) (vals (λ y. y.field-0) R)))) m ∙ ap (λ v. numbers 8 (suc (suc (suc (suc (suc n))))) (all_bits 10 v)) ce
+        ∙ ap (numbers 8 (suc (suc (suc (suc (suc n)))))) j ∙ five n w (all_bits 10 C) in
+    let r4 : length D % 4 ≡ 0 = grind (l, k.loop-rest.invariant.2) in
+    rw (T) (ap (λ l. l ++ numbers 8 n (all_bits 10 C)) p ∙ append_assoc O B (numbers 8 n (all_bits 10 C)) ∙ ap (λ l. O ++ l) (sym g) ∙ k.loop-rest.invariant.0, u3.1, r4)
+
+pub packing-encode10-returns {𝓁} : needs.packing-encode10-returns-goal {𝓁}
+packing-encode10-returns k =
+    let R = k.loop-rest.rest.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let z : 5 * (length R / 4) ≡ 0 = grind (k.split_first_chunk.ensures.value, k.in-None.is) in
+    let A = all_bits 10 (each (compress_q 10) (vals (λ y. y.field-0) R)) in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (numbers-zero 8 A)) ∙ ap (λ v. O ++ numbers 8 v A) (sym z) ∙ k.loop-rest.invariant.0
+
+pub packing-encode4-loop-rest-preserved {𝓁} : needs.packing-encode4-loop-rest-preserved-goal {𝓁}
+packing-encode4-loop-rest-preserved k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 2 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 2 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 2 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 2 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let e : R ≡ x0 ∷ x1 ∷ drop 2 R = s0 ∙ ap (λ l. x0 ∷ l) (s1) in
+    let D = drop 2 R in
+    let t = vals (λ y. y.field-0) D in
+    let u0 = under-head Q x0.field-0 (x1.field-0 ∷ t) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let u1 = under-head Q x1.field-0 (t) u0.1 in
+    let c0 = compress_q 4 x0.field-0 in
+    let c1 = compress_q 4 x1.field-0 in
+    let C = each (compress_q 4) t in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let n = length D / 2 in
+    let w = c0 + 16 * c1 in
+    let lt = compress-lt x0.field-0 in
+    let lu = compress-lt x1.field-0 in
+    let B = (w % 256) ∷ [] in
+    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ O ++ B =
+      grind (k.push.ensures.value, vals-append, k.byte.ensures.value, k.add.ensures.value, k.mul_small.ensures.value, k.compress4.ensures.value, k.compress4-in-Some.ensures.value) in
+    let l : length R ≡ 2 + length D = ap length e ∙ grind in
+    let m : length R / 2 ≡ suc n = grind (l) in
+    let ce : each (compress_q 4) (vals (λ y. y.field-0) R) ≡ c0 ∷ c1 ∷ C = ap (λ l. each (compress_q 4) (vals (λ y. y.field-0) l)) e ∙ grind (each-cons) in
+    let j = join2 c0 c1 C lt.1 in
+    let g : numbers 8 (length R / 2) (all_bits 4 (each (compress_q 4) (vals (λ y. y.field-0) R))) ≡ B ++ numbers 8 n (all_bits 4 C) =
+      ap (λ v. numbers 8 v (all_bits 4 (each (compress_q 4) (vals (λ y. y.field-0) R)))) m ∙ ap (λ v. numbers 8 (suc n) (all_bits 4 v)) ce
+        ∙ ap (numbers 8 (suc n)) j ∙ one-off 8 n 0 w (all_bits 4 C) ∙ ap (λ l. (w % 256) ∷ numbers 8 n l) (no-bits (w / 256) (all_bits 4 C)) in
+    let r2 : length D % 2 ≡ 0 = grind (l, k.loop-rest.invariant.2) in
+    rw (T) (ap (λ l. l ++ numbers 8 n (all_bits 4 C)) p ∙ append_assoc O B (numbers 8 n (all_bits 4 C)) ∙ ap (λ l. O ++ l) (sym g) ∙ k.loop-rest.invariant.0, u1.1, r2)
+
+pub packing-encode4-returns {𝓁} : needs.packing-encode4-returns-goal {𝓁}
+packing-encode4-returns k =
+    let R = k.loop-rest.rest.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let z : length R / 2 ≡ 0 = grind (k.split_first_chunk.ensures.value, k.in-None.is) in
+    let A = all_bits 4 (each (compress_q 4) (vals (λ y. y.field-0) R)) in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (numbers-zero 8 A)) ∙ ap (λ v. O ++ numbers 8 v A) (sym z) ∙ k.loop-rest.invariant.0
+
+pub packing-decode12-loop-rest-preserved {𝓁} : needs.packing-decode12-loop-rest-preserved-goal {𝓁}
+packing-decode12-loop-rest-preserved k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 3 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 3 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 3 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 3 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 3 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ drop 3 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) (s2)) in
+    let D = drop 3 R in
+    let t = vals (λ y. y.field-0) D in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let n = 2 * (length D / 3) in
+    let w = x0.field-0 + 256 * (x1.field-0 + 256 * x2.field-0) in
+    let ha : x0.field-0 < 256 = grind (k.ranges-a) in
+    let hb : x1.field-0 < 256 = grind (k.ranges-b) in
+    let hc : x2.field-0 < 256 = grind (k.ranges-c) in
+    let W : k.add-w.result.field-0 ≡ w = grind (k.from8.ensures.value, k.from8-in-Some.ensures.value, k.from8-in-Some-2.ensures.value, k.mul_small.ensures.value, k.mul_small-in-Some.ensures.value, k.add.ensures.value, k.add-w.ensures.value) in
+    let hw : w / 4096 % 4096 ≡ w / 4096 = grind (ha, hb, hc) in
+    let B = (w % 4096) ∷ (w / 4096 % 4096) ∷ [] in
+    let p : vals (λ y. y.field-0) k.borrow-push-in-Some.new ≡ O ++ B =
+      grind (k.push.ensures.value, k.push-in-Some.ensures.value, vals-append, append_assoc, k.and.ensures.value, k.classify.ensures.value, k.shr.ensures.value, bit_and-two-pow-sub-one 12 w, W, hw) in
+    let l : length R ≡ 3 + length D = ap length e ∙ grind in
+    let m : 2 * (length R / 3) ≡ suc (suc n) = grind (l) in
+    let j = ap (λ l. all_bits 8 (vals (λ y. y.field-0) l)) e ∙ join3 x0.field-0 x1.field-0 x2.field-0 t ha hb in
+    let g : numbers 12 (2 * (length R / 3)) (all_bits 8 (vals (λ y. y.field-0) R)) ≡ B ++ numbers 12 n (all_bits 8 t) =
+      ap (λ v. numbers 12 v (all_bits 8 (vals (λ y. y.field-0) R))) m ∙ ap (numbers 12 (suc (suc n))) j ∙ pair12 n w (all_bits 8 t) in
+    let r3 : length D % 3 ≡ 0 = grind (l, k.loop-rest.invariant.1) in
+    rw (T) (ap (λ l. l ++ numbers 12 n (all_bits 8 t)) p ∙ append_assoc O B (numbers 12 n (all_bits 8 t)) ∙ ap (λ l. O ++ l) (sym g) ∙ k.loop-rest.invariant.0, r3)
+
+pub packing-decode12-returns {𝓁} : needs.packing-decode12-returns-goal {𝓁}
+packing-decode12-returns k =
+    let R = k.loop-rest.rest.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let z : 2 * (length R / 3) ≡ 0 = grind (k.split_first_chunk.ensures.value, k.in-None.is) in
+    let A = all_bits 8 (vals (λ y. y.field-0) R) in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (numbers-zero 12 A)) ∙ ap (λ v. O ++ numbers 12 v A) (sym z) ∙ k.loop-rest.invariant.0
+
+pub packing-decode1-loop-rest-preserved {𝓁} : needs.packing-decode1-loop-rest-preserved-goal {𝓁}
+packing-decode1-loop-rest-preserved k =
+    let R = k.loop-rest.rest.now in
+    let e : R ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let a = k.in-Some.field-0.0.now.field-0 in
+    let D = k.in-Some.field-0.1.now in
+    let t = vals (λ y. y.field-0) D in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let n = 8 * length D in
+    let f = decompress_q 1 in
+    let N = numbers 1 n (all_bits 8 t) in
+    let B = ((a % 2) * 1665) ∷ ((a / 2 % 2) * 1665) ∷ ((a / 4 % 2) * 1665) ∷ ((a / 8 % 2) * 1665) ∷ ((a / 16 % 2) * 1665) ∷ ((a / 32 % 2) * 1665) ∷ ((a / 64 % 2) * 1665) ∷ ((a / 128 % 2) * 1665) ∷ [] in
+    let p : vals (λ y. y.field-0) k.borrow-extend_from_copies.new ≡ O ++ B =
+      grind (k.extend_from_copies.ensures.value, vals-append, k.bit.ensures.value, k.mul_small.ensures.value, k.bit-in-Some.ensures.value, k.mul_small-in-Some.ensures.value, k.bit-in-Some-2.ensures.value, k.mul_small-in-Some-2.ensures.value, k.bit-in-Some-3.ensures.value, k.mul_small-in-Some-3.ensures.value, k.bit-in-Some-4.ensures.value, k.mul_small-in-Some-4.ensures.value, k.bit-in-Some-5.ensures.value, k.mul_small-in-Some-5.ensures.value, k.bit-in-Some-6.ensures.value, k.mul_small-in-Some-6.ensures.value, k.bit-in-Some-7.ensures.value, k.mul_small-in-Some-7.ensures.value) in
+    let m : 8 * length R ≡ suc (suc (suc (suc (suc (suc (suc (suc n))))))) = grind (e) in
+    let j = ap (λ l. all_bits 8 (vals (λ y. y.field-0) l)) e ∙ all-cons 8 a t in
+    let h = ap (λ v. numbers 1 v (all_bits 8 (vals (λ y. y.field-0) R))) m ∙ ap (numbers 1 (suc (suc (suc (suc (suc (suc (suc (suc n))))))))) j ∙ eight n a (all_bits 8 t) in
+    let g : each f (numbers 1 (8 * length R) (all_bits 8 (vals (λ y. y.field-0) R))) ≡ B ++ each f N =
+      ap (each f) h ∙ grind (each-cons, half-q a, half-q (a / 2), half-q (a / 4), half-q (a / 8), half-q (a / 16), half-q (a / 32), half-q (a / 64), half-q (a / 128)) in
+    ap (λ l. l ++ each f N) p ∙ append_assoc O B (each f N) ∙ ap (λ l. O ++ l) (sym g) ∙ k.loop-rest.invariant
+
+pub packing-decode1-returns {𝓁} : needs.packing-decode1-returns-goal {𝓁}
+packing-decode1-returns k =
+    let R = k.loop-rest.rest.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let z : R ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    let f = decompress_q 1 in
+    let y : numbers 1 (8 * length R) (all_bits 8 (vals (λ y. y.field-0) R)) ≡ [] = ap (λ l. numbers 1 (8 * length l) (all_bits 8 (vals (λ y. y.field-0) l))) z ∙ numbers-zero 1 (all_bits 8 []) in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (each-nil f)) ∙ ap (λ l. O ++ each f l) (sym y) ∙ k.loop-rest.invariant

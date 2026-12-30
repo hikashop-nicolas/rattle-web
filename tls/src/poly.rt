@@ -1,0 +1,231 @@
+// ML-KEM's arithmetic modulo q = 3329 (FIPS 203, 4.2.1 and 4.3): the transform and its inverse, the product, rounding and packing.
+// Guarantees: the results of specs/Poly.antt, and no sum or product overflows. Numbers stay below q, reduced without a division.
+// Leaves to its caller: that the numbers it gets are below q. Proofs: proofs/Poly.antt, proofs/Packing.antt.
+use crate::secret::{Secret64};
+
+// Appendix A, and the same from its end.
+const ZETAS: [u64; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154];
+
+const ZETAS_DOWN: [u64; 128] = [
+    2154, 885, 2935, 2110, 1029, 1874, 1212, 1722, 886, 2775, 2150, 1143, 1026, 403, 1092, 2804,
+    2594, 2466, 561, 2099, 757, 2773, 319, 1063, 1645, 2090, 2549, 375, 3220, 2037, 2298, 1584,
+    641, 268, 2337, 733, 2388, 2437, 2308, 939, 2687, 1461, 952, 1847, 1789, 2789, 1651, 1703,
+    3050, 3015, 2156, 756, 233, 3281, 2662, 1409, 1100, 2288, 723, 1637, 2649, 583, 2761, 17,
+    910, 1227, 3110, 2474, 648, 1481, 2617, 2647, 2402, 1534, 2868, 1438, 452, 807, 1435, 2319,
+    1915, 1320, 33, 2865, 632, 2513, 1977, 650, 2055, 2277, 2304, 1197, 1756, 3253, 331, 289,
+    821, 1974, 2879, 2393, 2882, 535, 2094, 1426, 1333, 2240, 56, 3046, 1476, 1339, 2447, 296,
+    1746, 569, 3260, 2786, 797, 193, 1919, 1062, 848, 1897, 630, 2642, 3289, 2580, 1729, 1];
+
+const GAMMAS: [u64; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175];
+
+// x / q, by a product and a shift: a division would take a time that depends on x.
+#[total]
+#[inline(always)]
+pub fn over_q(x: Secret64) -> Secret64
+    requires { x.field-0 < 2 ^ 30 }
+    ensures { result.field-0 ≡ x.field-0 / specs.Q }
+{
+    x.mul_small(1321131425).shr(42)
+}
+
+#[total]
+#[inline(always)]
+fn red(x: Secret64) -> Secret64
+    requires { x.field-0 < 2 ^ 30 }
+    ensures { result.field-0 ≡ x.field-0 % specs.Q }
+{
+    x.sub(over_q(x).mul_small(3329))
+}
+
+// The four steps of the transforms, by a public number: plus_z, less_z, sum_z, gap_z.
+#[total]
+#[inline(always)]
+fn turn(op: u32, z: u64, a: Secret64, b: Secret64) -> Secret64
+    requires { (z < specs.Q) × (a.field-0 < specs.Q) × (b.field-0 < specs.Q) }
+    ensures { result.field-0 ≡ specs.turn op z a.field-0 b.field-0 }
+{
+    if op == 0 {
+        return red(a.add(b.mul_small(z)));
+    }
+    if op == 1 {
+        return red(a.add(Secret64::classify(z * 3329)).sub(b.mul_small(z)));
+    }
+    if op == 2 {
+        return red(a.add(b));
+    }
+    red(b.add(Secret64::classify(3329)).sub(a).mul_small(z))
+}
+
+// Appends one step for each pair of numbers.
+#[total]
+#[inline(always)]
+fn half(op: u32, z: u64, a: &[Secret64], b: &[Secret64], out: &mut Vec<Secret64>)
+    requires { (z < specs.Q) × (specs.under specs.Q (specs.vals (λ x. x.field-0) a.now) ≡ true) × (specs.under specs.Q (specs.vals (λ x. x.field-0) b.now) ≡ true) }
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ specs.both (specs.turn op z) (specs.vals (λ x. x.field-0) a.now) (specs.vals (λ x. x.field-0) b.now) }
+{
+    let mut ra = a;
+    let mut rb = b;
+    while let Some((&x, ta)) = ra.split_first() {
+        match rb.split_first() {
+            None => { return; }
+            Some((&y, tb)) => {
+                out.push(turn(op, z, x, y));
+                ra = ta;
+                rb = tb;
+            }
+        }
+    }
+}
+
+// One pass over the polynomial: a block of 2 len numbers per zeta.
+#[total]
+fn pass(op: u32, up: u32, len: usize, zs: &[u64], xs: &[Secret64]) -> Vec<Secret64>
+    requires {
+        (specs.under specs.Q zs.now ≡ true) × (specs.under specs.Q (specs.vals (λ x. x.field-0) xs.now) ≡ true)
+            × (length xs.now ≡ 2 * (len * length zs.now)) × (length xs.now ≡ 256)
+    }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ specs.blockwise (specs.turn op) (specs.turn up) len zs.now (specs.vals (λ x. x.field-0) xs.now))
+            × (length result ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut rest = xs;
+    let mut zr = zs;
+    while let Some((&z, zt)) = zr.split_first() {
+        let (a, t) = rest.split_at(len);
+        let (b, t) = t.split_at(len);
+        half(op, z, a, b, &mut out);
+        half(up, z, a, b, &mut out);
+        rest = t;
+        zr = zt;
+    }
+    out
+}
+
+// n numbers of a table from place i.
+#[total]
+fn part(t: &'static [u64; 128], i: usize, n: usize) -> &'static [u64]
+    requires { i + n ≤ 128 }
+    ensures { result.now ≡ take n (drop i t.now) }
+{
+    t.split_at(i).1.split_at(n).0
+}
+
+// NTT, Algorithm 9.
+#[total]
+pub fn ntt(f: &[Secret64]) -> Vec<Secret64>
+    requires { (length f.now ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true) }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ specs.ntt (specs.vals (λ x. x.field-0) f.now))
+            × (length result ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let f = pass(0, 1, 128, part(&ZETAS, 1, 1), f);
+    let f = pass(0, 1, 64, part(&ZETAS, 2, 2), f.as_slice());
+    let f = pass(0, 1, 32, part(&ZETAS, 4, 4), f.as_slice());
+    let f = pass(0, 1, 16, part(&ZETAS, 8, 8), f.as_slice());
+    let f = pass(0, 1, 8, part(&ZETAS, 16, 16), f.as_slice());
+    let f = pass(0, 1, 4, part(&ZETAS, 32, 32), f.as_slice());
+    pass(0, 1, 2, part(&ZETAS, 64, 64), f.as_slice())
+}
+
+// Its inverse, Algorithm 10.
+#[total]
+pub fn inv_ntt(f: &[Secret64]) -> Vec<Secret64>
+    requires { (length f.now ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true) }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ specs.inv_ntt (specs.vals (λ x. x.field-0) f.now))
+            × (length result ≡ 256) × (specs.under specs.Q (specs.vals (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let f = pass(2, 3, 2, part(&ZETAS_DOWN, 0, 64), f);
+    let f = pass(2, 3, 4, part(&ZETAS_DOWN, 64, 32), f.as_slice());
+    let f = pass(2, 3, 8, part(&ZETAS_DOWN, 96, 16), f.as_slice());
+    let f = pass(2, 3, 16, part(&ZETAS_DOWN, 112, 8), f.as_slice());
+    let f = pass(2, 3, 32, part(&ZETAS_DOWN, 120, 4), f.as_slice());
+    let f = pass(2, 3, 64, part(&ZETAS_DOWN, 124, 2), f.as_slice());
+    let f = pass(2, 3, 128, part(&ZETAS_DOWN, 126, 1), f.as_slice());
+    scale(f.as_slice())
+}
+
+// Every number times 3303, the inverse of 128.
+#[total]
+fn scale(f: &[Secret64]) -> Vec<Secret64>
+    requires { specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ specs.each (specs.qmul 3303) (specs.vals (λ x. x.field-0) f.now))
+            × (length result ≡ length f.now) × (specs.under specs.Q (specs.vals (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut rest = f;
+    while let Some((&x, t)) = rest.split_first() {
+        out.push(red(x.mul_small(3303)));
+        rest = t;
+    }
+    out
+}
+
+// The sum of two polynomials.
+#[total]
+pub fn add(f: &[Secret64], g: &[Secret64]) -> Vec<Secret64>
+    requires { (specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true) × (specs.under specs.Q (specs.vals (λ x. x.field-0) g.now) ≡ true) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.both specs.qadd (specs.vals (λ x. x.field-0) f.now) (specs.vals (λ x. x.field-0) g.now) }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    half(2, 0, f, g, &mut out);
+    out
+}
+
+// Algorithm 12.
+#[total]
+#[inline(always)]
+fn base(a0: Secret64, a1: Secret64, b0: Secret64, b1: Secret64, y: u64) -> (Secret64, Secret64)
+    requires { (a0.field-0 < specs.Q) × (a1.field-0 < specs.Q) × (b0.field-0 < specs.Q) × (b1.field-0 < specs.Q) × (y < specs.Q) }
+    ensures {
+        (result.0.field-0 ≡ specs.base0 a0.field-0 a1.field-0 b0.field-0 b1.field-0 y)
+            × (result.1.field-0 ≡ specs.base1 a0.field-0 a1.field-0 b0.field-0 b1.field-0)
+    }
+{
+    (red(a0.mul(b0).add(red(a1.mul(b1)).mul_small(y))), red(a0.mul(b1).add(a1.mul(b0))))
+}
+
+// The product of two transformed polynomials, Algorithm 11.
+#[total]
+pub fn mul_ntts(f: &[Secret64], g: &[Secret64]) -> Vec<Secret64>
+    requires { (specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) ≡ true) × (specs.under specs.Q (specs.vals (λ x. x.field-0) g.now) ≡ true) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.mul_ntts (specs.vals (λ x. x.field-0) f.now) (specs.vals (λ x. x.field-0) g.now) }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut ra = f;
+    let mut rb = g;
+    let mut ys: &[u64] = &GAMMAS;
+    while let Some((&y, yt)) = ys.split_first() {
+        let Some((&[a0, a1], ta)) = ra.split_first_chunk::<2>() else { return out; };
+        let Some((&[b0, b1], tb)) = rb.split_first_chunk::<2>() else { return out; };
+        let (c0, c1) = base(a0, a1, b0, b1, y);
+        out.push(c0);
+        out.push(c1);
+        ra = ta;
+        rb = tb;
+        ys = yt;
+    }
+    out
+}

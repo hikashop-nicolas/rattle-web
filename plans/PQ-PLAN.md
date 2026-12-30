@@ -61,6 +61,9 @@ Each ends with the verdicts and new deliberate bugs. The server itself does not 
    **Done 2026-12-30:** [tls/src/keccak.rt](../tls/src/keccak.rt), proved equal to [the definition](../tls/specs/Keccak.antt) for every message. Ten published or recomputed values are theorems, one of them a message as long as a client's key.
    All ten take the checker seconds, so a whole encapsulation as a theorem looks within reach. Nothing in the server calls this code yet.
 2. **Arithmetic modulo 3329:** additions, the product without division, the transform and its inverse, packing and rounding. The proofs that no number overflows are here.
+   **Done 2026-12-30:** [tls/src/poly.rt](../tls/src/poly.rt) and [tls/src/packing.rt](../tls/src/packing.rt), proved equal to [the definition](../tls/specs/Poly.antt) for every polynomial whose numbers are below 3329.
+   Numbers are always fully reduced, by a product and a shift that give the exact remainder. The tables are proved to be the powers of 17 that the standard asks for, and one example compares the product through the transform with one computed term by term.
+   Each pass writes a new list; phase 5 decides whether it goes on vectors.
 3. **Encapsulation:** sampling, the matrix, the key check, and Algorithm 17 as a whole. Tested with NIST's 25 vectors for ML-KEM-768 encapsulation and its 10 for the key check, and by letting OpenSSL open what we send.
 4. **The handshake:** 96 random bytes per connection instead of 64, the hybrid share for full and resumed handshakes, and RFC 10024's checks: the client's key, and an X25519 result that is not all zero. A share that fails gets the alert `illegal_parameter`.
    Tests with OpenSSL 3.5 and 4.1, curl and real browsers, and with shares that are wrong in one place at a time.

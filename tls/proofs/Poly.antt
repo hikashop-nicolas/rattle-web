@@ -1,0 +1,529 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Poly ⦃this_target : ThisTarget⦄ where
+
+-- ML-KEM's transforms and product: the code computes what specs/Poly.antt states, and every number stays below 3329.
+from RattleGenerated.Prelude use Bool, true, cond, eqb, leb, ◌&&◌, ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌++◌, ◌≤◌, refl, length, take, drop
+from RattleGenerated.Prelude use Option, Some, None
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from std.List use append_assoc, append-nil
+from native.List use get_elem?, length-append
+from Rattle.tls.specs use vals, Q, under, each, both, blockwise, turn, products, qmul, base0, base1, ZETAS, ZETAS_DOWN, GAMMAS
+from Rattle.tls.crate.proofs.Sha use length-drop, length-vals, vals-take, vals-drop, vals-append
+use Rattle.tls.crate.needs as needs
+
+-- Lists of numbers below n.
+pub under-nil : (n : ℕ) → under n [] ≡ true
+unfolding Rattle.tls.specs.under
+under-nil n = refl
+
+pub under-cons : (n x : ℕ) (r : List ℕ) → under n (x ∷ r) ≡ (leb (suc x) n && under n r)
+unfolding Rattle.tls.specs.under
+under-cons n x r = refl
+
+pub under-head : (n x : ℕ) (r : List ℕ) → under n (x ∷ r) ≡ true → (x < n) × (under n r ≡ true)
+under-head n x r h = grind (h, under-cons n x r)
+
+pub under-more : (n x : ℕ) (r : List ℕ) → x < n → under n r ≡ true → under n (x ∷ r) ≡ true
+under-more n x r h t = grind (h, t, under-cons n x r)
+
+pub under-append : (n : ℕ) (xs ys : List ℕ) → under n xs ≡ true → under n ys ≡ true → under n (xs ++ ys) ≡ true
+under-append n [] ys h t = t
+under-append n (x ∷ r) ys h t = let p = under-head n x r h in under-more n x (r ++ ys) p.0 (under-append n r ys p.1 t)
+
+pub under-take : (n k : ℕ) (xs : List ℕ) → under n xs ≡ true → under n (take k xs) ≡ true
+under-take n zero xs h = under-nil n
+under-take n (suc k) [] h = under-nil n
+under-take n (suc k) (x ∷ r) h = let p = under-head n x r h in under-more n x (take k r) p.0 (under-take n k r p.1)
+
+pub under-drop : (n k : ℕ) (xs : List ℕ) → under n xs ≡ true → under n (drop k xs) ≡ true
+under-drop n zero xs h = h
+under-drop n (suc k) [] h = under-nil n
+under-drop n (suc k) (x ∷ r) h = let p = under-head n x r h in under-drop n k r p.1
+
+pub each-nil : (f : ℕ → ℕ) → each f [] ≡ []
+unfolding Rattle.tls.specs.each
+each-nil f = refl
+
+pub each-cons : (f : ℕ → ℕ) (x : ℕ) (r : List ℕ) → each f (x ∷ r) ≡ f x ∷ each f r
+unfolding Rattle.tls.specs.each
+each-cons f x r = refl
+
+pub under-each : (n : ℕ) (f : ℕ → ℕ) (h : (x : ℕ) → f x < n) (xs : List ℕ) → under n (each f xs) ≡ true
+under-each n f h [] = ap (under n) (each-nil f) ∙ under-nil n
+under-each n f h (x ∷ r) = ap (under n) (each-cons f x r) ∙ under-more n (f x) (each f r) (h x) (under-each n f h r)
+
+pub length-each : (f : ℕ → ℕ) (xs : List ℕ) → length (each f xs) ≡ length xs
+length-each f [] = grind (each-nil f)
+length-each f (x ∷ r) = grind (each-cons f x r, length-each f r)
+
+pub both-cons : (f : ℕ → ℕ → ℕ) (a b : ℕ) (ra rb : List ℕ) → both f (a ∷ ra) (b ∷ rb) ≡ f a b ∷ both f ra rb
+unfolding Rattle.tls.specs.both
+both-cons f a b ra rb = refl
+
+pub both-left : (f : ℕ → ℕ → ℕ) (ys : List ℕ) → both f [] ys ≡ []
+unfolding Rattle.tls.specs.both
+both-left f ys = refl
+
+pub both-right : (f : ℕ → ℕ → ℕ) (xs : List ℕ) → both f xs [] ≡ []
+unfolding Rattle.tls.specs.both
+both-right f [] = refl
+both-right f (x ∷ r) = refl
+
+pub under-both : (f : ℕ → ℕ → ℕ) (h : (a b : ℕ) → f a b < Q) (xs ys : List ℕ) → under Q (both f xs ys) ≡ true
+under-both f h [] ys = ap (under Q) (both-left f ys) ∙ under-nil Q
+under-both f h (x ∷ r) [] = ap (under Q) (both-right f (x ∷ r)) ∙ under-nil Q
+under-both f h (x ∷ r) (y ∷ s) = ap (under Q) (both-cons f x y r s) ∙ under-more Q (f x y) (both f r s) (h x y) (under-both f h r s)
+
+pub length-both : (f : ℕ → ℕ → ℕ) (xs ys : List ℕ) → length xs ≡ length ys → length (both f xs ys) ≡ length xs
+length-both f [] ys h = grind (both-left f ys)
+length-both f (x ∷ r) [] h = grind (h)
+length-both f (x ∷ r) (y ∷ s) h = grind (both-cons f x y r s, length-both f r s (grind (h)))
+
+pub turn-lt : (op z a b : ℕ) → turn op z a b < Q
+turn-lt op z a b = grind
+
+pub blockwise-nil : (f g : ℕ → ℕ → ℕ → ℕ) (n : ℕ) (xs : List ℕ) → blockwise f g n [] xs ≡ []
+unfolding Rattle.tls.specs.blockwise
+blockwise-nil f g n xs = refl
+
+pub blockwise-cons : (f g : ℕ → ℕ → ℕ → ℕ) (n z : ℕ) (zs xs : List ℕ)
+    → blockwise f g n (z ∷ zs) xs ≡ both (f z) (take n xs) (take n (drop n xs))
+        ++ (both (g z) (take n xs) (take n (drop n xs)) ++ blockwise f g n zs (drop n (drop n xs)))
+unfolding Rattle.tls.specs.blockwise
+blockwise-cons f g n z zs xs = refl
+
+pub under-blockwise : (o u n : ℕ) (zs xs : List ℕ) → under Q (blockwise (turn o) (turn u) n zs xs) ≡ true
+under-blockwise o u n [] xs = ap (under Q) (blockwise-nil (turn o) (turn u) n xs) ∙ under-nil Q
+under-blockwise o u n (z ∷ zs) xs =
+    let A = take n xs in
+    let B = take n (drop n xs) in
+    let r = blockwise (turn o) (turn u) n zs (drop n (drop n xs)) in
+    ap (under Q) (blockwise-cons (turn o) (turn u) n z zs xs)
+      ∙ under-append Q (both (turn o z) A B) (both (turn u z) A B ++ r) (under-both (turn o z) (turn-lt o z) A B)
+          (under-append Q (both (turn u z) A B) r (under-both (turn u z) (turn-lt u z) A B) (under-blockwise o u n zs (drop n (drop n xs))))
+
+pub length-take : {A : Type 0} (n : ℕ) (xs : List A) → n ≤ length xs → length (take n xs) ≡ n
+length-take zero xs h = grind
+length-take (suc n) [] h = grind (h)
+length-take (suc n) (x ∷ r) h = grind (length-take n r (grind (h)))
+
+pub length-blockwise : (o u n : ℕ) (zs xs : List ℕ) → length xs ≡ 2 * (n * length zs) → length (blockwise (turn o) (turn u) n zs xs) ≡ length xs
+length-blockwise o u n [] xs h = grind (blockwise-nil (turn o) (turn u) n xs, h)
+length-blockwise o u n (z ∷ zs) xs h =
+    let m : length xs ≡ 2 * n + 2 * (n * length zs) = grind (h) in
+    let l1 = length-drop n xs in
+    let l2 = length-drop n (drop n xs) in
+    let ta = length-take n xs (grind (m)) in
+    let tb = length-take n (drop n xs) (grind (m, l1)) in
+    let e = ta ∙ sym tb in
+    let i = length-blockwise o u n zs (drop n (drop n xs)) (grind (m, l1, l2)) in
+    grind (blockwise-cons (turn o) (turn u) n z zs xs, length-both (turn o z) (take n xs) (take n (drop n xs)) e,
+      length-both (turn u z) (take n xs) (take n (drop n xs)) e, i, m, l1, l2, ta, tb, length-append)
+
+-- The items of the first n, one after the other.
+pub nth : {A : Type 0} (n i : ℕ) (xs : List A) (a : A) → get_elem? (take n xs) i ≡ Some a → drop i xs ≡ a ∷ drop (suc i) xs
+nth zero i xs a h = grind (h)
+nth (suc n) i [] a h = grind (h)
+nth (suc n) zero (x ∷ r) a h = grind (h)
+nth (suc n) (suc i) (x ∷ r) a h = grind (nth n i r a (grind (h)))
+
+-- One loop for the four steps.
+pub poly-half-loop-ra-preserved {𝓁} : needs.poly-half-loop-ra-preserved-goal {𝓁}
+poly-half-loop-ra-preserved k =
+    let inv = k.loop-ra.invariant in
+    let a : k.loop-ra.ra.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let b : k.loop-ra.rb.now ≡ k.in-Some-split_first.field-0.0.now ∷ k.in-Some-split_first.field-0.1.now = grind (k.split_first-in-Some.ensures.value, k.in-Some-split_first.is) in
+    let F = turn k.args.op k.args.z in
+    let x = k.in-Some.field-0.0.now.field-0 in
+    let y = k.in-Some-split_first.field-0.0.now.field-0 in
+    let A = vals (λ y. y.field-0) k.in-Some.field-0.1.now in
+    let B = vals (λ y. y.field-0) k.in-Some-split_first.field-0.1.now in
+    let O = vals (λ y. y.field-0) k.loop-ra.out in
+    let ua = under-head Q x A (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) a) ∙ inv.1) in
+    let ub = under-head Q y B (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) b) ∙ inv.2) in
+    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ O ++ (F x y ∷ []) = grind (k.push.ensures.value, k.turn.ensures.value, vals-append) in
+    (ap (λ l. l ++ both F A B) p ∙ append_assoc O (F x y ∷ []) (both F A B) ∙ ap (λ l. O ++ l) (sym (both-cons F x y A B))
+      ∙ ap (λ l. O ++ both F (vals (λ y. y.field-0) l) (y ∷ B)) (sym a) ∙ ap (λ l. O ++ both F (vals (λ y. y.field-0) k.loop-ra.ra.now) (vals (λ y. y.field-0) l)) (sym b) ∙ inv.0, ua.1, ub.1)
+
+pub poly-half-turn-requires {𝓁} : needs.poly-half-turn-requires-goal {𝓁}
+poly-half-turn-requires k =
+    let inv = k.loop-ra.invariant in
+    let a : k.loop-ra.ra.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let b : k.loop-ra.rb.now ≡ k.in-Some-split_first.field-0.0.now ∷ k.in-Some-split_first.field-0.1.now = grind (k.split_first-in-Some.ensures.value, k.in-Some-split_first.is) in
+    let F = turn k.args.op k.args.z in
+    let x = k.in-Some.field-0.0.now.field-0 in
+    let y = k.in-Some-split_first.field-0.0.now.field-0 in
+    let A = vals (λ y. y.field-0) k.in-Some.field-0.1.now in
+    let B = vals (λ y. y.field-0) k.in-Some-split_first.field-0.1.now in
+    let O = vals (λ y. y.field-0) k.loop-ra.out in
+    let ua = under-head Q x A (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) a) ∙ inv.1) in
+    let ub = under-head Q y B (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) b) ∙ inv.2) in
+    (k.requires.0, ua.0, ub.0)
+
+pub poly-half-returns-in-None {𝓁} : needs.poly-half-returns-in-None-goal {𝓁}
+poly-half-returns-in-None k =
+    let z : k.loop-ra.rb.now ≡ [] = grind (k.split_first-in-Some.ensures.value, k.in-None-split_first.is) in
+    let F = turn k.args.op k.args.z in
+    let O = vals (λ y. y.field-0) k.loop-ra.out in
+    let A = vals (λ y. y.field-0) k.loop-ra.ra.now in
+    ap (vals (λ y. y.field-0)) k.end-out ∙ sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (both-right F A)) ∙ ap (λ l. O ++ both F A (vals (λ y. y.field-0) l)) (sym z) ∙ k.loop-ra.invariant.0
+
+pub poly-half-returns {𝓁} : needs.poly-half-returns-goal {𝓁}
+poly-half-returns k =
+    let z : k.loop-ra.ra.now ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    let F = turn k.args.op k.args.z in
+    let O = vals (λ y. y.field-0) k.loop-ra.out in
+    let B = vals (λ y. y.field-0) k.loop-ra.rb.now in
+    ap (vals (λ y. y.field-0)) k.end-out ∙ sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (both-left F B)) ∙ ap (λ l. O ++ both F (vals (λ y. y.field-0) l) B) (sym z) ∙ k.loop-ra.invariant.0
+
+pub poly-pass-half-requires {𝓁} : needs.poly-pass-half-requires-goal {𝓁}
+poly-pass-half-requires k =
+    let inv = k.loop-zr.invariant in
+    let z : k.loop-zr.zr.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let R = vals (λ y. y.field-0) k.loop-zr.rest.now in
+    let L = k.args.len in
+    let a : vals (λ y. y.field-0) k.split_at-a.result.0.now ≡ take L R = ap (vals (λ y. y.field-0)) k.split_at-a.ensures.front ∙ vals-take (λ y. y.field-0) L k.loop-zr.rest.now in
+    let t : vals (λ y. y.field-0) k.split_at-a.result.1.now ≡ drop L R = ap (vals (λ y. y.field-0)) k.split_at-a.ensures.rest ∙ vals-drop (λ y. y.field-0) L k.loop-zr.rest.now in
+    let b : vals (λ y. y.field-0) k.split_at-b.result.0.now ≡ take L (drop L R) =
+      ap (vals (λ y. y.field-0)) k.split_at-b.ensures.front ∙ vals-take (λ y. y.field-0) L k.split_at-a.result.1.now ∙ ap (take L) t in
+    let u = under-head Q k.in-Some.field-0.0.now k.in-Some.field-0.1.now (sym (ap (under Q) z) ∙ inv.1) in
+    (u.0, ap (under Q) a ∙ under-take Q L R inv.2, ap (under Q) b ∙ under-take Q L (drop L R) (under-drop Q L R inv.2))
+
+pub poly-pass-half-in-Some-requires {𝓁} : needs.poly-pass-half-in-Some-requires-goal {𝓁}
+poly-pass-half-in-Some-requires k =
+    let inv = k.loop-zr.invariant in
+    let z : k.loop-zr.zr.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let R = vals (λ y. y.field-0) k.loop-zr.rest.now in
+    let L = k.args.len in
+    let a : vals (λ y. y.field-0) k.split_at-a.result.0.now ≡ take L R = ap (vals (λ y. y.field-0)) k.split_at-a.ensures.front ∙ vals-take (λ y. y.field-0) L k.loop-zr.rest.now in
+    let t : vals (λ y. y.field-0) k.split_at-a.result.1.now ≡ drop L R = ap (vals (λ y. y.field-0)) k.split_at-a.ensures.rest ∙ vals-drop (λ y. y.field-0) L k.loop-zr.rest.now in
+    let b : vals (λ y. y.field-0) k.split_at-b.result.0.now ≡ take L (drop L R) =
+      ap (vals (λ y. y.field-0)) k.split_at-b.ensures.front ∙ vals-take (λ y. y.field-0) L k.split_at-a.result.1.now ∙ ap (take L) t in
+    let u = under-head Q k.in-Some.field-0.0.now k.in-Some.field-0.1.now (sym (ap (under Q) z) ∙ inv.1) in
+    (u.0, ap (under Q) a ∙ under-take Q L R inv.2, ap (under Q) b ∙ under-take Q L (drop L R) (under-drop Q L R inv.2))
+
+pub poly-pass-loop-zr-preserved {𝓁} : needs.poly-pass-loop-zr-preserved-goal {𝓁}
+poly-pass-loop-zr-preserved k =
+    let inv = k.loop-zr.invariant in
+    let z : k.loop-zr.zr.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let R = vals (λ y. y.field-0) k.loop-zr.rest.now in
+    let L = k.args.len in
+    let a : vals (λ y. y.field-0) k.split_at-a.result.0.now ≡ take L R = ap (vals (λ y. y.field-0)) k.split_at-a.ensures.front ∙ vals-take (λ y. y.field-0) L k.loop-zr.rest.now in
+    let t : vals (λ y. y.field-0) k.split_at-a.result.1.now ≡ drop L R = ap (vals (λ y. y.field-0)) k.split_at-a.ensures.rest ∙ vals-drop (λ y. y.field-0) L k.loop-zr.rest.now in
+    let b : vals (λ y. y.field-0) k.split_at-b.result.0.now ≡ take L (drop L R) =
+      ap (vals (λ y. y.field-0)) k.split_at-b.ensures.front ∙ vals-take (λ y. y.field-0) L k.split_at-a.result.1.now ∙ ap (take L) t in
+    let u = under-head Q k.in-Some.field-0.0.now k.in-Some.field-0.1.now (sym (ap (under Q) z) ∙ inv.1) in
+    let F = turn k.args.op in
+    let G = turn k.args.up in
+    let O = vals (λ y. y.field-0) k.loop-zr.out in
+    let zh = k.in-Some.field-0.0.now in
+    let zt = k.in-Some.field-0.1.now in
+    let A = take L R in
+    let B = take L (drop L R) in
+    let T = drop L (drop L R) in
+    let r : vals (λ y. y.field-0) k.split_at-b.result.1.now ≡ T =
+      ap (vals (λ y. y.field-0)) k.split_at-b.ensures.rest ∙ vals-drop (λ y. y.field-0) L k.split_at-a.result.1.now ∙ ap (drop L) t in
+    let h1 : vals (λ y. y.field-0) k.borrow-half.new ≡ O ++ both (F zh) A B = k.half.ensures.value ∙ ap (λ l. O ++ both (F zh) l (vals (λ y. y.field-0) k.split_at-b.result.0.now)) a ∙ ap (λ l. O ++ both (F zh) A l) b in
+    let h2 : vals (λ y. y.field-0) k.borrow-half-in-Some.new ≡ vals (λ y. y.field-0) k.borrow-half.new ++ both (G zh) A B =
+      k.half-in-Some.ensures.value ∙ ap (λ l. vals (λ y. y.field-0) k.borrow-half.new ++ both (G zh) l (vals (λ y. y.field-0) k.split_at-b.result.0.now)) a ∙ ap (λ l. vals (λ y. y.field-0) k.borrow-half.new ++ both (G zh) A l) b in
+    let W = blockwise F G L zt T in
+    let c : vals (λ y. y.field-0) k.borrow-half-in-Some.new ++ W ≡ O ++ blockwise F G L (zh ∷ zt) R =
+      grind (h1, h2, append_assoc, blockwise-cons F G L zh zt R) in
+    let len : length k.loop-zr.rest.now ≡ 2 * L + 2 * (L * length zt) = grind (inv.3, z) in
+    let l1 = ap length k.split_at-a.ensures.rest ∙ length-drop L k.loop-zr.rest.now in
+    let l2 = ap length k.split_at-b.ensures.rest ∙ length-drop L k.split_at-a.result.1.now in
+    (ap (λ l. vals (λ y. y.field-0) k.borrow-half-in-Some.new ++ blockwise F G L zt l) r ∙ c ∙ ap (λ l. O ++ blockwise F G L l R) (sym z) ∙ inv.0,
+      u.1, ap (under Q) r ∙ under-drop Q L (drop L R) (under-drop Q L R inv.2), grind (len, l1, l2))
+
+pub poly-pass-returns {𝓁} : needs.poly-pass-returns-goal {𝓁}
+poly-pass-returns k =
+    let inv = k.loop-zr.invariant in
+    let z : k.loop-zr.zr.now ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    let O = vals (λ y. y.field-0) k.loop-zr.out in
+    let X = vals (λ y. y.field-0) k.args.xs.now in
+    let F = turn k.args.op in
+    let G = turn k.args.up in
+    let r = vals (λ y. y.field-0) k.loop-zr.rest.now in
+    let e : O ≡ blockwise F G k.args.len k.args.zs.now X =
+      sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (blockwise-nil F G k.args.len r)) ∙ ap (λ l. O ++ blockwise F G k.args.len l r) (sym z) ∙ inv.0 in
+    let lx = length-vals (λ y. y.field-0) k.args.xs.now in
+    let l = length-blockwise k.args.op k.args.up k.args.len k.args.zs.now X (lx ∙ k.requires.2) in
+    (e, sym (length-vals (λ y. y.field-0) k.loop-zr.out) ∙ ap length e ∙ l ∙ lx ∙ k.requires.3,
+      ap (under Q) e ∙ under-blockwise k.args.op k.args.up k.args.len k.args.zs.now X)
+
+pub poly-scale-mul_small-requires {𝓁} : needs.poly-scale-mul_small-requires-goal {𝓁}
+poly-scale-mul_small-requires k =
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let u = under-head Q k.in-Some.field-0.0.now.field-0 (vals (λ y. y.field-0) k.in-Some.field-0.1.now) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    grind (u.0)
+
+pub poly-scale-red-requires {𝓁} : needs.poly-scale-red-requires-goal {𝓁}
+poly-scale-red-requires k =
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let u = under-head Q k.in-Some.field-0.0.now.field-0 (vals (λ y. y.field-0) k.in-Some.field-0.1.now) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    grind (u.0, k.mul_small.ensures.value)
+
+pub poly-scale-loop-rest-preserved {𝓁} : needs.poly-scale-loop-rest-preserved-goal {𝓁}
+poly-scale-loop-rest-preserved k =
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let x = k.in-Some.field-0.0.now.field-0 in
+    let T = vals (λ y. y.field-0) k.in-Some.field-0.1.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let u = under-head Q x T (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) e) ∙ k.loop-rest.invariant.1) in
+    let p : vals (λ y. y.field-0) k.borrow-push.new ≡ O ++ (qmul 3303 x ∷ []) = grind (k.push.ensures.value, k.red.ensures.value, k.mul_small.ensures.value, vals-append) in
+    (ap (λ l. l ++ each (qmul 3303) T) p ∙ append_assoc O (qmul 3303 x ∷ []) (each (qmul 3303) T) ∙ ap (λ l. O ++ l) (sym (each-cons (qmul 3303) x T))
+      ∙ ap (λ l. O ++ each (qmul 3303) (vals (λ y. y.field-0) l)) (sym e) ∙ k.loop-rest.invariant.0, u.1)
+
+pub poly-scale-returns {𝓁} : needs.poly-scale-returns-goal {𝓁}
+poly-scale-returns k =
+    let z : k.loop-rest.rest.now ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let X = vals (λ y. y.field-0) k.args.f.now in
+    let e : O ≡ each (qmul 3303) X =
+      sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (each-nil (qmul 3303))) ∙ ap (λ l. O ++ each (qmul 3303) (vals (λ y. y.field-0) l)) (sym z) ∙ k.loop-rest.invariant.0 in
+    (e, sym (length-vals (λ y. y.field-0) k.loop-rest.out) ∙ ap length e ∙ length-each (qmul 3303) X ∙ length-vals (λ y. y.field-0) k.args.f.now,
+      ap (under Q) e ∙ under-each Q (qmul 3303) (λ x. grind) X)
+
+-- Algorithm 12 with one product already reduced.
+pub inner-mod : (a b y : ℕ) → (a + (b % Q) * y) % Q ≡ (a + b * y) % Q
+inner-mod a b y = grind
+
+pub poly-base-returns {𝓁} : needs.poly-base-returns-goal {𝓁}
+poly-base-returns k =
+    let a = k.args.a0.field-0 * k.args.b0.field-0 in
+    let b = k.args.a1.field-0 * k.args.b1.field-0 in
+    (grind (inner-mod a b k.args.y, k.red-2.ensures.value, k.red.ensures.value, k.mul.ensures.value, k.mul-2.ensures.value, k.mul_small.ensures.value, k.add.ensures.value),
+      grind (k.red-3.ensures.value, k.mul-3.ensures.value, k.mul-4.ensures.value, k.add-2.ensures.value))
+
+-- The tables: every number is below q, and the parts have their lengths.
+pub zetas-under : under Q ZETAS ≡ true
+unfolding Rattle.tls.specs.under
+zetas-under = refl
+
+pub down-under : under Q ZETAS_DOWN ≡ true
+unfolding Rattle.tls.specs.under
+down-under = refl
+
+pub gammas-under : under Q GAMMAS ≡ true
+unfolding Rattle.tls.specs.under
+gammas-under = refl
+
+-- What a pass asks for, from what the pass before it gave.
+pub poly-ntt-pass-f-requires {𝓁} : needs.poly-ntt-pass-f-requires-goal {𝓁}
+poly-ntt-pass-f-requires k =
+    let l : length k.part.result.now ≡ 1 = ap length k.part.ensures.value in
+    let u = ap (under Q) k.part.ensures.value ∙ under-take Q 1 (drop 1 ZETAS) (under-drop Q 1 ZETAS zetas-under) in
+    let x = k.requires.0 in
+    (u, k.requires.1, grind (l, x), x)
+
+pub poly-ntt-pass-f-2-requires {𝓁} : needs.poly-ntt-pass-f-2-requires-goal {𝓁}
+poly-ntt-pass-f-2-requires k =
+    let l : length k.part-2.result.now ≡ 2 = ap length k.part-2.ensures.value in
+    let u = ap (under Q) k.part-2.ensures.value ∙ under-take Q 2 (drop 2 ZETAS) (under-drop Q 2 ZETAS zetas-under) in
+    let x = ap length k.as_slice.ensures.value ∙ k.pass-f.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice.ensures.value ∙ k.pass-f.ensures.value.2, grind (l, x), x)
+
+pub poly-ntt-pass-f-3-requires {𝓁} : needs.poly-ntt-pass-f-3-requires-goal {𝓁}
+poly-ntt-pass-f-3-requires k =
+    let l : length k.part-3.result.now ≡ 4 = ap length k.part-3.ensures.value in
+    let u = ap (under Q) k.part-3.ensures.value ∙ under-take Q 4 (drop 4 ZETAS) (under-drop Q 4 ZETAS zetas-under) in
+    let x = ap length k.as_slice-2.ensures.value ∙ k.pass-f-2.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-2.ensures.value ∙ k.pass-f-2.ensures.value.2, grind (l, x), x)
+
+pub poly-ntt-pass-f-4-requires {𝓁} : needs.poly-ntt-pass-f-4-requires-goal {𝓁}
+poly-ntt-pass-f-4-requires k =
+    let l : length k.part-4.result.now ≡ 8 = ap length k.part-4.ensures.value in
+    let u = ap (under Q) k.part-4.ensures.value ∙ under-take Q 8 (drop 8 ZETAS) (under-drop Q 8 ZETAS zetas-under) in
+    let x = ap length k.as_slice-3.ensures.value ∙ k.pass-f-3.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-3.ensures.value ∙ k.pass-f-3.ensures.value.2, grind (l, x), x)
+
+pub poly-ntt-pass-f-5-requires {𝓁} : needs.poly-ntt-pass-f-5-requires-goal {𝓁}
+poly-ntt-pass-f-5-requires k =
+    let l : length k.part-5.result.now ≡ 16 = ap length k.part-5.ensures.value in
+    let u = ap (under Q) k.part-5.ensures.value ∙ under-take Q 16 (drop 16 ZETAS) (under-drop Q 16 ZETAS zetas-under) in
+    let x = ap length k.as_slice-4.ensures.value ∙ k.pass-f-4.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-4.ensures.value ∙ k.pass-f-4.ensures.value.2, grind (l, x), x)
+
+pub poly-ntt-pass-f-6-requires {𝓁} : needs.poly-ntt-pass-f-6-requires-goal {𝓁}
+poly-ntt-pass-f-6-requires k =
+    let l : length k.part-6.result.now ≡ 32 = ap length k.part-6.ensures.value in
+    let u = ap (under Q) k.part-6.ensures.value ∙ under-take Q 32 (drop 32 ZETAS) (under-drop Q 32 ZETAS zetas-under) in
+    let x = ap length k.as_slice-5.ensures.value ∙ k.pass-f-5.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-5.ensures.value ∙ k.pass-f-5.ensures.value.2, grind (l, x), x)
+
+pub poly-ntt-pass-requires {𝓁} : needs.poly-ntt-pass-requires-goal {𝓁}
+poly-ntt-pass-requires k =
+    let l : length k.part-7.result.now ≡ 64 = ap length k.part-7.ensures.value in
+    let u = ap (under Q) k.part-7.ensures.value ∙ under-take Q 64 (drop 64 ZETAS) (under-drop Q 64 ZETAS zetas-under) in
+    let x = ap length k.as_slice-6.ensures.value ∙ k.pass-f-6.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-6.ensures.value ∙ k.pass-f-6.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-requires {𝓁} : needs.poly-inv_ntt-pass-f-requires-goal {𝓁}
+poly-inv_ntt-pass-f-requires k =
+    let l : length k.part.result.now ≡ 64 = ap length k.part.ensures.value in
+    let u = ap (under Q) k.part.ensures.value ∙ under-take Q 64 (drop 0 ZETAS_DOWN) (under-drop Q 0 ZETAS_DOWN down-under) in
+    let x = k.requires.0 in
+    (u, k.requires.1, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-2-requires {𝓁} : needs.poly-inv_ntt-pass-f-2-requires-goal {𝓁}
+poly-inv_ntt-pass-f-2-requires k =
+    let l : length k.part-2.result.now ≡ 32 = ap length k.part-2.ensures.value in
+    let u = ap (under Q) k.part-2.ensures.value ∙ under-take Q 32 (drop 64 ZETAS_DOWN) (under-drop Q 64 ZETAS_DOWN down-under) in
+    let x = ap length k.as_slice.ensures.value ∙ k.pass-f.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice.ensures.value ∙ k.pass-f.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-3-requires {𝓁} : needs.poly-inv_ntt-pass-f-3-requires-goal {𝓁}
+poly-inv_ntt-pass-f-3-requires k =
+    let l : length k.part-3.result.now ≡ 16 = ap length k.part-3.ensures.value in
+    let u = ap (under Q) k.part-3.ensures.value ∙ under-take Q 16 (drop 96 ZETAS_DOWN) (under-drop Q 96 ZETAS_DOWN down-under) in
+    let x = ap length k.as_slice-2.ensures.value ∙ k.pass-f-2.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-2.ensures.value ∙ k.pass-f-2.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-4-requires {𝓁} : needs.poly-inv_ntt-pass-f-4-requires-goal {𝓁}
+poly-inv_ntt-pass-f-4-requires k =
+    let l : length k.part-4.result.now ≡ 8 = ap length k.part-4.ensures.value in
+    let u = ap (under Q) k.part-4.ensures.value ∙ under-take Q 8 (drop 112 ZETAS_DOWN) (under-drop Q 112 ZETAS_DOWN down-under) in
+    let x = ap length k.as_slice-3.ensures.value ∙ k.pass-f-3.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-3.ensures.value ∙ k.pass-f-3.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-5-requires {𝓁} : needs.poly-inv_ntt-pass-f-5-requires-goal {𝓁}
+poly-inv_ntt-pass-f-5-requires k =
+    let l : length k.part-5.result.now ≡ 4 = ap length k.part-5.ensures.value in
+    let u = ap (under Q) k.part-5.ensures.value ∙ under-take Q 4 (drop 120 ZETAS_DOWN) (under-drop Q 120 ZETAS_DOWN down-under) in
+    let x = ap length k.as_slice-4.ensures.value ∙ k.pass-f-4.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-4.ensures.value ∙ k.pass-f-4.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-6-requires {𝓁} : needs.poly-inv_ntt-pass-f-6-requires-goal {𝓁}
+poly-inv_ntt-pass-f-6-requires k =
+    let l : length k.part-6.result.now ≡ 2 = ap length k.part-6.ensures.value in
+    let u = ap (under Q) k.part-6.ensures.value ∙ under-take Q 2 (drop 124 ZETAS_DOWN) (under-drop Q 124 ZETAS_DOWN down-under) in
+    let x = ap length k.as_slice-5.ensures.value ∙ k.pass-f-5.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-5.ensures.value ∙ k.pass-f-5.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-pass-f-7-requires {𝓁} : needs.poly-inv_ntt-pass-f-7-requires-goal {𝓁}
+poly-inv_ntt-pass-f-7-requires k =
+    let l : length k.part-7.result.now ≡ 1 = ap length k.part-7.ensures.value in
+    let u = ap (under Q) k.part-7.ensures.value ∙ under-take Q 1 (drop 126 ZETAS_DOWN) (under-drop Q 126 ZETAS_DOWN down-under) in
+    let x = ap length k.as_slice-6.ensures.value ∙ k.pass-f-6.ensures.value.1 in
+    (u, ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-6.ensures.value ∙ k.pass-f-6.ensures.value.2, grind (l, x), x)
+
+pub poly-inv_ntt-scale-requires {𝓁} : needs.poly-inv_ntt-scale-requires-goal {𝓁}
+poly-inv_ntt-scale-requires k =
+    ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice-7.ensures.value ∙ k.pass-f-7.ensures.value.2
+
+-- Algorithm 11.
+pub products-nil : (xs ys : List ℕ) → products [] xs ys ≡ []
+unfolding Rattle.tls.specs.products
+products-nil xs ys = refl
+
+pub products-cons : (y a0 a1 b0 b1 : ℕ) (ys ra rb : List ℕ)
+    → products (y ∷ ys) (a0 ∷ a1 ∷ ra) (b0 ∷ b1 ∷ rb) ≡ base0 a0 a1 b0 b1 y ∷ base1 a0 a1 b0 b1 ∷ products ys ra rb
+unfolding Rattle.tls.specs.products
+products-cons y a0 a1 b0 b1 ys ra rb = refl
+
+pub products-left : (zs xs ys : List ℕ) → length xs < 2 → products zs xs ys ≡ []
+unfolding Rattle.tls.specs.products
+products-left [] xs ys h = refl
+products-left (z ∷ r) [] ys h = refl
+products-left (z ∷ r) (a ∷ []) ys h = refl
+products-left (z ∷ r) (a ∷ b ∷ t) ys h = grind (h)
+
+pub products-right : (zs xs ys : List ℕ) → length ys < 2 → products zs xs ys ≡ []
+unfolding Rattle.tls.specs.products
+products-right [] xs ys h = refl
+products-right (z ∷ r) [] ys h = refl
+products-right (z ∷ r) (a ∷ []) ys h = refl
+products-right (z ∷ r) (a ∷ b ∷ t) [] h = refl
+products-right (z ∷ r) (a ∷ b ∷ t) (c ∷ []) h = refl
+products-right (z ∷ r) (a ∷ b ∷ t) (c ∷ d ∷ u) h = grind (h)
+
+pub poly-mul_ntts-loop-ys-init {𝓁} : needs.poly-mul_ntts-loop-ys-init-goal {𝓁}
+poly-mul_ntts-loop-ys-init k =
+    (grind (k.with_capacity-out.ensures.value), gammas-under, k.requires.0, k.requires.1)
+
+pub poly-mul_ntts-returns-else-split_first_chunk {𝓁} : needs.poly-mul_ntts-returns-else-split_first_chunk-goal {𝓁}
+poly-mul_ntts-returns-else-split_first_chunk k =
+    let ra = k.loop-ys.ra.now in
+    let short : length (vals (λ y. y.field-0) ra) < 2 = grind (k.split_first_chunk-a0.ensures.value, k.in-None-split_first_chunk.is, length-vals (λ y. y.field-0) ra) in
+    let O = vals (λ y. y.field-0) k.loop-ys.out in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (products-left k.loop-ys.ys.now (vals (λ y. y.field-0) ra) (vals (λ y. y.field-0) k.loop-ys.rb.now) short)) ∙ k.loop-ys.invariant.0
+
+pub poly-mul_ntts-returns-else-split_first_chunk-2 {𝓁} : needs.poly-mul_ntts-returns-else-split_first_chunk-2-goal {𝓁}
+poly-mul_ntts-returns-else-split_first_chunk-2 k =
+    let rb = k.loop-ys.rb.now in
+    let short : length (vals (λ y. y.field-0) rb) < 2 = grind (k.split_first_chunk-b0.ensures.value, k.in-None-split_first_chunk-2.is, length-vals (λ y. y.field-0) rb) in
+    let O = vals (λ y. y.field-0) k.loop-ys.out in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (products-right k.loop-ys.ys.now (vals (λ y. y.field-0) k.loop-ys.ra.now) (vals (λ y. y.field-0) rb) short)) ∙ k.loop-ys.invariant.0
+
+pub poly-mul_ntts-returns {𝓁} : needs.poly-mul_ntts-returns-goal {𝓁}
+poly-mul_ntts-returns k =
+    let z : k.loop-ys.ys.now ≡ [] = grind (k.split_first.ensures.value, k.in-None.is) in
+    let O = vals (λ y. y.field-0) k.loop-ys.out in
+    let A = vals (λ y. y.field-0) k.loop-ys.ra.now in
+    let B = vals (λ y. y.field-0) k.loop-ys.rb.now in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (products-nil A B)) ∙ ap (λ l. O ++ products l A B) (sym z) ∙ k.loop-ys.invariant.0
+
+pub poly-mul_ntts-base-c0-requires {𝓁} : needs.poly-mul_ntts-base-c0-requires-goal {𝓁}
+poly-mul_ntts-base-c0-requires k =
+    let inv = k.loop-ys.invariant in
+    let a0 = k.element-value-field-0-field-0.value in
+    let a1 = k.element-value-field-0-field-0-2.value in
+    let b0 = k.element-value-field-0-field-0-3.value in
+    let b1 = k.element-value-field-0-field-0-4.value in
+    let ra = k.loop-ys.ra.now in
+    let rb = k.loop-ys.rb.now in
+    let ca : k.in-Some-split_first_chunk.field-0.0.now ≡ take 2 ra = grind (k.split_first_chunk-a0.ensures.value, k.in-Some-split_first_chunk.is) in
+    let cb : k.in-Some-split_first_chunk-2.field-0.0.now ≡ take 2 rb = grind (k.split_first_chunk-b0.ensures.value, k.in-Some-split_first_chunk-2.is) in
+    let ea : ra ≡ a0 ∷ a1 ∷ drop 2 ra =
+      nth 2 0 ra a0 (sym (ap (λ l. get_elem? l 0) ca) ∙ k.element-value-field-0-field-0.is) ∙ ap (λ l. a0 ∷ l) (nth 2 1 ra a1 (sym (ap (λ l. get_elem? l 1) ca) ∙ k.element-value-field-0-field-0-2.is)) in
+    let eb : rb ≡ b0 ∷ b1 ∷ drop 2 rb =
+      nth 2 0 rb b0 (sym (ap (λ l. get_elem? l 0) cb) ∙ k.element-value-field-0-field-0-3.is) ∙ ap (λ l. b0 ∷ l) (nth 2 1 rb b1 (sym (ap (λ l. get_elem? l 1) cb) ∙ k.element-value-field-0-field-0-4.is)) in
+    let y : k.loop-ys.ys.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let ta = vals (λ y. y.field-0) (drop 2 ra) in
+    let tb = vals (λ y. y.field-0) (drop 2 rb) in
+    let ua0 = under-head Q a0.field-0 (a1.field-0 ∷ ta) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) ea) ∙ inv.2) in
+    let ua1 = under-head Q a1.field-0 ta ua0.1 in
+    let ub0 = under-head Q b0.field-0 (b1.field-0 ∷ tb) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) eb) ∙ inv.3) in
+    let ub1 = under-head Q b1.field-0 tb ub0.1 in
+    let uy = under-head Q k.in-Some.field-0.0.now k.in-Some.field-0.1.now (sym (ap (under Q) y) ∙ inv.1) in
+    (ua0.0, ua1.0, ub0.0, ub1.0, uy.0)
+
+pub poly-mul_ntts-loop-ys-preserved {𝓁} : needs.poly-mul_ntts-loop-ys-preserved-goal {𝓁}
+poly-mul_ntts-loop-ys-preserved k =
+    let inv = k.loop-ys.invariant in
+    let a0 = k.element-value-field-0-field-0.value in
+    let a1 = k.element-value-field-0-field-0-2.value in
+    let b0 = k.element-value-field-0-field-0-3.value in
+    let b1 = k.element-value-field-0-field-0-4.value in
+    let ra = k.loop-ys.ra.now in
+    let rb = k.loop-ys.rb.now in
+    let ca : k.in-Some-split_first_chunk.field-0.0.now ≡ take 2 ra = grind (k.split_first_chunk-a0.ensures.value, k.in-Some-split_first_chunk.is) in
+    let cb : k.in-Some-split_first_chunk-2.field-0.0.now ≡ take 2 rb = grind (k.split_first_chunk-b0.ensures.value, k.in-Some-split_first_chunk-2.is) in
+    let ea : ra ≡ a0 ∷ a1 ∷ drop 2 ra =
+      nth 2 0 ra a0 (sym (ap (λ l. get_elem? l 0) ca) ∙ k.element-value-field-0-field-0.is) ∙ ap (λ l. a0 ∷ l) (nth 2 1 ra a1 (sym (ap (λ l. get_elem? l 1) ca) ∙ k.element-value-field-0-field-0-2.is)) in
+    let eb : rb ≡ b0 ∷ b1 ∷ drop 2 rb =
+      nth 2 0 rb b0 (sym (ap (λ l. get_elem? l 0) cb) ∙ k.element-value-field-0-field-0-3.is) ∙ ap (λ l. b0 ∷ l) (nth 2 1 rb b1 (sym (ap (λ l. get_elem? l 1) cb) ∙ k.element-value-field-0-field-0-4.is)) in
+    let y : k.loop-ys.ys.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let ta = vals (λ y. y.field-0) (drop 2 ra) in
+    let tb = vals (λ y. y.field-0) (drop 2 rb) in
+    let ua0 = under-head Q a0.field-0 (a1.field-0 ∷ ta) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) ea) ∙ inv.2) in
+    let ua1 = under-head Q a1.field-0 ta ua0.1 in
+    let ub0 = under-head Q b0.field-0 (b1.field-0 ∷ tb) (sym (ap (λ l. under Q (vals (λ y. y.field-0) l)) eb) ∙ inv.3) in
+    let ub1 = under-head Q b1.field-0 tb ub0.1 in
+    let uy = under-head Q k.in-Some.field-0.0.now k.in-Some.field-0.1.now (sym (ap (under Q) y) ∙ inv.1) in
+    let O = vals (λ y. y.field-0) k.loop-ys.out in
+    let yh = k.in-Some.field-0.0.now in
+    let yt = k.in-Some.field-0.1.now in
+    let c0 = base0 a0.field-0 a1.field-0 b0.field-0 b1.field-0 yh in
+    let c1 = base1 a0.field-0 a1.field-0 b0.field-0 b1.field-0 in
+    let p : vals (λ y. y.field-0) k.borrow-push-in-Some.new ≡ O ++ (c0 ∷ c1 ∷ []) =
+      grind (k.push.ensures.value, k.push-in-Some.ensures.value, k.base-c0.ensures.value, vals-append, append_assoc) in
+    let ga : k.in-Some-split_first_chunk.field-0.1.now ≡ drop 2 ra = grind (k.split_first_chunk-a0.ensures.value, k.in-Some-split_first_chunk.is) in
+    let gb : k.in-Some-split_first_chunk-2.field-0.1.now ≡ drop 2 rb = grind (k.split_first_chunk-b0.ensures.value, k.in-Some-split_first_chunk-2.is) in
+    let A = a0.field-0 ∷ a1.field-0 ∷ ta in
+    let B = b0.field-0 ∷ b1.field-0 ∷ tb in
+    rw (ga, gb) (ap (λ l. l ++ products yt ta tb) p ∙ append_assoc O (c0 ∷ c1 ∷ []) (products yt ta tb)
+      ∙ ap (λ l. O ++ l) (sym (products-cons yh a0.field-0 a1.field-0 b0.field-0 b1.field-0 yt ta tb))
+      ∙ ap (λ l. O ++ products l A B) (sym y) ∙ ap (λ l. O ++ products k.loop-ys.ys.now (vals (λ y. y.field-0) l) B) (sym ea)
+      ∙ ap (λ l. O ++ products k.loop-ys.ys.now (vals (λ y. y.field-0) ra) (vals (λ y. y.field-0) l)) (sym eb) ∙ inv.0, uy.1, ua1.1, ub1.1)

@@ -7,7 +7,7 @@ decided and what was left out. Comments in the code name them (`PHP-PLAN.md D28`
 
 | Plan | What it would bring |
 |---|---|
-| [PQ-PLAN.md](PQ-PLAN.md) | a post-quantum key exchange beside X25519, as current browsers offer; phase 1 of 6 is done |
+| [PQ-PLAN.md](PQ-PLAN.md) | a post-quantum key exchange beside X25519, as current browsers offer; phases 1 and 2 of 6 are done |
 
 ## Done
 
