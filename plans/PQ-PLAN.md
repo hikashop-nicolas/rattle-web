@@ -4,7 +4,7 @@ Someone can record encrypted traffic today and read it later, if a large enough 
 settled on is to run a second key exchange beside it, ML-KEM ([FIPS 203](https://doi.org/10.6028/NIST.FIPS.203)), and to mix both results. An attacker then has to break both. In TLS 1.3 the pair is called X25519MLKEM768
 ([RFC 10024](https://datatracker.ietf.org/doc/rfc10024/), August 2026). This plan adds it to `tlsweb`, with the calculation proved equal to the standard's.
 
-Q1 to Q8 are open, each with a recommendation.
+The owner settled Q1 to Q8 on 2026-12-30, each as recommended.
 
 ## What changes on the wire
 
@@ -42,7 +42,7 @@ for runs that return, and its secrets are plain integers. It is Apache-2.0, this
 
 ## Decisions
 
-| | Question | Recommended | Instead |
+| | Question | Decided | Instead |
 |---|---|---|---|
 | Q1 | Whose code? | **our own**, on the `Secret` types, proved to return and to match the standard. rattle-tls and OpenSSL to compare with | rattle-tls's as it is: sooner, with the weaker claim above |
 | Q2 | Which groups? | **X25519MLKEM768 only**, beside X25519 | the two others of RFC 10024 (with P-256 and P-384), which would first need those curves for key exchange |
