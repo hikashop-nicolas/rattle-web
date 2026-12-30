@@ -382,7 +382,7 @@ clients. No server had a log of requests or compression on. nginx ran one worker
 
 ### New connections, with and without the post-quantum key exchange
 
-`OTHERS=1 bench/hybrid.sh TLSWEB` measures full handshakes, each with one request for 1 KB over HTTP/1.1, from three clients, the server alone on one core. 30 December 2026, the code after 0.4.0, the same machine and images as above,
+`OTHERS=1 bench/hybrid.sh TLSWEB` measures full handshakes, each with one request for 1 KB over HTTP/1.1, from three clients, the server alone on one core. 30 December 2026, version 0.5.0 (the programs of commit 57bb784), the same machine and images as above,
 three rounds of 5 s, averages. The client is OpenSSL 3.5. It offers X25519 alone, then a share for X25519MLKEM768 and one for X25519, as browsers do; every server then picked X25519MLKEM768. Connections a second, then processor time for each:
 
 | | Rattle Web | nginx | Caddy | Apache |

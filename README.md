@@ -58,7 +58,7 @@ Three programs, [ready to download](https://github.com/hikashop-nicolas/rattle-w
 
 | | |
 | --- | --- |
-| **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, a [post-quantum key exchange](docs/config.md#encryption) as current browsers use (new since 0.4.0, not in the downloads yet), session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
+| **HTTPS** | TLS 1.3 with AES-128-GCM and ChaCha20-Poly1305, a [post-quantum key exchange](docs/config.md#encryption) as current browsers use, session resumption, HTTP/2 or HTTP/1.1 chosen by ALPN |
 | **Files** | Any number of folders, index files, conditional requests, byte ranges, content sent in pieces however large the file |
 | **Sites** | Several sites by host name, wildcards included, each with its own folder and certificate |
 | **Rules** | [Redirects](docs/config.md#redirects), [who may come in](docs/config.md#who-may-come-in) by address, [extra header fields](docs/config.md#extra-fields-on-replies), a limit on connections per address |
@@ -91,7 +91,7 @@ WordPress and Joomla run behind it on the [PHP rig](rigs/php/README.md), which e
 
 ## How fast it is
 
-Version 0.4.0 beside three well-known servers, 27 December 2026. Each had one processor core, and the same files, PHP and certificate, over HTTP/2. More is better, but for memory.
+Version 0.4.0 beside three well-known servers, 27 December 2026; 0.5.0 changed only how a connection begins. Each had one processor core, and the same files, PHP and certificate, over HTTP/2. More is better, but for memory.
 
 | | Rattle Web | nginx | Caddy | Apache |
 | --- | ---: | ---: | ---: | ---: |
@@ -110,7 +110,7 @@ Here the client offers every cipher, as browsers do, and each server picks: Ratt
 | 59 KB file, requests a second | 1,900 | 5,700 | 2,800 | 5,100 |
 | 10 MB file, MB a second | 124 | 540 | 360 | 650 |
 
-New connections were measured again on 30 December, with the code after 0.4.0, which can also agree on keys the post-quantum way (X25519MLKEM768), as current browsers ask. All four servers chose it when it was offered:
+New connections were measured on 30 December with the code of 0.5.0, which can also agree on keys the post-quantum way (X25519MLKEM768), as current browsers ask. All four servers chose it when it was offered:
 
 | | Rattle Web | nginx | Caddy | Apache |
 | --- | ---: | ---: | ---: | ---: |

@@ -500,7 +500,7 @@ There is nothing to set: no line chooses versions, ciphers or key exchanges. The
 | Certificate | ECDSA with P-256 | none |
 
 **X25519MLKEM768** protects against someone who records a visit today and has a quantum computer one day: it joins X25519 and ML-KEM, so that both would have to be broken. Current versions of Chrome and Firefox and
-Apple's systems ask for it by themselves; a client that sends only an X25519 share gets X25519, as before. It came after version 0.4.0. OpenSSL 3.5 or later shows what a server picks:
+Apple's systems ask for it by themselves; a client that sends only an X25519 share gets X25519, as before. It is there since version 0.5.0. OpenSSL 3.5 or later shows what a server picks:
 
 ```bash
 echo | openssl s_client -connect blog.example.com:443 -servername blog.example.com 2>/dev/null | grep "Negotiated TLS1.3 group"
