@@ -136,62 +136,95 @@ fn ch_ok(m: &[u8]) -> bool
     }
 }
 
-// key_share: the position of the client's 32-byte X25519 key.
+// key_share: the position of the client's first entry for group g.
+#[total]
+fn ch_entry(m: &[u8], g: usize) -> Option<usize>
+    requires { length m.now < 2 ^ 24 }
+    ensures { (result ≡ specs.ch_entry m.now g) × (specs.obelow result (2 ^ 26) ≡ true) }
+    ensures { elim result [ Some r ↦ 4 ≤ r | None ↦ ⊤ ] }
+{
+    let Some(q) = ext_in(m, 51) else { return None; };
+    let l = be16_at(m, q);
+    if q + 2 + l > q + be16_at(m, q - 2) {
+        return None;
+    }
+    ext_find(m, g, q + 2, q + 2 + l)
+}
+
+// The client's 32-byte X25519 key.
 #[total]
 fn ch_share(m: &[u8]) -> Option<usize>
     requires { length m.now < 2 ^ 24 }
-    ensures { result ≡ specs.ch_share m.now }
+    ensures { (result ≡ specs.ch_share m.now) × (specs.obelow result (2 ^ 26) ≡ true) }
+    ensures { elim result [ Some r ↦ 4 ≤ r | None ↦ ⊤ ] }
 {
-    match ext_in(m, 51) {
-        None => None,
-        Some(q) => {
-            let l = be16_at(m, q);
-            if q + 2 + l > q + be16_at(m, q - 2) {
-                return None;
-            }
-            match ext_find(m, 29, q + 2, q + 2 + l) {
-                None => None,
-                Some(r) => {
-                    if be16_at(m, r - 2) == 32 { Some(r) } else { None }
-                }
-            }
-        }
-    }
+    let Some(r) = ch_entry(m, 29) else { return None; };
+    if be16_at(m, r - 2) == 32 { Some(r) } else { None }
 }
 
-// The position of the client's X25519 key in a ClientHello this server can answer, else None.
+// The group and the position of the client's share in a ClientHello this server can answer, else None.
+// X25519MLKEM768 (4588) when the client sent a share for it, else X25519 (29).
 #[total]
-pub fn ch_parse(m: &[u8]) -> Option<usize>
+pub fn ch_kex(m: &[u8]) -> Option<(usize, usize)>
     requires { length m.now < 2 ^ 24 }
-    ensures { result ≡ specs.ch_parse m.now }
+    ensures { result ≡ specs.ch_kex m.now }
+    ensures { elim result [ Some p ↦ (4 ≤ p.1) × (p.1 < 2 ^ 26) | None ↦ ⊤ ] }
 {
-    if ch_ok(m) { ch_share(m) } else { None }
+    if !ch_ok(m) {
+        return None;
+    }
+    if let Some(r) = ch_entry(m, 4588) {
+        return Some((4588, r));
+    }
+    let Some(r) = ch_share(m) else { return None; };
+    Some((29, r))
 }
 
-// ServerHello (RFC 8446 4.1.3) with suite q, our random, the client's session id and our X25519 key.
+// n on two bytes.
 #[total]
-pub fn server_hello(q: u8, rnd: &[u8], sid: &[u8], pk: &[u8]) -> Vec<u8>
-    requires { (length rnd.now ≡ 32) × (length sid.now ≤ 32) × (length pk.now ≡ 32) }
-    ensures { result ≡ specs.server_hello_q q rnd.now sid.now pk.now }
+pub fn be2(n: usize) -> Vec<u8>
+    requires { n < 65536 }
+    ensures { result ≡ specs.be2 n }
 {
+    let mut o: Vec<u8> = Vec::new();
+    o.push((n / 256) as u8);
+    o.push((n % 256) as u8);
+    o
+}
+
+// The ServerHello's extensions: our share ks for group g, TLS 1.3, then more.
+#[total]
+fn sh_more(g: usize, ks: &[u8], more: &[u8]) -> Vec<u8>
+    requires { (g < 65536) × (length ks.now ≤ 1120) × (length more.now ≤ 6) }
+    ensures { (result ≡ specs.sh_more g ks.now more.now) × (length result ≡ length ks.now + length more.now + 14) }
+{
+    let mut e: Vec<u8> = Vec::new();
+    e.extend_from_copies(&[0, 51]);
+    e.extend_from_copies(be2(ks.len() + 4).as_slice());
+    e.extend_from_copies(be2(g).as_slice());
+    e.extend_from_copies(be2(ks.len()).as_slice());
+    e.extend_from_copies(ks);
+    e.extend_from_copies(&[0, 43, 0, 2, 3, 4]);
+    e.extend_from_copies(more);
+    e
+}
+
+// ServerHello (RFC 8446 4.1.3) with suite q, our random, the client's session id, our share ks for group g, then more.
+#[total]
+pub fn server_hello(q: u8, g: usize, rnd: &[u8], sid: &[u8], ks: &[u8], more: &[u8]) -> Vec<u8>
+    requires { (length rnd.now ≡ 32) × (length sid.now ≤ 32) × (g < 65536) × (length ks.now ≤ 1120) × (length more.now ≤ 6) }
+    ensures { (result ≡ specs.server_hello_q q g rnd.now sid.now ks.now more.now) × (length result < 1280) }
+{
+    let e = sh_more(g, ks, more);
     let mut b: Vec<u8> = Vec::new();
-    b.push(3);
-    b.push(3);
+    b.extend_from_copies(&[3, 3]);
     b.extend_from_copies(rnd);
     b.push(sid.len() as u8);
     b.extend_from_copies(sid);
-    b.push(19);
-    b.push(q);
-    b.extend_from_copies(&[0, 0, 46, 0, 51, 0, 36, 0, 29, 0, 32]);
-    b.extend_from_copies(pk);
-    b.extend_from_copies(&[0, 43, 0, 2, 3, 4]);
-    let mut out: Vec<u8> = Vec::new();
-    out.push(2);
-    out.push(0);
-    out.push(0);
-    out.push(b.len() as u8);
-    out.extend_from_copies(b.as_slice());
-    out
+    b.extend_from_copies(&[19, q, 0]);
+    b.extend_from_copies(be2(e.len()).as_slice());
+    b.extend_from_copies(e.as_slice());
+    hs_msg(2, b.as_slice())
 }
 
 // n as 3 big-endian bytes.

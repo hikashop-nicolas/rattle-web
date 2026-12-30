@@ -2,15 +2,15 @@
 // Guarantees: a ticket that does not open, or whose binder is wrong, never resumes. Proofs: proofs/Resume.antt.
 use crate::secret::{Secret8, Secret128};
 use crate::aes::{St, rkeys};
-use crate::conn::{session_id, public_key, plain_record, Keys, traffic_q, seal_k, open_k, key_ok, chain_ok, rec_check,
-    hello_check, ccs_bytes, sh_hs};
-use crate::curve::{x25519};
+use crate::conn::{session_id, plain_record, Keys, traffic_q, seal_k, open_k, key_ok, chain_ok, rec_check,
+    hello_check, ccs_bytes};
 use crate::gcm::{gcm_h, gcm_seal, diff_sum, gcm_open};
-use crate::messages::{be16_at, cs_pick, ext_in, ch_parse, hs_msg, alpn_ok, encrypted_extensions};
+use crate::messages::{be16_at, cs_pick, ext_in, ch_kex, hs_msg, server_hello, alpn_ok, encrypted_extensions};
 use crate::schedule::{L_C_HS, L_S_HS, L_C_AP, L_S_AP, classify_all, expand_label, derive_secret, empty_hash,
-    early_secret, handshake_secret, master_secret, verify_data, declassify_all, pub_at, inner_split};
-use crate::server::{cat, pre_hash, hash_from, hash_pub, fin_from, seal_hs, flight};
+    early_secret, master_secret, zeros32, verify_data, declassify_all, pub_at, inner_split};
+use crate::server::{cat, pre_hash, hash_from, hash_pub, fin_from, seal_hs, flight, server_keys};
 use crate::sha::{append, copy};
+use crate::share::{Share, share_of};
 ghost { from native.List use take };
 
 // ---- Session resumption (RFC 8446 2.2, 4.2.9, 4.2.11, 4.6.1): stateless tickets, psk_dhe_ke only ----
@@ -238,46 +238,13 @@ fn binder_ok(m: &[u8], q: usize, psk: &[Secret8]) -> bool
     diff_sum(got.as_slice(), want.as_slice()).declassify() == 0
 }
 
-// ServerHello with suite q accepting identity 0 (4.1.3, 4.2.11).
-#[total]
-fn server_hello_psk(q: u8, rnd: &[u8], sid: &[u8], pk: &[u8]) -> Vec<u8>
-    requires { (length rnd.now ≡ 32) × (length sid.now ≤ 32) × (length pk.now ≡ 32) }
-    ensures { (result ≡ specs.server_hello_psk q rnd.now sid.now pk.now) × (length result < 256) }
-{
-    let mut b: Vec<u8> = Vec::new();
-    b.push(3);
-    b.push(3);
-    b.extend_from_copies(rnd);
-    b.push(sid.len() as u8);
-    b.extend_from_copies(sid);
-    b.push(19);
-    b.push(q);
-    b.extend_from_copies(&[0, 0, 52, 0, 51, 0, 36, 0, 29, 0, 32]);
-    b.extend_from_copies(pk);
-    b.extend_from_copies(&[0, 43, 0, 2, 3, 4, 0, 41, 0, 2, 0, 0]);
-    let mut out: Vec<u8> = Vec::new();
-    out.push(2);
-    out.push(0);
-    out.push(0);
-    out.push(b.len() as u8);
-    out.extend_from_copies(b.as_slice());
-    out
-}
-
-// The handshake secret with a PSK (7.1).
-#[total]
-fn server_keys_psk(psk: &[Secret8], sk: &[Secret8], ch: &[u8], pos: usize) -> Vec<Secret8>
-    requires { (pos + 32 ≤ length ch.now) × (length psk.now ≤ 32) }
-    ensures { (specs.vals (λ x. x.field-0) result ≡ specs.sv_hs_psk (specs.vals (λ x. x.field-0) psk.now) (specs.vals (λ x. x.field-0) sk.now) ch.now pos) × (length result ≡ 32) }
-{
-    let u = sub(ch, pos, 32);
-    handshake_secret(early_secret(psk).as_slice(), x25519(sk, classify_all(u.as_slice()).as_slice()).as_slice())
-}
+// pre_shared_key in the ServerHello (4.2.11): identity 0 accepted.
+const PSK_0: [u8; 6] = [0, 41, 0, 2, 0, 0];
 
 // What the server keeps for the client Finished: the client handshake traffic secret, the master secret, the suite.
 #[total]
 fn kept_of(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> Vec<u8>
-    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 256) }
+    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 1280) }
     ensures { (result ≡ specs.kept q (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now) × (length result ≡ 65) }
 {
     let c = derive_secret(hs, &L_C_HS, hash_pub(cat(ch, sh).as_slice()).as_slice());
@@ -289,7 +256,7 @@ fn kept_of(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> Vec<u8>
 // Resuming: EncryptedExtensions and Finished in one record, and the transcript through the server Finished.
 #[total]
 fn res_flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> (Vec<u8>, Vec<u8>)
-    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 256) }
+    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 1280) }
     ensures {
         (result.0 ≡ specs.sv_rec_q q (specs.sv_shs (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now)
             (specs.encrypted_extensions ch.now ++ specs.sv_fin (specs.sv_shs (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now) (specs.rs_pre ch.now sh.now)))
@@ -306,17 +273,17 @@ fn res_flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8]) -> (Vec<u8>, Vec<u8>)
 }
 
 // The resumed reply (ServerHello, change_cipher_spec, EncryptedExtensions and Finished), transcript, what we keep.
+// s: our answer to the client's share.
 #[total]
-fn hello_res(rr: &[u8], ch: &[u8], psk: &[Secret8], pos: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>)
-    requires { (length rr.now ≡ 64) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now pos ≡ true) × (length psk.now ≤ 32) }
-    ensures { specs.hello_res rr.now ch.now (specs.vals (λ x. x.field-0) psk.now) pos ≡ Some result }
+fn hello_res(rr: &[u8], ch: &[u8], psk: &[Secret8], s: &Share) -> (Vec<u8>, Vec<u8>, Vec<u8>)
+    requires { (length rr.now ≡ 96) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now ≡ true) × (length psk.now ≤ 32) × (specs.fits_share (Some (s.now.0, s.now.1, specs.vals (λ x. x.field-0) s.now.2)) ≡ true) }
+    ensures { specs.hello_res rr.now ch.now (specs.vals (λ x. x.field-0) psk.now) (s.now.0, s.now.1, specs.vals (λ x. x.field-0) s.now.2) ≡ Some result }
 {
     let rnd = sub(rr, 0, 32);
-    let sk = classify_all(sub(rr, 32, 32).as_slice());
     let sid = session_id(ch);
     let q = cs_pick(ch);
-    let sh = server_hello_psk(q, rnd.as_slice(), sid.as_slice(), public_key(sk.as_slice()).as_slice());
-    let hs = server_keys_psk(psk, sk.as_slice(), ch, pos);
+    let sh = server_hello(q, s.0, rnd.as_slice(), sid.as_slice(), s.1.as_slice(), &PSK_0);
+    let hs = server_keys(psk, s.2.as_slice());
     let (body, t4) = res_flight(q, hs.as_slice(), ch, sh.as_slice());
     let first = cat(plain_record(22, sh.as_slice()).as_slice(), ccs_bytes(sid.as_slice()).as_slice());
     (cat(first.as_slice(), body.as_slice()), t4, kept_of(q, hs.as_slice(), ch, sh.as_slice()))
@@ -324,19 +291,22 @@ fn hello_res(rr: &[u8], ch: &[u8], psk: &[Secret8], pos: usize) -> (Vec<u8>, Vec
 
 // A full handshake, and what we keep.
 #[total]
-fn hello_full(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], pos: usize) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
+fn hello_full(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], s: &Share) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
     requires {
-        (length rr.now ≡ 64) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now pos ≡ true) × (length d.now ≡ 32)
-            × (specs.k_ok (specs.vals (λ x. x.field-0) d.now) ≡ true) × (length (specs.cert_entries chain.now) + 4 < 16000)
+        (length rr.now ≡ 96) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now ≡ true) × (length d.now ≡ 32)
+            × (specs.k_ok (specs.vals (λ x. x.field-0) d.now) ≡ true) × (length (specs.cert_entries chain.now) + 4 < 16000) × (specs.fits_share (Some (s.now.0, s.now.1, specs.vals (λ x. x.field-0) s.now.2)) ≡ true)
     }
-    ensures { result ≡ specs.hello_full rr.now ch.now chain.now (specs.vals (λ x. x.field-0) d.now) pos }
+    ensures { result ≡ specs.hello_full rr.now ch.now chain.now (specs.vals (λ x. x.field-0) d.now) (s.now.0, s.now.1, specs.vals (λ x. x.field-0) s.now.2) }
 {
-    let (sh, hs) = sh_hs(rr, ch, pos);
+    let rnd = sub(rr, 0, 32);
+    let sid = session_id(ch);
     let q = cs_pick(ch);
+    let sh = server_hello(q, s.0, rnd.as_slice(), sid.as_slice(), s.1.as_slice(), &[]);
+    let hs = server_keys(zeros32().as_slice(), s.2.as_slice());
     match flight(q, hs.as_slice(), ch, sh.as_slice(), chain, d) {
         None => None,
         Some((body, t4)) => {
-            let first = cat(plain_record(22, sh.as_slice()).as_slice(), ccs_bytes(session_id(ch).as_slice()).as_slice());
+            let first = cat(plain_record(22, sh.as_slice()).as_slice(), ccs_bytes(sid.as_slice()).as_slice());
             Some((cat(first.as_slice(), body.as_slice()), t4, kept_of(q, hs.as_slice(), ch, sh.as_slice())))
         }
     }
@@ -344,22 +314,22 @@ fn hello_full(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], pos: usize
 
 // With a pre_shared_key at q: resume, fall back to a full handshake, or stop (4.2.11).
 #[total]
-fn hello_q(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Secret8], pos: usize, t: u64, q: usize) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
+fn hello_q(rr: &[u8], ch: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Secret8], s: &Share, t: u64, q: usize) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)>
     requires {
-        (length rr.now ≡ 64) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now pos ≡ true) × (length d.now ≡ 32)
+        (length rr.now ≡ 96) × (length ch.now < 2 ^ 24) × (specs.hello_ok ch.now ≡ true) × (length d.now ≡ 32)
             × (specs.k_ok (specs.vals (λ x. x.field-0) d.now) ≡ true) × (length (specs.cert_entries chain.now) + 4 < 16000)
-            × (4 ≤ q) × (q < 2 ^ 26) × (length ts.now ≡ 64)
+            × (4 ≤ q) × (q < 2 ^ 26) × (length ts.now ≡ 64) × (specs.fits_share (Some (s.now.0, s.now.1, specs.vals (λ x. x.field-0) s.now.2)) ≡ true)
     }
-    ensures { result ≡ specs.hello_q rr.now ch.now chain.now (specs.vals (λ x. x.field-0) d.now) (specs.vals (λ x. x.field-0) ts.now) pos t (Some q) }
+    ensures { result ≡ specs.hello_q rr.now ch.now chain.now (specs.vals (λ x. x.field-0) d.now) (specs.vals (λ x. x.field-0) ts.now) (s.now.0, s.now.1, specs.vals (λ x. x.field-0) s.now.2) t (Some q) }
 {
     if !psk_wf(ch, q) {
         return None;
     }
     let p = if modes_ok(ch) { psk_two(ts, ch, q, t) } else { None };
     match p {
-        None => hello_full(rr, ch, chain, d, pos),
+        None => hello_full(rr, ch, chain, d, s),
         Some(psk) => {
-            if binder_ok(ch, q, psk.as_slice()) { Some(hello_res(rr, ch, psk.as_slice(), pos)) } else { None }
+            if binder_ok(ch, q, psk.as_slice()) { Some(hello_res(rr, ch, psk.as_slice(), s)) } else { None }
         }
     }
 }
@@ -374,16 +344,20 @@ fn hello_with(rr: &[u8], rec: &[u8], chain: &[Vec<u8>], d: &[Secret8], ts: &[Sec
         return None;
     }
     let (_, ch) = rec.split_at(5);
-    let pos = match ch_parse(ch) {
+    let (g, pos) = match ch_kex(ch) {
         None => return None,
         Some(p) => p,
     };
-    if !hello_check(ch, pos) || !key_ok(d) || !chain_ok(chain) || !alpn_ok(ch) {
+    if !hello_check(ch) || !key_ok(d) || !chain_ok(chain) || !alpn_ok(ch) {
         return None;
     }
+    let s = match share_of(rr, ch, g, pos) {
+        None => return None,
+        Some(s) => s,
+    };
     match ext_in(ch, 41) {
-        None => hello_full(rr, ch, chain, d, pos),
-        Some(q) => hello_q(rr, ch, chain, d, ts, pos, t, q),
+        None => hello_full(rr, ch, chain, d, &s),
+        Some(q) => hello_q(rr, ch, chain, d, ts, &s, t, q),
     }
 }
 
@@ -447,13 +421,13 @@ fn finish_from(q: u8, chs: &[Secret8], ms: &[Secret8], t4: &[u8], hdr: &[u8], bo
 fn finish_with(rr: &[u8], t4: &[u8], crec: &[u8], d: &[Secret8], t: u64) -> Option<(Vec<Secret8>, Vec<Secret8>, Vec<u8>)>
     ensures { specs.opt3_vals (λ x. x.field-0) result ≡ specs.keys_by rr.now t4.now crec.now (specs.vals (λ x. x.field-0) d.now) t }
 {
-    if rr.len() != 129 || d.len() != 32 || t4.len() >= 2147483648 {
+    if rr.len() != 161 || d.len() != 32 || t4.len() >= 2147483648 {
         return None;
     }
-    let chs = classify_all(sub(rr, 64, 32).as_slice());
-    let ms = classify_all(sub(rr, 96, 32).as_slice());
+    let chs = classify_all(sub(rr, 96, 32).as_slice());
+    let ms = classify_all(sub(rr, 128, 32).as_slice());
     let (hdr, body) = crec.split_at(if crec.len() < 5 { crec.len() } else { 5 });
-    finish_from(pub_at(rr, 128), chs.as_slice(), ms.as_slice(), t4, hdr, body, d, t)
+    finish_from(pub_at(rr, 160), chs.as_slice(), ms.as_slice(), t4, hdr, body, d, t)
 }
 
 // The same with sk as hello_reply takes it: new tickets are sealed under the current ticket secret (bytes 32 to 63).

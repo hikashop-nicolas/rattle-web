@@ -45,7 +45,7 @@ empty_certs=" tlsweb_ticketkey "
 # need a running server and are run by another script (not_alone).
 required="tlsweb_cost tlsweb_hosts tlsweb_ranges tlsweb_alpn tlsweb_suites tlsweb_ticketkey tlsweb_bodies tlsweb_static tlsweb_mappings tlsweb_stream tlsweb_headcost tlsweb_hosts_sites tlsweb_redirects tlsweb_share tlsweb_access tlsweb_access_lines tlsweb_headers tlsweb_gzip tlsweb_turns"
 # Run by their own steps below, just as necessary.
-others="stop.py counters.py new_certs.py logs.py log_lines.py log_day.py whole_day.py tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py p384_openssl.py chain_openssl.py client_openssl.py csr_openssl.py acme_words.py mlkem_openssl.py mlkem_nist.json acme_pebble.py tls13.py certs384.py p384.py letsencrypt_chain.pem port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
+others="stop.py counters.py new_certs.py logs.py log_lines.py log_day.py whole_day.py tlsweb_ipv6.py ipv6_kernel.py tlsweb_h2_run.sh h2_static.py h2_mappings.py h2_hosts_sites.py h2_redirects.py redirect_cases.py h2_access.py access_cases.py h2_headers.py header_cases.py h2_gzip.py gzip_cases.py gzip_zlib.py zip_rules.py p384_openssl.py chain_openssl.py client_openssl.py csr_openssl.py acme_words.py mlkem_openssl.py mlkem_nist.json tlsweb_hybrid.py acme_pebble.py tls13.py certs384.py p384.py letsencrypt_chain.pem port80.py port80_acme.py tlsweb_sni_certs.py tlsweb_php.py h2_php.py fcgi_fpm.py"
 not_alone=" tlsweb_ipv6 tlsweb_h2cases tlsweb_sni_certs tlsweb_php "
 # HTTP/2 (H6): tests/tlsweb_h2_run.sh in the h2tools image; h2spec must pass all of at least this many.
 h2spec_min=146
@@ -238,6 +238,8 @@ suite client_openssl tlsprobe none "$image" "" python3 /t/tests/client_openssl.p
 suite csr_openssl tlsprobe none "$image" "" python3 /t/tests/csr_openssl.py /rel/tlsprobe
 # ML-KEM-768's encapsulation against NIST's examples and an OpenSSL that knows it (PQ-PLAN.md phase 3).
 suite mlkem_openssl tlsprobe none "$pqimage" "" python3 /t/tests/mlkem_openssl.py /rel/tlsprobe
+# X25519MLKEM768 in the handshake, with an OpenSSL that knows it and with shares that are wrong (PQ-PLAN.md phase 4).
+suite tlsweb_hybrid tlsweb cert "$pqimage" "" python3 /t/tests/tlsweb_hybrid.py /rel/tlsweb
 # The words of ACME, against Python's JSON and base64.
 suite acme_words tlsprobe none "$image" "" python3 /t/tests/acme_words.py /rel/tlsprobe
 host_suite tlsweb_php tlsweb "$dir/tlsweb" "" "$image"

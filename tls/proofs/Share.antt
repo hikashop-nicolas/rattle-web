@@ -1,0 +1,134 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Share ⦃this_target : ThisTarget⦄ where
+
+-- The key exchange, server side: what the hybrid and the X25519 shares give, and which hybrid shares are refused.
+from RattleGenerated.Prelude use Option, Some, None, true, false, eqb, leb, List, ℕ, [], ◌∷◌, ◌≡◌, ◌≤◌, ◌+◌, ◌-◌, ◌++◌, inl, inr, refl, ◌&&◌, cond, length, take, drop
+from std.Path use ap, sym, ◌∙◌
+from native.List use length-append, length-replicate, replicate
+from Rattle.tls.specs use vals, x25519, x_pub, dsum, b2, encaps, HYBRID, both_parts, share_h, share_of, opt_share, opt_two, fits_share, share_bad, share_refused, hello_alert, hello_by, share_alert, alpn_alert, alpn_refused, server_hello_q, kex_in, ch_ok, ch_entry, ch_kex, rec_in, no_share
+from Rattle.tls.crate.proofs.Messages use length-x25519
+from Rattle.tls.crate.proofs.Mlkem use length-encaps
+from Rattle.tls.crate.proofs.Sha use length-vals
+use Rattle.tls.crate.needs as needs
+
+-- RFC 10024: the two results of ML-KEM and those of X25519, ML-KEM's first.
+pub share-good : (sk m s a c : List ℕ) → eqb (dsum (x25519 sk (drop 1184 s)) (replicate 32 0) 0) 0 ≡ false → encaps (take 1184 s) m ≡ Some (a, c)
+    → share_h sk m s ≡ Some (HYBRID, c ++ x_pub sk, a ++ x25519 sk (drop 1184 s))
+share-good sk m s a c z e = grind only (z, e)
+
+-- A key that ML-KEM's check refuses gives no share.
+pub share-bad-key : (sk m s : List ℕ) → encaps (take 1184 s) m ≡ None → share_h sk m s ≡ None
+share-bad-key sk m s e = grind only (e)
+
+-- Nor does an X25519 result of 32 zero bytes.
+pub share-bad-zero : (sk m s : List ℕ) → eqb (dsum (x25519 sk (drop 1184 s)) (replicate 32 0) 0) 0 ≡ true → share_h sk m s ≡ None
+share-bad-zero sk m s z = grind only (z)
+
+-- The server takes the hybrid whenever the client sent a share for it.
+pub kex-hybrid : (m : List ℕ) (r : ℕ) → ch_ok m ≡ true → ch_entry m HYBRID ≡ Some r → ch_kex m ≡ Some (HYBRID, r)
+kex-hybrid m r a b = ap (λ c. cond c (kex_in m (ch_entry m HYBRID)) None) a ∙ ap (kex_in m) b
+
+-- A hybrid share that fails gets no answer, and illegal_parameter unless ALPN's alert goes first (RFC 10024).
+pub hybrid-alert : (rr rec : List ℕ) (r : ℕ) → rec_in rr rec ≡ true → alpn_refused rr rec ≡ false → ch_kex (drop 5 rec) ≡ Some (HYBRID, r)
+    → share_of rr (drop 5 rec) HYBRID r ≡ None → hello_alert rr rec ≡ Some (21 ∷ 3 ∷ 3 ∷ 0 ∷ 2 ∷ 2 ∷ 47 ∷ [])
+hybrid-alert rr rec r a b c d =
+    let X = ap (λ o. cond o (Some alpn_alert) (cond (share_refused rr rec) (Some share_alert) None)) b in
+    let Y : share_refused rr rec ≡ true = ap (λ o. o && share_bad rr (drop 5 rec) (ch_kex (drop 5 rec))) a ∙ ap (share_bad rr (drop 5 rec)) c ∙ ap no_share d in
+    X ∙ ap (λ o. cond o (Some share_alert) None) Y
+
+pub hybrid-no-reply : (rr rec : List ℕ) (chain : List (List ℕ)) (d ts : List ℕ) (t r : ℕ) → ch_kex (drop 5 rec) ≡ Some (HYBRID, r)
+    → share_of rr (drop 5 rec) HYBRID r ≡ None → hello_by rr rec chain d ts t ≡ None
+hybrid-no-reply rr rec chain d ts t r c e = grind only (c, e)
+
+-- The bytes of a hybrid ServerHello for one random and one share.
+pub hybrid-hello : server_hello_q 1 HYBRID (replicate 32 9) [] (replicate 1120 7) []
+    ≡ (2 ∷ 0 ∷ 4 ∷ 150 ∷ 3 ∷ 3 ∷ []) ++ (replicate 32 9 ++ ((0 ∷ 19 ∷ 1 ∷ 0 ∷ 4 ∷ 110 ∷ 0 ∷ 51 ∷ 4 ∷ 100 ∷ 17 ∷ 236 ∷ 4 ∷ 96 ∷ []) ++ (replicate 1120 7 ++ (0 ∷ 43 ∷ 0 ∷ 2 ∷ 3 ∷ 4 ∷ []))))
+unfolding native.List.replicate
+hybrid-hello = refl
+
+fits-good : (sk m s a c : List ℕ) → encaps (take 1184 s) m ≡ Some (a, c) → fits_share (Some (HYBRID, c ++ x_pub sk, a ++ x25519 sk (drop 1184 s))) ≡ true
+fits-good sk m s a c e = let l = length-encaps (take 1184 s) m a c e in grind (l.0, l.1, length-append, length-x25519)
+
+pub share-share_h-diff_sum-requires {𝓁} : needs.share-share_h-diff_sum-requires-goal {𝓁}
+share-share_h-diff_sum-requires k = grind (k.as_slice-2.ensures.value, k.x25519-z.ensures.value, length-vals, length-x25519)
+
+pub share-share_h-returns-else-encaps {𝓁} : needs.share-share_h-returns-else-encaps-goal {𝓁}
+share-share_h-returns-else-encaps k =
+    let S = k.args.s.now in
+    let M = vals (λ y. y.field-0) k.args.m.now in
+    let K : vals (λ y. y.field-0) k.as_slice-4.result.now ≡ take 1184 S =
+      ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ k.classify_all-2.ensures.value ∙ k.split_at-ek.ensures.front in
+    let E : None ≡ encaps (take 1184 S) M = sym (ap (opt_two (λ y. y.field-0)) k.in-None.is) ∙ k.encaps-k.ensures.value ∙ ap (λ l. encaps l M) K in
+    (sym (share-bad-key (vals (λ y. y.field-0) k.args.sk.now) M S (sym E)), refl)
+
+pub share-share_h-returns {𝓁} : needs.share-share_h-returns-goal {𝓁}
+share-share_h-returns k =
+    let S = k.args.s.now in
+    let M = vals (λ y. y.field-0) k.args.m.now in
+    let SK = vals (λ y. y.field-0) k.args.sk.now in
+    let A = vals (λ y. y.field-0) k.in-Some.field-0.0 in
+    let C = vals (λ y. y.field-0) k.in-Some.field-0.1 in
+    let K : vals (λ y. y.field-0) k.as_slice-4.result.now ≡ take 1184 S =
+      ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ k.classify_all-2.ensures.value ∙ k.split_at-ek.ensures.front in
+    let E : Some (A, C) ≡ encaps (take 1184 S) M = sym (ap (opt_two (λ y. y.field-0)) k.in-Some.is) ∙ k.encaps-k.ensures.value ∙ ap (λ l. encaps l M) K in
+    let U : vals (λ y. y.field-0) k.as_slice.result.now ≡ drop 1184 S =
+      ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.classify_all.ensures.value ∙ k.split_at-ek.ensures.rest in
+    let Z : vals (λ y. y.field-0) k.x25519-z.result ≡ x25519 SK (drop 1184 S) = k.x25519-z.ensures.value ∙ ap (x25519 SK) U in
+    let D : eqb (dsum (vals (λ y. y.field-0) k.x25519-z.result) (replicate 32 0) 0) 0 ≡ false =
+      grind (k.if-declassify-eq0.is, k.declassify.ensures.value, k.diff_sum.ensures.value, k.as_slice-2.ensures.value, k.as_slice-3.ensures.value, k.zeros32.ensures.value) in
+    let D2 = sym (ap (λ l. eqb (dsum l (replicate 32 0) 0) 0) Z) ∙ D in
+    let P : k.borrow-extend_from_copies.new ≡ C ++ x_pub SK =
+      grind only (k.extend_from_copies.ensures.value, k.declassify_all-ks.ensures.value, k.as_slice-5.ensures.value, k.as_slice-6.ensures.value, k.public_key.ensures.value) in
+    let T : vals (λ y. y.field-0) k.append.result ≡ A ++ x25519 SK (drop 1184 S) =
+      k.append.ensures.value ∙ ap (λ l. A ++ l) (ap (vals (λ y. y.field-0)) k.as_slice-7.ensures.value ∙ Z) in
+    let R : Some (HYBRID, k.borrow-extend_from_copies.new, vals (λ y. y.field-0) k.append.result) ≡ Some (HYBRID, C ++ x_pub SK, A ++ x25519 SK (drop 1184 S)) =
+      grind only (P, T) in
+    (R ∙ sym (share-good SK M S A C D2 (sym E)), ap fits_share R ∙ fits-good SK M S A C (sym E))
+
+pub share-share_of-share_h-requires {𝓁} : needs.share-share_of-share_h-requires-goal {𝓁}
+share-share_of-share_h-requires k =
+    (grind (k.as_slice-then-g-eq4588-2.ensures.value, k.classify_all-sk.ensures.value, k.as_slice.ensures.value, k.sub.ensures.value.1, length-vals),
+     grind (k.as_slice-then-g-eq4588-3.ensures.value, k.classify_all-m.ensures.value, k.as_slice-then-g-eq4588.ensures.value, k.sub-then-g-eq4588.ensures.value.1, length-vals),
+     ap length k.as_slice-then-g-eq4588-4.ensures.value ∙ k.sub-then-g-eq4588-2.ensures.value.1)
+
+hybrid-in : (rr ch : List ℕ) (pos : ℕ) → b2 ch (pos - 2) ≡ 1216 → pos + 1216 ≤ length ch
+    → share_h (take 32 (drop 32 rr)) (take 32 (drop 64 rr)) (take 1216 (drop pos ch)) ≡ share_of rr ch HYBRID pos
+hybrid-in rr ch pos a b =
+    let T : (eqb (b2 ch (pos - 2)) 1216 && leb (pos + 1216) (length ch)) ≡ true = grind only (a, b) in
+    sym (ap (λ c. cond c (share_h (take 32 (drop 32 rr)) (take 32 (drop 64 rr)) (take 1216 (drop pos ch))) None) T)
+
+pub share-share_of-returns-then-g-eq4588 {𝓁} : needs.share-share_of-returns-then-g-eq4588-goal {𝓁}
+share-share_of-returns-then-g-eq4588 k =
+    let SK = ap (vals (λ y. y.field-0)) k.as_slice-then-g-eq4588-2.ensures.value ∙ k.classify_all-sk.ensures.value ∙ k.as_slice.ensures.value ∙ k.sub.ensures.value.0 in
+    let M = ap (vals (λ y. y.field-0)) k.as_slice-then-g-eq4588-3.ensures.value ∙ k.classify_all-m.ensures.value ∙ k.as_slice-then-g-eq4588.ensures.value ∙ k.sub-then-g-eq4588.ensures.value.0 in
+    let S = k.as_slice-then-g-eq4588-4.ensures.value ∙ k.sub-then-g-eq4588-2.ensures.value.0 in
+    let L : (b2 k.args.ch.now (k.args.pos - 2) ≡ 1216) × (k.args.pos + 1216 ≤ length k.args.ch.now) =
+      (sym k.be16_at.ensures.value ∙ k.if-be16_at-ne1216.is, grind only (k.if-pos-len.is, k.len.ensures.value)) in
+    let RR = k.args.rr.now in
+    let CH = k.args.ch.now in
+    let A = vals (λ y. y.field-0) k.as_slice-then-g-eq4588-3.result.now in
+    let B = k.as_slice-then-g-eq4588-4.result.now in
+    (k.share_h.ensures.value.0 ∙ ap (λ l. share_h l A B) SK ∙ ap (λ l. share_h (take 32 (drop 32 RR)) l B) M ∙ ap (share_h (take 32 (drop 32 RR)) (take 32 (drop 64 RR))) S
+      ∙ hybrid-in RR CH k.args.pos L.0 L.1 ∙ ap (λ g. share_of RR CH g k.args.pos) (sym k.if-g-eq4588.is), k.share_h.ensures.value.1)
+
+pub share-share_of-public_key-requires {𝓁} : needs.share-share_of-public_key-requires-goal {𝓁}
+share-share_of-public_key-requires k =
+    grind (k.as_slice-3.ensures.value, k.classify_all-sk.ensures.value, k.as_slice.ensures.value, k.sub.ensures.value.1, length-vals)
+
+pub share-share_refused-returns {𝓁} : needs.share-share_refused-returns-goal {𝓁}
+share-share_refused-returns k =
+    let CH = k.split_at-ch.result.1.now in
+    let P = k.in-Some.field-0 in
+    let O = k.share_of.ensures.value.0 in
+    let R : rec_in k.args.rr.now k.args.rec.now ≡ true = grind only (k.rec_check.ensures.value, k.if-not-rec_check.is) in
+    let X : ch_kex (drop 5 k.args.rec.now) ≡ Some P = ap ch_kex (sym k.split_at-ch.ensures.rest) ∙ sym k.ch_kex-g.ensures.value ∙ k.in-Some.is in
+    let N : k.match-share_of.value ≡ no_share (share_of k.args.rr.now CH P.0 P.1) =
+      elim k.match-share_of.branch [
+        inl x ↦ x.value-is ∙ ap no_share (sym (ap (opt_share (λ y. y.field-0)) x.in-None-share_of.is) ∙ O)
+      | inr x ↦ x.value-is ∙ ap no_share (sym (ap (opt_share (λ y. y.field-0)) x.in-Some-share_of.is) ∙ O)
+      ] in
+    let G : eqb P.0 HYBRID ≡ true = grind only (k.if-g-ne4588.is) in
+    let D = drop 5 k.args.rec.now in
+    let RR = k.args.rr.now in
+    N ∙ ap (λ c. no_share (share_of RR c P.0 P.1)) k.split_at-ch.ensures.rest ∙ sym (ap (λ b. b && no_share (share_of RR D P.0 P.1)) G)
+      ∙ ap (share_bad RR D) (sym X) ∙ sym (ap (λ b. b && share_bad RR D (ch_kex D)) R)

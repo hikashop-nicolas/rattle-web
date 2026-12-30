@@ -3452,7 +3452,7 @@ pub key-back : (d f : List ℕ) → key_der d ≡ Some f → p256_key f ≡ Some
 
 ```text
 pub ticket-sealed-current : (rr t4 crec sk : List ℕ) (t : ℕ) (c s nst : List ℕ) → keys_of rr t4 crec sk t ≡ Some (c, s, nst)
-    → nst ≡ new_ticket (take 32 (drop 32 sk)) (res_master (take 32 (drop 96 rr)) t4 (take 32 (drop 64 rr))) t
+    → nst ≡ new_ticket (take 32 (drop 32 sk)) (res_master (take 32 (drop 128 rr)) t4 (take 32 (drop 96 rr))) t
 ```
 
 Its comment in the source: New tickets are sealed under the current ticket secret (bytes 32 to 63 of sk), never the previous one.

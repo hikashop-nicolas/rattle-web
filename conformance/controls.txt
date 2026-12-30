@@ -273,7 +273,7 @@ tlsmessages: if be16_at(m, r - 2) == 32 { ||| if be16_at(m, r - 2) >= 32 {
 # ClientHello: the share list fits in its extension
 tlsmessages: if q + 2 + l > q + be16_at(m, q - 2) { ||| if q + 2 + l > q + be16_at(m, q - 2) + 1 {
 # ServerHello: the suite
-tlsmessages: b.push(q);\n    b.extend_from_copies(&[0, 0, 46, 0, 51 ||| b.push(2);\n    b.extend_from_copies(&[0, 0, 46, 0, 51
+tlsmessages: &[19, q, 0] ||| &[19, 2, 0]
 # DER: 0 goes before a high bit
 tlsmessages: if pub_at(x, k) >= 128 { ||| if pub_at(x, k) > 128 {
 # DER: one byte is always kept
@@ -355,16 +355,16 @@ tlsconn:             if ty != 23 {\n                return None; |||            
 tlsconn:             let (c, _) = inner.split_at((n - 1) as usize); |||             let (c, _) = inner.split_at(n as usize);
 # the first record must be a handshake record (5.1)
 tlsconn: rec.len() <= 16645 && pub_at(rec, 0) == 22 ||| rec.len() <= 16645 && pub_at(rec, 0) == 23
-# the ClientHello must hold 32 bytes of key share past pos
-tlsconn: pos <= ch.len() && ch.len() - pos >= 32 ||| pos <= ch.len() && ch.len() - pos >= 31
+# the session id is 32 bytes at most and lies in the message
+tlsconn: n + 39 <= ch.len() && n <= 32 ||| n + 39 <= ch.len() && n <= 33
 # the client Finished record header is 5 bytes
 tlsresume: crec.split_at(if crec.len() < 5 { crec.len() } else { 5 }) ||| crec.split_at(if crec.len() < 5 { crec.len() } else { 6 })
 # close_notify is a warning-level alert: level 1, description 0
 tlsconn: seq, 21, classify_all(&[1, 0]).as_slice() ||| seq, 21, classify_all(&[2, 0]).as_slice()
 # our flight opens with the ServerHello handshake record
 tlsresume:             let first = cat(plain_record(22, sh.as_slice()) |||             let first = cat(plain_record(23, sh.as_slice())
-# tlsweb: getrandom must fill all 64 bytes
-tlsweb:     if linux::getrandom(&mut rr, 0) != 64 { |||     if linux::getrandom(&mut rr, 0) < 0 {
+# tlsweb: getrandom must fill all 96 bytes
+tlsweb:     if linux::getrandom(&mut rr, 0) != 96 { |||     if linux::getrandom(&mut rr, 0) < 0 {
 # tlsweb: our flight goes out, not the client's record
 webhandshake:     match io::write_all(k.fd, out.as_slice()) { |||     match io::write_all(k.fd, rec.as_slice()) {
 # tlsweb: a record is at most 2^14 + 256 bytes
@@ -583,7 +583,7 @@ tlsresume: b.extend_from_copies(&[0, 1, 81, 128]); ||| b.extend_from_copies(&[0,
 tlsresume: has8(m, 1, q + 1, q + 1 + n, n) ||| has8(m, 0, q + 1, q + 1 + n, n)
 tlsresume: b + 2 + be16_at(m, b) == e && e == m.len() ||| b + 2 + be16_at(m, b) == e && e <= m.len()
 tlsresume: if be16_at(m, q + 2) != 68 { ||| if be16_at(m, q + 2) < 68 {
-tlsresume: let chs = classify_all(sub(rr, 64, 32).as_slice()); ||| let chs = classify_all(sub(rr, 96, 32).as_slice());
+tlsresume: let chs = classify_all(sub(rr, 96, 32).as_slice()); ||| let chs = classify_all(sub(rr, 128, 32).as_slice());
 tlsresume: Some(psk) => {\n            if binder_ok ||| Some(psk) => {\n            if !binder_ok
 webhandshake:     k.ss = 1;\n ||| k.ss = 0;\n
 webhandshake:     k.rr.extend_from_copies(kp.as_slice()); |||     k.rr.extend_from_copies(rec.as_slice());
@@ -704,9 +704,9 @@ tlsresume: !chain_ok(chain) || !alpn_ok(ch) { ||| !chain_ok(chain) || crate::mes
 tlsmessages:     ch_ok(ch) && alpn_of(ch) == 2 |||     alpn_of(ch) == 2
 tlsmessages: &[21, 3, 3, 0, 2, 2, 120] ||| &[21, 3, 3, 0, 2, 2, 40]
 tlsresume:     let pre = cat(chsh.as_slice(), ee.as_slice()); |||     let pre = cat(chsh.as_slice(), &[8, 0, 0, 2, 0, 0]);
-webhandshake:             if tls::alpn_refused(k.rr.as_slice(), rec.as_slice()) { |||             if tls::alpn_refused(rec.as_slice(), k.rr.as_slice()) {
+webhandshake: tls::hello_alert(k.rr.as_slice(), rec.as_slice()) ||| tls::hello_alert(rec.as_slice(), k.rr.as_slice())
 webhandshake:     k.alpn = tls::alpn_rec(rec.as_slice()); |||     k.alpn = tls::alpn_rec(k.rr.as_slice());
-webhandshake:     match io::write_all(fd, tls::alpn_alert().as_slice()) { |||     match io::write_all(fd, tls::alpn_alert().as_slice().split_at(5).0) {
+webhandshake:     match io::write_all(fd, a) { |||     match io::write_all(fd, a.split_at(if a.len() < 5 { 0 } else { 5 }).0) {
 
 # h2: frames (H3). Each mutation changes a frame rule or an error code; the proof of equality with the spec must refuse it.
 h2: if n > 16384 { ||| if n > 16385 {
@@ -788,15 +788,15 @@ tlschacha: Some(chacha20(key, 1, nonce, c)) ||| Some(chacha20(key, 2, nonce, c))
 tlsconn: let body = cp_seal(key, rec_nonce(iv, seq).as_slice(), hd.as_slice(), inner.as_slice()); ||| let body = cp_seal(key, rec_nonce(iv, 0).as_slice(), hd.as_slice(), inner.as_slice());
 tlsmessages: if lists16(m, 2, 4867, cs, comp) { 3 } else { 1 } ||| if lists16(m, 2, 4865, cs, comp) { 1 } else { 3 }
 tlsmessages: (lists16(m, 2, 4865, cs, comp) || lists16(m, 2, 4867, cs, comp)) ||| (lists16(m, 2, 4865, cs, comp) || lists16(m, 2, 4866, cs, comp))
-tlsmessages: b.push(19);\n    b.push(q);\n    b.extend_from_copies(&[0, 0, 46, ||| b.push(19);\n    b.push(1);\n    b.extend_from_copies(&[0, 0, 46,
-tlsresume: b.push(19);\n    b.push(q);\n    b.extend_from_copies(&[0, 0, 52, ||| b.push(19);\n    b.push(1);\n    b.extend_from_copies(&[0, 0, 52,
+tlsmessages: &[19, q, 0] ||| &[19, 1, 0]
+tlsresume: server_hello(q, s.0, rnd.as_slice(), sid.as_slice(), s.1.as_slice(), &PSK_0) ||| server_hello(1, s.0, rnd.as_slice(), sid.as_slice(), s.1.as_slice(), &PSK_0)
 tlsconn: (expand_label(s, &L_KEY, &[], 32), iv, Vec::new(), Secret128::classify(0)) ||| (expand_label(s, &L_KEY, &[], 16), iv, Vec::new(), Secret128::classify(0))
 tlsconn: traffic_q(byte_at(ts, 0).declassify(), s) ||| traffic_q(3, s)
 tlsconn: if k.0.len() == 32 {\n        record_seal_c ||| if k.1.len() == 32 {\n        record_seal_c
 tlsresume: let k = traffic_q(q, chs); ||| let k = traffic_q(1, chs);
 tlsresume: t.push(Secret8::classify(q)); ||| t.push(Secret8::classify(1));
 tlsresume: out.push(q);\n    out ||| out.push(1);\n    out
-tlsresume: finish_from(pub_at(rr, 128), chs.as_slice() ||| finish_from(pub_at(rr, 127), chs.as_slice()
+tlsresume: finish_from(pub_at(rr, 160), chs.as_slice() ||| finish_from(pub_at(rr, 159), chs.as_slice()
 tlsresume: let (body, t4) = res_flight(q, hs.as_slice(), ch, sh.as_slice()); ||| let (body, t4) = res_flight(1, hs.as_slice(), ch, sh.as_slice());
 secret: Secret32((a.0 as u32) + (b.0 as u32) * 256 + (c.0 as u32) * 65536 + (d.0 as u32) * 16777216) ||| Secret32((a.0 as u32) + (b.0 as u32) * 256 + (c.0 as u32) * 65536 + (d.0 as u32) * 16777215)
 secret: Secret64((self.0 & 0xfff_ffff_ffff) as u64) ||| Secret64((self.0 & 0x7ff_ffff_ffff) as u64)
@@ -3535,3 +3535,38 @@ tlsmlkemspec@nist-encaps: qsub (ones (take e b)) (ones (take e (drop e b))) ||| 
 tlsmlkemspec@nist-encaps: (noise r 4) ||| (noise r 1)
 tlsmlkemspec@nist-encaps: with_key (take 32 g) ||| with_key (drop 32 g)
 tlsmlkemspec@standard-check: && under Q (byte_decode 12 (key_part 2 ek)) ||| && under Q (byte_decode 12 (key_part 1 ek))
+
+# ---- X25519MLKEM768 in the handshake (PQ-PLAN.md phase 4) ----
+# ML-KEM's part of the share first, then X25519's
+tlsshare: s.split_at(1184) ||| s.split_at(32)
+tlsshare: x25519(sk, classify_all(u) ||| x25519(sk, classify_all(ek)
+tlsshare: encaps(classify_all(ek) ||| encaps(classify_all(u)
+# we send the secret; the secret is not ML-KEM's; the group's number
+tlsshare: declassify_all(c.as_slice()) ||| declassify_all(k.as_slice())
+tlsshare: append(k, z.as_slice()) ||| append(c, z.as_slice())
+tlsshare: Some((4588, ks, ||| Some((4587, ks,
+# the share's length is read beside its place; a share past the end
+tlsshare: be16_at(ch, pos - 2) ||| be16_at(ch, pos - 1)
+tlsshare: pos + 1216 > ch.len() ||| pos + 1215 > ch.len()
+# our X25519 key is the public random; ML-KEM's random bytes are our X25519 key
+tlsshare: sub(rr, 32, 32) ||| sub(rr, 0, 32)
+tlsshare: sub(rr, 64, 32) ||| sub(rr, 32, 32)
+# a share that fails gets no alert, or another one
+tlsshare:         None => true, |||         None => false,
+tlsshare: 2, 2, 47] ||| 2, 2, 40]
+# another group is taken for the hybrid, or for X25519
+tlsmessages: ch_entry(m, 4588) ||| ch_entry(m, 4589)
+tlsmessages: ch_entry(m, 29) ||| ch_entry(m, 23)
+# the ServerHello names another group, and a length that is off
+tlsmessages: be2(g).as_slice() ||| be2(29).as_slice()
+tlsmessages: be2(ks.len() + 4) ||| be2(ks.len() + 2)
+# a resumed ServerHello that does not say so
+tlsresume: s.1.as_slice(), &PSK_0) ||| s.1.as_slice(), &[])
+# the definition itself
+tlssharespec@share-good: p.1 ++ pk, p.0 ++ z ||| pk ++ p.1, p.0 ++ z
+tlssharespec@share-good: p.1 ++ pk, p.0 ++ z ||| p.1 ++ pk, z ++ p.0
+tlssharespec@share-bad-zero: (replicate 32 0) 0) 0) None ||| (replicate 32 0) 0) 1) None
+tlsmessagesspec@kex-hybrid: kex_in m (Some r) = Some (HYBRID, r) ||| kex_in m (Some r) = kex_x (ch_share m)
+tlsmessagesspec@hybrid-hello: HYBRID = 4588 ||| HYBRID = 4587
+tlsmessagesspec@hybrid-hello: be2 (length ks + 4) ||| be2 (length ks + 2)
+tlsmessagesspec@hybrid-alert: 2 ∷ 2 ∷ 47 ||| 2 ∷ 2 ∷ 40

@@ -6,7 +6,7 @@ mod Handshake ⦃this_target : ThisTarget⦄ where
 --   Finished was checked.
 -- Assumes: the contracts of the tls crate for the messages and keys.
 use Rattle.tlsweb.crate.needs as needs
-from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some
+from RattleGenerated.Prelude use length, List, ℕ, [], ◌∷◌, ◌++◌, ◌≡◌, inl, inr, refl, Some, Option
 from native.List use get_or, get_elem?
 from Prim.Native.Nat use ◌^◌, suc, zero
 from RattleGenerated.Prelude use ◌≤◌, ◌<◌, true, false, eqb, leb, Bool, ◌⊎◌, cond
@@ -26,7 +26,7 @@ from Rattle.http.specs.Php use plain
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.tlsweb.specs use ready, Seg, stay, Phase, Stage, Stopped, Src
 from RattleGenerated.Prelude use ltb, not
-from Rattle.tlsweb.specs use reading, writing, replied, refused, alpn_alert, alpn_refused, alpn_rec, flown, skipped, keyed, Midway, WMid, Piecing
+from Rattle.tlsweb.specs use reading, writing, replied, refused, hello_alert, alpn_rec, flown, skipped, keyed, Midway, WMid, Piecing
 from Rattle.tlsweb.specs use at_php
 from Rattle.tlsweb.specs use Bs, bfeed, blive, sstart
 from Rattle.http.specs use bstep, bcarries, cnext, CState, cstep
@@ -41,26 +41,25 @@ from Rattle.tlsweb.crate.proofs.Table use cst, tag-1, tag-2, tag-3, tag-3s
 -- ---- refuse ----
 
 pub handshake-refuse-write_all-always {𝓁} : needs.handshake-refuse-write_all-always-goal {𝓁}
-handshake-refuse-write_all-always k = own_steps λ _ e. writes-stopped-eq stay (k.as_slice.ensures.value ∙ k.alpn_alert.ensures.value) e
+handshake-refuse-write_all-always k = own_steps λ _ e. writes-stopped-eq stay refl e
 
 pub handshake-refuse-returns {𝓁} : needs.handshake-refuse-returns-goal {𝓁}
 handshake-refuse-returns k =
-    let B = k.as_slice.ensures.value ∙ k.alpn_alert.ensures.value in
     elim k.match-write_all.branch [
-        inl b ↦ record { plain = tt; io = gives-up-shut-eq refl stay B (rw b.in-Err.is at k.write_all.ensures).io }
-      | inr b ↦ record { plain = tt; io = inl (_, _, writes-seg-eq stay B (rw b.in-Ok.is at k.write_all.ensures).io, bye-closable [] refl) }
+        inl b ↦ record { plain = tt; io = gives-up-shut-eq refl stay refl (rw b.in-Err.is at k.write_all.ensures).io }
+      | inr b ↦ record { plain = tt; io = inl (_, _, writes-seg-eq stay refl (rw b.in-Ok.is at k.write_all.ensures).io, bye-closable [] refl) }
       ]
 
--- no_application_protocol from the hello state.
-pub refused-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 rr ib : List ℕ}
-    → Seg ch d site fd x p0 i0 a (reading (hello rr)) ib → ready ib ≡ true → alpn_refused rr (rec_of ib) ≡ true
-    → Stopped ch d site fd a (writing bye alpn_alert) [] now → Stopped ch d site fd x p0 i0 now
-refused-stopped g r h t = stopped-trans (then g (refused _ _ _ r h)) t
+-- An alert from the hello state.
+pub refused-stopped : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 rr ib al : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading (hello rr)) ib → ready ib ≡ true → hello_alert rr (rec_of ib) ≡ Some al
+    → Stopped ch d site fd a (writing bye al) [] now → Stopped ch d site fd x p0 i0 now
+refused-stopped g r h t = stopped-trans (then g (refused _ _ _ _ r h)) t
 
-pub refused-shut : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 rr ib : List ℕ}
-    → Seg ch d site fd x p0 i0 a (reading (hello rr)) ib → ready ib ≡ true → alpn_refused rr (rec_of ib) ≡ true
-    → Shut ch d site fd a (writing bye alpn_alert) [] now → Shut ch d site fd x p0 i0 now
-refused-shut g r h t = shut-trans (then g (refused _ _ _ r h)) t
+pub refused-shut : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {x a now : List Exchange} {p0 : Phase} {i0 rr ib al : List ℕ}
+    → Seg ch d site fd x p0 i0 a (reading (hello rr)) ib → ready ib ≡ true → hello_alert rr (rec_of ib) ≡ Some al
+    → Shut ch d site fd a (writing bye al) [] now → Shut ch d site fd x p0 i0 now
+refused-shut g r h t = shut-trans (then g (refused _ _ _ _ r h)) t
 
 -- ---- hello_step ----
 
@@ -71,22 +70,26 @@ handshake-hello_step-returns-in-None k =
       plain = (refl, λ _. ((grind (k.requires.plain), grind (k.requires.plain), λ h. absurd (grind (h, k.requires.plain)), λ h. absurd (grind (h, k.requires.plain))), λ h. absurd (grind (h, k.requires.plain))), λ _. rw (T.1) T.0, λ h. absurd (grind (h)), λ r t. absurd (grind (r, t, k.requires.plain)), λ r e. absurd (grind (r, e)));
       io = rw (T.1) stay })
 
+-- The alert the code sends is the spec's.
+said : {rr rr2 rec rec2 : List ℕ} {o : Option (List ℕ)} {a : List ℕ} → o ≡ hello_alert rr2 rec2 → rr2 ≡ rr → rec2 ≡ rec → o ≡ Some a → hello_alert rr rec ≡ Some a
+said {rr = rr} {rec2 = rec2} h r c e = sym (h ∙ ap (λ l. hello_alert l rec2) r ∙ ap (hello_alert rr) c) ∙ e
+
 pub handshake-hello_step-returns-in-None-3 {𝓁} : needs.handshake-hello_step-returns-in-None-3-goal {𝓁}
 handshake-hello_step-returns-in-None-3 k =
     let T = (rw k.in-Some.is at k.take_record.ensures).value in
-    let R : alpn_refused k.args.k.old.rr (rec_of k.args.k.old.inbox) ≡ k.alpn_refused.result =
-      grind (k.alpn_refused.ensures.value, k.as_slice-in-None.ensures.value, k.as_slice-in-None-2.ensures.value, T.1) in
+    let H : (a : List ℕ) → k.hello_alert.result ≡ Some a → hello_alert k.args.k.old.rr (rec_of k.args.k.old.inbox) ≡ Some a =
+      λ a e. said k.hello_alert.ensures.value k.as_slice-in-None.ensures.value (k.as_slice-in-None-2.ensures.value ∙ T.1) e in
     rw (k.end-k) (record { plain = (refl, λ h. absurd (h refl), λ h. absurd (grind (h)), λ h. absurd (grind (h)), λ r t. absurd (grind (r, t, k.requires.plain)), λ r e. absurd (grind (r, e)));
-      io = elim k.if-alpn_refused.branch [
-          inl b ↦ rw (b.io-is) (rw (tag-1 k.args.k.old k.requires.plain) (refused-shut stay T.0 (R ∙ b.if-alpn_refused.is) b.refuse.ensures.io))
+      io = elim k.after-match-hello_alert.branch [
+          inl b ↦ rw (b.io-is) (rw (tag-1 k.args.k.old k.requires.plain) (refused-shut stay T.0 (H b.in-Some-hello_alert.field-0 b.in-Some-hello_alert.is ∙ ap Some (sym b.as_slice-in-Some.ensures.value)) b.refuse.ensures.io))
         | inr b ↦ rw (b.io-is) (rw (tag-1 k.args.k.old k.requires.plain) (inl (_, _, stay, hello-closable _)))
         ] })
 
 pub handshake-hello_step-refuse-always {𝓁} : needs.handshake-hello_step-refuse-always-goal {𝓁}
 handshake-hello_step-refuse-always k =
     let T = (rw k.in-Some.is at k.take_record.ensures).value in
-    let R : alpn_refused k.args.k.old.rr (rec_of k.args.k.old.inbox) ≡ true =
-      grind (k.alpn_refused.ensures.value, k.if-alpn_refused.is, k.as_slice-in-None.ensures.value, k.as_slice-in-None-2.ensures.value, T.1) in
+    let R = said k.hello_alert.ensures.value k.as_slice-in-None.ensures.value (k.as_slice-in-None-2.ensures.value ∙ T.1) k.in-Some-hello_alert.is
+          ∙ ap Some (sym k.as_slice-in-Some.ensures.value) in
     own_steps λ _ e. rw (tag-1 k.args.k.old k.requires.plain) (refused-stopped stay T.0 R e)
 
 pub replied-seg : {ch : Chains} {d : Keys} {site : Site} {fd : Fd} {a : List Exchange} {rr ib out t4 kp : List ℕ} {t i : ℕ}

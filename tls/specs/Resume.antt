@@ -1,15 +1,15 @@
 -- Session resumption by stateless tickets (RFC 8446 2.2, 4.2.11, 4.6.1).
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use ◌||◌, Bool, Option, Some, None, ◌&&◌, List, [], cond, drop, eqb, leb, ltb, length, take, false, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
-from native.List use get_or
-from Rattle.tls.specs.Curve use x25519
+from native.List use get_or, replicate
 from Rattle.tls.specs.Gcm use dsum, gcm_open, gcm_seal
-from Rattle.tls.specs.Messages use alpn_of, alpn_ok, b2, cert_entries, ch_ok, ch_parse, cs_of, encrypted_extensions, ext_end, ext_in, finished, hs_msg, otest
+from Rattle.tls.specs.Messages use HYBRID, alpn_alert, alpn_of, alpn_ok, b2, cert_entries, ch_kex, ch_ok, cs_of, encrypted_extensions, ext_end, ext_in, finished, hs_msg, otest, server_hello_q, share_alert
 from Rattle.tls.specs.Ecdsa use k_ok
-from Rattle.tls.specs.Schedule use L_C_AP, L_S_AP, derive_secret, early_secret, expand_label, handshake_secret, master_secret, verify_data
+from Rattle.tls.specs.Schedule use L_C_AP, L_S_AP, derive_secret, early_secret, expand_label, master_secret, verify_data
 from Rattle.tls.specs.Sealing use rec_seal
-from Rattle.tls.specs.Server use ccs_for, cf_ok, cs_q, cs_s, hello_ok, plain, rec_in, rec_open_q, rec_seal_q, sh_of, sid_of, sv_chs, sv_fin, sv_flight, sv_hs, sv_rec_q, sv_shs, tiv, tkey, tkey_q, x_pub
+from Rattle.tls.specs.Server use ccs_for, cf_ok, cs_q, cs_s, hello_ok, hs_of, plain, rec_in, rec_open_q, rec_seal_q, sh_of, sid_of, sv_chs, sv_fin, sv_flight, sv_rec_q, sv_shs, tiv, tkey, tkey_q
 from Rattle.tls.specs.Sha use ch, sha256, vals
+from Rattle.tls.specs.Share use Answer, no_share, share_of
 
 -- ---- Session resumption (RFC 8446 2.2, 4.2.9, 4.2.11, 4.6.1, 7.1): stateless tickets, psk_dhe_ke only ----
 
@@ -123,20 +123,12 @@ abbrev pub binder_ok : List ℕ → ℕ → List ℕ → Bool
 binder_ok m q psk = eqb (get_or m (pk_bind m q + 2) 0) 32
     && eqb (dsum (take 32 (drop (pk_bind m q + 3) m)) (binder psk (take (pk_bind m q) m)) 0) 0
 
--- The handshake secret with a PSK (7.1).
-abbrev pub sv_hs_psk : List ℕ → List ℕ → List ℕ → ℕ → List ℕ
-sv_hs_psk psk sk ch pos = handshake_secret (early_secret psk) (x25519 sk (take 32 (drop pos ch)))
+-- pre_shared_key in the ServerHello (4.2.11): identity 0 accepted.
+abbrev pub PSK_0 : List ℕ
+PSK_0 = 0 ∷ 41 ∷ 0 ∷ 2 ∷ 0 ∷ 0 ∷ []
 
--- ServerHello accepting identity 0: the ServerHello's extensions, then pre_shared_key (4.2.11).
-abbrev pub shp_body : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
-shp_body q rnd sid pk = (((3 ∷ 3 ∷ []) ++ rnd) ++ (length sid ∷ sid)) ++ (19 ∷ q ∷ 0 ∷ 0 ∷ 52 ∷ 0 ∷ 51 ∷ 0 ∷ 36 ∷ 0 ∷ 29 ∷ 0 ∷ 32 ∷ [])
-    ++ (pk ++ (0 ∷ 43 ∷ 0 ∷ 2 ∷ 3 ∷ 4 ∷ 0 ∷ 41 ∷ 0 ∷ 2 ∷ 0 ∷ 0 ∷ []))
-
-abbrev pub server_hello_psk : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
-server_hello_psk q rnd sid pk = 2 ∷ 0 ∷ 0 ∷ length (shp_body q rnd sid pk) ∷ shp_body q rnd sid pk
-
-abbrev pub shp_of : List ℕ → List ℕ → List ℕ
-shp_of rr ch = server_hello_psk (cs_of ch) (take 32 rr) (sid_of ch) (x_pub (drop 32 rr))
+abbrev pub shp_of : List ℕ → List ℕ → ℕ → List ℕ → List ℕ
+shp_of rr ch g ks = server_hello_q (cs_of ch) g (take 32 rr) (sid_of ch) ks PSK_0
 
 -- What the server keeps for the client Finished: the client handshake traffic secret, the master secret, the suite.
 abbrev pub kept : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
@@ -151,37 +143,45 @@ abbrev pub res_out : ℕ → List ℕ → List ℕ → List ℕ → Option (List
 res_out q hs ch sh = Some ((plain 22 sh ++ ccs_for (sid_of ch)) ++ sv_rec_q q (sv_shs hs ch sh) (encrypted_extensions ch ++ sv_fin (sv_shs hs ch sh) (rs_pre ch sh)),
     rs_pre ch sh ++ sv_fin (sv_shs hs ch sh) (rs_pre ch sh), kept q hs ch sh)
 
--- Resuming keeps no suite from the ticket: both suites hash with SHA-256 (4.6.1).
-abbrev pub hello_res : List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
-hello_res rr ch psk pos = res_out (cs_of ch) (sv_hs_psk psk (drop 32 rr) ch pos) ch (shp_of rr ch)
+-- Resuming keeps no suite and no group from the ticket: both suites hash with SHA-256 (4.6.1).
+-- s: our answer to the client's share.
+abbrev pub hello_res : List ℕ → List ℕ → List ℕ → Answer → Option (List ℕ × List ℕ × List ℕ)
+hello_res rr ch psk s = res_out (cs_of ch) (hs_of psk s.2) ch (shp_of rr ch s.0 s.1)
 
 -- A full handshake, as before, and what we keep.
 abbrev pub full_out : List ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ × List ℕ)
 full_out k sh sid None = None
 full_out k sh sid (Some p) = Some ((plain 22 sh ++ ccs_for sid) ++ p.0, p.1, k)
 
-abbrev pub hello_full : List ℕ → List ℕ → List (List ℕ) → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
-hello_full rr ch chain d pos = full_out (kept (cs_of ch) (sv_hs (drop 32 rr) ch pos) ch (sh_of rr ch)) (sh_of rr ch) (sid_of ch)
-    (sv_flight (cs_of ch) (sv_hs (drop 32 rr) ch pos) ch (sh_of rr ch) chain d)
+abbrev pub full_with : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → Option (List ℕ × List ℕ × List ℕ)
+full_with ch sh chain d hs = full_out (kept (cs_of ch) hs ch sh) sh (sid_of ch) (sv_flight (cs_of ch) hs ch sh chain d)
+
+abbrev pub hello_full : List ℕ → List ℕ → List (List ℕ) → List ℕ → Answer → Option (List ℕ × List ℕ × List ℕ)
+hello_full rr ch chain d s = full_with ch (sh_of rr ch s.0 s.1) chain d (hs_of (replicate 32 0) s.2)
 
 -- A ticket we accept: resume if the binder checks, else stop (4.2.11). None: full handshake.
-abbrev pub hello_psk : List ℕ → List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ → Option (List ℕ) → Option (List ℕ × List ℕ × List ℕ)
-hello_psk rr ch chain d pos q None = hello_full rr ch chain d pos
-hello_psk rr ch chain d pos q (Some psk) = cond (binder_ok ch q psk) (hello_res rr ch psk pos) None
+abbrev pub hello_psk : List ℕ → List ℕ → List (List ℕ) → List ℕ → Answer → ℕ → Option (List ℕ) → Option (List ℕ × List ℕ × List ℕ)
+hello_psk rr ch chain d s q None = hello_full rr ch chain d s
+hello_psk rr ch chain d s q (Some psk) = cond (binder_ok ch q psk) (hello_res rr ch psk s) None
 
 -- No pre_shared_key: full handshake. A badly framed one, or not last: stop.
 -- d signs a full handshake; tickets open under the ticket secrets ts (current, previous).
-abbrev pub hello_q : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → ℕ → Option ℕ → Option (List ℕ × List ℕ × List ℕ)
-hello_q rr ch chain d ts pos t None = hello_full rr ch chain d pos
-hello_q rr ch chain d ts pos t (Some q) = cond (psk_wf ch q) (hello_psk rr ch chain d pos q (cond (modes_ok ch) (psk_two ts ch q t) None)) None
+abbrev pub hello_q : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → Answer → ℕ → Option ℕ → Option (List ℕ × List ℕ × List ℕ)
+hello_q rr ch chain d ts s t None = hello_full rr ch chain d s
+hello_q rr ch chain d ts s t (Some q) = cond (psk_wf ch q) (hello_psk rr ch chain d s q (cond (modes_ok ch) (psk_two ts ch q t) None)) None
 
-abbrev pub hello_at : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → Option ℕ → Option (List ℕ × List ℕ × List ℕ)
+-- A share that fails its checks: stop.
+abbrev pub hello_share : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → Option Answer → Option (List ℕ × List ℕ × List ℕ)
+hello_share rr ch chain d ts t None = None
+hello_share rr ch chain d ts t (Some s) = hello_q rr ch chain d ts s t (ext_in ch 41)
+
+abbrev pub hello_at : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → Option (ℕ × ℕ) → Option (List ℕ × List ℕ × List ℕ)
 hello_at rr ch chain d ts t None = None
-hello_at rr ch chain d ts t (Some pos) = cond (hello_ok ch pos && (eqb (length d) 32 && k_ok d) && ltb (length (cert_entries chain) + 4) 16000 && alpn_ok ch)
-    (hello_q rr ch chain d ts pos t (ext_in ch 41)) None
+hello_at rr ch chain d ts t (Some p) = cond (hello_ok ch && (eqb (length d) 32 && k_ok d) && ltb (length (cert_entries chain) + 4) 16000 && alpn_ok ch)
+    (hello_share rr ch chain d ts t (share_of rr ch p.0 p.1)) None
 
 abbrev pub hello_by : List ℕ → List ℕ → List (List ℕ) → List ℕ → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
-hello_by rr rec chain d ts t = cond (rec_in rr rec) (hello_at rr (drop 5 rec) chain d ts t (ch_parse (drop 5 rec))) None
+hello_by rr rec chain d ts t = cond (rec_in rr rec) (hello_at rr (drop 5 rec) chain d ts t (ch_kex (drop 5 rec))) None
 
 -- Our reply to the first record at time t, the transcript through the server Finished, and what we keep.
 -- sk: the P-256 key d, then the current and the previous ticket secrets ts (32 bytes each).
@@ -204,7 +204,6 @@ abbrev pub sni_rec : List ℕ → Option (List ℕ)
 sni_rec rec = cond (leb 5 (length rec) && leb (length rec) 16645) (sni_of (drop 5 rec)) None
 
 -- A well-formed ClientHello whose ALPN lists no protocol we speak gets no_application_protocol (RFC 7301 3.2).
--- Every other refusal closes the connection without an alert, as before.
 -- The choice for a first record that holds a ClientHello (kept by tlsweb for the connection).
 abbrev pub alpn_rec : List ℕ → ℕ
 alpn_rec rec = cond (leb 5 (length rec) && leb (length rec) 16645) (alpn_of (drop 5 rec)) 0
@@ -212,16 +211,28 @@ alpn_rec rec = cond (leb 5 (length rec) && leb (length rec) 16645) (alpn_of (dro
 abbrev pub alpn_refused : List ℕ → List ℕ → Bool
 alpn_refused rr rec = rec_in rr rec && ch_ok (drop 5 rec) && eqb (alpn_of (drop 5 rec)) 2
 
+-- The client's share for the group we take fails: illegal_parameter (RFC 10024).
+abbrev pub share_bad : List ℕ → List ℕ → Option (ℕ × ℕ) → Bool
+share_bad rr ch None = false
+share_bad rr ch (Some p) = eqb p.0 HYBRID && no_share (share_of rr ch p.0 p.1)
+
+abbrev pub share_refused : List ℕ → List ℕ → Bool
+share_refused rr rec = rec_in rr rec && share_bad rr (drop 5 rec) (ch_kex (drop 5 rec))
+
+-- The alert for a first record we refuse. Every other refusal closes the connection without one.
+abbrev pub hello_alert : List ℕ → List ℕ → Option (List ℕ)
+hello_alert rr rec = cond (alpn_refused rr rec) (Some alpn_alert) (cond (share_refused rr rec) (Some share_alert) None)
+
 -- The client Finished checked with chs under suite q (4.4.4): the client and server application traffic secrets,
 -- each tagged with the suite, and a ticket issued at t.
 abbrev pub fin_of : ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
 fin_of q chs ms t4 hdr body d t = cond (cf_ok (rec_open_q q (tkey_q q chs) (tiv chs) 0 hdr body) (cfin chs t4))
     (Some (q ∷ derive_secret ms L_C_AP (sha256 t4), q ∷ derive_secret ms L_S_AP (sha256 t4), new_ticket d (res_master ms t4 chs) t)) None
 
--- rr: our 64 random bytes, then what hello_of kept. d: the ticket secret.
+-- rr: our 96 random bytes, then what hello_of kept. d: the ticket secret.
 abbrev pub keys_by : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)
-keys_by rr t4 crec d t = cond (eqb (length rr) 129 && eqb (length d) 32 && ltb (length t4) 2147483648)
-    (fin_of (get_or rr 128 0) (take 32 (drop 64 rr)) (take 32 (drop 96 rr)) t4 (take 5 crec) (drop 5 crec) d t) None
+keys_by rr t4 crec d t = cond (eqb (length rr) 161 && eqb (length d) 32 && ltb (length t4) 2147483648)
+    (fin_of (get_or rr 160 0) (take 32 (drop 96 rr)) (take 32 (drop 128 rr)) t4 (take 5 crec) (drop 5 crec) d t) None
 
 -- sk as hello_of takes it: new tickets are sealed under the current ticket secret, bytes 32 to 63 (RFC 9325 3.4).
 abbrev pub keys_of : List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Option (List ℕ × List ℕ × List ℕ)

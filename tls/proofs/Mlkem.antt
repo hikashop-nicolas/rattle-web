@@ -13,7 +13,7 @@ from Rattle.tls.specs use is_poly, draws, picked, ones, cbd_from, sample_cbd, do
 from Rattle.tls.crate.proofs.Sha use length-vals, vals-take, vals-drop, vals-append, drop-drop2
 from Rattle.tls.crate.proofs.Poly use under-nil, under-cons, under-head, under-more, under-append, under-drop, under-both, length-both, length-take, each-nil, each-cons, length-each, products-nil, products-cons, nth
 from Rattle.tls.crate.proofs.Packing use bits-zero, bits-suc, number-nil, number-cons, all-cons, numbers-zero, numbers-suc
-from Rattle.tls.specs use opt_vals, opt_two, all256, sha3_256, shake128, ntt, noise, u_part, v_part, column, in_a_row, encrypt, key_part, key_ok, with_key, encaps_g, encaps_internal
+from Rattle.tls.specs use opt_vals, opt_two, all256, sha3_256, shake128, ntt, noise, u_part, v_part, column, in_a_row, encrypt, key_part, key_ok, with_key, encaps_g, encaps_internal, encaps, u_bytes, inv_ntt, compress_q
 from RattleGenerated.Prelude use false, inl, inr
 use Rattle.tls.crate.needs as needs
 
@@ -527,6 +527,9 @@ no1 l a b c h = grind (h)
 pub no2 : (l a b c : Bool) → c ≡ false → (l && (a && (b && c))) ≡ false
 no2 l a b c h = grind (h)
 
+pub some-in : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
+some-in x y h = grind (h)
+
 pub taken : {A : Type 0} (b : Bool) (x : Option A) → b ≡ true → x ≡ cond b x None
 taken b x h = ap (λ c. cond c x None) (sym h)
 
@@ -630,3 +633,35 @@ mlkem-encaps-returns k =
         ∙ ap (with_key K) (sym (ap (opt_vals (λ y. y.field-0)) y.in-Some-encrypt.is) ∙ c)
     | inr y ↦ ap (opt_two (λ y. y.field-0)) y.value-is ∙ ap (with_key K) (sym (ap (opt_vals (λ y. y.field-0)) y.in-None-encrypt.is) ∙ c) ] in
     e ∙ taken (key_ok ek) (encaps_internal ek m) ok
+
+-- ---- The sizes: 32 bytes of secret, 1,088 of ciphertext ----
+
+pub length-u : (o : Option (List ℕ)) (e x : List ℕ) → u_part o e ≡ Some x → length x ≡ 320
+length-u None e x h = absurd (grind (h))
+length-u (Some w) e x h = sym (ap length (some-in (u_bytes w e) x h)) ∙ length-numbers 8 320 (all_bits 10 (each (compress_q 10) (both qadd (inv_ntt w) e)))
+
+pub length-row : (a b c : Option (List ℕ)) (v w : List ℕ) → ((x : List ℕ) → a ≡ Some x → length x ≡ 320) → ((x : List ℕ) → b ≡ Some x → length x ≡ 320)
+    → ((x : List ℕ) → c ≡ Some x → length x ≡ 320) → length v ≡ 128 → in_a_row a b c v ≡ Some w → length w ≡ 1088
+length-row None b c v w p q r l h = absurd (grind (h))
+length-row (Some a) None c v w p q r l h = absurd (grind (h))
+length-row (Some a) (Some b) None v w p q r l h = absurd (grind (h))
+length-row (Some a) (Some b) (Some c) v w p q r l h =
+    sym (ap length (some-in (a ++ (b ++ (c ++ v))) w h)) ∙ grind (length-append, p a refl, q b refl, r c refl, l)
+
+pub length-encrypt : (t0 t1 t2 rho m r c : List ℕ) → encrypt t0 t1 t2 rho m r ≡ Some c → length c ≡ 1088
+length-encrypt t0 t1 t2 rho m r c h =
+    length-row _ _ _ _ c (λ x e. length-u _ _ x e) (λ x e. length-u _ _ x e) (λ x e. length-u _ _ x e) (length-numbers 8 128 _) h
+
+pub split-key : (k : List ℕ) (o : Option (List ℕ)) (a c : List ℕ) → with_key k o ≡ Some (a, c) → (a ≡ k) × (o ≡ Some c)
+split-key k None a c h = absurd (grind (h))
+split-key k (Some x) a c h = (grind (h), grind (h))
+
+pub untaken : {A : Type 0} (b : Bool) (o : Option A) (r : A) → cond b o None ≡ Some r → o ≡ Some r
+untaken true o r h = h
+untaken false o r h = absurd (grind (h))
+
+pub length-encaps : (ek m a c : List ℕ) → encaps ek m ≡ Some (a, c) → (length a ≡ 32) × (length c ≡ 1088)
+length-encaps ek m a c h =
+    let G = sha3_512 (m ++ sha3_256 ek) in
+    let w = split-key (take 32 G) _ a c (untaken (key_ok ek) (encaps_internal ek m) (a, c) h) in
+    (ap length w.0 ∙ length-take 32 G (grind (length-one 72 6 64 (m ++ sha3_256 ek) grind grind)), length-encrypt (byte_decode12 (key_part 0 ek)) (byte_decode12 (key_part 1 ek)) (byte_decode12 (key_part 2 ek)) (drop 1152 ek) m (drop 32 G) c w.1)

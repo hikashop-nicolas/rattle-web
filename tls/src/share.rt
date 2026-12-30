@@ -1,0 +1,87 @@
+// The key exchange, server side: X25519 (RFC 8446 7.4.2) or X25519MLKEM768 (RFC 10024), and the alerts of a refused ClientHello.
+// Guarantees: a hybrid share that fails a check of RFC 10024 gives no keys and gets illegal_parameter. Proofs: proofs/Share.antt.
+use crate::secret::{Secret8};
+use crate::conn::{public_key, rec_check};
+use crate::curve::{x25519};
+use crate::gcm::{diff_sum};
+use crate::messages::{be16_at, ch_kex, alpn_refused, alpn_alert};
+use crate::mlkem::{encaps};
+use crate::resume::{sub};
+use crate::schedule::{classify_all, declassify_all, zeros32};
+use crate::sha::{append};
+
+// The group, our share, and the secret both sides then have.
+pub type Share = (usize, Vec<u8>, Vec<Secret8>);
+
+// s: the client's ML-KEM key (1,184 bytes) then its X25519 key.
+#[total]
+fn share_h(sk: &[Secret8], m: &[Secret8], s: &[u8]) -> Option<Share>
+    requires { (length sk.now ≡ 32) × (length m.now ≡ 32) × (length s.now ≡ 1216) }
+    ensures { (specs.opt_share (λ x. x.field-0) result ≡ specs.share_h (specs.vals (λ x. x.field-0) sk.now) (specs.vals (λ x. x.field-0) m.now) s.now) × (specs.fits_share (specs.opt_share (λ x. x.field-0) result) ≡ true) }
+{
+    let (ek, u) = s.split_at(1184);
+    let z = x25519(sk, classify_all(u).as_slice());
+    if diff_sum(z.as_slice(), zeros32().as_slice()).declassify() == 0 {
+        return None;
+    }
+    let Some((k, c)) = encaps(classify_all(ek).as_slice(), m) else { return None; };
+    let mut ks = declassify_all(c.as_slice());
+    ks.extend_from_copies(public_key(sk).as_slice());
+    Some((4588, ks, append(k, z.as_slice())))
+}
+
+// Our answer to the client's share for group g at pos in ch, with the random bytes rr.
+#[total]
+pub fn share_of(rr: &[u8], ch: &[u8], g: usize, pos: usize) -> Option<Share>
+    requires { (length rr.now ≡ 96) × (4 ≤ pos) × (pos < 2 ^ 26) }
+    ensures { (specs.opt_share (λ x. x.field-0) result ≡ specs.share_of rr.now ch.now g pos) × (specs.fits_share (specs.opt_share (λ x. x.field-0) result) ≡ true) }
+{
+    let sk = classify_all(sub(rr, 32, 32).as_slice());
+    if g == 4588 {
+        if be16_at(ch, pos - 2) != 1216 || pos + 1216 > ch.len() {
+            return None;
+        }
+        let m = classify_all(sub(rr, 64, 32).as_slice());
+        return share_h(sk.as_slice(), m.as_slice(), sub(ch, pos, 1216).as_slice());
+    }
+    if pos + 32 > ch.len() {
+        return None;
+    }
+    let u = classify_all(sub(ch, pos, 32).as_slice());
+    Some((29, public_key(sk.as_slice()), x25519(sk.as_slice(), u.as_slice())))
+}
+
+// Whether the ClientHello in the first record rec has a hybrid share that fails.
+#[total]
+fn share_refused(rr: &[u8], rec: &[u8]) -> bool
+    ensures { result ≡ specs.share_refused rr.now rec.now }
+{
+    if !rec_check(rr, rec) {
+        return false;
+    }
+    let (_, ch) = rec.split_at(5);
+    let Some((g, pos)) = ch_kex(ch) else { return false; };
+    if g != 4588 {
+        return false;
+    }
+    match share_of(rr, ch, g, pos) {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+// The alert record for a first record that hello_reply refuses, if it gets one (RFC 7301 3.2, RFC 10024).
+#[total]
+pub fn hello_alert(rr: &[u8], rec: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.hello_alert rr.now rec.now }
+{
+    if alpn_refused(rr, rec) {
+        return Some(alpn_alert());
+    }
+    if share_refused(rr, rec) {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_copies(&[21, 3, 3, 0, 2, 2, 47]);
+        return Some(out);
+    }
+    None
+}

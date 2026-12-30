@@ -56,9 +56,9 @@ cs_s ts = drop 1 ts
 abbrev pub Keyed : List ℕ → List ℕ → List ℕ → List St → ℕ → Type 0
 Keyed ts key iv rk h = Keyed_q (cs_q ts) (cs_s ts) key iv rk h
 
--- The handshake secret from our X25519 key sk and the client's share at pos (no PSK).
-abbrev pub sv_hs : List ℕ → List ℕ → ℕ → List ℕ
-sv_hs sk ch pos = handshake_secret (early_secret (replicate 32 0)) (x25519 sk (take 32 (drop pos ch)))
+-- The handshake secret (7.1) from the PSK, 32 zero bytes without one, and the secret z the two shares give.
+abbrev pub hs_of : List ℕ → List ℕ → List ℕ
+hs_of psk z = handshake_secret (early_secret psk) z
 
 -- The transcript through Certificate, and the server handshake traffic secret.
 abbrev pub sv_pre : List ℕ → List ℕ → List (List ℕ) → List ℕ
@@ -137,14 +137,6 @@ plain ty m = ty ∷ 3 ∷ 3 ∷ length m / 256 ∷ length m % 256 ∷ m
 abbrev pub ccs_for : List ℕ → List ℕ
 ccs_for sid = cond (eqb (length sid) 0) [] (20 ∷ 3 ∷ 3 ∷ 0 ∷ 1 ∷ 1 ∷ [])
 
-abbrev pub hello_out : List ℕ → List ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
-hello_out sh sid None = None
-hello_out sh sid (Some p) = Some ((plain 22 sh ++ ccs_for sid) ++ p.0, p.1)
-
--- The reply to a ClientHello found at pos (ServerHello, change_cipher_spec, encrypted flight), and the transcript.
-abbrev pub sv_hello : List ℕ → List ℕ → List ℕ → List (List ℕ) → List ℕ → ℕ → List ℕ → Option (List ℕ × List ℕ)
-sv_hello ch rnd sk chain d pos sh = hello_out sh (sid_of ch) (sv_flight (cs_of ch) (sv_hs sk ch pos) ch sh chain d)
-
 -- Application data sent: one record under traffic secret s, record number seq (5.2, 5.3).
 abbrev pub ap_out : List ℕ → ℕ → List ℕ → List ℕ
 ap_out s seq m = rec_seal (tkey s) (tiv s) seq 23 m
@@ -174,14 +166,15 @@ ap_alert s seq = rec_seal (tkey s) (tiv s) seq 21 (1 ∷ 0 ∷ [])
 abbrev pub ap_alert_t : List ℕ → ℕ → List ℕ
 ap_alert_t ts seq = rec_seal_q (cs_q ts) (tkey_q (cs_q ts) (cs_s ts)) (tiv (cs_s ts)) seq 21 (1 ∷ 0 ∷ [])
 
--- rr: 64 random bytes, 32 for the ServerHello random, 32 for our X25519 key.
-abbrev pub sh_of : List ℕ → List ℕ → List ℕ
-sh_of rr ch = server_hello_q (cs_of ch) (take 32 rr) (sid_of ch) (x_pub (drop 32 rr))
+-- rr: 96 random bytes, 32 each for the ServerHello random, our X25519 key and ML-KEM's encapsulation.
+-- The ServerHello with our share ks for group g.
+abbrev pub sh_of : List ℕ → List ℕ → ℕ → List ℕ → List ℕ
+sh_of rr ch g ks = server_hello_q (cs_of ch) g (take 32 rr) (sid_of ch) ks []
 
--- The session id fits (4.1.2) and the client's key share lies in the message.
-abbrev pub hello_ok : List ℕ → ℕ → Bool
-hello_ok ch pos = leb (get_or ch 38 0 + 39) (length ch) && leb (get_or ch 38 0) 32 && leb (pos + 32) (length ch)
+-- The session id fits (4.1.2).
+abbrev pub hello_ok : List ℕ → Bool
+hello_ok ch = leb (get_or ch 38 0 + 39) (length ch) && leb (get_or ch 38 0) 32
 
 -- rec is the whole first record: a handshake record (5.1) of at most 2^14 bytes holding the ClientHello.
 abbrev pub rec_in : List ℕ → List ℕ → Bool
-rec_in rr rec = eqb (length rr) 64 && leb 44 (length rec) && leb (length rec) 16645 && eqb (get_or rec 0 0) 22
+rec_in rr rec = eqb (length rr) 96 && leb 44 (length rec) && leb (length rec) 16645 && eqb (get_or rec 0 0) 22

@@ -2,11 +2,10 @@
 // Proofs: proofs/Messages.antt.
 use crate::secret::{Secret8};
 use crate::conn::{traffic_q, seal_k};
-use crate::curve::{x25519};
 use crate::ecdsa::{fill, ecdsa_sign};
 use crate::gcm::{diff_sum};
 use crate::messages::{encrypted_extensions, certificate, der_sig, certificate_verify, finished};
-use crate::schedule::{L_C_HS, L_S_HS, L_C_AP, L_S_AP, classify_all, derive_secret, zeros32, early_secret,
+use crate::schedule::{L_C_HS, L_S_HS, L_C_AP, L_S_AP, classify_all, derive_secret, early_secret,
     handshake_secret, master_secret, verify_data, declassify_all, record_open, inner_split};
 use crate::sha::{S8, h0, run_blocks, sha256, sha256_from};
 ghost { from native.List use take };
@@ -61,16 +60,13 @@ pub fn hash_pub(t: &[u8]) -> Vec<Secret8>
     sha256(classify_all(t).as_slice())
 }
 
-// The handshake secret from our X25519 key sk and the client's share at pos in ch (RFC 8446 7.1).
+// The handshake secret (RFC 8446 7.1) from the PSK, 32 zero bytes without one, and the secret z the two shares give.
 #[total]
-pub fn server_keys(sk: &[Secret8], ch: &[u8], pos: usize) -> Vec<Secret8>
-    requires { pos + 32 ≤ length ch.now }
-    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sv_hs (specs.vals (λ x. x.field-0) sk.now) ch.now pos }
+pub fn server_keys(psk: &[Secret8], z: &[Secret8]) -> Vec<Secret8>
+    requires { (length psk.now ≤ 32) × (length z.now ≤ 64) }
+    ensures { (specs.vals (λ x. x.field-0) result ≡ specs.hs_of (specs.vals (λ x. x.field-0) psk.now) (specs.vals (λ x. x.field-0) z.now)) × (length result ≡ 32) }
 {
-    let (_, rest) = ch.split_at(pos);
-    let (u, _) = rest.split_at(32);
-    let es = early_secret(zeros32().as_slice());
-    handshake_secret(es.as_slice(), x25519(sk, classify_all(u).as_slice()).as_slice())
+    handshake_secret(early_secret(psk).as_slice(), z)
 }
 
 // CertificateVerify over the transcript hash th (RFC 8446 4.4.3).
@@ -115,7 +111,7 @@ pub fn seal_hs(q: u8, s: &[Secret8], p: &[u8]) -> Vec<u8>
 pub fn flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8], chain: &[Vec<u8>], d: &[Secret8]) -> Option<(Vec<u8>, Vec<u8>)>
     requires {
         (length hs.now ≡ 32) × (length d.now ≡ 32) × (specs.bev (specs.vals (λ x. x.field-0) d.now) 0 < specs.N256)
-            × (length ch.now < 2 ^ 24) × (length sh.now < 256) × (length (specs.cert_entries chain.now) + 4 < 16000)
+            × (length ch.now < 2 ^ 24) × (length sh.now < 1280) × (length (specs.cert_entries chain.now) + 4 < 16000)
     }
     ensures { result ≡ specs.sv_flight q (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now chain.now (specs.vals (λ x. x.field-0) d.now) }
 {
@@ -140,7 +136,7 @@ pub fn flight(q: u8, hs: &[Secret8], ch: &[u8], sh: &[u8], chain: &[Vec<u8>], d:
 // traffic secrets if it holds the Finished for the transcript t4, else None.
 #[total]
 pub fn client_finished(hs: &[Secret8], ch: &[u8], sh: &[u8], t4: &[u8], hdr: &[u8], body: &[u8]) -> Option<(Vec<Secret8>, Vec<Secret8>)>
-    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 256) × (length t4.now < 2 ^ 31) }
+    requires { (length hs.now ≡ 32) × (length ch.now < 2 ^ 24) × (length sh.now < 1280) × (length t4.now < 2 ^ 31) }
     ensures { specs.opt2_vals (λ x. x.field-0) result ≡ specs.sv_finish (specs.vals (λ x. x.field-0) hs.now) ch.now sh.now t4.now hdr.now body.now }
 {
     let c = derive_secret(hs, &L_C_HS, hash_pub(cat(ch, sh).as_slice()).as_slice());
