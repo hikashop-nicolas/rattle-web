@@ -1,0 +1,225 @@
+// ML-KEM-768: a shared secret and its ciphertext for the key that a client sent (FIPS 203, Algorithm 17 and the check of 7.2).
+// Guarantees: the results of specs/Mlkem.antt for every key and every 32 bytes m, or None for a key that fails the check.
+// Leaves to its caller: that m is random and used once. The key is public, m and all that comes from it stay secret. Proofs: proofs/Mlkem.antt.
+use crate::secret::{Secret8, Secret64};
+use crate::keccak::{sha3_256, sha3_512, shake128, shake256};
+use crate::packing::{decode1, decode12, encode10, encode4};
+use crate::poly::{add, inv_ntt, mul_ntts, ntt, red};
+use crate::sha::{append, copy};
+
+// Takes d when it is below q and there is room.
+#[total]
+#[inline(always)]
+fn keep(d: u64, out: &mut Vec<Secret64>)
+    ensures { specs.vals (λ x. x.field-0) out.new ≡ specs.vals (λ x. x.field-0) out.old ++ cond (ltb d specs.Q && ltb (length out.old) 256) (d ∷ []) [] }
+{
+    if d < 3329 && out.len() < 256 {
+        out.push(Secret64::classify(d));
+    }
+}
+
+// Algorithm 7, for a public seed. None when 280 rounds of three bytes were not enough: the odds are 2 to the power -261.
+#[total]
+fn sample_ntt(seed: &[Secret8]) -> Option<Vec<Secret64>>
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.sample_ntt (specs.vals (λ x. x.field-0) seed.now) }
+    ensures { elim result [ Some p ↦ specs.is_poly (specs.vals (λ x. x.field-0) p) ≡ true | None ↦ ⊤ ] }
+{
+    let s = shake128(seed, 840);
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut rest: &[Secret8] = s.as_slice();
+    while let Some((&[a, b, c], t)) = rest.split_first_chunk::<3>() {
+        let (a, b, c) = (a.declassify() as u64, b.declassify() as u64, c.declassify() as u64);
+        keep(a + 256 * (b % 16), &mut out);
+        keep(b / 16 + 16 * c, &mut out);
+        rest = t;
+    }
+    if out.len() == 256 { Some(out) } else { None }
+}
+
+// Bits i and i + 1 of b, less bits i + 2 and i + 3, modulo q.
+#[total]
+#[inline(always)]
+fn small(b: Secret8, i: u32) -> Secret64
+    requires { i + 3 < 8 }
+    ensures { result.field-0 ≡ specs.qsub (b.field-0 / 2 ^ i % 2 + b.field-0 / 2 ^ (i + 1) % 2) (b.field-0 / 2 ^ (i + 2) % 2 + b.field-0 / 2 ^ (i + 3) % 2) }
+{
+    red(b.bit(i).add(b.bit(i + 1)).add(Secret64::classify(3329)).sub(b.bit(i + 2).add(b.bit(i + 3))))
+}
+
+// Algorithm 8, eta = 2.
+#[total]
+fn sample_cbd(b: &[Secret8]) -> Vec<Secret64>
+    requires { length b.now ≡ 128 }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.sample_cbd 2 (specs.vals (λ x. x.field-0) b.now) }
+{
+    let mut out: Vec<Secret64> = Vec::with_capacity(256);
+    let mut rest = b;
+    while let Some((&x, t)) = rest.split_first() {
+        out.push(small(x, 0));
+        out.push(small(x, 4));
+        rest = t;
+    }
+    out
+}
+
+#[total]
+fn noise(r: &[Secret8], n: u8) -> Vec<Secret64>
+    ensures { (specs.vals (λ x. x.field-0) result ≡ specs.noise (specs.vals (λ x. x.field-0) r.now) n) × (specs.is_poly (specs.vals (λ x. x.field-0) result) ≡ true) }
+{
+    let mut s = copy(r);
+    s.push(Secret8::classify(n));
+    sample_cbd(shake256(s.as_slice(), 128).as_slice())
+}
+
+// a0 y0 + a1 y1 + a2 y2.
+#[total]
+fn dot(a0: &[Secret64], a1: &[Secret64], a2: &[Secret64], y0: &[Secret64], y1: &[Secret64], y2: &[Secret64]) -> Vec<Secret64>
+    requires {
+        (specs.is_poly (specs.vals (λ x. x.field-0) a0.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) a1.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) a2.now) ≡ true)
+            × (specs.is_poly (specs.vals (λ x. x.field-0) y0.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) y1.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) y2.now) ≡ true)
+    }
+    ensures {
+        (specs.vals (λ x. x.field-0) result ≡ specs.dot (specs.vals (λ x. x.field-0) a0.now) (specs.vals (λ x. x.field-0) a1.now) (specs.vals (λ x. x.field-0) a2.now)
+            (specs.vals (λ x. x.field-0) y0.now) (specs.vals (λ x. x.field-0) y1.now) (specs.vals (λ x. x.field-0) y2.now)) × (specs.is_poly (specs.vals (λ x. x.field-0) result) ≡ true)
+    }
+{
+    let p0 = mul_ntts(a0, y0);
+    let p1 = mul_ntts(a1, y1);
+    let p2 = mul_ntts(a2, y2);
+    let s = add(p0.as_slice(), p1.as_slice());
+    add(s.as_slice(), p2.as_slice())
+}
+
+// The seed of A[j, i].
+#[total]
+fn place(rho: &[Secret8], i: u8, j: u8) -> Vec<Secret8>
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.vals (λ x. x.field-0) rho.now ++ (i ∷ j ∷ []) }
+{
+    let mut s = copy(rho);
+    s.push(Secret8::classify(i));
+    s.push(Secret8::classify(j));
+    s
+}
+
+// Line i of the transposed matrix, times y.
+#[total]
+fn column(rho: &[Secret8], i: u8, y0: &[Secret64], y1: &[Secret64], y2: &[Secret64]) -> Option<Vec<Secret64>>
+    requires { (specs.is_poly (specs.vals (λ x. x.field-0) y0.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) y1.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) y2.now) ≡ true) }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.column (specs.vals (λ x. x.field-0) rho.now) i (specs.vals (λ x. x.field-0) y0.now) (specs.vals (λ x. x.field-0) y1.now) (specs.vals (λ x. x.field-0) y2.now) }
+    ensures { elim result [ Some p ↦ specs.is_poly (specs.vals (λ x. x.field-0) p) ≡ true | None ↦ ⊤ ] }
+{
+    let Some(a) = sample_ntt(place(rho, i, 0).as_slice()) else { return None; };
+    let Some(b) = sample_ntt(place(rho, i, 1).as_slice()) else { return None; };
+    let Some(c) = sample_ntt(place(rho, i, 2).as_slice()) else { return None; };
+    Some(dot(a.as_slice(), b.as_slice(), c.as_slice(), y0, y1, y2))
+}
+
+// Algorithm 14, lines 19 and 22, for one polynomial.
+#[total]
+fn u_bytes(w: &[Secret64], e: &[Secret64]) -> Vec<Secret8>
+    requires { (specs.is_poly (specs.vals (λ x. x.field-0) w.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) e.now) ≡ true) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.u_bytes (specs.vals (λ x. x.field-0) w.now) (specs.vals (λ x. x.field-0) e.now) }
+{
+    let s = inv_ntt(w);
+    let u = add(s.as_slice(), e);
+    encode10(u.as_slice())
+}
+
+#[total]
+fn u_part(rho: &[Secret8], i: u8, y0: &[Secret64], y1: &[Secret64], y2: &[Secret64], e: &[Secret64]) -> Option<Vec<Secret8>>
+    requires { (specs.is_poly (specs.vals (λ x. x.field-0) y0.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) y1.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) y2.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) e.now) ≡ true) }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ specs.u_part (specs.column (specs.vals (λ x. x.field-0) rho.now) i (specs.vals (λ x. x.field-0) y0.now) (specs.vals (λ x. x.field-0) y1.now) (specs.vals (λ x. x.field-0) y2.now)) (specs.vals (λ x. x.field-0) e.now) }
+{
+    match column(rho, i, y0, y1, y2) {
+        Some(w) => Some(u_bytes(w.as_slice(), e)),
+        None => None,
+    }
+}
+
+// Lines 20, 21 and 23.
+#[total]
+fn v_part(w: &[Secret64], e: &[Secret64], m: &[Secret8]) -> Vec<Secret8>
+    requires { (specs.is_poly (specs.vals (λ x. x.field-0) w.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) e.now) ≡ true) × (length m.now ≡ 32) }
+    ensures { specs.vals (λ x. x.field-0) result ≡ specs.v_part (specs.vals (λ x. x.field-0) w.now) (specs.vals (λ x. x.field-0) e.now) (specs.vals (λ x. x.field-0) m.now) }
+{
+    let s = inv_ntt(w);
+    let v = add(s.as_slice(), e);
+    let mu = decode1(m);
+    let v = add(v.as_slice(), mu.as_slice());
+    encode4(v.as_slice())
+}
+
+// Algorithm 14. t: the three polynomials of the key.
+#[total]
+fn encrypt(t0: &[Secret64], t1: &[Secret64], t2: &[Secret64], rho: &[Secret8], m: &[Secret8], r: &[Secret8]) -> Option<Vec<Secret8>>
+    requires { (specs.is_poly (specs.vals (λ x. x.field-0) t0.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) t1.now) ≡ true) × (specs.is_poly (specs.vals (λ x. x.field-0) t2.now) ≡ true) × (length m.now ≡ 32) }
+    ensures {
+        specs.opt_vals (λ x. x.field-0) result ≡ specs.encrypt (specs.vals (λ x. x.field-0) t0.now) (specs.vals (λ x. x.field-0) t1.now) (specs.vals (λ x. x.field-0) t2.now)
+            (specs.vals (λ x. x.field-0) rho.now) (specs.vals (λ x. x.field-0) m.now) (specs.vals (λ x. x.field-0) r.now)
+    }
+{
+    let y0 = hat(noise(r, 0));
+    let y1 = hat(noise(r, 1));
+    let y2 = hat(noise(r, 2));
+    let (y0, y1, y2) = (y0.as_slice(), y1.as_slice(), y2.as_slice());
+    let Some(u0) = u_part(rho, 0, y0, y1, y2, noise(r, 3).as_slice()) else { return None; };
+    let Some(u1) = u_part(rho, 1, y0, y1, y2, noise(r, 4).as_slice()) else { return None; };
+    let Some(u2) = u_part(rho, 2, y0, y1, y2, noise(r, 5).as_slice()) else { return None; };
+    let v = v_part(dot(t0, t1, t2, y0, y1, y2).as_slice(), noise(r, 6).as_slice(), m);
+    let c = append(u0, u1.as_slice());
+    let c = append(c, u2.as_slice());
+    Some(append(c, v.as_slice()))
+}
+
+#[total]
+fn hat(y: Vec<Secret64>) -> Vec<Secret64>
+    requires { (specs.is_poly (specs.vals (λ x. x.field-0) y) ≡ true) }
+    ensures { (specs.vals (λ x. x.field-0) result ≡ specs.ntt (specs.vals (λ x. x.field-0) y)) × (specs.is_poly (specs.vals (λ x. x.field-0) result) ≡ true) }
+{
+    ntt(y.as_slice())
+}
+
+// Whether every number of the (public) list is below q.
+#[total]
+fn below_q(f: &[Secret64]) -> bool
+    ensures { result ≡ specs.under specs.Q (specs.vals (λ x. x.field-0) f.now) }
+{
+    let mut rest = f;
+    while let Some((&x, t)) = rest.split_first() {
+        if x.declassify() >= 3329 { return false; }
+        rest = t;
+    }
+    true
+}
+
+// One polynomial of the key, or None when a number is not below q.
+#[total]
+fn key_poly(b: &[Secret8]) -> Option<Vec<Secret64>>
+    requires { length b.now ≡ 384 }
+    ensures { specs.opt_vals (λ x. x.field-0) result ≡ cond (specs.under specs.Q (specs.byte_decode 12 (specs.vals (λ x. x.field-0) b.now))) (Some (specs.byte_decode12 (specs.vals (λ x. x.field-0) b.now))) None }
+    ensures { elim result [ Some p ↦ specs.is_poly (specs.vals (λ x. x.field-0) p) ≡ true | None ↦ ⊤ ] }
+{
+    let f = decode12(b);
+    if below_q(f.as_slice()) { Some(f) } else { None }
+}
+
+// The shared secret (32 bytes) and the ciphertext (1,088) for the client's key ek and 32 fresh random bytes m.
+#[total]
+pub fn encaps(ek: &[Secret8], m: &[Secret8]) -> Option<(Vec<Secret8>, Vec<Secret8>)>
+    requires { length m.now ≡ 32 }
+    ensures { specs.opt_two (λ x. x.field-0) result ≡ specs.encaps (specs.vals (λ x. x.field-0) ek.now) (specs.vals (λ x. x.field-0) m.now) }
+{
+    if ek.len() != 1184 { return None; }
+    let (p0, rest) = ek.split_at(384);
+    let (p1, rest) = rest.split_at(384);
+    let (p2, rho) = rest.split_at(384);
+    let Some(t0) = key_poly(p0) else { return None; };
+    let Some(t1) = key_poly(p1) else { return None; };
+    let Some(t2) = key_poly(p2) else { return None; };
+    let g = sha3_512(append(copy(m), sha3_256(ek).as_slice()).as_slice());
+    let (k, r) = g.split_at(32);
+    match encrypt(t0.as_slice(), t1.as_slice(), t2.as_slice(), rho, m, r) {
+        Some(c) => Some((copy(k), c)),
+        None => None,
+    }
+}

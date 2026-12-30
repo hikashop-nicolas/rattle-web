@@ -1,0 +1,632 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Mlkem ⦃this_target : ThisTarget⦄ where
+
+-- ML-KEM-768's encapsulation: the code computes what specs/Mlkem.antt states.
+from RattleGenerated.Prelude use Bool, true, cond, eqb, ltb, ◌&&◌, ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌-◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌++◌, ◌≤◌, refl, length, take, drop
+from RattleGenerated.Prelude use Option, Some, None
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from std.List use append_assoc, append-nil
+from native.List use get_elem?, length-append
+from Rattle.tls.specs use vals, Q, under, each, both, qadd, qsub, products, base0, base1, GAMMAS, mul_ntts, bits, number, all_bits, numbers, decompress_q
+from Rattle.tls.specs use is_poly, draws, picked, ones, cbd_from, sample_cbd, dot, byte_decode, byte_decode12, sponge, squeezed, state_out, absorbed, shake256, sha3_512
+from Rattle.tls.crate.proofs.Sha use length-vals, vals-take, vals-drop, vals-append, drop-drop2
+from Rattle.tls.crate.proofs.Poly use under-nil, under-cons, under-head, under-more, under-append, under-drop, under-both, length-both, length-take, each-nil, each-cons, length-each, products-nil, products-cons, nth
+from Rattle.tls.crate.proofs.Packing use bits-zero, bits-suc, number-nil, number-cons, all-cons, numbers-zero, numbers-suc
+from Rattle.tls.specs use opt_vals, opt_two, all256, sha3_256, shake128, ntt, noise, u_part, v_part, column, in_a_row, encrypt, key_part, key_ok, with_key, encaps_g, encaps_internal
+from RattleGenerated.Prelude use false, inl, inr
+use Rattle.tls.crate.needs as needs
+
+pub poly-in : (f : List ℕ) → length f ≡ 256 → under Q f ≡ true → is_poly f ≡ true
+poly-in f a b = grind (a, b)
+
+pub poly-out : (f : List ℕ) → is_poly f ≡ true → (length f ≡ 256) × (under Q f ≡ true)
+poly-out f h = grind (h)
+
+-- Algorithm 7.
+pub draws-three : (a b c : ℕ) (r : List ℕ) → draws (a ∷ b ∷ c ∷ r) ≡ (a + 256 * (b % 16)) ∷ (b / 16 + 16 * c) ∷ draws r
+unfolding Rattle.tls.specs.draws
+draws-three a b c r = refl
+
+pub draws-short : (l : List ℕ) → length l < 3 → draws l ≡ []
+unfolding Rattle.tls.specs.draws
+draws-short [] h = refl
+draws-short (a ∷ []) h = refl
+draws-short (a ∷ b ∷ []) h = refl
+draws-short (a ∷ b ∷ c ∷ r) h = grind (h)
+
+pub picked-none : (ds : List ℕ) → picked 0 ds ≡ []
+unfolding Rattle.tls.specs.picked
+picked-none ds = refl
+
+pub picked-end : (n : ℕ) → picked n [] ≡ []
+unfolding Rattle.tls.specs.picked
+picked-end zero = refl
+picked-end (suc n) = refl
+
+pub picked-suc : (n d : ℕ) (ds : List ℕ) → picked (suc n) (d ∷ ds) ≡ cond (ltb d Q) (d ∷ picked n ds) (picked (suc n) ds)
+unfolding Rattle.tls.specs.picked
+picked-suc n d ds = refl
+
+pub under-picked : (n : ℕ) (ds : List ℕ) → under Q (picked n ds) ≡ true
+under-picked zero ds = ap (under Q) (picked-none ds) ∙ under-nil Q
+under-picked (suc n) [] = ap (under Q) (picked-end (suc n)) ∙ under-nil Q
+under-picked (suc n) (d ∷ ds) = grind (picked-suc n d ds, under-picked n ds, under-picked (suc n) ds, under-cons Q d (picked n ds))
+
+-- What one number drawn does to the list so far.
+abbrev pub kept : ℕ → List ℕ → List ℕ
+kept d o = o ++ cond (ltb d Q && ltb (length o) 256) (d ∷ []) []
+
+pub keep-step : (g d : ℕ) (o ds : List ℕ) → length o + g ≡ 256
+    → (length (kept d o) ≤ 256) × (kept d o ++ picked (256 - length (kept d o)) ds ≡ o ++ picked (256 - length o) (d ∷ ds))
+keep-step zero d o ds h = grind (h, picked-none, append-nil)
+keep-step (suc g) d o ds h =
+    let e : 256 - length o ≡ suc g = grind (h) in
+    let l : length (o ++ (d ∷ [])) ≡ suc (length o) = grind (length-append) in
+    let e2 : 256 - length (o ++ (d ∷ [])) ≡ g = grind (h, l) in
+    grind (h, e, l, e2, picked-suc g d ds, append_assoc, append-nil)
+
+-- Algorithm 8.
+pub ones-two : (a b : ℕ) → ones (a ∷ b ∷ []) ≡ a + b
+unfolding Rattle.tls.specs.ones
+ones-two a b = grind
+
+pub cbd-zero : (e : ℕ) (b : List ℕ) → cbd_from e 0 b ≡ []
+unfolding Rattle.tls.specs.cbd_from
+cbd-zero e b = refl
+
+pub cbd-suc : (e n : ℕ) (b : List ℕ) → cbd_from e (suc n) b ≡ qsub (ones (take e b)) (ones (take e (drop e b))) ∷ cbd_from e n (drop e (drop e b))
+unfolding Rattle.tls.specs.cbd_from
+cbd-suc e n b = refl
+
+pub cbd-four : (n a b c d : ℕ) (r : List ℕ) → cbd_from 2 (suc n) (a ∷ b ∷ c ∷ d ∷ r) ≡ qsub (a + b) (c + d) ∷ cbd_from 2 n r
+cbd-four n a b c d r = cbd-suc 2 n (a ∷ b ∷ c ∷ d ∷ r) ∙ grind (ones-two a b, ones-two c d)
+
+pub length-cbd : (e n : ℕ) (b : List ℕ) → length (cbd_from e n b) ≡ n
+length-cbd e zero b = ap length (cbd-zero e b)
+length-cbd e (suc n) b = ap length (cbd-suc e n b) ∙ ap suc (length-cbd e n (drop e (drop e b)))
+
+pub under-cbd : (e n : ℕ) (b : List ℕ) → under Q (cbd_from e n b) ≡ true
+under-cbd e zero b = ap (under Q) (cbd-zero e b) ∙ under-nil Q
+under-cbd e (suc n) b = ap (under Q) (cbd-suc e n b)
+    ∙ under-more Q (qsub (ones (take e b)) (ones (take e (drop e b)))) (cbd_from e n (drop e (drop e b))) grind (under-cbd e n (drop e (drop e b)))
+
+pub byte-bits : (x : ℕ) → bits 8 x ≡ (x % 2) ∷ (x / 2 % 2) ∷ (x / 4 % 2) ∷ (x / 8 % 2) ∷ (x / 16 % 2) ∷ (x / 32 % 2) ∷ (x / 64 % 2) ∷ (x / 128 % 2) ∷ []
+byte-bits x =
+    let a1 = x / 2 in
+    let a2 = a1 / 2 in
+    let a3 = a2 / 2 in
+    let a4 = a3 / 2 in
+    let a5 = a4 / 2 in
+    let a6 = a5 / 2 in
+    let a7 = a6 / 2 in
+    let e2 : a2 ≡ x / 4 = omega in
+    let e3 : a3 ≡ x / 8 = omega in
+    let e4 : a4 ≡ x / 16 = omega in
+    let e5 : a5 ≡ x / 32 = omega in
+    let e6 : a6 ≡ x / 64 = omega in
+    let e7 : a7 ≡ x / 128 = omega in
+    grind (bits-suc 7 x, bits-suc 6 a1, bits-suc 5 a2, bits-suc 4 a3, bits-suc 3 a4, bits-suc 2 a5, bits-suc 1 a6, bits-suc 0 a7, bits-zero (a7 / 2), e2, e3, e4, e5, e6, e7)
+
+-- One byte gives two numbers.
+pub cbd-byte : (n x : ℕ) (r : List ℕ) → cbd_from 2 (suc (suc n)) (all_bits 8 (x ∷ r))
+    ≡ qsub (x % 2 + x / 2 % 2) (x / 4 % 2 + x / 8 % 2) ∷ qsub (x / 16 % 2 + x / 32 % 2) (x / 64 % 2 + x / 128 % 2) ∷ cbd_from 2 n (all_bits 8 r)
+cbd-byte n x r =
+    let l : all_bits 8 (x ∷ r) ≡ (x % 2) ∷ (x / 2 % 2) ∷ (x / 4 % 2) ∷ (x / 8 % 2) ∷ (x / 16 % 2) ∷ (x / 32 % 2) ∷ (x / 64 % 2) ∷ (x / 128 % 2) ∷ all_bits 8 r =
+      all-cons 8 x r ∙ ap (λ l. l ++ all_bits 8 r) (byte-bits x) in
+    ap (cbd_from 2 (suc (suc n))) l
+      ∙ cbd-four (suc n) (x % 2) (x / 2 % 2) (x / 4 % 2) (x / 8 % 2) ((x / 16 % 2) ∷ (x / 32 % 2) ∷ (x / 64 % 2) ∷ (x / 128 % 2) ∷ all_bits 8 r)
+      ∙ ap (λ l. qsub (x % 2 + x / 2 % 2) (x / 4 % 2 + x / 8 % 2) ∷ l) (cbd-four n (x / 16 % 2) (x / 32 % 2) (x / 64 % 2) (x / 128 % 2) (all_bits 8 r))
+
+-- Algorithm 11 gives 256 numbers below q.
+pub length-products : (zs xs ys : List ℕ) → length xs ≡ 2 * length zs → length ys ≡ 2 * length zs → length (products zs xs ys) ≡ 2 * length zs
+length-products [] xs ys h g = ap length (products-nil xs ys)
+length-products (z ∷ r) [] ys h g = grind (h)
+length-products (z ∷ r) (a ∷ []) ys h g = grind (h)
+length-products (z ∷ r) (a ∷ b ∷ t) [] h g = grind (g)
+length-products (z ∷ r) (a ∷ b ∷ t) (c ∷ []) h g = grind (g)
+length-products (z ∷ r) (a ∷ b ∷ t) (c ∷ d ∷ u) h g = grind (products-cons z a b c d r t u, length-products r t u (grind (h)) (grind (g)))
+
+pub under-products : (zs xs ys : List ℕ) → length xs ≡ 2 * length zs → length ys ≡ 2 * length zs → under Q (products zs xs ys) ≡ true
+under-products [] xs ys h g = ap (under Q) (products-nil xs ys) ∙ under-nil Q
+under-products (z ∷ r) [] ys h g = grind (h)
+under-products (z ∷ r) (a ∷ []) ys h g = grind (h)
+under-products (z ∷ r) (a ∷ b ∷ t) [] h g = grind (g)
+under-products (z ∷ r) (a ∷ b ∷ t) (c ∷ []) h g = grind (g)
+under-products (z ∷ r) (a ∷ b ∷ t) (c ∷ d ∷ u) h g =
+    let i = under-products r t u (grind (h)) (grind (g)) in
+    ap (under Q) (products-cons z a b c d r t u) ∙ under-more Q (base0 a b c d z) (base1 a b c d ∷ products r t u) grind (under-more Q (base1 a b c d) (products r t u) grind i)
+
+pub mul-poly : (f g : List ℕ) → is_poly f ≡ true → is_poly g ≡ true → is_poly (mul_ntts f g) ≡ true
+mul-poly f g h i = poly-in (mul_ntts f g) (length-products GAMMAS f g (poly-out f h).0 (poly-out g i).0) (under-products GAMMAS f g (poly-out f h).0 (poly-out g i).0)
+
+pub add-lt : (a b : ℕ) → qadd a b < Q
+add-lt a b = grind
+
+pub add-poly : (f g : List ℕ) → length f ≡ 256 → length g ≡ 256 → is_poly (both qadd f g) ≡ true
+add-poly f g h i = poly-in (both qadd f g) (length-both qadd f g (h ∙ sym i) ∙ h) (under-both qadd add-lt f g)
+
+-- Numbers of d bits: how many, and how large.
+pub length-numbers : (d n : ℕ) (b : List ℕ) → length (numbers d n b) ≡ n
+length-numbers d zero b = ap length (numbers-zero d b)
+length-numbers d (suc n) b = ap length (numbers-suc d n b) ∙ ap suc (length-numbers d n (drop d b))
+
+pub under-bits : (d a : ℕ) → under 2 (bits d a) ≡ true
+under-bits zero a = ap (under 2) (bits-zero a) ∙ under-nil 2
+under-bits (suc d) a = ap (under 2) (bits-suc d a) ∙ under-more 2 (a % 2) (bits d (a / 2)) grind (under-bits d (a / 2))
+
+pub under-all : (d : ℕ) (xs : List ℕ) → under 2 (all_bits d xs) ≡ true
+unfolding Rattle.tls.specs.all_bits
+under-all d [] = under-nil 2
+under-all d (x ∷ r) = under-append 2 (bits d x) (all_bits d r) (under-bits d x) (under-all d r)
+
+pub number-lt : (d : ℕ) (b : List ℕ) → under 2 b ≡ true → number (take d b) < 2 ^ d
+number-lt zero b h = grind (number-nil)
+number-lt (suc d) [] h = grind (number-nil)
+number-lt (suc d) (x ∷ r) h =
+    let u = under-head 2 x r h in
+    let i = number-lt d r u.1 in
+    let z = 2 ^ d in
+    let e : 2 ^ suc d ≡ 2 * z = grind in
+    grind (number-cons x (take d r), u.0, i, e)
+
+pub halves : (n : ℕ) (b : List ℕ) → under 2 b ≡ true → under Q (each (decompress_q 1) (numbers 1 n b)) ≡ true
+halves zero b h = ap (λ l. under Q (each (decompress_q 1) l)) (numbers-zero 1 b) ∙ ap (under Q) (each-nil (decompress_q 1)) ∙ under-nil Q
+halves (suc n) b h =
+    let x = number (take 1 b) in
+    let i : x < 2 = number-lt 1 b h in
+    ap (λ l. under Q (each (decompress_q 1) l)) (numbers-suc 1 n b) ∙ ap (under Q) (each-cons (decompress_q 1) x (numbers 1 n (drop 1 b)))
+      ∙ under-more Q (decompress_q 1 x) (each (decompress_q 1) (numbers 1 n (drop 1 b))) (grind (i)) (halves n (drop 1 b) (under-drop 2 1 b h))
+
+-- Nothing to reduce when all is below q.
+pub each-mod : (f : List ℕ) → under Q f ≡ true → each (λ x. x % Q) f ≡ f
+each-mod [] h = each-nil (λ x. x % Q)
+each-mod (x ∷ r) h =
+    let u = under-head Q x r h in
+    let e : x % Q ≡ x = grind (u.0) in
+    each-cons (λ x. x % Q) x r ∙ ap (λ v. v ∷ each (λ x. x % Q) r) e ∙ ap (λ l. x ∷ l) (each-mod r u.1)
+
+-- The hashes' lengths, when one block is enough.
+pub length-state : (s : Rattle.tls.specs.K25) → length (state_out s) ≡ 200
+length-state s = grind
+
+pub length-one : (r d l : ℕ) (m : List ℕ) → r ≤ 200 → l ≤ r → length (sponge r d m l) ≡ l
+length-one r d l m a b =
+    let s = absorbed r d m in
+    let k : length (squeezed r s) ≡ r = length-take r (state_out s) (grind (a, length-state s)) in
+    let t = Rattle.tls.specs.squeeze_more r ((l - 1) / r) s in
+    length-take l (squeezed r s ++ t) (grind (k, b, length-append))
+
+pub draw-two : (d e : ℕ) (o ds : List ℕ) → length o ≤ 256
+    → (length (kept e (kept d o)) ≤ 256) × (kept e (kept d o) ++ picked (256 - length (kept e (kept d o))) ds ≡ o ++ picked (256 - length o) (d ∷ e ∷ ds))
+draw-two d e o ds h =
+    let a = keep-step (256 - length o) d o (e ∷ ds) (grind (h)) in
+    let b = keep-step (256 - length (kept d o)) e (kept d o) ds (grind (a.0)) in
+    (b.0, b.1 ∙ a.1)
+
+pub mlkem-keep-returns {𝓁} : needs.mlkem-keep-returns-goal {𝓁}
+mlkem-keep-returns k =
+    elim k.after-if-d-lt3329.branch [
+      inl w ↦ grind (w.push.ensures.value, w.classify.ensures.value, w.len.ensures.value, w.if-d-lt3329.is, w.if-len-lt256.is, vals-append)
+    | inr w ↦ grind (w, append-nil) ]
+
+pub mlkem-sample_ntt-loop-rest-preserved {𝓁} : needs.mlkem-sample_ntt-loop-rest-preserved-goal {𝓁}
+mlkem-sample_ntt-loop-rest-preserved k =
+    let R = k.loop-rest.rest.now in
+    let c : k.in-Some.field-0.0.now ≡ take 3 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let T : k.in-Some.field-0.1.now ≡ drop 3 R = grind (k.split_first_chunk.ensures.value, k.in-Some.is) in
+    let x0 = k.element-value-field-0-field-0.value in
+    let s0 = nth 3 0 R x0 (sym (ap (λ l. get_elem? l 0) c) ∙ k.element-value-field-0-field-0.is) in
+    let x1 = k.element-value-field-0-field-0-2.value in
+    let s1 = nth 3 1 R x1 (sym (ap (λ l. get_elem? l 1) c) ∙ k.element-value-field-0-field-0-2.is) in
+    let x2 = k.element-value-field-0-field-0-3.value in
+    let s2 = nth 3 2 R x2 (sym (ap (λ l. get_elem? l 2) c) ∙ k.element-value-field-0-field-0-3.is) in
+    let e : R ≡ x0 ∷ x1 ∷ x2 ∷ drop 3 R = s0 ∙ ap (λ l. x0 ∷ l) (s1 ∙ ap (λ l. x1 ∷ l) s2) in
+    let t = vals (λ y. y.field-0) (drop 3 R) in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let N = vals (λ y. y.field-0) k.borrow-keep-in-Some.new in
+    let d1 = x0.field-0 + 256 * (x1.field-0 % 16) in
+    let d2 = x1.field-0 / 16 + 16 * x2.field-0 in
+    let lo = length-vals (λ y. y.field-0) k.loop-rest.out in
+    let lm = length-vals (λ y. y.field-0) k.borrow-keep.new in
+    let ln = length-vals (λ y. y.field-0) k.borrow-keep-in-Some.new in
+    let p : vals (λ y. y.field-0) k.borrow-keep.new ≡ kept d1 O = grind (k.keep.ensures.value, k.declassify.ensures.value, k.declassify-in-Some.ensures.value, lo) in
+    let q : N ≡ kept d2 (vals (λ y. y.field-0) k.borrow-keep.new) = grind (k.keep-in-Some.ensures.value, k.declassify-in-Some.ensures.value, k.declassify-in-Some-2.ensures.value, lm) in
+    let n : N ≡ kept d2 (kept d1 O) = q ∙ ap (kept d2) p in
+    let w = draw-two d1 d2 O (draws t) (grind (lo, k.loop-rest.invariant.1)) in
+    let D : draws (vals (λ y. y.field-0) R) ≡ d1 ∷ d2 ∷ draws t = ap (λ l. draws (vals (λ y. y.field-0) l)) e ∙ draws-three x0.field-0 x1.field-0 x2.field-0 t in
+    let g : N ++ picked (256 - length N) (draws t) ≡ O ++ picked (256 - length O) (d1 ∷ d2 ∷ draws t) = ap (λ l. l ++ picked (256 - length l) (draws t)) n ∙ w.1 in
+    rw (T) (ap (λ m. N ++ picked (256 - m) (draws t)) (sym ln) ∙ g ∙ ap (λ m. O ++ picked (256 - m) (d1 ∷ d2 ∷ draws t)) lo
+        ∙ ap (λ l. O ++ picked (256 - length k.loop-rest.out) l) (sym D) ∙ k.loop-rest.invariant.0,
+      grind (ln, n, w.0))
+
+-- All that was drawn has been looked at.
+pub sampled : (o r : List ℕ) (n : ℕ) (w : List ℕ) → length r < 3 → o ++ picked n (draws r) ≡ w → o ≡ w
+sampled o r n w h e = sym (append-nil o) ∙ ap (λ l. o ++ l) (sym (ap (picked n) (draws-short r h) ∙ picked-end n)) ∙ e
+
+pub whole-vals : {A : Type 0} (f : A → ℕ) (l : List A) → opt_vals f (cond (eqb (length l) 256) (Some l) None) ≡ all256 (vals f l)
+whole-vals f l = grind (length-vals f l)
+
+pub mlkem-sample_ntt-returns {𝓁} : needs.mlkem-sample_ntt-returns-goal {𝓁}
+mlkem-sample_ntt-returns k =
+    let R = k.loop-rest.rest.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let W = picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) in
+    let h : length (vals (λ y. y.field-0) R) < 3 = grind (k.split_first_chunk.ensures.value, k.in-None.is, length-vals (λ y. y.field-0) R) in
+    let e : O ≡ W = sampled O (vals (λ y. y.field-0) R) (256 - length k.loop-rest.out) W h k.loop-rest.invariant.0 in
+    let l = length-vals (λ y. y.field-0) k.loop-rest.out in
+    ap (opt_vals (λ y. y.field-0)) (elim k.if-len-eq256.branch [ inl b ↦ grind (b.value-is, b.if-len-eq256.is, k.len.ensures.value) | inr b ↦ grind (b.value-is, b.if-len-eq256.is, k.len.ensures.value) ]) ∙ whole-vals (λ y. y.field-0) k.loop-rest.out ∙ ap all256 e
+
+pub mlkem-sample_ntt-returns-clause-unnamed-2 {𝓁} : needs.mlkem-sample_ntt-returns-clause-unnamed-2-goal {𝓁}
+mlkem-sample_ntt-returns-clause-unnamed-2 k =
+    let R = k.loop-rest.rest.now in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let W = picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) in
+    let h : length (vals (λ y. y.field-0) R) < 3 = grind (k.split_first_chunk.ensures.value, k.in-None.is, length-vals (λ y. y.field-0) R) in
+    let e : O ≡ W = sampled O (vals (λ y. y.field-0) R) (256 - length k.loop-rest.out) W h k.loop-rest.invariant.0 in
+    let l = length-vals (λ y. y.field-0) k.loop-rest.out in
+    let u : under Q O ≡ true = ap (under Q) e ∙ under-picked 256 (draws (shake128 (vals (λ y. y.field-0) k.args.seed.now) 840)) in
+    elim k.if-len-eq256.branch [
+      inl b ↦ let i : is_poly O ≡ true = poly-in O (l ∙ sym k.len.ensures.value ∙ b.if-len-eq256.is) u in rw (b.value-is) i
+    | inr b ↦ rw (b.value-is) tt ]
+
+pub mlkem-small-red-requires {𝓁} : needs.mlkem-small-red-requires-goal {𝓁}
+mlkem-small-red-requires k =
+    grind
+
+pub mlkem-sample_cbd-loop-rest-preserved {𝓁} : needs.mlkem-sample_cbd-loop-rest-preserved-goal {𝓁}
+mlkem-sample_cbd-loop-rest-preserved k =
+    let R = k.loop-rest.rest.now in
+    let e : R ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let x = k.in-Some.field-0.0.now.field-0 in
+    let D = k.in-Some.field-0.1.now in
+    let t = vals (λ y. y.field-0) D in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let n = 2 * length D in
+    let a = qsub (x % 2 + x / 2 % 2) (x / 4 % 2 + x / 8 % 2) in
+    let b = qsub (x / 16 % 2 + x / 32 % 2) (x / 64 % 2 + x / 128 % 2) in
+    let sa : k.small.result.field-0 ≡ a = grind (k.small.ensures.value) in
+    let sb : k.small-in-Some.result.field-0 ≡ b = grind (k.small-in-Some.ensures.value) in
+    let p : vals (λ y. y.field-0) k.borrow-push-in-Some.new ≡ O ++ (a ∷ b ∷ []) = grind (k.push.ensures.value, k.push-in-Some.ensures.value, vals-append, append_assoc, sa, sb) in
+    let m : 2 * length R ≡ suc (suc n) = grind (e) in
+    let N = cbd_from 2 n (all_bits 8 t) in
+    let g : cbd_from 2 (2 * length R) (all_bits 8 (vals (λ y. y.field-0) R)) ≡ a ∷ b ∷ N =
+      ap (λ i. cbd_from 2 i (all_bits 8 (vals (λ y. y.field-0) R))) m ∙ ap (λ l. cbd_from 2 (suc (suc n)) (all_bits 8 (vals (λ y. y.field-0) l))) e ∙ cbd-byte n x t in
+    ap (λ l. l ++ N) p ∙ append_assoc O (a ∷ b ∷ []) N ∙ ap (λ l. O ++ l) (sym g) ∙ k.loop-rest.invariant
+
+pub mlkem-sample_cbd-returns {𝓁} : needs.mlkem-sample_cbd-returns-goal {𝓁}
+mlkem-sample_cbd-returns k =
+    let R = k.loop-rest.rest.now in
+    let z : 2 * length R ≡ 0 = grind (k.split_first.ensures.value, k.in-None.is) in
+    let O = vals (λ y. y.field-0) k.loop-rest.out in
+    let A = all_bits 8 (vals (λ y. y.field-0) R) in
+    sym (append-nil O) ∙ ap (λ l. O ++ l) (sym (cbd-zero 2 A)) ∙ ap (λ i. O ++ cbd_from 2 i A) (sym z) ∙ k.loop-rest.invariant
+
+pub mlkem-noise-sample_cbd-requires {𝓁} : needs.mlkem-noise-sample_cbd-requires-goal {𝓁}
+mlkem-noise-sample_cbd-requires k =
+    let S : vals (λ y. y.field-0) k.borrow-push.new ≡ vals (λ y. y.field-0) k.args.r.now ++ (k.args.n ∷ []) = grind (k.push.ensures.value, k.classify.ensures.value, k.copy-s.ensures.value, vals-append) in
+    let M = vals (λ y. y.field-0) k.args.r.now ++ (k.args.n ∷ []) in
+    let B : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ shake256 M 128 = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.shake256.ensures.value ∙ ap (λ l. shake256 (vals (λ y. y.field-0) l) 128) k.as_slice.ensures.value ∙ ap (λ l. shake256 l 128) S in
+    sym (length-vals (λ y. y.field-0) k.as_slice-2.result.now) ∙ ap length B ∙ length-one 136 31 128 M grind grind
+
+pub mlkem-noise-returns {𝓁} : needs.mlkem-noise-returns-goal {𝓁}
+mlkem-noise-returns k =
+    let S : vals (λ y. y.field-0) k.borrow-push.new ≡ vals (λ y. y.field-0) k.args.r.now ++ (k.args.n ∷ []) = grind (k.push.ensures.value, k.classify.ensures.value, k.copy-s.ensures.value, vals-append) in
+    let M = vals (λ y. y.field-0) k.args.r.now ++ (k.args.n ∷ []) in
+    let B : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ shake256 M 128 = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.shake256.ensures.value ∙ ap (λ l. shake256 (vals (λ y. y.field-0) l) 128) k.as_slice.ensures.value ∙ ap (λ l. shake256 l 128) S in
+    let b = shake256 M 128 in
+    let e : vals (λ y. y.field-0) k.sample_cbd.result ≡ sample_cbd 2 b = k.sample_cbd.ensures.value ∙ ap (sample_cbd 2) B in
+    (e, ap is_poly e ∙ poly-in (sample_cbd 2 b) (length-cbd 2 256 (all_bits 8 b)) (under-cbd 2 256 (all_bits 8 b)))
+
+pub mlkem-dot-add-s-requires {𝓁} : needs.mlkem-dot-add-s-requires-goal {𝓁}
+mlkem-dot-add-s-requires k =
+    let r = k.requires in
+    let P0 = mul_ntts (vals (λ y. y.field-0) k.args.a0.now) (vals (λ y. y.field-0) k.args.y0.now) in
+    let P1 = mul_ntts (vals (λ y. y.field-0) k.args.a1.now) (vals (λ y. y.field-0) k.args.y1.now) in
+    let P2 = mul_ntts (vals (λ y. y.field-0) k.args.a2.now) (vals (λ y. y.field-0) k.args.y2.now) in
+    let p0 = poly-out P0 (mul-poly (vals (λ y. y.field-0) k.args.a0.now) (vals (λ y. y.field-0) k.args.y0.now) r.0 r.3) in
+    let p1 = poly-out P1 (mul-poly (vals (λ y. y.field-0) k.args.a1.now) (vals (λ y. y.field-0) k.args.y1.now) r.1 r.4) in
+    let p2 = poly-out P2 (mul-poly (vals (λ y. y.field-0) k.args.a2.now) (vals (λ y. y.field-0) k.args.y2.now) r.2 r.5) in
+    let e0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ P0 = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.mul_ntts-p0.ensures.value in
+    let e1 : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ P1 = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.mul_ntts-p1.ensures.value in
+    (ap (under Q) e0 ∙ p0.1, ap (under Q) e1 ∙ p1.1)
+
+pub mlkem-dot-add-requires {𝓁} : needs.mlkem-dot-add-requires-goal {𝓁}
+mlkem-dot-add-requires k =
+    let r = k.requires in
+    let P0 = mul_ntts (vals (λ y. y.field-0) k.args.a0.now) (vals (λ y. y.field-0) k.args.y0.now) in
+    let P1 = mul_ntts (vals (λ y. y.field-0) k.args.a1.now) (vals (λ y. y.field-0) k.args.y1.now) in
+    let P2 = mul_ntts (vals (λ y. y.field-0) k.args.a2.now) (vals (λ y. y.field-0) k.args.y2.now) in
+    let p0 = poly-out P0 (mul-poly (vals (λ y. y.field-0) k.args.a0.now) (vals (λ y. y.field-0) k.args.y0.now) r.0 r.3) in
+    let p1 = poly-out P1 (mul-poly (vals (λ y. y.field-0) k.args.a1.now) (vals (λ y. y.field-0) k.args.y1.now) r.1 r.4) in
+    let p2 = poly-out P2 (mul-poly (vals (λ y. y.field-0) k.args.a2.now) (vals (λ y. y.field-0) k.args.y2.now) r.2 r.5) in
+    let e0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ P0 = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.mul_ntts-p0.ensures.value in
+    let e1 : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ P1 = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.mul_ntts-p1.ensures.value in
+    let q = poly-out (both qadd P0 P1) (add-poly P0 P1 p0.0 p1.0) in
+    let s : vals (λ y. y.field-0) k.as_slice-3.result.now ≡ both qadd P0 P1 = ap (vals (λ y. y.field-0)) k.as_slice-3.ensures.value ∙ k.add-s.ensures.value ∙ ap (λ l. both qadd l (vals (λ y. y.field-0) k.as_slice-2.result.now)) e0 ∙ ap (both qadd P0) e1 in
+    let e2 : vals (λ y. y.field-0) k.as_slice-4.result.now ≡ P2 = ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ k.mul_ntts-p2.ensures.value in
+    (ap (under Q) s ∙ q.1, ap (under Q) e2 ∙ p2.1)
+
+pub mlkem-dot-returns {𝓁} : needs.mlkem-dot-returns-goal {𝓁}
+mlkem-dot-returns k =
+    let r = k.requires in
+    let P0 = mul_ntts (vals (λ y. y.field-0) k.args.a0.now) (vals (λ y. y.field-0) k.args.y0.now) in
+    let P1 = mul_ntts (vals (λ y. y.field-0) k.args.a1.now) (vals (λ y. y.field-0) k.args.y1.now) in
+    let P2 = mul_ntts (vals (λ y. y.field-0) k.args.a2.now) (vals (λ y. y.field-0) k.args.y2.now) in
+    let p0 = poly-out P0 (mul-poly (vals (λ y. y.field-0) k.args.a0.now) (vals (λ y. y.field-0) k.args.y0.now) r.0 r.3) in
+    let p1 = poly-out P1 (mul-poly (vals (λ y. y.field-0) k.args.a1.now) (vals (λ y. y.field-0) k.args.y1.now) r.1 r.4) in
+    let p2 = poly-out P2 (mul-poly (vals (λ y. y.field-0) k.args.a2.now) (vals (λ y. y.field-0) k.args.y2.now) r.2 r.5) in
+    let e0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ P0 = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.mul_ntts-p0.ensures.value in
+    let e1 : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ P1 = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.mul_ntts-p1.ensures.value in
+    let q = poly-out (both qadd P0 P1) (add-poly P0 P1 p0.0 p1.0) in
+    let s : vals (λ y. y.field-0) k.as_slice-3.result.now ≡ both qadd P0 P1 = ap (vals (λ y. y.field-0)) k.as_slice-3.ensures.value ∙ k.add-s.ensures.value ∙ ap (λ l. both qadd l (vals (λ y. y.field-0) k.as_slice-2.result.now)) e0 ∙ ap (both qadd P0) e1 in
+    let e2 : vals (λ y. y.field-0) k.as_slice-4.result.now ≡ P2 = ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ k.mul_ntts-p2.ensures.value in
+    let e : vals (λ y. y.field-0) k.add.result ≡ both qadd (both qadd P0 P1) P2 = k.add.ensures.value ∙ ap (λ l. both qadd l (vals (λ y. y.field-0) k.as_slice-4.result.now)) s ∙ ap (both qadd (both qadd P0 P1)) e2 in
+    (e, ap is_poly e ∙ add-poly (both qadd P0 P1) P2 q.0 p2.0)
+
+pub mlkem-place-returns {𝓁} : needs.mlkem-place-returns-goal {𝓁}
+mlkem-place-returns k =
+    grind (k.copy-s.ensures.value, k.push.ensures.value, k.classify.ensures.value, k.push-2.ensures.value, k.classify-2.ensures.value, vals-append, append_assoc)
+
+-- What the transforms ask for.
+pub fits : {A : Type 0} (g : A → ℕ) (f : List A) → is_poly (vals g f) ≡ true → (length f ≡ 256) × (under Q (vals g f) ≡ true)
+fits g f h = let p = poly-out (vals g f) h in (sym (length-vals g f) ∙ p.0, p.1)
+
+pub mlkem-u_bytes-inv_ntt-s-requires {𝓁} : needs.mlkem-u_bytes-inv_ntt-s-requires-goal {𝓁}
+mlkem-u_bytes-inv_ntt-s-requires k =
+    fits (λ y. y.field-0) k.args.w.now k.requires.0
+
+pub mlkem-u_bytes-encode10-requires {𝓁} : needs.mlkem-u_bytes-encode10-requires-goal {𝓁}
+mlkem-u_bytes-encode10-requires k =
+    let I = k.inv_ntt-s.ensures.value in
+    let s0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ vals (λ y. y.field-0) k.inv_ntt-s.result = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value in
+    let w = poly-out (vals (λ y. y.field-0) k.args.e.now) k.requires.1 in
+    let l : length (vals (λ y. y.field-0) k.as_slice.result.now) ≡ 256 = ap length s0 ∙ length-vals (λ y. y.field-0) k.inv_ntt-s.result ∙ I.1 in
+    let a = add-poly (vals (λ y. y.field-0) k.as_slice.result.now) (vals (λ y. y.field-0) k.args.e.now) l w.0 in
+    fits (λ y. y.field-0) k.as_slice-2.result.now (ap is_poly (ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.add-u.ensures.value) ∙ a)
+
+pub mlkem-v_part-inv_ntt-s-requires {𝓁} : needs.mlkem-v_part-inv_ntt-s-requires-goal {𝓁}
+mlkem-v_part-inv_ntt-s-requires k =
+    fits (λ y. y.field-0) k.args.w.now k.requires.0
+
+pub mlkem-v_part-add-v-2-requires {𝓁} : needs.mlkem-v_part-add-v-2-requires-goal {𝓁}
+mlkem-v_part-add-v-2-requires k =
+    let I = k.inv_ntt-s.ensures.value in
+    let s0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ vals (λ y. y.field-0) k.inv_ntt-s.result = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value in
+    let w = poly-out (vals (λ y. y.field-0) k.args.e.now) k.requires.1 in
+    let l : length (vals (λ y. y.field-0) k.as_slice.result.now) ≡ 256 = ap length s0 ∙ length-vals (λ y. y.field-0) k.inv_ntt-s.result ∙ I.1 in
+    let A = both qadd (vals (λ y. y.field-0) k.as_slice.result.now) (vals (λ y. y.field-0) k.args.e.now) in
+    let a = poly-out A (add-poly (vals (λ y. y.field-0) k.as_slice.result.now) (vals (λ y. y.field-0) k.args.e.now) l w.0) in
+    let sa : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ A = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.add-v.ensures.value in
+    let M = all_bits 8 (vals (λ y. y.field-0) k.args.m.now) in
+    let H = each (decompress_q 1) (numbers 1 256 M) in
+    let sm : vals (λ y. y.field-0) k.as_slice-3.result.now ≡ H = ap (vals (λ y. y.field-0)) k.as_slice-3.ensures.value ∙ k.decode1-mu.ensures.value in
+    (ap (under Q) sa ∙ a.1, ap (under Q) sm ∙ halves 256 M (under-all 8 (vals (λ y. y.field-0) k.args.m.now)))
+
+pub mlkem-v_part-encode4-requires {𝓁} : needs.mlkem-v_part-encode4-requires-goal {𝓁}
+mlkem-v_part-encode4-requires k =
+    let I = k.inv_ntt-s.ensures.value in
+    let s0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ vals (λ y. y.field-0) k.inv_ntt-s.result = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value in
+    let w = poly-out (vals (λ y. y.field-0) k.args.e.now) k.requires.1 in
+    let l : length (vals (λ y. y.field-0) k.as_slice.result.now) ≡ 256 = ap length s0 ∙ length-vals (λ y. y.field-0) k.inv_ntt-s.result ∙ I.1 in
+    let A = both qadd (vals (λ y. y.field-0) k.as_slice.result.now) (vals (λ y. y.field-0) k.args.e.now) in
+    let a = poly-out A (add-poly (vals (λ y. y.field-0) k.as_slice.result.now) (vals (λ y. y.field-0) k.args.e.now) l w.0) in
+    let sa : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ A = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.add-v.ensures.value in
+    let M = all_bits 8 (vals (λ y. y.field-0) k.args.m.now) in
+    let H = each (decompress_q 1) (numbers 1 256 M) in
+    let sm : vals (λ y. y.field-0) k.as_slice-3.result.now ≡ H = ap (vals (λ y. y.field-0)) k.as_slice-3.ensures.value ∙ k.decode1-mu.ensures.value in
+    let lm : length (vals (λ y. y.field-0) k.as_slice-3.result.now) ≡ 256 = ap length sm ∙ length-each (decompress_q 1) (numbers 1 256 M) ∙ length-numbers 1 256 M in
+    let b = add-poly (vals (λ y. y.field-0) k.as_slice-2.result.now) (vals (λ y. y.field-0) k.as_slice-3.result.now) (ap length sa ∙ a.0) lm in
+    fits (λ y. y.field-0) k.as_slice-4.result.now (ap is_poly (ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ k.add-v-2.ensures.value) ∙ b)
+
+pub mlkem-hat-ntt-requires {𝓁} : needs.mlkem-hat-ntt-requires-goal {𝓁}
+mlkem-hat-ntt-requires k =
+    let s : is_poly (vals (λ y. y.field-0) k.as_slice.result.now) ≡ true = ap (λ l. is_poly (vals (λ y. y.field-0) l)) k.as_slice.ensures.value ∙ k.requires in
+    fits (λ y. y.field-0) k.as_slice.result.now s
+
+pub mlkem-hat-returns {𝓁} : needs.mlkem-hat-returns-goal {𝓁}
+mlkem-hat-returns k =
+    let N = k.ntt.ensures.value in
+    (N.0 ∙ ap (λ l. ntt (vals (λ y. y.field-0) l)) k.as_slice.ensures.value, poly-in (vals (λ y. y.field-0) k.ntt.result) (length-vals (λ y. y.field-0) k.ntt.result ∙ N.1) N.2)
+
+pub mlkem-encrypt-returns {𝓁} : needs.mlkem-encrypt-returns-goal {𝓁}
+mlkem-encrypt-returns k =
+    let r = vals (λ y. y.field-0) k.args.r.now in
+    let rho = vals (λ y. y.field-0) k.args.rho.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let t0 = vals (λ y. y.field-0) k.args.t0.now in
+    let t1 = vals (λ y. y.field-0) k.args.t1.now in
+    let t2 = vals (λ y. y.field-0) k.args.t2.now in
+    let Y0 = ntt (noise r 0) in
+    let Y1 = ntt (noise r 1) in
+    let Y2 = ntt (noise r 2) in
+    let A1 = vals (λ y. y.field-0) k.as_slice-2.result.now in
+    let A2 = vals (λ y. y.field-0) k.as_slice-3.result.now in
+    let E0 = vals (λ y. y.field-0) k.as_slice-4.result.now in
+    let E1 = vals (λ y. y.field-0) k.as_slice-5.result.now in
+    let E2 = vals (λ y. y.field-0) k.as_slice-6.result.now in
+    let y0 : vals (λ y. y.field-0) k.as_slice.result.now ≡ ntt (noise r 0) = ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.hat-y0.ensures.value.0 ∙ ap ntt k.noise.ensures.value.0 in
+    let y1 : vals (λ y. y.field-0) k.as_slice-2.result.now ≡ ntt (noise r 1) = ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ k.hat-y1.ensures.value.0 ∙ ap ntt k.noise-2.ensures.value.0 in
+    let y2 : vals (λ y. y.field-0) k.as_slice-3.result.now ≡ ntt (noise r 2) = ap (vals (λ y. y.field-0)) k.as_slice-3.ensures.value ∙ k.hat-y2.ensures.value.0 ∙ ap ntt k.noise-3.ensures.value.0 in
+    let u0 : Some (vals (λ y. y.field-0) k.in-Some.field-0) ≡ u_part (column rho 0 Y0 Y1 Y2) (noise r 3) =
+      sym (ap (opt_vals (λ y. y.field-0)) k.in-Some.is) ∙ k.u_part-u0.ensures.value ∙ ap (λ l. u_part (column rho 0 l A1 A2) E0) y0 ∙ ap (λ l. u_part (column rho 0 Y0 l A2) E0) y1
+        ∙ ap (λ l. u_part (column rho 0 Y0 Y1 l) E0) y2 ∙ ap (λ l. u_part (column rho 0 Y0 Y1 Y2) l) (ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ k.noise-4.ensures.value.0) in
+    let u1 : Some (vals (λ y. y.field-0) k.in-Some-u_part.field-0) ≡ u_part (column rho 1 Y0 Y1 Y2) (noise r 4) =
+      sym (ap (opt_vals (λ y. y.field-0)) k.in-Some-u_part.is) ∙ k.u_part-u1.ensures.value ∙ ap (λ l. u_part (column rho 1 l A1 A2) E1) y0 ∙ ap (λ l. u_part (column rho 1 Y0 l A2) E1) y1
+        ∙ ap (λ l. u_part (column rho 1 Y0 Y1 l) E1) y2 ∙ ap (λ l. u_part (column rho 1 Y0 Y1 Y2) l) (ap (vals (λ y. y.field-0)) k.as_slice-5.ensures.value ∙ k.noise-5.ensures.value.0) in
+    let u2 : Some (vals (λ y. y.field-0) k.in-Some-u_part-2.field-0) ≡ u_part (column rho 2 Y0 Y1 Y2) (noise r 5) =
+      sym (ap (opt_vals (λ y. y.field-0)) k.in-Some-u_part-2.is) ∙ k.u_part-u2.ensures.value ∙ ap (λ l. u_part (column rho 2 l A1 A2) E2) y0 ∙ ap (λ l. u_part (column rho 2 Y0 l A2) E2) y1
+        ∙ ap (λ l. u_part (column rho 2 Y0 Y1 l) E2) y2 ∙ ap (λ l. u_part (column rho 2 Y0 Y1 Y2) l) (ap (vals (λ y. y.field-0)) k.as_slice-6.ensures.value ∙ k.noise-6.ensures.value.0) in
+    let d : vals (λ y. y.field-0) k.as_slice-7.result.now ≡ dot t0 t1 t2 Y0 Y1 Y2 = ap (vals (λ y. y.field-0)) k.as_slice-7.ensures.value ∙ k.dot.ensures.value.0
+      ∙ ap (λ l. dot t0 t1 t2 l A1 A2) y0 ∙ ap (λ l. dot t0 t1 t2 Y0 l A2) y1 ∙ ap (dot t0 t1 t2 Y0 Y1) y2 in
+    let w : vals (λ y. y.field-0) k.v_part-v.result ≡ v_part (dot t0 t1 t2 Y0 Y1 Y2) (noise r 6) m = k.v_part-v.ensures.value
+      ∙ ap (λ l. v_part l (vals (λ y. y.field-0) k.as_slice-8.result.now) m) d ∙ ap (λ l. v_part (dot t0 t1 t2 Y0 Y1 Y2) l m) (ap (vals (λ y. y.field-0)) k.as_slice-8.ensures.value ∙ k.noise-7.ensures.value.0) in
+    let a = vals (λ y. y.field-0) k.in-Some.field-0 in
+    let b = vals (λ y. y.field-0) k.in-Some-u_part.field-0 in
+    let c = vals (λ y. y.field-0) k.in-Some-u_part-2.field-0 in
+    let z = vals (λ y. y.field-0) k.v_part-v.result in
+    let p : vals (λ y. y.field-0) k.append.result ≡ a ++ (b ++ (c ++ z)) = grind (k.append.ensures.value, k.append-c.ensures.value, k.append-c-2.ensures.value, k.as_slice-9.ensures.value, k.as_slice-10.ensures.value, k.as_slice-11.ensures.value, append_assoc) in
+    ap Some p ∙ ap (λ o. in_a_row o (Some b) (Some c) z) u0 ∙ ap (λ o. in_a_row (u_part (column rho 0 Y0 Y1 Y2) (noise r 3)) o (Some c) z) u1
+      ∙ ap (λ o. in_a_row (u_part (column rho 0 Y0 Y1 Y2) (noise r 3)) (u_part (column rho 1 Y0 Y1 Y2) (noise r 4)) o z) u2
+      ∙ ap (in_a_row (u_part (column rho 0 Y0 Y1 Y2) (noise r 3)) (u_part (column rho 1 Y0 Y1 Y2) (noise r 4)) (u_part (column rho 2 Y0 Y1 Y2) (noise r 5))) w
+
+pub mlkem-below_q-returns-then-declassify-ge3329 {𝓁} : needs.mlkem-below_q-returns-then-declassify-ge3329-goal {𝓁}
+mlkem-below_q-returns-then-declassify-ge3329 k =
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let c = under-cons Q k.in-Some.field-0.0.now.field-0 (vals (λ y. y.field-0) k.in-Some.field-0.1.now) in
+    grind (e, c, k.declassify.ensures.value, k.if-declassify-ge3329, k.loop-rest.invariant)
+
+pub mlkem-below_q-loop-rest-preserved {𝓁} : needs.mlkem-below_q-loop-rest-preserved-goal {𝓁}
+mlkem-below_q-loop-rest-preserved k =
+    let e : k.loop-rest.rest.now ≡ k.in-Some.field-0.0.now ∷ k.in-Some.field-0.1.now = grind (k.split_first.ensures.value, k.in-Some.is) in
+    let c = under-cons Q k.in-Some.field-0.0.now.field-0 (vals (λ y. y.field-0) k.in-Some.field-0.1.now) in
+    grind (e, c, k.declassify.ensures.value, k.if-declassify-ge3329, k.loop-rest.invariant)
+
+pub mlkem-below_q-returns {𝓁} : needs.mlkem-below_q-returns-goal {𝓁}
+mlkem-below_q-returns k =
+    grind (k.split_first.ensures.value, k.in-None.is, under-nil Q, k.loop-rest.invariant)
+
+pub mlkem-key_poly-returns {𝓁} : needs.mlkem-key_poly-returns-goal {𝓁}
+mlkem-key_poly-returns k =
+    let F = vals (λ y. y.field-0) k.decode12-f.result in
+    let D = byte_decode 12 (vals (λ y. y.field-0) k.args.b.now) in
+    let f : F ≡ D = k.decode12-f.ensures.value in
+    let b : k.below_q.result ≡ under Q D = k.below_q.ensures.value ∙ ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice.ensures.value ∙ ap (under Q) f in
+    elim k.if-below_q.branch [
+      inl y ↦ let u : under Q D ≡ true = grind (b, y.if-below_q.is) in rw (y.value-is, u) (ap Some (f ∙ sym (each-mod D u)))
+    | inr y ↦ let u : under Q D ≡ false = grind (b, y.if-below_q.is) in rw (y.value-is, u) refl ]
+
+pub mlkem-key_poly-returns-clause-unnamed-2 {𝓁} : needs.mlkem-key_poly-returns-clause-unnamed-2-goal {𝓁}
+mlkem-key_poly-returns-clause-unnamed-2 k =
+    let F = vals (λ y. y.field-0) k.decode12-f.result in
+    let D = byte_decode 12 (vals (λ y. y.field-0) k.args.b.now) in
+    let f : F ≡ D = k.decode12-f.ensures.value in
+    let b : k.below_q.result ≡ under Q D = k.below_q.ensures.value ∙ ap (λ l. under Q (vals (λ y. y.field-0) l)) k.as_slice.ensures.value ∙ ap (under Q) f in
+    elim k.if-below_q.branch [
+      inl y ↦ let u : under Q D ≡ true = grind (b, y.if-below_q.is) in rw (y.value-is) (ap is_poly f ∙ poly-in D (length-numbers 12 256 (all_bits 8 (vals (λ y. y.field-0) k.args.b.now))) u)
+    | inr y ↦ rw (y.value-is) tt ]
+
+-- The answer of key_poly says whether the numbers were below q.
+pub cond-none : (b : Bool) (x : List ℕ) → None ≡ cond b (Some x) None → b ≡ false
+cond-none false x h = refl
+cond-none true x h = grind (h)
+
+pub cond-some : (b : Bool) (x y : List ℕ) → Some y ≡ cond b (Some x) None → (b ≡ true) × (y ≡ x)
+cond-some false x y h = grind (h)
+cond-some true x y h = (refl, grind (h))
+
+pub refused : {A : Type 0} (b : Bool) (x : Option A) → b ≡ false → None ≡ cond b x None
+refused b x h = ap (λ c. cond c x None) (sym h)
+
+pub no0 : (l a b c : Bool) → a ≡ false → (l && (a && (b && c))) ≡ false
+no0 l a b c h = grind (h)
+
+pub no1 : (l a b c : Bool) → b ≡ false → (l && (a && (b && c))) ≡ false
+no1 l a b c h = grind (h)
+
+pub no2 : (l a b c : Bool) → c ≡ false → (l && (a && (b && c))) ≡ false
+no2 l a b c h = grind (h)
+
+pub taken : {A : Type 0} (b : Bool) (x : Option A) → b ≡ true → x ≡ cond b x None
+taken b x h = ap (λ c. cond c x None) (sym h)
+
+pub mlkem-encaps-returns-then-len-ne1184 {𝓁} : needs.mlkem-encaps-returns-then-len-ne1184-goal {𝓁}
+mlkem-encaps-returns-then-len-ne1184 k =
+    let ek = vals (λ y. y.field-0) k.args.ek.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    refused (key_ok ek) (encaps_internal ek m) (grind (k.len.ensures.value, k.if-len-ne1184.is, length-vals (λ y. y.field-0) k.args.ek.now))
+
+pub mlkem-encaps-returns-else-key_poly {𝓁} : needs.mlkem-encaps-returns-else-key_poly-goal {𝓁}
+mlkem-encaps-returns-else-key_poly k =
+    let ek = vals (λ y. y.field-0) k.args.ek.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let r1 : vals (λ y. y.field-0) k.split_at-p0.result.1.now ≡ drop 384 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.args.ek.now in
+    let r2 : vals (λ y. y.field-0) k.split_at-p1.result.1.now ≡ drop 768 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (drop 384) r1 ∙ drop-drop2 384 384 ek in
+    let p0 : vals (λ y. y.field-0) k.split_at-p0.result.0.now ≡ key_part 0 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.args.ek.now in
+    let p1 : vals (λ y. y.field-0) k.split_at-p1.result.0.now ≡ key_part 1 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (take 384) r1 in
+    let p2 : vals (λ y. y.field-0) k.split_at-p2.result.0.now ≡ key_part 2 ek = ap (vals (λ y. y.field-0)) k.split_at-p2.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p1.result.1.now ∙ ap (take 384) r2 in
+    let C : List ℕ → Option (List ℕ) = λ b. cond (under Q (byte_decode 12 b)) (Some (byte_decode12 b)) None in
+    let c0 = k.key_poly-t0.ensures.value ∙ ap C p0 in
+    let u : under Q (byte_decode 12 (key_part 0 ek)) ≡ false = cond-none (under Q (byte_decode 12 (key_part 0 ek))) (byte_decode12 (key_part 0 ek)) (sym (ap (opt_vals (λ y. y.field-0)) k.in-None.is) ∙ c0) in
+    refused (key_ok ek) (encaps_internal ek m) (no0 (eqb (length ek) 1184) (under Q (byte_decode 12 (key_part 0 ek))) (under Q (byte_decode 12 (key_part 1 ek))) (under Q (byte_decode 12 (key_part 2 ek))) u)
+
+pub mlkem-encaps-returns-else-key_poly-2 {𝓁} : needs.mlkem-encaps-returns-else-key_poly-2-goal {𝓁}
+mlkem-encaps-returns-else-key_poly-2 k =
+    let ek = vals (λ y. y.field-0) k.args.ek.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let r1 : vals (λ y. y.field-0) k.split_at-p0.result.1.now ≡ drop 384 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.args.ek.now in
+    let r2 : vals (λ y. y.field-0) k.split_at-p1.result.1.now ≡ drop 768 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (drop 384) r1 ∙ drop-drop2 384 384 ek in
+    let p0 : vals (λ y. y.field-0) k.split_at-p0.result.0.now ≡ key_part 0 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.args.ek.now in
+    let p1 : vals (λ y. y.field-0) k.split_at-p1.result.0.now ≡ key_part 1 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (take 384) r1 in
+    let p2 : vals (λ y. y.field-0) k.split_at-p2.result.0.now ≡ key_part 2 ek = ap (vals (λ y. y.field-0)) k.split_at-p2.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p1.result.1.now ∙ ap (take 384) r2 in
+    let C : List ℕ → Option (List ℕ) = λ b. cond (under Q (byte_decode 12 b)) (Some (byte_decode12 b)) None in
+    let c0 = k.key_poly-t0.ensures.value ∙ ap C p0 in
+    let c1 = k.key_poly-t1.ensures.value ∙ ap C p1 in
+    let u : under Q (byte_decode 12 (key_part 1 ek)) ≡ false = cond-none (under Q (byte_decode 12 (key_part 1 ek))) (byte_decode12 (key_part 1 ek)) (sym (ap (opt_vals (λ y. y.field-0)) k.in-None-key_poly.is) ∙ c1) in
+    refused (key_ok ek) (encaps_internal ek m) (no1 (eqb (length ek) 1184) (under Q (byte_decode 12 (key_part 0 ek))) (under Q (byte_decode 12 (key_part 1 ek))) (under Q (byte_decode 12 (key_part 2 ek))) u)
+
+pub mlkem-encaps-returns-else-key_poly-3 {𝓁} : needs.mlkem-encaps-returns-else-key_poly-3-goal {𝓁}
+mlkem-encaps-returns-else-key_poly-3 k =
+    let ek = vals (λ y. y.field-0) k.args.ek.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let r1 : vals (λ y. y.field-0) k.split_at-p0.result.1.now ≡ drop 384 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.args.ek.now in
+    let r2 : vals (λ y. y.field-0) k.split_at-p1.result.1.now ≡ drop 768 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (drop 384) r1 ∙ drop-drop2 384 384 ek in
+    let p0 : vals (λ y. y.field-0) k.split_at-p0.result.0.now ≡ key_part 0 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.args.ek.now in
+    let p1 : vals (λ y. y.field-0) k.split_at-p1.result.0.now ≡ key_part 1 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (take 384) r1 in
+    let p2 : vals (λ y. y.field-0) k.split_at-p2.result.0.now ≡ key_part 2 ek = ap (vals (λ y. y.field-0)) k.split_at-p2.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p1.result.1.now ∙ ap (take 384) r2 in
+    let C : List ℕ → Option (List ℕ) = λ b. cond (under Q (byte_decode 12 b)) (Some (byte_decode12 b)) None in
+    let c0 = k.key_poly-t0.ensures.value ∙ ap C p0 in
+    let c1 = k.key_poly-t1.ensures.value ∙ ap C p1 in
+    let c2 = k.key_poly-t2.ensures.value ∙ ap C p2 in
+    let u : under Q (byte_decode 12 (key_part 2 ek)) ≡ false = cond-none (under Q (byte_decode 12 (key_part 2 ek))) (byte_decode12 (key_part 2 ek)) (sym (ap (opt_vals (λ y. y.field-0)) k.in-None-key_poly-2.is) ∙ c2) in
+    refused (key_ok ek) (encaps_internal ek m) (no2 (eqb (length ek) 1184) (under Q (byte_decode 12 (key_part 0 ek))) (under Q (byte_decode 12 (key_part 1 ek))) (under Q (byte_decode 12 (key_part 2 ek))) u)
+
+pub mlkem-encaps-split_at-k-requires {𝓁} : needs.mlkem-encaps-split_at-k-requires-goal {𝓁}
+mlkem-encaps-split_at-k-requires k =
+    let ek = vals (λ y. y.field-0) k.args.ek.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let G = sha3_512 (m ++ sha3_256 ek) in
+    let h1 : vals (λ y. y.field-0) k.append.result ≡ m ++ sha3_256 ek = k.append.ensures.value ∙ ap (λ l. l ++ vals (λ y. y.field-0) k.as_slice.result.now) k.copy.ensures.value ∙ ap (λ l. m ++ l) (ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.sha3_256.ensures.value) in
+    let g : vals (λ y. y.field-0) k.deref.result.now ≡ G = ap (vals (λ y. y.field-0)) k.deref.ensures.value ∙ k.sha3_512-g.ensures.value ∙ ap sha3_512 (ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ h1) in
+    grind (length-vals (λ y. y.field-0) k.deref.result.now, ap length g ∙ length-one 72 6 64 (m ++ sha3_256 ek) grind grind)
+
+pub mlkem-encaps-returns {𝓁} : needs.mlkem-encaps-returns-goal {𝓁}
+mlkem-encaps-returns k =
+    let ek = vals (λ y. y.field-0) k.args.ek.now in
+    let m = vals (λ y. y.field-0) k.args.m.now in
+    let r1 : vals (λ y. y.field-0) k.split_at-p0.result.1.now ≡ drop 384 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.args.ek.now in
+    let r2 : vals (λ y. y.field-0) k.split_at-p1.result.1.now ≡ drop 768 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (drop 384) r1 ∙ drop-drop2 384 384 ek in
+    let p0 : vals (λ y. y.field-0) k.split_at-p0.result.0.now ≡ key_part 0 ek = ap (vals (λ y. y.field-0)) k.split_at-p0.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.args.ek.now in
+    let p1 : vals (λ y. y.field-0) k.split_at-p1.result.0.now ≡ key_part 1 ek = ap (vals (λ y. y.field-0)) k.split_at-p1.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p0.result.1.now ∙ ap (take 384) r1 in
+    let p2 : vals (λ y. y.field-0) k.split_at-p2.result.0.now ≡ key_part 2 ek = ap (vals (λ y. y.field-0)) k.split_at-p2.ensures.front ∙ vals-take (λ y. y.field-0) 384 k.split_at-p1.result.1.now ∙ ap (take 384) r2 in
+    let C : List ℕ → Option (List ℕ) = λ b. cond (under Q (byte_decode 12 b)) (Some (byte_decode12 b)) None in
+    let c0 = k.key_poly-t0.ensures.value ∙ ap C p0 in
+    let c1 = k.key_poly-t1.ensures.value ∙ ap C p1 in
+    let c2 = k.key_poly-t2.ensures.value ∙ ap C p2 in
+    let G = sha3_512 (m ++ sha3_256 ek) in
+    let h1 : vals (λ y. y.field-0) k.append.result ≡ m ++ sha3_256 ek = k.append.ensures.value ∙ ap (λ l. l ++ vals (λ y. y.field-0) k.as_slice.result.now) k.copy.ensures.value ∙ ap (λ l. m ++ l) (ap (vals (λ y. y.field-0)) k.as_slice.ensures.value ∙ k.sha3_256.ensures.value) in
+    let g : vals (λ y. y.field-0) k.deref.result.now ≡ G = ap (vals (λ y. y.field-0)) k.deref.ensures.value ∙ k.sha3_512-g.ensures.value ∙ ap sha3_512 (ap (vals (λ y. y.field-0)) k.as_slice-2.ensures.value ∙ h1) in
+    let q0 = cond-some (under Q (byte_decode 12 (key_part 0 ek))) (byte_decode12 (key_part 0 ek)) (vals (λ y. y.field-0) k.in-Some.field-0) (sym (ap (opt_vals (λ y. y.field-0)) k.in-Some.is) ∙ c0) in
+    let q1 = cond-some (under Q (byte_decode 12 (key_part 1 ek))) (byte_decode12 (key_part 1 ek)) (vals (λ y. y.field-0) k.in-Some-key_poly.field-0) (sym (ap (opt_vals (λ y. y.field-0)) k.in-Some-key_poly.is) ∙ c1) in
+    let q2 = cond-some (under Q (byte_decode 12 (key_part 2 ek))) (byte_decode12 (key_part 2 ek)) (vals (λ y. y.field-0) k.in-Some-key_poly-2.field-0) (sym (ap (opt_vals (λ y. y.field-0)) k.in-Some-key_poly-2.is) ∙ c2) in
+    let ok : key_ok ek ≡ true = grind only (q0.0, q1.0, q2.0, k.len.ensures.value, k.if-len-ne1184.is, length-vals (λ y. y.field-0) k.args.ek.now) in
+    let K = take 32 G in
+    let R = drop 32 G in
+    let rho : vals (λ y. y.field-0) k.split_at-p2.result.1.now ≡ drop 1152 ek = ap (vals (λ y. y.field-0)) k.split_at-p2.ensures.rest ∙ vals-drop (λ y. y.field-0) 384 k.split_at-p1.result.1.now ∙ ap (drop 384) r2 ∙ drop-drop2 384 768 ek in
+    let kf : vals (λ y. y.field-0) k.split_at-k.result.0.now ≡ K = ap (vals (λ y. y.field-0)) k.split_at-k.ensures.front ∙ vals-take (λ y. y.field-0) 32 k.deref.result.now ∙ ap (take 32) g in
+    let kr : vals (λ y. y.field-0) k.split_at-k.result.1.now ≡ R = ap (vals (λ y. y.field-0)) k.split_at-k.ensures.rest ∙ vals-drop (λ y. y.field-0) 32 k.deref.result.now ∙ ap (drop 32) g in
+    let T0 = byte_decode12 (key_part 0 ek) in
+    let T1 = byte_decode12 (key_part 1 ek) in
+    let T2 = byte_decode12 (key_part 2 ek) in
+    let a1 = vals (λ y. y.field-0) k.as_slice-4.result.now in
+    let a2 = vals (λ y. y.field-0) k.as_slice-5.result.now in
+    let rh = vals (λ y. y.field-0) k.split_at-p2.result.1.now in
+    let rr = vals (λ y. y.field-0) k.split_at-k.result.1.now in
+    let c : opt_vals (λ y. y.field-0) k.encrypt.result ≡ encrypt T0 T1 T2 (drop 1152 ek) m R = k.encrypt.ensures.value
+      ∙ ap (λ l. encrypt l a1 a2 rh m rr) (ap (vals (λ y. y.field-0)) k.as_slice-3.ensures.value ∙ q0.1) ∙ ap (λ l. encrypt T0 l a2 rh m rr) (ap (vals (λ y. y.field-0)) k.as_slice-4.ensures.value ∙ q1.1)
+      ∙ ap (λ l. encrypt T0 T1 l rh m rr) (ap (vals (λ y. y.field-0)) k.as_slice-5.ensures.value ∙ q2.1) ∙ ap (λ l. encrypt T0 T1 T2 l m rr) rho ∙ ap (encrypt T0 T1 T2 (drop 1152 ek) m) kr in
+    let e : opt_two (λ y. y.field-0) k.match-encrypt.value ≡ encaps_g ek m G = elim k.match-encrypt.branch [
+      inl y ↦ ap (opt_two (λ y. y.field-0)) y.value-is ∙ ap (λ l. Some (l, vals (λ y. y.field-0) y.in-Some-encrypt.field-0)) (y.copy-in-Some.ensures.value ∙ kf)
+        ∙ ap (with_key K) (sym (ap (opt_vals (λ y. y.field-0)) y.in-Some-encrypt.is) ∙ c)
+    | inr y ↦ ap (opt_two (λ y. y.field-0)) y.value-is ∙ ap (with_key K) (sym (ap (opt_vals (λ y. y.field-0)) y.in-None-encrypt.is) ∙ c) ] in
+    e ∙ taken (key_ok ek) (encaps_internal ek m) ok

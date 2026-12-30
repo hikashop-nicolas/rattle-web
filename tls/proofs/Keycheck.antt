@@ -1,0 +1,114 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Keycheck ⦃this_target : ThisTarget⦄ where
+
+-- The check of an encapsulation key as FIPS 203 words it (7.2): each 384 bytes decoded, reduced and encoded again are the same bytes, (7.1).
+-- key_ok, which the code computes, instead asks that every number read is below q. Here they are the same check.
+from RattleGenerated.Prelude use Bool, true, refl, eqb, ◌&&◌, ◌<◌, List, ℕ, [], ◌∷◌, ◌≡◌, ◌/◌, ◌+◌, ◌*◌, ◌%◌, ◌^◌, ◌++◌, length, take, drop
+from Prim.Native.Nat use suc, zero
+from std.Path use ap, sym, ◌∙◌
+from native.List use length-append
+from Rattle.tls.specs use Q, under, each, bits, number, all_bits, numbers, byte_encode, byte_decode, byte_decode12, key_part, key_ok
+from Rattle.tls.crate.proofs.Sha use length-drop
+from Rattle.tls.crate.proofs.Poly use under-head, under-take, under-drop, under-each, length-each, length-take
+from Rattle.tls.crate.proofs.Packing use bits-zero, bits-suc, number-cons, all-cons, numbers-zero, numbers-suc, front, behind
+from Rattle.tls.crate.proofs.Mlkem use length-numbers, under-all, each-mod
+
+pub all-nil : (d : ℕ) → all_bits d [] ≡ []
+unfolding Rattle.tls.specs.all_bits
+all-nil d = refl
+
+pub length-bits : (d a : ℕ) → length (bits d a) ≡ d
+length-bits zero a = ap length (bits-zero a)
+length-bits (suc d) a = ap length (bits-suc d a) ∙ ap suc (length-bits d (a / 2))
+
+pub length-all : (d : ℕ) (xs : List ℕ) → length (all_bits d xs) ≡ length xs * d
+length-all d [] = grind (all-nil d)
+length-all d (x ∷ r) = grind (all-cons d x r, length-append, length-bits d x, length-all d r)
+
+pub bits-back : (d : ℕ) (b : List ℕ) → length b ≡ d → under 2 b ≡ true → bits d (number b) ≡ b
+bits-back zero [] h u = bits-zero (number [])
+bits-back zero (x ∷ r) h u = grind (h)
+bits-back (suc d) [] h u = grind (h)
+bits-back (suc d) (x ∷ r) h u =
+    let v = under-head 2 x r u in
+    let z = number r in
+    let m : (x + 2 * z) % 2 ≡ x = grind (v.0) in
+    let q : (x + 2 * z) / 2 ≡ z = grind (v.0) in
+    ap (bits (suc d)) (number-cons x r) ∙ bits-suc d (x + 2 * z) ∙ ap (λ a. a ∷ bits d ((x + 2 * z) / 2)) m ∙ ap (λ a. x ∷ bits d a) q
+      ∙ ap (λ l. x ∷ l) (bits-back d r (grind (h)) v.1)
+
+pub cut : {A : Type 0} (n : ℕ) (xs : List A) → take n xs ++ drop n xs ≡ xs
+cut zero xs = grind
+cut (suc n) [] = grind
+cut (suc n) (x ∷ r) = grind (cut n r)
+
+-- The bits of the numbers read from bits are those bits.
+pub all-back : (d n : ℕ) (b : List ℕ) → length b ≡ n * d → under 2 b ≡ true → all_bits d (numbers d n b) ≡ b
+all-back d zero [] h u = ap (all_bits d) (numbers-zero d []) ∙ all-nil d
+all-back d zero (x ∷ r) h u = grind (h)
+all-back d (suc n) b h u =
+    let m = n * d in
+    let l : length b ≡ d + m = grind (h) in
+    let t = length-take d b (grind (l)) in
+    ap (all_bits d) (numbers-suc d n b) ∙ all-cons d (number (take d b)) (numbers d n (drop d b))
+      ∙ ap (λ x. x ++ all_bits d (numbers d n (drop d b))) (bits-back d (take d b) t (under-take 2 d b u))
+      ∙ ap (λ x. take d b ++ x) (all-back d n (drop d b) (grind (l, length-drop d b)) (under-drop 2 d b u)) ∙ cut d b
+
+-- The numbers read from the bits of numbers of d bits are those numbers.
+pub numbers-back : (d : ℕ) (xs : List ℕ) → under (2 ^ d) xs ≡ true → numbers d (length xs) (all_bits d xs) ≡ xs
+numbers-back d [] u = numbers-zero d (all_bits d [])
+numbers-back d (x ∷ r) u =
+    let v = under-head (2 ^ d) x r u in
+    let R = all_bits d r in
+    let n = length r in
+    let z : bits d x ≡ bits (d + 0) x = ap (λ i. bits i x) grind in
+    let e : all_bits d (x ∷ r) ≡ bits (d + 0) x ++ R = all-cons d x r ∙ ap (λ l. l ++ R) z in
+    let m : x % 2 ^ d ≡ x = grind (v.0) in
+    let b : drop d (bits (d + 0) x ++ R) ≡ R = behind d 0 x R ∙ ap (λ l. l ++ R) (bits-zero (x / 2 ^ d)) in
+    ap (numbers d (suc n)) e ∙ numbers-suc d n (bits (d + 0) x ++ R) ∙ ap (λ a. a ∷ numbers d n (drop d (bits (d + 0) x ++ R))) (front d 0 x R ∙ m)
+      ∙ ap (λ l. x ∷ numbers d n l) b ∙ ap (λ l. x ∷ l) (numbers-back d r v.1)
+
+pub same-check : (p : List ℕ) → length p ≡ 384 → under 256 p ≡ true
+    → (under Q (byte_decode 12 p) ≡ true → byte_encode 12 (byte_decode12 p) ≡ p) × (byte_encode 12 (byte_decode12 p) ≡ p → under Q (byte_decode 12 p) ≡ true)
+same-check p h u =
+    let B = all_bits 8 p in
+    let F = byte_decode 12 p in
+    let G = byte_decode12 p in
+    let lb : length B ≡ 3072 = grind (length-all 8 p, h) in
+    let ub = under-all 8 p in
+    let pb : numbers 8 384 B ≡ p = ap (λ n. numbers 8 n B) (sym h) ∙ numbers-back 8 p u in
+    let lg : length G ≡ 256 = length-each (λ x. x % Q) F ∙ length-numbers 12 256 B in
+    let ug : under Q G ≡ true = under-each Q (λ x. x % Q) (λ x. grind) F in
+    let uw : under 4096 G ≡ true = under-each 4096 (λ x. x % Q) (λ x. grind) F in
+    let C = all_bits 12 G in
+    let lc : length C ≡ 3072 = grind (length-all 12 G, lg) in
+    ((λ s. ap (byte_encode 12) (each-mod F s) ∙ ap (numbers 8 384) (all-back 12 256 B lb ub) ∙ pb),
+      (λ e.
+        let c : B ≡ C = ap (all_bits 8) (sym e) ∙ all-back 8 384 C lc (under-all 12 G) in
+        let f : F ≡ G = ap (numbers 12 256) c ∙ ap (λ n. numbers 12 n C) (sym lg) ∙ numbers-back 12 G uw in
+        ap (under Q) f ∙ ug))
+
+pub split : (n : ℕ) (a b c : Bool) → (eqb n 1184 && (a && (b && c))) ≡ true → (n ≡ 1184) × (a ≡ true) × (b ≡ true) × (c ≡ true)
+split n a b c h = grind (h)
+
+pub join : (n : ℕ) (a b c : Bool) → n ≡ 1184 → a ≡ true → b ≡ true → c ≡ true → (eqb n 1184 && (a && (b && c))) ≡ true
+join n a b c h x y z = grind (h, x, y, z)
+
+-- (7.1) for the three polynomials of a key.
+abbrev pub Same : List ℕ → ℕ → Type 0
+Same ek i = byte_encode 12 (byte_decode12 (key_part i ek)) ≡ key_part i ek
+
+pub standard-check : (ek : List ℕ) → under 256 ek ≡ true
+    → (key_ok ek ≡ true → (length ek ≡ 1184) × Same ek 0 × Same ek 1 × Same ek 2) × ((length ek ≡ 1184) × Same ek 0 × Same ek 1 × Same ek 2 → key_ok ek ≡ true)
+standard-check ek u =
+    let P : (i : ℕ) → i < 3 → length ek ≡ 1184 → length (key_part i ek) ≡ 384 = λ i h l. length-take 384 (drop (384 * i) ek) (grind (length-drop (384 * i) ek, l, h)) in
+    let U : (i : ℕ) → under 256 (key_part i ek) ≡ true = λ i. under-take 256 384 (drop (384 * i) ek) (under-drop 256 (384 * i) ek u) in
+    let a = under Q (byte_decode 12 (key_part 0 ek)) in
+    let b = under Q (byte_decode 12 (key_part 1 ek)) in
+    let c = under Q (byte_decode 12 (key_part 2 ek)) in
+    ((λ k.
+        let s = split (length ek) a b c k in
+        (s.0, (same-check (key_part 0 ek) (P 0 grind s.0) (U 0)).0 s.1, (same-check (key_part 1 ek) (P 1 grind s.0) (U 1)).0 s.2, (same-check (key_part 2 ek) (P 2 grind s.0) (U 2)).0 s.3)),
+      (λ t.
+        join (length ek) a b c t.0 ((same-check (key_part 0 ek) (P 0 grind t.0) (U 0)).1 t.1) ((same-check (key_part 1 ek) (P 1 grind t.0) (U 1)).1 t.2)
+          ((same-check (key_part 2 ek) (P 2 grind t.0) (U 2)).1 t.3)))

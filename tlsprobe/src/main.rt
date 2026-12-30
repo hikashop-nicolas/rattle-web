@@ -3,6 +3,7 @@
 //! chain NAME NOW ROOT KEY CERT...: the key of the server's certificate, or none (tests/chain_openssl.py). NOW is a number, YYYYMMDDhhmmss.
 //! fetch ADDRESS NAME NOW ROOT KEY REQUEST: sends the request to the server at that sockaddr: "ok" and all that it answered up to its close_notify,
 //! "cut" and what came before another end, or "no" and the step that failed (tests/client_openssl.py).
+//! mlkem KEY M: ML-KEM-768's secret and ciphertext for the key and 32 bytes M, or none (tests/mlkem_openssl.py).
 //! sign KEY MESSAGE: r and s, or none. csr KEY NAME...: the request for a certificate, or none (tests/csr_openssl.py).
 //! acme KIND ...: the words of ACME (tests/acme_words.py, words.rt).
 //! certify [ADDRESS] NOW ROOT KEY DIRECTORY ACCOUNT SITE FOLDER NAME...: a certificate for the names from the authority at DIRECTORY, whose keys are
@@ -15,7 +16,7 @@ mod words;
 
 use std::io::{self, Read, Write};
 use authority::{decimal, link, talk, work};
-use tls::{csr, ecdsa384, secret_bytes, server_key, sha384, sign_message};
+use tls::{csr, ecdsa384, encaps, secret_bytes, server_key, sha384, sign_message};
 
 fn digit(c: u8) -> u8 {
     if c >= b'a' { c.wrapping_sub(87) } else { c.wrapping_sub(48) }
@@ -96,6 +97,18 @@ fn year(w: &[Vec<u8>]) {
     std::process::exit(0);
 }
 
+fn mlkem(w: &[Vec<u8>], out: &mut Vec<u8>) {
+    let m = secret_bytes(part(w, 2));
+    if m.len() != 32 { return; }
+    match encaps(secret_bytes(part(w, 1)).as_slice(), m.as_slice()) {
+        Some((k, c)) => {
+            for &b in &k { put(out, &[b.declassify()]); }
+            for &b in &c { put(out, &[b.declassify()]); }
+        }
+        None => out.extend_from_slice(b"none"),
+    }
+}
+
 fn chain(w: &[Vec<u8>], out: &mut Vec<u8>) {
     let mut now: u64 = 0;
     for &b in part(w, 2) { now = now.wrapping_mul(256).wrapping_add(b as u64); }
@@ -149,6 +162,8 @@ fn main() {
             let m = part(w, 1);
             if m.len() >= 1 << 60 { return; }
             put(&mut out, sha384(m).as_slice());
+        } else if part(w, 0) == b"mlkem" {
+            mlkem(w, &mut out);
         } else if part(w, 0) == b"chain" {
             chain(w, &mut out);
         } else if part(w, 0) == b"fetch" {

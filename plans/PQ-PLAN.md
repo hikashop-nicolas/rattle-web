@@ -65,6 +65,10 @@ Each ends with the verdicts and new deliberate bugs. The server itself does not 
    Numbers are always fully reduced, by a product and a shift that give the exact remainder. The tables are proved to be the powers of 17 that the standard asks for, and one example compares the product through the transform with one computed term by term.
    Each pass writes a new list; phase 5 decides whether it goes on vectors.
 3. **Encapsulation:** sampling, the matrix, the key check, and Algorithm 17 as a whole. Tested with NIST's 25 vectors for ML-KEM-768 encapsulation and its 10 for the key check, and by letting OpenSSL open what we send.
+   **Done 2026-12-30:** [tls/src/mlkem.rt](../tls/src/mlkem.rt), proved equal to [the definition](../tls/specs/Mlkem.antt) of Algorithm 17 for every key and every 32 random bytes. NIST's first example is a theorem: the checker computes the whole operation from the definition.
+   The code checks a key by asking that every number in it is below 3329. A [theorem](../tls/proofs/Keycheck.antt) says that this is the standard's own check, which encodes the key again and compares.
+   [The test](../tests/mlkem_openssl.py) agrees with NIST on all 35 examples and with OpenSSL 3.5 on 40 keys of its own and 60 keys at the limit. One encapsulation takes about 2 ms on the development machine, much more than such code needs: work for phase 5.
+   Nothing in the server calls this code yet.
 4. **The handshake:** 96 random bytes per connection instead of 64, the hybrid share for full and resumed handshakes, and RFC 10024's checks: the client's key, and an X25519 result that is not all zero. A share that fails gets the alert `illegal_parameter`.
    Tests with OpenSSL 3.5 and 4.1, curl and real browsers, and with shares that are wrong in one place at a time.
 5. **Speed.** One round on the test server: new connections a second and processor time for each, with and without the hybrid. The aim is at most a fifth more processor time for a full handshake. If it costs more, the transform and Keccak go on vectors, as ChaCha20 did.

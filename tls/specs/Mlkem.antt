@@ -1,0 +1,116 @@
+-- ML-KEM-768, the side that receives a key and answers with a ciphertext (FIPS 203: Algorithms 7, 8, 14, 17 and the check of 7.2).
+-- k = 3, both etas are 2, du = 10, dv = 4.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌&&◌, Bool, cond, eqb, ltb, length, List, [], ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌, take, drop, Option, Some, None
+from Rattle.tls.specs.Sha use vals
+from Rattle.tls.specs.Keccak use sha3_256, sha3_512, shake128, shake256
+from Rattle.tls.specs.Poly use Q, qadd, qsub, under, each, both, ntt, inv_ntt, mul_ntts, compress_q, decompress_q, all_bits, byte_encode, byte_decode, byte_decode12
+
+-- 256 numbers below q.
+abbrev pub is_poly : List ℕ → Bool
+is_poly f = eqb (length f) 256 && under Q f
+
+-- Algorithm 7, lines 5 to 7: every three bytes give two numbers.
+unfoldable pub draws : List ℕ → List ℕ
+draws [] = []
+draws (a ∷ []) = []
+draws (a ∷ b ∷ []) = []
+draws (a ∷ b ∷ c ∷ r) = (a + 256 * (b % 16)) ∷ (b / 16 + 16 * c) ∷ draws r
+
+-- Lines 8 to 15: a number below q is taken, up to n of them.
+unfoldable pub picked : ℕ → List ℕ → List ℕ
+picked zero ds = []
+picked (suc n) [] = []
+picked (suc n) (d ∷ ds) = cond (ltb d Q) (d ∷ picked n ds) (picked (suc n) ds)
+
+-- None when 280 rounds were not enough, the limit of Appendix B.
+abbrev pub all256 : List ℕ → Option (List ℕ)
+all256 a = cond (eqb (length a) 256) (Some a) None
+
+abbrev pub sample_ntt : List ℕ → Option (List ℕ)
+sample_ntt seed = all256 (picked 256 (draws (shake128 seed 840)))
+
+-- Algorithm 8: the ones among e bits, less those among the next e.
+unfoldable pub ones : List ℕ → ℕ
+ones [] = 0
+ones (b ∷ r) = b + ones r
+
+unfoldable pub cbd_from : ℕ → ℕ → List ℕ → List ℕ
+cbd_from e zero b = []
+cbd_from e (suc n) b = qsub (ones (take e b)) (ones (take e (drop e b))) ∷ cbd_from e n (drop e (drop e b))
+
+abbrev pub sample_cbd : ℕ → List ℕ → List ℕ
+sample_cbd e b = cbd_from e 256 (all_bits 8 b)
+
+-- SamplePolyCBD(PRF(r, n)), with PRF of (4.3).
+abbrev pub noise : List ℕ → ℕ → List ℕ
+noise r n = sample_cbd 2 (shake256 (r ++ (n ∷ [])) 128)
+
+-- a0 y0 + a1 y1 + a2 y2.
+abbrev pub dot : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+dot a0 a1 a2 y0 y1 y2 = both qadd (both qadd (mul_ntts a0 y0) (mul_ntts a1 y1)) (mul_ntts a2 y2)
+
+abbrev pub dot_opt : Option (List ℕ) → Option (List ℕ) → Option (List ℕ) → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+dot_opt None b c y0 y1 y2 = None
+dot_opt (Some a) None c y0 y1 y2 = None
+dot_opt (Some a) (Some b) None y0 y1 y2 = None
+dot_opt (Some a) (Some b) (Some c) y0 y1 y2 = Some (dot a b c y0 y1 y2)
+
+-- Line i of the transposed matrix times y: A[j, i] is drawn from rho, i, j.
+abbrev pub column : List ℕ → ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+column rho i y0 y1 y2 = dot_opt (sample_ntt (rho ++ (i ∷ 0 ∷ []))) (sample_ntt (rho ++ (i ∷ 1 ∷ []))) (sample_ntt (rho ++ (i ∷ 2 ∷ []))) y0 y1 y2
+
+-- Algorithm 14, lines 19 and 22, for one of the three polynomials.
+abbrev pub u_bytes : List ℕ → List ℕ → List ℕ
+u_bytes w e = byte_encode 10 (each (compress_q 10) (both qadd (inv_ntt w) e))
+
+abbrev pub u_part : Option (List ℕ) → List ℕ → Option (List ℕ)
+u_part None e = None
+u_part (Some w) e = Some (u_bytes w e)
+
+-- Lines 20, 21 and 23.
+abbrev pub v_part : List ℕ → List ℕ → List ℕ → List ℕ
+v_part w e m = byte_encode 4 (each (compress_q 4) (both qadd (both qadd (inv_ntt w) e) (each (decompress_q 1) (byte_decode 1 m))))
+
+abbrev pub in_a_row : Option (List ℕ) → Option (List ℕ) → Option (List ℕ) → List ℕ → Option (List ℕ)
+in_a_row None b c v = None
+in_a_row (Some a) None c v = None
+in_a_row (Some a) (Some b) None v = None
+in_a_row (Some a) (Some b) (Some c) v = Some (a ++ (b ++ (c ++ v)))
+
+-- Algorithm 14 once y is transformed.
+abbrev pub encrypt_y : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+encrypt_y t0 t1 t2 rho m r y0 y1 y2 = in_a_row (u_part (column rho 0 y0 y1 y2) (noise r 3)) (u_part (column rho 1 y0 y1 y2) (noise r 4))
+    (u_part (column rho 2 y0 y1 y2) (noise r 5)) (v_part (dot t0 t1 t2 y0 y1 y2) (noise r 6) m)
+
+-- Algorithm 14, on the parts of the key.
+abbrev pub encrypt : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+encrypt t0 t1 t2 rho m r = encrypt_y t0 t1 t2 rho m r (ntt (noise r 0)) (ntt (noise r 1)) (ntt (noise r 2))
+
+-- 384 bytes of the key hold one polynomial. After the three comes rho.
+abbrev pub key_part : ℕ → List ℕ → List ℕ
+key_part i ek = take 384 (drop (384 * i) ek)
+
+-- 7.2: the length, and every number below q. That is the standard's comparison (7.1): proofs/Keycheck.antt.
+abbrev pub key_ok : List ℕ → Bool
+key_ok ek = eqb (length ek) 1184 && (under Q (byte_decode 12 (key_part 0 ek)) && (under Q (byte_decode 12 (key_part 1 ek)) && under Q (byte_decode 12 (key_part 2 ek))))
+
+abbrev pub with_key : List ℕ → Option (List ℕ) → Option (List ℕ × List ℕ)
+with_key k None = None
+with_key k (Some c) = Some (k, c)
+
+-- Algorithm 17: the shared secret and the ciphertext.
+abbrev pub encaps_g : List ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+encaps_g ek m g = with_key (take 32 g) (encrypt (byte_decode12 (key_part 0 ek)) (byte_decode12 (key_part 1 ek)) (byte_decode12 (key_part 2 ek)) (drop 1152 ek) m (drop 32 g))
+
+abbrev pub encaps_internal : List ℕ → List ℕ → Option (List ℕ × List ℕ)
+encaps_internal ek m = encaps_g ek m (sha3_512 (m ++ sha3_256 ek))
+
+-- Algorithm 20 with the bytes m drawn by the caller.
+abbrev pub encaps : List ℕ → List ℕ → Option (List ℕ × List ℕ)
+encaps ek m = cond (key_ok ek) (encaps_internal ek m) None
+
+-- The two results of the code.
+abbrev pub opt_two : {A : Type 0} → (A → ℕ) → Option (List A × List A) → Option (List ℕ × List ℕ)
+opt_two f None = None
+opt_two f (Some p) = Some (vals f p.0, vals f p.1)
